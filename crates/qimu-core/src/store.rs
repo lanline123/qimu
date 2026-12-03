@@ -640,6 +640,31 @@ pub struct LangSwitchOutcome {
     pub available_langs: Vec<String>,
 }
 
+/// The outcome of `Store::drag_bind_unit` (#30 card-drag
+/// direct binding, user ruling 2026-12-03): `bound` says
+/// the drop landed as reference bindings; false is a
+/// DECLINE — the single-card premise was not met, or the
+/// two sides share a language — and the caller falls
+/// back to the standing card-drag merge untouched. On a
+/// bind, `anchor_unit_id` / `anchor_version_id` name the
+/// unit the rows were filed under (the target group's
+/// highest-priority-language unit and its one published
+/// version) and `created` carries ONLY the rows this
+/// call actually wrote: rows that already stood are
+/// excluded even though the idempotent adds re-return
+/// them, so an undo built on this list never deletes a
+/// row that predates the drag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DragBindOutcome {
+    pub bound: bool,
+    #[serde(default)]
+    pub anchor_unit_id: String,
+    #[serde(default)]
+    pub anchor_version_id: String,
+    #[serde(default)]
+    pub created: Vec<PageBindingRec>,
+}
+
 /// One page of a deck whose import is still splitting (lazy
 /// import, user ruling 2026-11-25): the wrapper unit presenting
 /// the page from the moment the deck was opened, and whether the
@@ -2092,14 +2117,26 @@ impl Store {
             .map_err(db_err)?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         conn.execute_batch(SCHEMA).map_err(db_err)?;
-        // Version-number uniqueness (audit L1): one row per
-        // (rendition, semver). Best-effort index — a legacy
-        // database that already carries duplicate numbers keeps
-        // opening (the index simply is not created there); the
-        // insert paths enforce the same rule in code, so new
-        // duplicates cannot form either way.
+        // Version-number uniqueness (audit L1), relaxed by
+        // the binding same-number ruling (user, 2026-12-03):
+        // bound counterpart versions SHARE one number, and a
+        // bound pair can live inside ONE rendition (versions
+        // of several languages under one form), so the old
+        // UNIQUE index on (rendition, semver) would reject a
+        // lawful matched publish outright. The index is
+        // therefore dropped wherever the L1 round created it
+        // and kept only as a plain lookup index. Uniqueness
+        // is still enforced in code on every numbering path —
+        // check_semver_free refuses duplicates at insert,
+        // renumber and bump publish; the matched publish in
+        // publish_working_draft is the single sanctioned
+        // exception, gated on the holder being the binding
+        // counterpart itself.
         let _ = conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_versions_rendition_semver ON versions(rendition_id, major, minor, patch);",
+            "DROP INDEX IF EXISTS idx_versions_rendition_semver;",
+        );
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_versions_rendition_semver ON versions(rendition_id, major, minor, patch);",
         );
         // Sessions rebuild (org-model G1): guest sessions carry a
         // NULL user_id, which the original `user_id TEXT NOT NULL`
@@ -4055,7 +4092,7 @@ mod version_management_tests {
             insert_version(&store, "head", "r1", "2.3.4", "normal");
             insert_version(&store, "working", "r1", "", "working");
             let published = store
-                .publish_working_draft("working", "", "tester", Some(bump))
+                .publish_working_draft("working", "", "tester", Some(bump), None)
                 .unwrap();
             assert_eq!(published.id, "working");
             assert_eq!(published.semver, expected);
@@ -4288,6 +4325,23 @@ mod version_management_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // Three-key derivation (user ruling 2026-12-03): a
+    // higher FOREIGN number never displaces the
+    // highest-priority language's head.
+    #[test]
+    fn line_using_prefers_priority_language_over_foreign_height() {
+        let (store, root) = store();
+        insert_version_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_lang(&store, "en9", "r1", "9.0.0", "normal", "en");
+        let using = store
+            .line_using_version("u1", "r1")
+            .unwrap()
+            .expect("a published line has an in-use version");
+        assert_eq!(using.id, "zh1");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // An unstamped entry (everything written before the
     // stamp existed) keeps the standing behavior: it anchors
     // on the rendition's birth line, here Chinese, even when
@@ -4307,6 +4361,32 @@ mod version_management_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // Ruling 甲: a use_sel marker naming a FOREIGN language's
+    // version does not take effect across languages; it takes
+    // effect when its language becomes the top one — and
+    // within its own language it beats the higher number.
+    #[test]
+    fn line_using_marker_stays_within_its_language() {
+        let (store, root) = store();
+        insert_version_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_lang(&store, "en1", "r1", "1.0.0", "normal", "en");
+        insert_version_lang(&store, "en9", "r1", "9.0.0", "normal", "en");
+        store.set_use_sel("u1", "r1", Some("en1")).unwrap();
+        // Default list order puts zh on top: the marker on
+        // the English version is inert.
+        let using = store.line_using_version("u1", "r1").unwrap().unwrap();
+        assert_eq!(using.id, "zh1");
+        // English first: the marker now governs — and inside
+        // its language it beats the higher number.
+        store
+            .set_setting("languages", "[\"英语\",\"中文\",\"日语\"]")
+            .unwrap();
+        let using = store.line_using_version("u1", "r1").unwrap().unwrap();
+        assert_eq!(using.id, "en1");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // A stamped entry whose line has no published version
     // resolves to nothing — never a silent landing on
     // another language's newest version.
@@ -4319,6 +4399,20 @@ mod version_management_tests {
             .resolve_entry_version(&follow_entry("ja"))
             .unwrap()
             .is_none());
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // No marker: within one language the derivation follows
+    // the newest publication; drafts never count.
+    #[test]
+    fn line_using_follows_newest_within_a_language() {
+        let (store, root) = store();
+        insert_version_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
+        insert_version_lang(&store, "zh2", "r1", "2.0.0", "normal", "zh");
+        insert_version_lang(&store, "zhd", "r1", "5.0.0", "draft", "zh");
+        let using = store.line_using_version("u1", "r1").unwrap().unwrap();
+        assert_eq!(using.id, "zh2");
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -4361,6 +4455,28 @@ mod version_management_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // Binding same-number (user ruling 2026-12-03): an
+    // unnumbered working draft formalized against a numbered
+    // counterpart takes the counterpart's number verbatim —
+    // even inside the same rendition, where a bump would
+    // have gone above the head. (The duplicate inserts
+    // below also guard the L1 unique index's removal: with
+    // it, this fixture could not even be built.)
+    #[test]
+    fn matched_publish_takes_the_counterparts_number() {
+        let (store, root) = store();
+        insert_version_lang(&store, "head", "r1", "2.3.4", "normal", "zh");
+        insert_version_lang(&store, "partner", "r1", "2.0.0", "normal", "en");
+        insert_version(&store, "working", "r1", "", "working");
+        let published = store
+            .publish_working_draft("working", "", "tester", None, Some("partner"))
+            .unwrap();
+        assert_eq!(published.semver, "2.0.0");
+        assert_eq!(published.status, "normal");
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     // Stock entries written before the field existed carry
     // no `lang` key at all; they must deserialize as
     // unstamped (empty) — that emptiness is exactly what
@@ -4372,6 +4488,35 @@ mod version_management_tests {
         )
         .unwrap();
         assert_eq!(entry.lang, "");
+    }
+
+    // The matched gate's other side: a number also held by a
+    // version that is NOT the counterpart still refuses, and
+    // an unnumbered counterpart cannot lend a number.
+    #[test]
+    fn matched_publish_refuses_third_party_holders_and_unnumbered_partners() {
+        let (store, root) = store();
+        insert_version_lang(&store, "holder", "r1", "2.0.0", "normal", "zh");
+        insert_version_lang(&store, "partner", "r1", "2.0.0", "normal", "en");
+        insert_version(&store, "working", "r1", "", "working");
+        assert!(
+            store
+                .publish_working_draft("working", "", "tester", None, Some("partner"))
+                .is_err()
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+
+        let (store, root) = store();
+        insert_version(&store, "working", "r1", "", "working");
+        insert_version(&store, "partnerw", "r1", "", "working");
+        assert!(
+            store
+                .publish_working_draft("working", "", "tester", None, Some("partnerw"))
+                .is_err()
+        );
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

@@ -730,8 +730,11 @@ impl App {
         if self.page == Page::Content {
             match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
-                    let has_pages = super::content_detail::unit_wall_shown_version(st)
-                        .map(|v| {
+                    let has_pages = super::content_detail::unit_wall_shown_version(
+                        st,
+                        &self.lang_priority_codes(),
+                    )
+                    .map(|v| {
                             !super::content_detail::unit_page_targets(
                                 st,
                                 i(&v, "page_count").max(0) as usize,
@@ -805,7 +808,10 @@ impl App {
         if self.page == Page::Content {
             if let ContentFrame::Unit(st) = self.content.stack.top() {
                 if st.unit_id == unit_id {
-                    if let Some(shown) = super::content_detail::unit_wall_shown_version(st) {
+                    if let Some(shown) = super::content_detail::unit_wall_shown_version(
+                        st,
+                        &self.lang_priority_codes(),
+                    ) {
                         if s(&shown, "id") == stage_version_id {
                             let targets = super::content_detail::unit_page_targets(
                                 st,
@@ -856,7 +862,8 @@ impl App {
         let detail = self.unit_detail_for_export(&unit_id)?;
         let rows = super::content_detail::rendition_rows(&detail);
         let row = self.priority_line_row(&rows)?;
-        let version = super::content_detail::row_shown_version(row)?;
+        let version =
+            super::content_detail::row_shown_version(row, &self.lang_priority_codes())?;
         let name = detail.get("unit").map(|u| s(u, "name")).unwrap_or_default();
         Some((
             vec![UnitPagesSpec {
@@ -916,7 +923,9 @@ impl App {
             .get("unit")
             .map(|u| s(u, "name"))
             .unwrap_or_default();
-        if let Some(shown) = super::content_detail::unit_wall_shown_version(st) {
+        if let Some(shown) =
+            super::content_detail::unit_wall_shown_version(st, &self.lang_priority_codes())
+        {
             let targets = super::content_detail::unit_page_targets(
                 st,
                 i(&shown, "page_count").max(0) as usize,
@@ -1794,7 +1803,11 @@ impl App {
                         })
                     }
                 }
-                ContentFrame::Unit(st) => super::content_detail::resolve_unit_share(st).map(
+                ContentFrame::Unit(st) => super::content_detail::resolve_unit_share(
+                    st,
+                    &self.lang_priority_codes(),
+                )
+                .map(
                     |(version, only_page, non_latest)| {
                         let name = st
                             .detail
@@ -4377,7 +4390,10 @@ impl App {
         }
         match self.content.stack.top() {
             ContentFrame::Unit(st) => {
-                let shown = crate::content_detail::unit_wall_shown_version(st);
+                let shown = crate::content_detail::unit_wall_shown_version(
+                    st,
+                    &self.lang_priority_codes(),
+                );
                 let pc = shown
                     .as_ref()
                     .map(|v| i(v, "page_count").max(0) as usize)
@@ -5064,8 +5080,10 @@ impl App {
                                 // multi-selection counts here
                                 // too, resolved against the
                                 // shown version.
-                                let shown =
-                                    crate::content_detail::unit_wall_shown_version(st);
+                                let shown = crate::content_detail::unit_wall_shown_version(
+                                    st,
+                                    &self.lang_priority_codes(),
+                                );
                                 let pc = shown
                                     .as_ref()
                                     .map(|v| i(v, "page_count").max(0) as usize)

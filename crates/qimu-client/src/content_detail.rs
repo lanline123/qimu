@@ -103,25 +103,54 @@ pub(super) fn rendition_rows(detail: &Value) -> Vec<RendRow> {
         .collect()
 }
 
-/// The version of one rendition row that is IN USE, in
-/// the version line's own terms (the history line's
-/// using_id derivation): the user's explicit use marker
-/// (`use_sel`, set by the line's use button) when it names
-/// a version of the row, else the head published version
-/// — the first `normal` in the payload's semver-descending
-/// order. None when the line has neither (only drafts, or
-/// only the working draft). A marker naming no version of
-/// the row (stale) counts as no marker.
-pub(super) fn row_using_version(row: &RendRow) -> Option<Value> {
-    if let Some(sel) = &row.use_sel {
-        if let Some(v) = row.versions.iter().find(|v| s(v, "id") == *sel) {
-            return Some(v.clone());
+/// The version of one rendition row that is IN USE, by
+/// the three-key derivation (user ruling 2026-12-03),
+/// lexicographic over the row's PUBLISHED versions:
+/// ① language first — the highest-priority language
+/// present among the `normal` versions wins (priority =
+/// `order_codes`, the global language list's order; a
+/// version's language is its effective one,
+/// `version_own_lang` — the core's `binding_lang_of`
+/// caliber);
+/// ② the user's explicit use marker (`use_sel`, set by
+/// the line's use button) — but only when it names a
+/// published version OF that top language (ruling 甲: a
+/// marker naming another language's version does not
+/// reach across languages; the marker itself is never
+/// rewritten, and it takes effect when its language
+/// becomes the row's top language);
+/// ③ the highest number — the payload's order is
+/// semver-descending, so the first `normal` version of
+/// the top language is its head (with no effective
+/// marker, a newer same-language publication is followed
+/// automatically — the standing behavior, preserved
+/// within a language).
+/// None when the row has nothing published. A marker
+/// naming no version of the row (stale), or a version
+/// that is not currently published (a draft, a recalled
+/// version), counts as no marker — the #30 cover's
+/// standing gate, now the one caliber on every face.
+pub(super) fn row_using_version(row: &RendRow, order_codes: &[String]) -> Option<Value> {
+    let eff = |v: &Value| lang_code_of(&version_own_lang(v, &row.lang));
+    let rank = |code: &str| {
+        order_codes
+            .iter()
+            .position(|c| c == code)
+            .unwrap_or(usize::MAX)
+    };
+    let mut top: Option<(usize, String)> = None;
+    for v in row.versions.iter().filter(|v| s(v, "status") == "normal") {
+        let code = eff(v);
+        let r = rank(&code);
+        if top.as_ref().is_none_or(|(tr, _)| r < *tr) {
+            top = Some((r, code));
         }
     }
-    row.versions
-        .iter()
-        .find(|v| s(v, "status") == "normal")
-        .cloned()
+    let (_, top_code) = top?;
+    // Keys ② and ③ are the top language's group
+    // representative — one function, so the segctl landing
+    // and the in-use derivation can never drift apart.
+    row_lang_group_rep(row, &top_code)
 }
 
 /// The version the #101 page wall shows for one rendition
@@ -133,10 +162,10 @@ pub(super) fn row_using_version(row: &RendRow) -> Option<Value> {
 /// as lost — else the in-use version (row_using_version),
 /// else the latest version, the last resort for a line
 /// with nothing published and no draft.
-pub(super) fn row_shown_version(row: &RendRow) -> Option<Value> {
+pub(super) fn row_shown_version(row: &RendRow, order_codes: &[String]) -> Option<Value> {
     row.working
         .clone()
-        .or_else(|| row_using_version(row))
+        .or_else(|| row_using_version(row, order_codes))
         .or_else(|| row.latest.clone())
 }
 
@@ -148,7 +177,11 @@ pub(super) fn row_shown_version(row: &RendRow) -> Option<Value> {
 /// governed wall edit must never read as lost applies
 /// within the group being viewed). A pin naming no version
 /// of the row lapses to the plain chain.
-pub(super) fn row_shown_version_pinned(row: &RendRow, pin: Option<&str>) -> Option<Value> {
+pub(super) fn row_shown_version_pinned(
+    row: &RendRow,
+    pin: Option<&str>,
+    order_codes: &[String],
+) -> Option<Value> {
     if let Some(pin_id) = pin {
         if let Some(pinned) = row
             .working
@@ -167,7 +200,7 @@ pub(super) fn row_shown_version_pinned(row: &RendRow, pin: Option<&str>) -> Opti
             return Some(pinned.clone());
         }
     }
-    row_shown_version(row)
+    row_shown_version(row, order_codes)
 }
 
 /// The frame's language-group pin for the shown
@@ -187,14 +220,14 @@ fn wall_lang_pin_of(st: &UnitState) -> Option<&str> {
 /// rendition's row_shown_version — unit_101_body's
 /// derivation, shared with the paste landing so the two can
 /// never disagree about which sequence a paste enters.
-pub(super) fn unit_wall_shown_version(st: &UnitState) -> Option<Value> {
+pub(super) fn unit_wall_shown_version(st: &UnitState, order_codes: &[String]) -> Option<Value> {
     let rows = rendition_rows(&st.detail);
     let row = st
         .selected_rendition
         .as_ref()
         .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
         .or_else(|| rows.first())?;
-    row_shown_version_pinned(row, wall_lang_pin_of(st))
+    row_shown_version_pinned(row, wall_lang_pin_of(st), order_codes)
 }
 
 /// The history line's display order for one rendition. When
@@ -307,19 +340,23 @@ pub(super) fn detail_version_lang(detail: &Value, version_id: &str) -> Option<St
 
 /// The representative version of one language group inside
 /// a row (per-version language model): the row's use-marked
-/// version when it belongs to the group, else the group's
-/// first published (normal) version in payload order. None
-/// when the row holds no version of the language.
+/// version when it belongs to the group AND is published,
+/// else the group's first published (normal) version in
+/// payload order. None when the group holds no published
+/// version. This is the per-group half of the three-key
+/// derivation (row_using_version is exactly this rep for
+/// the row's top-priority language); the marker gate —
+/// published only — is the one caliber on every face
+/// since the three-key ruling (2026-12-03), the same gate
+/// the #30 cover always had.
 fn row_lang_group_rep(row: &RendRow, code: &str) -> Option<Value> {
     let in_group = |v: &Value| {
         lang_code_of(&version_own_lang(v, &row.lang)) == code
     };
     if let Some(sel) = &row.use_sel {
-        if let Some(v) = row
-            .versions
-            .iter()
-            .find(|v| s(v, "id") == *sel && in_group(v))
-        {
+        if let Some(v) = row.versions.iter().find(|v| {
+            s(v, "id") == *sel && in_group(v) && s(v, "status") == "normal"
+        }) {
             return Some(v.clone());
         }
     }
@@ -463,7 +500,10 @@ pub(super) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, b
 /// resolve_unit_bar_version's pick (a selected history
 /// card when one is picked, else the working head),
 /// with its non-latest flag for the caller's title.
-pub(super) fn resolve_unit_share(st: &UnitState) -> Option<(Value, Option<usize>, bool)> {
+pub(super) fn resolve_unit_share(
+    st: &UnitState,
+    order_codes: &[String],
+) -> Option<(Value, Option<usize>, bool)> {
     if let Some(slot) = st.selected_page {
         let rows = rendition_rows(&st.detail);
         let row = st
@@ -471,7 +511,7 @@ pub(super) fn resolve_unit_share(st: &UnitState) -> Option<(Value, Option<usize>
             .as_ref()
             .and_then(|id| rows.iter().find(|r| &r.rendition_id == id))
             .or_else(|| rows.first())?;
-        let shown = row_shown_version(row)?;
+        let shown = row_shown_version(row, order_codes)?;
         if slot < i(&shown, "page_count").max(0) as usize {
             return Some((shown, Some(slot), false));
         }
@@ -2433,7 +2473,7 @@ impl App {
             let ContentFrame::Unit(st) = self.content.stack.top() else {
                 return None;
             };
-            let shown = unit_wall_shown_version(st)?;
+            let shown = unit_wall_shown_version(st, &self.lang_priority_codes())?;
             let version_id = s(&shown, "id");
             if version_id.is_empty() {
                 return None;
@@ -2509,7 +2549,7 @@ impl App {
                     let ContentFrame::Unit(st) = self.content.stack.top() else {
                         return Vec::new();
                     };
-                    unit_wall_shown_version(st)
+                    unit_wall_shown_version(st, &self.lang_priority_codes())
                         .map(|v| version_page_ids(&v))
                         .unwrap_or_default()
                 })();
@@ -2961,13 +3001,29 @@ impl App {
         // 卷入即转正 (user ruling 2026-12-03): the cut's
         // binding names the source version and the anchor —
         // a working draft on either side takes its number
-        // first, in place. A failed formalization refuses
-        // the split like any refused landing: the record
-        // and the source pages stand.
-        if !self.formalize_working_version(&cut.unit_id, &cut.version_id) {
+        // first, in place, through the matched channel
+        // (binding same-number, user ruling 2026-12-03) so
+        // the pair shares one number. A failed
+        // formalization refuses the split like any refused
+        // landing: the record and the source pages stand.
+        let Some(src_num) = self.formalize_bind_version(
+            &cut.unit_id,
+            &cut.version_id,
+            Some((open_unit_id, anchor_vid.as_str())),
+            None,
+        ) else {
             return Some(());
-        }
-        if !self.formalize_working_version(open_unit_id, &anchor_vid) {
+        };
+        let ov = (!src_num.is_empty()).then_some(src_num.as_str());
+        if self
+            .formalize_bind_version(
+                open_unit_id,
+                &anchor_vid,
+                Some((cut.unit_id.as_str(), cut.version_id.as_str())),
+                ov,
+            )
+            .is_none()
+        {
             return Some(());
         }
         let total = source_pages.len();
@@ -3113,19 +3169,44 @@ impl App {
         // 卷入即转正 (user ruling 2026-12-03): the copy's
         // bindings name the anchor and every different-
         // language source version — a working draft on any
-        // side takes its number first, in place. A failed
+        // side takes its number first, in place, through
+        // the matched channel (binding same-number, user
+        // ruling 2026-12-03): with ONE source group the
+        // anchor pairs with that source; with several, the
+        // anchor formalizes first and every source then
+        // matches the anchor's resulting number, so the
+        // whole bound set shares one number. A failed
         // formalization halts the split like a failed bind
         // write (the standing halt shape below): nothing is
         // pasted, the copy itself stands.
-        if !self.formalize_working_version(open_unit_id, &anchor_vid) {
+        let anchor_partner = if groups.len() == 1 {
+            Some((groups[0].0 .0.as_str(), groups[0].0 .1.as_str()))
+        } else {
+            None
+        };
+        let Some(anchor_num) = self.formalize_bind_version(
+            open_unit_id,
+            &anchor_vid,
+            anchor_partner,
+            None,
+        ) else {
             return Some(CopySplitRest {
                 same_indices: Vec::new(),
                 note: String::new(),
                 halt: true,
             });
-        }
+        };
         for ((src_unit, src_version), _) in &groups {
-            if !self.formalize_working_version(src_unit, src_version) {
+            let ov = (!anchor_num.is_empty()).then_some(anchor_num.as_str());
+            if self
+                .formalize_bind_version(
+                    src_unit,
+                    src_version,
+                    Some((open_unit_id, anchor_vid.as_str())),
+                    ov,
+                )
+                .is_none()
+            {
                 return Some(CopySplitRest {
                     same_indices: Vec::new(),
                     note: String::new(),
@@ -3368,7 +3449,7 @@ impl App {
             let ContentFrame::Unit(st) = self.content.stack.top() else {
                 return None;
             };
-            let shown = unit_wall_shown_version(st)?;
+            let shown = unit_wall_shown_version(st, &self.lang_priority_codes())?;
             let version_id = s(&shown, "id");
             if version_id.is_empty() {
                 return None;
@@ -3747,6 +3828,132 @@ impl App {
         }
     }
 
+    /// Binding same-number (user ruling 2026-12-03): the
+    /// binding-involvement sibling of
+    /// formalize_working_version. When a BINDING gesture
+    /// (never a merge or a move — those keep the standing
+    /// helper) catches a draft, the draft formalizes in
+    /// place exactly as there, with one difference: an
+    /// UNNUMBERED working draft whose binding counterpart
+    /// already carries a number takes the COUNTERPART's
+    /// number verbatim (core's matched publish) instead of
+    /// bumping, so the bound pair shares one number while
+    /// the binding stands. A NUMBERED draft keeps its
+    /// preallocated number — the same-number rule speaks to
+    /// the unnumbered form; renumbering a numbered draft is
+    /// the renumber ledger's deliberate act, never a
+    /// gesture side effect. `partner` names the counterpart
+    /// version (its unit may differ — cross-block binding);
+    /// `partner_number` lets a caller that has JUST
+    /// formalized the counterpart within this same gesture
+    /// pass the number it took, since the open frame's
+    /// cached detail would still show the counterpart
+    /// unnumbered. Returns the number the version carries
+    /// afterwards ("" when it carries none — not a draft,
+    /// or unverifiable), or None when a publish failed: the
+    /// failure toast is already spoken and the gesture must
+    /// stop, exactly as with formalize_working_version.
+    pub(super) fn formalize_bind_version(
+        &mut self,
+        unit_id: &str,
+        version_id: &str,
+        partner: Option<(&str, &str)>,
+        partner_number: Option<&str>,
+    ) -> Option<String> {
+        let Some(detail) = self.unit_detail_snapshot(unit_id) else {
+            // Unverifiable: proceed unformalized, the
+            // standing posture (see formalize_working_version).
+            return Some(String::new());
+        };
+        let Some(version) = find_version(&detail, version_id) else {
+            return Some(String::new());
+        };
+        let status = s(version, "status");
+        if status == "draft" {
+            // Numbered draft: publish-draft keeps the
+            // preallocated number; same-number does not
+            // reach it.
+            return match self.call_work(
+                "POST",
+                &format!("/v1/versions/{version_id}/publish-draft"),
+                Some(json!({ "note": "" })),
+            ) {
+                Ok(_) => Some(s(version, "semver")),
+                Err(e) => {
+                    self.say(format!("草稿转正失败：{e}（动作未执行）"));
+                    None
+                }
+            };
+        }
+        if status != "working" {
+            return Some(s(version, "semver"));
+        }
+        // Working draft: resolve the counterpart's number —
+        // the caller's fresh override first, else the
+        // counterpart's own row as its store reports it now
+        // (a published or numbered-draft counterpart lends
+        // its number; a still-unnumbered one lends nothing,
+        // and this draft takes the standing bump — the
+        // counterpart, formalized after it in the same
+        // gesture, then matches THIS number in turn).
+        let match_num: Option<String> = partner_number
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let (p_unit, p_vid) = partner?;
+                let p_detail = self.unit_detail_snapshot(p_unit)?;
+                let pv = find_version(&p_detail, p_vid)?;
+                let pst = s(pv, "status");
+                let num = s(pv, "semver");
+                if (pst == "normal" || pst == "draft") && !num.is_empty() {
+                    Some(num)
+                } else {
+                    None
+                }
+            });
+        if let (Some((_, p_vid)), Some(_)) = (partner, &match_num) {
+            return match self.call_work(
+                "POST",
+                &format!("/v1/versions/{version_id}/publish-working"),
+                Some(json!({ "note": "", "match_version_id": p_vid })),
+            ) {
+                Ok(resp) => Some(
+                    resp.get("version")
+                        .map(|v| s(v, "semver"))
+                        .unwrap_or_default(),
+                ),
+                Err(e) => {
+                    self.say(format!("草稿转正失败：{e}（动作未执行）"));
+                    None
+                }
+            };
+        }
+        let bump = rendition_rows(&detail)
+            .iter()
+            .find(|r| {
+                r.working
+                    .as_ref()
+                    .is_some_and(|w| s(w, "id") == version_id)
+            })
+            .map(|r| if r.versions.is_empty() { "major" } else { "minor" })
+            .unwrap_or("minor");
+        match self.call_work(
+            "POST",
+            &format!("/v1/versions/{version_id}/publish-working"),
+            Some(json!({ "note": "", "bump": bump })),
+        ) {
+            Ok(resp) => Some(
+                resp.get("version")
+                    .map(|v| s(v, "semver"))
+                    .unwrap_or_default(),
+            ),
+            Err(e) => {
+                self.say(format!("草稿转正失败：{e}（动作未执行）"));
+                None
+            }
+        }
+    }
+
     /// Version card dropped onto another version card
     /// (user ruling 2026-12-03): the source version's
     /// pages run through the standing page-level language
@@ -3783,13 +3990,33 @@ impl App {
             self.say("并入失败：无法确认版本语言（源版本未动）");
             return;
         };
-        if !self.formalize_working_version(unit_id, source_version_id) {
-            return;
-        }
-        if !self.formalize_working_version(unit_id, target_version_id) {
-            return;
-        }
         if src_lang != dst_lang {
+            // Binding involvement: both sides formalize
+            // through the matched channel (binding
+            // same-number, user ruling 2026-12-03) — the
+            // side formalized second takes the first side's
+            // resulting number, so the bound pair shares
+            // one number whichever side carried one first.
+            let Some(src_num) = self.formalize_bind_version(
+                unit_id,
+                source_version_id,
+                Some((unit_id, target_version_id)),
+                None,
+            ) else {
+                return;
+            };
+            let ov = (!src_num.is_empty()).then_some(src_num.as_str());
+            if self
+                .formalize_bind_version(
+                    unit_id,
+                    target_version_id,
+                    Some((unit_id, source_version_id)),
+                    ov,
+                )
+                .is_none()
+            {
+                return;
+            }
             let anchor_ids =
                 detail_version_page_ids(&detail, target_version_id).unwrap_or_default();
             let src_ids =
@@ -3835,6 +4062,15 @@ impl App {
                     lang_display_name(&src_lang)
                 ));
             }
+            return;
+        }
+        // Merge involvement: the standing formalize, one
+        // number per side — same-number is a binding-only
+        // rule and never reaches a merge.
+        if !self.formalize_working_version(unit_id, source_version_id) {
+            return;
+        }
+        if !self.formalize_working_version(unit_id, target_version_id) {
             return;
         }
         self.merge_version_card_same_lang(
@@ -4016,12 +4252,29 @@ impl App {
                     // the binding names both versions, so a
                     // working draft on either side takes its
                     // number first, in place, before the
-                    // binding lands. A failed formalization
+                    // binding lands — through the matched
+                    // channel (binding same-number, user
+                    // ruling 2026-12-03), so the pair shares
+                    // one number. A failed formalization
                     // stops the gesture with its own toast.
-                    if !self.formalize_working_version(unit_id, src_version_id) {
+                    let Some(src_num) = self.formalize_bind_version(
+                        unit_id,
+                        src_version_id,
+                        Some((unit_id, target_version_id)),
+                        None,
+                    ) else {
                         return;
-                    }
-                    if !self.formalize_working_version(unit_id, target_version_id) {
+                    };
+                    let ov = (!src_num.is_empty()).then_some(src_num.as_str());
+                    if self
+                        .formalize_bind_version(
+                            unit_id,
+                            target_version_id,
+                            Some((unit_id, src_version_id)),
+                            ov,
+                        )
+                        .is_none()
+                    {
                         return;
                     }
                     let anchor_slot = slot.min(anchor_ids.len() - 1);
@@ -4198,11 +4451,27 @@ impl App {
                     // 卷入即转正 (user ruling 2026-12-03):
                     // the seam bind names the source version
                     // and the anchor — a working draft on
-                    // either side takes its number first.
-                    if !self.formalize_working_version(unit_id, src_version_id) {
+                    // either side takes its number first,
+                    // through the matched channel (binding
+                    // same-number, user ruling 2026-12-03).
+                    let Some(src_num) = self.formalize_bind_version(
+                        unit_id,
+                        src_version_id,
+                        Some((unit_id, anchor_vid.as_str())),
+                        None,
+                    ) else {
                         return;
-                    }
-                    if !self.formalize_working_version(unit_id, &anchor_vid) {
+                    };
+                    let ov = (!src_num.is_empty()).then_some(src_num.as_str());
+                    if self
+                        .formalize_bind_version(
+                            unit_id,
+                            &anchor_vid,
+                            Some((unit_id, src_version_id)),
+                            ov,
+                        )
+                        .is_none()
+                    {
                         return;
                     }
                     let anchor_slot = slot.min(anchor_ids.len() - 1);
@@ -4356,7 +4625,11 @@ impl App {
         let Some(row) = rows.iter().find(|r| r.rendition_id == selected_id) else {
             return;
         };
-        let shown_version = row_shown_version_pinned(row, wall_lang_pin_of(st));
+        let shown_version = row_shown_version_pinned(
+            row,
+            wall_lang_pin_of(st),
+            &self.lang_priority_codes(),
+        );
         let Some(shown_version) = shown_version else {
             return;
         };
@@ -4426,10 +4699,11 @@ impl App {
         } else {
             format!("v{shown_semver}")
         };
+        let order_codes = self.lang_priority_codes();
         let shown_tag_accent = rows
             .iter()
             .find(|r| r.rendition_id == shown.rendition_id)
-            .and_then(|r| row_using_version(r))
+            .and_then(|r| row_using_version(r, &order_codes))
             .is_some_and(|v| s(&v, "id") == version_id);
         let targets = binding_targets(&st.detail, &version_id);
         let lang_codes = self.bind_lang_codes(&shown.lang, &targets);
@@ -4518,7 +4792,7 @@ impl App {
                             langs.push(l);
                         }
                     }
-                    let using = row_using_version(r);
+                    let using = row_using_version(r, &order_codes);
                     for lang in langs {
                         let code = lang_code_of(&lang);
                         let in_group = |v: &Value| lang_code_of(&own_of(v)) == code;
@@ -6278,5 +6552,101 @@ impl UnitState {
             translate_to: String::new(),
             closed: false,
         }
+    }
+
+    // ---- three-key in-use derivation (user ruling
+    // 2026-12-03) ----
+
+    fn uk_ver(id: &str, semver: &str, status: &str, lang: &str) -> Value {
+        json!({
+            "id": id,
+            "semver": semver,
+            "status": status,
+            "lang": lang,
+            "page_count": 1,
+        })
+    }
+
+    fn uk_row(versions: Vec<Value>, use_sel: Option<&str>) -> RendRow {
+        RendRow {
+            rendition_id: "r1".to_string(),
+            form: "标准版".to_string(),
+            lang: "zh".to_string(),
+            versions,
+            working: None,
+            latest: None,
+            line_order: Vec::new(),
+            use_sel: use_sel.map(str::to_string),
+        }
+    }
+
+    fn uk_order() -> Vec<String> {
+        vec!["zh".to_string(), "en".to_string(), "ja".to_string()]
+    }
+
+    // Key ① over key ③: a higher FOREIGN number never
+    // displaces the highest-priority language's head.
+    #[test]
+    fn using_prefers_priority_language_over_foreign_height() {
+        let row = uk_row(
+            vec![
+                uk_ver("en9", "9.0.0", "normal", "en"),
+                uk_ver("zh1", "1.0.0", "normal", "zh"),
+            ],
+            None,
+        );
+        let using = row_using_version(&row, &uk_order()).expect("published row");
+        assert_eq!(s(&using, "id"), "zh1");
+        // The shown derivation follows the same in-use pick.
+        let shown = row_shown_version(&row, &uk_order()).expect("shown");
+        assert_eq!(s(&shown, "id"), "zh1");
+    }
+
+    // Ruling 甲: a marker naming a FOREIGN language's
+    // version is inert while another language outranks it;
+    // when its language becomes the top one, the marker
+    // governs — and inside its language it beats the
+    // higher number (key ② over key ③).
+    #[test]
+    fn using_marker_stays_within_its_language() {
+        let row = uk_row(
+            vec![
+                uk_ver("en9", "9.0.0", "normal", "en"),
+                uk_ver("en1", "1.0.0", "normal", "en"),
+                uk_ver("zh1", "1.0.0", "normal", "zh"),
+            ],
+            Some("en1"),
+        );
+        let using = row_using_version(&row, &uk_order()).expect("published row");
+        assert_eq!(s(&using, "id"), "zh1");
+        let en_first = vec!["en".to_string(), "zh".to_string(), "ja".to_string()];
+        let using = row_using_version(&row, &en_first).expect("published row");
+        assert_eq!(s(&using, "id"), "en1");
+    }
+
+    // No marker: within one language the derivation
+    // follows the newest publication; a marker on a
+    // non-published version counts as no marker.
+    #[test]
+    fn using_follows_newest_within_a_language() {
+        let row = uk_row(
+            vec![
+                uk_ver("zh2", "2.0.0", "normal", "zh"),
+                uk_ver("zh1", "1.0.0", "normal", "zh"),
+            ],
+            None,
+        );
+        let using = row_using_version(&row, &uk_order()).expect("published row");
+        assert_eq!(s(&using, "id"), "zh2");
+
+        let row = uk_row(
+            vec![
+                uk_ver("zhd", "5.0.0", "draft", "zh"),
+                uk_ver("zh1", "1.0.0", "normal", "zh"),
+            ],
+            Some("zhd"),
+        );
+        let using = row_using_version(&row, &uk_order()).expect("published row");
+        assert_eq!(s(&using, "id"), "zh1");
     }
 }

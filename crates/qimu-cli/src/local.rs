@@ -1808,6 +1808,7 @@ fn versions_cmd(ctx: &LibCtx, out: &Out, cmd: VersionsCmd) -> Result<i32, String
                 note.as_deref().unwrap_or(""),
                 ctx.author(),
                 bump.as_deref(),
+                None,
             )?;
             out.data(&val(&v), format!("已发布 {} · v{}", v.id, v.semver));
         }

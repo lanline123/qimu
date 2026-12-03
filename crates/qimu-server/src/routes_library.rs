@@ -971,6 +971,10 @@ pub(crate) fn version_unit(
 pub(crate) struct PublishNoteReq {
     note: Option<String>,
     bump: Option<String>,
+    // Binding same-number (user ruling 2026-12-03): the
+    // binding counterpart whose number a publish-working
+    // formalization takes verbatim, when present.
+    match_version_id: Option<String>,
 }
 
 /// POST /v1/renditions/:id/seed-working — birth (or fetch) the
@@ -1008,13 +1012,19 @@ pub(crate) async fn publish_working(
         version_unit(&store, &id)?
     };
     need_cap(&st, &user, &unit.group_id, "publish")?;
-    let (note, bump) = body
-        .map(|Json(req)| (req.note, req.bump))
-        .unwrap_or((None, None));
+    let (note, bump, match_version_id) = body
+        .map(|Json(req)| (req.note, req.bump, req.match_version_id))
+        .unwrap_or((None, None, None));
     let note = note.unwrap_or_default();
     let store = st.store.lock().unwrap();
     let ver = store
-        .publish_working_draft(&id, &note, &user.display_name, bump.as_deref())
+        .publish_working_draft(
+            &id,
+            &note,
+            &user.display_name,
+            bump.as_deref(),
+            match_version_id.as_deref(),
+        )
         .map_err(bad)?;
     Ok(Json(json!({ "version": ver })))
 }

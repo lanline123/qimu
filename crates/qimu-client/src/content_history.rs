@@ -1,6 +1,7 @@
 use super::*;
 use crate::content_bind::cross_bound_lang_codes;
 use crate::content_detail::page_id_at;
+use crate::content_detail::row_using_version;
 
 // ----------------------------------------------------------------
 // #101 内容块详情 — 历史版本墙簇. Split from content_detail.rs
@@ -320,9 +321,20 @@ fn hist_lang_state(ctx: &HistCtx, detail: &Value, version: &Value, lang: &str) -
             };
             let use_sel = row.get("use_sel").and_then(Value::as_str).unwrap_or("");
             if representative.is_none() && !use_sel.is_empty() {
+                // The marked representative must be a
+                // PUBLISHED version of the group — the
+                // three-key derivation's marker gate (user
+                // ruling 2026-12-03), the same gate
+                // row_lang_group_rep applies; an ungated
+                // match here let a marker on a draft or a
+                // recalled version speak for the group.
                 representative = versions
                     .iter()
-                    .find(|v| s(v, "id") == use_sel && in_group(v))
+                    .find(|v| {
+                        s(v, "id") == use_sel
+                            && in_group(v)
+                            && s(v, "status") == "normal"
+                    })
                     .cloned();
             }
             if fallback.is_none() {
@@ -779,10 +791,17 @@ impl App {
             .iter()
             .find(|v| s(v, "status") == "normal")
             .cloned();
-        let using_id = row
-            .use_sel
-            .clone()
-            .or_else(|| head_normal.as_ref().map(|v| s(v, "id")));
+        // The line's in-use version — the three-key
+        // derivation (user ruling 2026-12-03), the same
+        // row_using_version every display face reads: a
+        // foreign-language use marker no longer crowns its
+        // version here either, and a higher foreign number
+        // no longer outranks the top language's head. (The
+        // published head above stays its own concept: the
+        // chip-state and added-pages reads compare against
+        // the semver head, not the in-use version.)
+        let priority_order = self.lang_priority_codes();
+        let using_id = row_using_version(row, &priority_order).map(|v| s(&v, "id"));
         // Languages per version (user ruling 2026-12-02
         // 22:27, own-language half restored 2026-12-03):
         // the version's OWN language plus every language
@@ -798,7 +817,6 @@ impl App {
         // lines (batch44's all-lines display stays
         // retired: a language with no binding to this
         // version wears no chip on it).
-        let priority_order = self.lang_priority_codes();
         // (version id, own language code, bound languages in
         // binding-creation order) per numbered version, plus
         // the cross-unit pairs per version — the raw sets,

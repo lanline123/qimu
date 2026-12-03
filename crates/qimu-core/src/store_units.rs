@@ -2216,12 +2216,29 @@ impl Store {
     /// the selected number and turns normal. An empty note takes
     /// the prototype's default text with the count of pages the
     /// draft added over the published head.
+    ///
+    /// `match_version_id` (binding same-number, user ruling
+    /// 2026-12-03): when the draft is being formalized BECAUSE
+    /// a binding gesture involved it and its binding
+    /// counterpart already carries a number, the draft takes
+    /// the counterpart's number verbatim instead of bumping —
+    /// bound counterparts share one number while the binding
+    /// stands. This is the ONE sanctioned exception to
+    /// per-rendition number uniqueness: the clash gate below
+    /// admits a same-rendition holder of the number only when
+    /// that holder IS the counterpart, and every other
+    /// numbering path (insert, renumber, bump publish) keeps
+    /// refusing duplicates through check_semver_free. A
+    /// counterpart without a number (still an unnumbered
+    /// working draft itself) is refused here — the caller
+    /// formalizes the counterpart first and retries.
     pub fn publish_working_draft(
         &self,
         version_id: &str,
         note: &str,
         author: &str,
         bump: Option<&str>,
+        match_version_id: Option<&str>,
     ) -> SResult<VersionRec> {
         let ver = self.get_version(version_id)?;
         if ver.status != "working" {
@@ -2255,14 +2272,48 @@ impl Store {
             .and_then(|s| SemVer::parse(&s).ok())
             .unwrap_or(SemVer::new(0, 0, 0));
         let mut cand = base_sv.bumped(inc);
-        // The candidate must be free across ALL rows of the
-        // rendition (a numbered draft may already hold it).
-        let mut guard = 0;
-        while self.check_semver_free(&rend_id, cand, None).is_err() {
-            cand = cand.bumped(inc);
-            guard += 1;
-            if guard > 10000 {
-                return Err("版本号分配失败".into());
+        if let Some(partner_id) = match_version_id {
+            // Matched mode (binding same-number): the number
+            // is the counterpart's, verbatim — no bump, no
+            // skip-ahead. The only same-rendition holder the
+            // gate admits is the counterpart itself.
+            let partner = self.get_version(partner_id)?;
+            if partner.semver.is_empty() {
+                return Err("绑定对偶尚未定号，无法同号定稿".into());
+            }
+            cand = SemVer::parse(&partner.semver)?;
+            let holders: Vec<String> = self
+                .conn
+                .prepare(
+                    "SELECT id FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id<>?5",
+                )
+                .map_err(db_err)?
+                .query_map(
+                    params![
+                        rend_id,
+                        semver_part(cand.major),
+                        semver_part(cand.minor),
+                        semver_part(cand.patch),
+                        version_id,
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(db_err)?
+                .collect::<Result<Vec<String>, _>>()
+                .map_err(db_err)?;
+            if holders.iter().any(|h| h != partner_id) {
+                return Err(format!("该形态版本已存在版本号 {cand}，不能重复使用"));
+            }
+        } else {
+            // The candidate must be free across ALL rows of the
+            // rendition (a numbered draft may already hold it).
+            let mut guard = 0;
+            while self.check_semver_free(&rend_id, cand, None).is_err() {
+                cand = cand.bumped(inc);
+                guard += 1;
+                if guard > 10000 {
+                    return Err("版本号分配失败".into());
+                }
             }
         }
         let note_final = if note.trim().is_empty() {
@@ -2975,6 +3026,71 @@ impl Store {
             )
             .optional()
             .map_err(db_err)
+    }
+
+    /// The in-use version of one rendition (three-key
+    /// derivation, user ruling 2026-12-03): among the
+    /// rendition's PUBLISHED (normal) versions only —
+    /// ① language first: the highest-priority language
+    /// present, priority being the configured language
+    /// list's order (`configured_lang_codes`) and a version's
+    /// language its effective one (`binding_lang_of`: own
+    /// stamp, rendition birth language standing in);
+    /// ② the use_sel marker, but only when it names a normal
+    /// version OF that top language — a marker naming
+    /// another language's version does not reach across
+    /// languages (ruling 甲: the marker itself is never
+    /// rewritten; it takes effect when its language becomes
+    /// the rendition's top language);
+    /// ③ the highest number (list_versions order is
+    /// semver-descending, so the first normal version of the
+    /// top language is its head — with no marker, a newer
+    /// same-language publication is followed automatically).
+    /// A rendition with no published version has no in-use
+    /// version. This is the core-side statement of the same
+    /// derivation the client applies to detail payloads
+    /// (row_using_version / wall_cover_version).
+    pub fn line_using_version(
+        &self,
+        unit_id: &str,
+        rendition_id: &str,
+    ) -> SResult<Option<VersionRec>> {
+        let versions = self.list_versions(rendition_id)?;
+        let normals: Vec<&VersionRec> =
+            versions.iter().filter(|v| v.status == "normal").collect();
+        if normals.is_empty() {
+            return Ok(None);
+        }
+        let order = self.configured_lang_codes();
+        let rank = |code: &str| {
+            order
+                .iter()
+                .position(|c| c == code)
+                .unwrap_or(usize::MAX)
+        };
+        // The top language: best rank among the published
+        // versions; rank ties (several unlisted languages)
+        // keep the earliest in semver-descending list order.
+        let mut top: Option<(usize, String)> = None;
+        for v in &normals {
+            let code = self.binding_lang_of(&v.id);
+            let r = rank(&code);
+            if top.as_ref().is_none_or(|(tr, _)| r < *tr) {
+                top = Some((r, code));
+            }
+        }
+        let (_, top_code) = top.expect("normals is non-empty");
+        if let Some(sel) = self.get_use_sel(unit_id, rendition_id)? {
+            if let Some(v) = normals.iter().find(|v| v.id == sel) {
+                if self.binding_lang_of(&v.id) == top_code {
+                    return Ok(Some((*v).clone()));
+                }
+            }
+        }
+        Ok(normals
+            .iter()
+            .find(|v| self.binding_lang_of(&v.id) == top_code)
+            .map(|v| (*v).clone()))
     }
 
     pub fn set_use_sel(
@@ -4006,6 +4122,264 @@ impl Store {
             )
             .map_err(db_err)?;
         Ok(rec)
+    }
+
+    /// The binding group of one unit (card-drag direct
+    /// binding, user ruling 2026-12-03): every unit joined
+    /// to it by page-binding rows — the unit-level
+    /// connected component over the same edges the version
+    /// wall's binding collapse reads (a row links the units
+    /// owning its two endpoint versions; a
+    /// missing-translation mark or a page-less row is not
+    /// a link). Discovery order, the seed first. Read-only:
+    /// membership is recomputed from the standing rows on
+    /// every call, exactly like the collapse set, so a
+    /// group is never a stored fact that can go stale.
+    fn binding_group_units(&self, seed: &str) -> SResult<Vec<String>> {
+        let mut group: Vec<String> = vec![seed.to_string()];
+        let mut seen: HashSet<String> = group.iter().cloned().collect();
+        let mut frontier: Vec<String> = vec![seed.to_string()];
+        while let Some(unit_id) = frontier.pop() {
+            for row in self.list_related_page_bindings(&unit_id)? {
+                if row.kind == "missing" || row.to_slot < 0 || row.to_page_id.is_empty() {
+                    continue;
+                }
+                for vid in [&row.from_version_id, &row.to_version_id] {
+                    if vid.is_empty() {
+                        continue;
+                    }
+                    let Ok(ver) = self.get_version(vid) else {
+                        continue;
+                    };
+                    let Ok(rend) = self.get_rendition(&ver.rendition_id) else {
+                        continue;
+                    };
+                    if seen.insert(rend.unit_id.clone()) {
+                        group.push(rend.unit_id.clone());
+                        frontier.push(rend.unit_id);
+                    }
+                }
+            }
+        }
+        Ok(group)
+    }
+
+    /// The unit's ONE published version (status "normal")
+    /// across all its renditions — the card-drag direct
+    /// binding's single-card yardstick. None when the unit
+    /// holds zero published versions or more than one:
+    /// both stand outside the premise. Drafts of either
+    /// form (numbered "draft", unnumbered "working") are
+    /// not published versions and never count; a published
+    /// version's pages are immutable, so the returned row
+    /// is the exact pairing surface the bind writes
+    /// against.
+    fn single_published_version(&self, unit_id: &str) -> SResult<Option<VersionRec>> {
+        let mut found: Option<VersionRec> = None;
+        for rend in self.list_renditions(unit_id)? {
+            for ver in self.list_versions(&rend.id)? {
+                if ver.status != "normal" {
+                    continue;
+                }
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(ver);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Card-drag direct binding (#30 card onto card, user
+    /// ruling 2026-12-03): when the dragged block and the
+    /// drop target share NO language and both sides are
+    /// single cards, the drop binds instead of merging —
+    /// the source stays exactly where it is, and the two
+    /// sides' published pages pair up as reference
+    /// bindings (the #31 cross-language caliber), so the
+    /// target card gains the source's language labels and
+    /// #105 gains its modules without one page changing
+    /// homes.
+    ///
+    /// The premise, checked for EVERY unit of both
+    /// binding groups (a bound group counts as one card,
+    /// and binding into a group continues it): one unit
+    /// holding exactly ONE published version across all
+    /// its renditions — see `single_published_version`.
+    /// Drafts of either form neither count nor take part:
+    /// the pairing surface is the published versions only,
+    /// and a draft's pages earn no rows. Any unit outside
+    /// the premise, a trashed group member, an
+    /// unmaterialized page in a pairing version, or a
+    /// language the two groups SHARE (the mixed case)
+    /// declines the whole gesture (`bound: false`): the
+    /// caller falls back to the standing merge, byte for
+    /// byte. Dragging a member of a group onto another
+    /// member of the SAME group is not a decline — the
+    /// pairing simply re-runs over the group and every row
+    /// it would write already stands (the adds are
+    /// idempotent), so it lands as a bind with no new rows.
+    ///
+    /// Pairing: the anchor is the target group's
+    /// highest-priority-language unit (the configured
+    /// language list's order; the dropped-on unit wins a
+    /// tie, unit id order breaks the rest), and every
+    /// source-group unit's published pages pair against
+    /// the anchor's published page sequence in order —
+    /// source page i takes anchor slot min(i, last), so a
+    /// longer source binds its extra pages onto the
+    /// anchor's last page (the #31 excess rule). Rows are
+    /// filed under the anchor unit through
+    /// `add_cross_page_binding` verbatim — the kind, the
+    /// language attribution (the bound page's own
+    /// language) and the target-entity check are that
+    /// function's, not new code — and only rows this call
+    /// actually created are reported (see
+    /// `DragBindOutcome`). Every premise and pairing input
+    /// is validated before the first row is written; the
+    /// writes themselves are the cross-bind inserts the
+    /// #105 drawer already performs one at a time.
+    pub fn drag_bind_unit(
+        &self,
+        target_id: &str,
+        source_id: &str,
+        author: &str,
+    ) -> SResult<DragBindOutcome> {
+        let declined = DragBindOutcome {
+            bound: false,
+            anchor_unit_id: String::new(),
+            anchor_version_id: String::new(),
+            created: Vec::new(),
+        };
+        if target_id == source_id {
+            return Err("不能把内容块拖到它自己上".into());
+        }
+        self.get_unit(target_id)?;
+        self.get_unit(source_id)?;
+        let src_group = self.binding_group_units(source_id)?;
+        let tgt_group = self.binding_group_units(target_id)?;
+        let same_group = src_group.iter().all(|u| tgt_group.contains(u))
+            && tgt_group.iter().all(|u| src_group.contains(u));
+        // Every unit of both groups must stand inside the
+        // premise; resolve each one's pairing surface (its
+        // single published version) and language once.
+        let trashed_units = self.trashed_ids("unit")?;
+        let mut combined: Vec<String> = Vec::new();
+        for u in src_group.iter().chain(tgt_group.iter()) {
+            if !combined.contains(u) {
+                combined.push(u.clone());
+            }
+        }
+        let mut surfaces: Vec<(String, VersionRec, String)> = Vec::new();
+        for u in &combined {
+            if trashed_units.contains(u) {
+                return Ok(declined);
+            }
+            let Some(ver) = self.single_published_version(u)? else {
+                return Ok(declined);
+            };
+            if ver.pages.is_empty() || ver.pages.iter().any(|p| p.id.is_empty()) {
+                return Ok(declined);
+            }
+            let lang = self.binding_lang_of(&ver.id);
+            surfaces.push((u.clone(), ver, lang));
+        }
+        let surface_of = |unit: &str| {
+            surfaces
+                .iter()
+                .find(|(u, _, _)| u == unit)
+                .map(|(_, v, l)| (v, l))
+        };
+        // Language disjointness — skipped when the two
+        // sides are one group: re-pairing it is the bind
+        // described above, not a merge case.
+        if !same_group {
+            let src_langs: HashSet<&str> = src_group
+                .iter()
+                .filter_map(|u| surface_of(u).map(|(_, l)| l.as_str()))
+                .collect();
+            let shared = tgt_group
+                .iter()
+                .filter_map(|u| surface_of(u).map(|(_, l)| l.as_str()))
+                .any(|l| src_langs.contains(l));
+            if shared {
+                return Ok(declined);
+            }
+        }
+        // The anchor: the target group's best-language
+        // unit; the dropped-on unit wins a tie, then unit
+        // id order keeps the choice deterministic.
+        let codes = self.configured_lang_codes();
+        let rank = |lang: &str| codes.iter().position(|c| c == lang).unwrap_or(usize::MAX);
+        let mut anchor: Option<&(String, VersionRec, String)> = None;
+        for cand in surfaces.iter().filter(|(u, _, _)| tgt_group.contains(u)) {
+            let better = match anchor {
+                None => true,
+                Some(cur) => {
+                    let (rc, ru) = (rank(&cand.2), rank(&cur.2));
+                    rc < ru
+                        || (rc == ru
+                            && ((cand.0 == target_id && cur.0 != target_id)
+                                || ((cand.0 == target_id) == (cur.0 == target_id)
+                                    && cand.0 < cur.0)))
+                }
+            };
+            if better {
+                anchor = Some(cand);
+            }
+        }
+        let (anchor_unit, anchor_ver, _) = anchor.ok_or("目标内容块暂无版本")?;
+        let anchor_unit = anchor_unit.clone();
+        let anchor_ver = anchor_ver.clone();
+        let anchor_last = anchor_ver.pages.len() as i64 - 1;
+        // The pairing plan, fully built before any write.
+        let mut plan: Vec<(i64, String, i64, String)> = Vec::new();
+        for u in &src_group {
+            if *u == anchor_unit {
+                continue;
+            }
+            let (ver, _) = surface_of(u).ok_or("源内容块暂无版本")?;
+            for (i, page) in ver.pages.iter().enumerate() {
+                let from_slot = (i as i64).min(anchor_last);
+                plan.push((from_slot, ver.id.clone(), i as i64, page.id.clone()));
+            }
+        }
+        // Rows that already stand under the anchor: the
+        // adds below are idempotent per tuple, so only a
+        // tuple absent here counts as created (the undo
+        // discipline the #105 cross-bind flow follows —
+        // its snapshot of pre-existing ids).
+        let existing: HashSet<(String, i64, String, i64)> = self
+            .list_page_bindings(&anchor_unit)?
+            .into_iter()
+            .map(|b| (b.from_version_id, b.from_slot, b.to_version_id, b.to_slot))
+            .collect();
+        let mut created: Vec<PageBindingRec> = Vec::new();
+        for (from_slot, to_ver, to_slot, to_page) in &plan {
+            let rec = self.add_cross_page_binding(
+                &anchor_unit,
+                &anchor_ver.id,
+                *from_slot,
+                to_ver,
+                *to_slot,
+                to_page,
+                author,
+            )?;
+            if !existing.contains(&(
+                rec.from_version_id.clone(),
+                rec.from_slot,
+                rec.to_version_id.clone(),
+                rec.to_slot,
+            )) {
+                created.push(rec);
+            }
+        }
+        Ok(DragBindOutcome {
+            bound: true,
+            anchor_unit_id: anchor_unit,
+            anchor_version_id: anchor_ver.id.clone(),
+            created,
+        })
     }
 
     pub fn list_page_bindings(&self, unit_id: &str) -> SResult<Vec<PageBindingRec>> {

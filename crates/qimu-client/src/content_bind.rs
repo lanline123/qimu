@@ -216,7 +216,15 @@ pub(super) fn binding_targets(detail: &Value, from_version_id: &str) -> Vec<Unit
         let rep = members
             .iter()
             .find(|(ri, v)| {
+                // The marked representative must be a
+                // PUBLISHED version of the group — the
+                // three-key derivation's marker gate (user
+                // ruling 2026-12-03), the same gate
+                // row_lang_group_rep applies; the fallbacks
+                // below still reach drafts when the group
+                // has nothing published.
                 rows[*ri].use_sel.as_deref() == Some(s(v, "id").as_str())
+                    && s(v, "status") == "normal"
             })
             .or_else(|| {
                 members
@@ -1198,13 +1206,29 @@ impl App {
         // and its target — a draft on either side formalizes
         // in place BEFORE the row lands, so the binding
         // references the formal versions (publishing keeps
-        // the row's id, so the request stays valid). A
-        // failed formalization refuses the write with the
+        // the row's id, so the request stays valid) — through
+        // the matched channel (binding same-number, user
+        // ruling 2026-12-03), so the pair shares one number.
+        // A failed formalization refuses the write with the
         // hook's own toast.
-        if !self.formalize_working_version(&request.unit_id, &request.from_version_id) {
+        let Some(from_num) = self.formalize_bind_version(
+            &request.unit_id,
+            &request.from_version_id,
+            Some((&request.unit_id, &request.to_version_id)),
+            None,
+        ) else {
             return;
-        }
-        if !self.formalize_working_version(&request.unit_id, &request.to_version_id) {
+        };
+        let ov = (!from_num.is_empty()).then_some(from_num.as_str());
+        if self
+            .formalize_bind_version(
+                &request.unit_id,
+                &request.to_version_id,
+                Some((&request.unit_id, &request.from_version_id)),
+                ov,
+            )
+            .is_none()
+        {
             return;
         }
         let Ok(bindings) = self.call_work(
@@ -1328,15 +1352,35 @@ impl App {
         // (this unit) and the target version (its own unit,
         // resolved through the library list) — a draft on
         // either side formalizes in place BEFORE the row
-        // lands. A failed formalization refuses the write
-        // with the hook's own toast.
-        if !self.formalize_working_version(&request.unit_id, &request.from_version_id) {
+        // lands, through the matched channel (binding
+        // same-number, user ruling 2026-12-03), so the pair
+        // shares one number. The owner is resolved BEFORE
+        // the anchor formalizes so the pair can thread. A
+        // failed formalization refuses the write with the
+        // hook's own toast.
+        let owner = version_owner(&self.units, &request.to_version_id);
+        let from_partner = owner
+            .as_ref()
+            .map(|(u, _, _, _)| (u.as_str(), request.to_version_id.as_str()));
+        let Some(from_num) = self.formalize_bind_version(
+            &request.unit_id,
+            &request.from_version_id,
+            from_partner,
+            None,
+        ) else {
             return false;
-        }
-        if let Some((to_unit_id, _, _, _)) =
-            version_owner(&self.units, &request.to_version_id)
-        {
-            if !self.formalize_working_version(&to_unit_id, &request.to_version_id) {
+        };
+        if let Some((to_unit_id, _, _, _)) = &owner {
+            let ov = (!from_num.is_empty()).then_some(from_num.as_str());
+            if self
+                .formalize_bind_version(
+                    to_unit_id,
+                    &request.to_version_id,
+                    Some((&request.unit_id, &request.from_version_id)),
+                    ov,
+                )
+                .is_none()
+            {
                 return false;
             }
         }

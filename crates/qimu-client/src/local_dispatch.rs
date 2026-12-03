@@ -203,6 +203,7 @@ pub(super) fn claimed_write(method: &str, path: &str) -> bool {
             | ("PATCH", ["v1", "units", _])
             | ("POST", ["v1", "units", _, "merge-page"])
             | ("POST", ["v1", "units", _, "merge-new-draft"])
+            | ("POST", ["v1", "units", _, "drag-bind"])
             | ("POST", ["v1", "pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
@@ -901,6 +902,28 @@ impl LocalStore {
                     )?;
                     Ok(json!({ "versions": serde_json::to_value(&vers).unwrap_or(Value::Null) }))
                 }
+                ("POST", ["v1", "units", id, "drag-bind"]) => {
+                    // Card drag onto a card, the direct-binding
+                    // branch (user ruling 2026-12-03): a source
+                    // sharing no language with this unit, both
+                    // sides single cards, binds by reference
+                    // instead of merging — the store decides
+                    // (premise and pairing live in
+                    // Store::drag_bind_unit) and reports
+                    // bound=false for every decline, on which
+                    // the client falls back to the
+                    // merge-new-draft arm above. Local-dispatch
+                    // only, like the merge arm: the gesture is
+                    // gated on a local identity, so no server
+                    // route carries it.
+                    let store = self.store.lock().unwrap();
+                    let outcome = store.drag_bind_unit(
+                        id,
+                        &str_field(&body, "source_id").unwrap_or_default(),
+                        &self.owner.display_name,
+                    )?;
+                    Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
+                }
                 ("POST", ["v1", "pages", "merge-preview"]) => {
                     // Page-entity merge confirmation data
                     // (fingerprint phase 2, design §5.5): both
@@ -1169,11 +1192,18 @@ impl LocalStore {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     let bump = body.get("bump").and_then(|v| v.as_str());
+                    // Binding same-number (user ruling
+                    // 2026-12-03): a binding gesture's
+                    // formalization may carry the counterpart
+                    // version whose number this draft takes.
+                    let match_version_id =
+                        body.get("match_version_id").and_then(|v| v.as_str());
                     let ver = store.publish_working_draft(
                         id,
                         note,
                         &self.owner.display_name,
                         bump,
+                        match_version_id,
                     )?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),

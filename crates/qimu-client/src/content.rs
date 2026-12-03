@@ -267,11 +267,15 @@ pub(super) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Val
 
 /// The version a #30 wall card may show for one rendition
 /// row — its cover, version chip and page count source: the
-/// line's IN-USE formal version, in the version line's own
-/// terms (the `row_using_version` policy of #31,
-/// content_detail.rs): the user's use marker (`use_sel`)
-/// when it names a version of the row, else the first
-/// `normal` in the payload's semver-descending `versions`.
+/// line's IN-USE formal version, by the same three-key
+/// derivation as #31's `row_using_version` (user ruling
+/// 2026-12-03): among the row's published versions,
+/// ① the highest-priority language present (priority =
+/// `order_codes`; a version's language is its effective
+/// one, `wall_cover_lang_code`), ② the user's use marker
+/// (`use_sel`) when it names a published version OF that
+/// language (ruling 甲: no cross-language effect), ③ the
+/// highest number (payload order is semver-descending).
 /// Drafts never qualify (user ruling 2026-12-03: a #31
 /// draft must not appear on the #30 card): the unnumbered
 /// working draft rides its own `working` field and is never
@@ -282,24 +286,44 @@ pub(super) fn wall_display_rendition<'a>(order_codes: &[String], rends: &'a [Val
 /// while `versions` is filled. When `versions` is empty
 /// (the server REST list face sends []), `latest` is the
 /// fallback, still gated on the status the payload carries:
-/// a "draft" latest yields no cover version.
-pub(super) fn wall_cover_version(row: &Value) -> Option<Value> {
+/// a "draft" latest yields no cover version (that face
+/// cannot run the derivation — its payload carries no
+/// version list to derive over).
+pub(super) fn wall_cover_version(row: &Value, order_codes: &[String]) -> Option<Value> {
     let versions = row
         .get("versions")
         .and_then(Value::as_array)
         .filter(|v| !v.is_empty());
     if let Some(versions) = versions {
-        if let Some(sel) = row.get("use_sel").and_then(Value::as_str) {
-            if let Some(v) = versions
+        let rank = |code: &str| {
+            order_codes
                 .iter()
-                .find(|v| s(v, "id") == sel && s(v, "status") == "normal")
-            {
+                .position(|c| c == code)
+                .unwrap_or(usize::MAX)
+        };
+        let mut top: Option<(usize, String)> = None;
+        for v in versions.iter().filter(|v| s(v, "status") == "normal") {
+            let code = wall_cover_lang_code(row, v);
+            let r = rank(&code);
+            if top.as_ref().is_none_or(|(tr, _)| r < *tr) {
+                top = Some((r, code));
+            }
+        }
+        let (_, top_code) = top?;
+        if let Some(sel) = row.get("use_sel").and_then(Value::as_str) {
+            if let Some(v) = versions.iter().find(|v| {
+                s(v, "id") == sel
+                    && s(v, "status") == "normal"
+                    && wall_cover_lang_code(row, v) == top_code
+            }) {
                 return Some(v.clone());
             }
         }
         return versions
             .iter()
-            .find(|v| s(v, "status") == "normal")
+            .find(|v| {
+                s(v, "status") == "normal" && wall_cover_lang_code(row, v) == top_code
+            })
             .cloned();
     }
     let latest = row.get("latest")?;
@@ -379,7 +403,7 @@ pub(super) fn wall_cover_row<'a>(
 ) -> Option<(&'a Value, Value)> {
     let mut pairs: Vec<(&'a Value, Value)> = rends
         .iter()
-        .filter_map(|row| wall_cover_version(row).map(|v| (row, v)))
+        .filter_map(|row| wall_cover_version(row, order_codes).map(|v| (row, v)))
         .collect();
     pairs.sort_by_key(|(row, version)| {
         let code = wall_cover_lang_code(row, version);
@@ -3031,6 +3055,72 @@ impl App {
         }
     }
 
+    /// The direct-binding branch of a card drag (user
+    /// ruling 2026-12-03): ask the store to bind the source
+    /// onto the target instead of merging — it lands only
+    /// when the two sides share no language and both are
+    /// single cards (see Store::drag_bind_unit); the source
+    /// block then stays exactly as it is, its published
+    /// pages paired to the target group's anchor pages by
+    /// reference bindings. Returns true when the gesture is
+    /// settled here (bound, or already one group); false
+    /// declines to the caller's merge — which is also where
+    /// an unavailable route lands, so a library without the
+    /// local route keeps the standing behavior byte for
+    /// byte. The undo is the binding family's own entry
+    /// (UndoAction::PageBindings, the #105 cross-bind
+    /// discipline): every created row is owned by the
+    /// anchor unit, so one entry naming their ids undoes
+    /// the whole gesture, and the store reports only rows
+    /// it actually created, so the undo can never delete a
+    /// row that stood before the drag.
+    pub(super) fn card_drag_bind(
+        &mut self,
+        source: &str,
+        target: &str,
+        target_name: &str,
+    ) -> bool {
+        let Ok(v) = self.call_work(
+            "POST",
+            &format!("/v1/units/{target}/drag-bind"),
+            Some(json!({ "source_id": source })),
+        ) else {
+            return false;
+        };
+        if v.get("bound").and_then(|b| b.as_bool()) != Some(true) {
+            return false;
+        }
+        let created_ids: Vec<String> = v
+            .get("created")
+            .and_then(|c| c.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|b| s(b, "id"))
+                    .filter(|id| !id.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if created_ids.is_empty() {
+            // Already one group: the pairing stood before
+            // the drag, nothing was written, so there is
+            // nothing to undo.
+            self.msg = format!("《{target_name}》与拖入的卡片已在同一绑定组中");
+        } else {
+            let n = created_ids.len();
+            self.push_undo(
+                format!("绑定到《{target_name}》"),
+                UndoAction::PageBindings {
+                    unit_id: s(&v, "anchor_unit_id"),
+                    removed: Vec::new(),
+                    added_ids: created_ids,
+                },
+            );
+            self.msg = format!("已绑定到《{target_name}》（{n} 页）");
+        }
+        self.changed(Change::Units);
+        true
+    }
+
     /// Perform a card drag's merge: the source unit's pages
     /// are born as NEW numbered drafts of the target — one
     /// per source language line, each stamped with its own
@@ -3055,6 +3145,15 @@ impl App {
             })
             .map(|it| it.get("unit").map(|u| s(u, "name")).unwrap_or_default())
             .unwrap_or_default();
+        // Direct binding first (user ruling 2026-12-03): a
+        // source sharing no language with the target, both
+        // sides single cards, binds instead of merging —
+        // see card_drag_bind. A decline (or the route being
+        // unavailable) falls through to the merge below,
+        // unchanged.
+        if self.card_drag_bind(source, target, &target_name) {
+            return;
+        }
         // Undo snapshot (Ctrl+Z): the source unit's full
         // pre-image (the merge dissolves it). No target
         // pre-image is taken — the merge touches no target
@@ -4897,5 +4996,70 @@ impl App {
                 }
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod wall_cover_tests {
+    use super::*;
+
+    fn wc_ver(id: &str, semver: &str, status: &str, lang: &str) -> Value {
+        json!({
+            "id": id,
+            "semver": semver,
+            "status": status,
+            "lang": lang,
+            "page_count": 1,
+        })
+    }
+
+    fn wc_row(versions: Vec<Value>, use_sel: Option<&str>) -> Value {
+        json!({
+            "rendition": { "id": "r1", "form": "标准版", "lang": "zh" },
+            "versions": versions,
+            "use_sel": use_sel,
+            "working": null,
+            "latest": null,
+        })
+    }
+
+    fn wc_order() -> Vec<String> {
+        vec!["zh".to_string(), "en".to_string(), "ja".to_string()]
+    }
+
+    // The #30 cover runs the same three-key derivation as
+    // #31 (user ruling 2026-12-03): a higher foreign number
+    // does not take the cover from the priority language.
+    #[test]
+    fn cover_prefers_priority_language_over_foreign_height() {
+        let row = wc_row(
+            vec![
+                wc_ver("en9", "9.0.0", "normal", "en"),
+                wc_ver("zh1", "1.0.0", "normal", "zh"),
+            ],
+            None,
+        );
+        let cover = wall_cover_version(&row, &wc_order()).expect("a cover");
+        assert_eq!(s(&cover, "id"), "zh1");
+    }
+
+    // Ruling 甲 on the cover face: a marker on a foreign
+    // version is inert across languages; within the top
+    // language the marker beats the higher number.
+    #[test]
+    fn cover_marker_stays_within_its_language() {
+        let row = wc_row(
+            vec![
+                wc_ver("en9", "9.0.0", "normal", "en"),
+                wc_ver("en1", "1.0.0", "normal", "en"),
+                wc_ver("zh1", "1.0.0", "normal", "zh"),
+            ],
+            Some("en1"),
+        );
+        let cover = wall_cover_version(&row, &wc_order()).expect("a cover");
+        assert_eq!(s(&cover, "id"), "zh1");
+        let en_first = vec!["en".to_string(), "zh".to_string(), "ja".to_string()];
+        let cover = wall_cover_version(&row, &en_first).expect("a cover");
+        assert_eq!(s(&cover, "id"), "en1");
     }
 }

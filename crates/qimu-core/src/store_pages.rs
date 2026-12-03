@@ -503,10 +503,17 @@ impl Store {
             }
         }
         // The in-use and working version of each touched line,
-        // resolved once per (unit, rendition): the user's
-        // use_sel wins; with no selection the in-use version
-        // is the line's latest version (which itself never
-        // lands on the working draft).
+        // resolved once per (unit, rendition): the in-use
+        // version is the three-key derivation
+        // (`line_using_version`, user ruling 2026-12-03 —
+        // language priority, then the use_sel marker within
+        // that language only, then the highest published
+        // number). It replaces this scan's former rule
+        // (marker wins outright, else the latest version,
+        // numbered drafts included): a draft-only line now
+        // has NO in-use container here, matching the display
+        // faces, where the in-use version is always a
+        // published one.
         let mut lines: Vec<(String, String)> = Vec::new();
         for r in &raws {
             let key = (r.unit_id.clone(), r.rendition_id.clone());
@@ -520,10 +527,9 @@ impl Store {
             std::collections::HashMap::new();
         for (unit_id, rendition_id) in &lines {
             let key = (unit_id.clone(), rendition_id.clone());
-            let use_id = match self.get_use_sel(unit_id, rendition_id)? {
-                Some(v) => Some(v),
-                None => self.latest_version(rendition_id)?.map(|v| v.id),
-            };
+            let use_id = self
+                .line_using_version(unit_id, rendition_id)?
+                .map(|v| v.id);
             use_of.insert(key.clone(), use_id);
             working_of.insert(key, self.working_version(rendition_id)?.map(|v| v.id));
         }
