@@ -723,7 +723,15 @@ impl App {
     /// same-number rule, so a line the dual-route absorb
     /// landed without page binding rows folds with its
     /// same-number siblings exactly as if its pages were
-    /// bound. Returns the version ids to hide.
+    /// bound. And since the block-pair display line (user
+    /// ruling 2026-12-03), the components take the wider
+    /// block-level edge as well: ANY two published versions
+    /// of this block in different languages are
+    /// counterparts, number or no number — the absorb
+    /// keeps the SOURCE block's number, which usually
+    /// differs from this block's, so the same-number layer
+    /// alone left its line unfolded. Returns the version
+    /// ids to hide.
     fn hist_collapsed_versions(
         &self,
         st: &UnitState,
@@ -846,6 +854,54 @@ impl App {
                     if ra != rb {
                         parent.insert(ra, rb);
                     }
+                }
+            }
+        }
+        // Block-level language-line edges (block-pair
+        // display line, user ruling 2026-12-03): the
+        // same-number layer above pairs only versions
+        // that share a number, but under the
+        // block-counterpart model any two published
+        // lines of one block are counterparts — a line
+        // the dual-route absorb landed carries the
+        // source block's number, usually not this
+        // block's, so it folded with nothing. Published
+        // versions of this block in different languages
+        // therefore join one component here, number or
+        // no number; the keeper rule below (the
+        // highest-priority language of the component
+        // stays) is unchanged. Only published versions
+        // take part: drafts carry no number since the
+        // 2026-12-03 ruling and are no line's published
+        // head, so they never fold on this layer. A
+        // version whose language cannot be read defaults
+        // to Chinese — the core's `binding_lang_of`
+        // caliber — so an unstamped Chinese line never
+        // folds against itself.
+        let mut published: Vec<(String, String)> = Vec::new();
+        for row in rows {
+            for v in &row.versions {
+                if s(v, "status") != "normal" {
+                    continue;
+                }
+                let mut code = lang_code_of(&hist_version_lang(v, &row.lang));
+                if code.is_empty() {
+                    code = "zh".to_string();
+                }
+                published.push((s(v, "id"), code));
+            }
+        }
+        for (i, (id_a, code_a)) in published.iter().enumerate() {
+            for (id_b, code_b) in &published[i + 1..] {
+                if code_a == code_b {
+                    continue;
+                }
+                joined.insert(id_a.clone());
+                joined.insert(id_b.clone());
+                let (ra, rb) =
+                    (uf_find(&mut parent, id_a), uf_find(&mut parent, id_b));
+                if ra != rb {
+                    parent.insert(ra, rb);
                 }
             }
         }

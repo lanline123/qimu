@@ -369,27 +369,77 @@ impl App {
         // are counterparts of each other, so a language line
         // the block holds earns its module without any
         // binding row (its pages then render as unbound
-        // cards under the module, ready to bind, and the
-        // status line keeps reading 未绑定 until a row
-        // lands). A language with neither — nothing bound,
-        // no published version in the block — builds no
-        // module; it is reached through the 新增语言 panel
-        // instead, whose rows jump straight into the bind
-        // pick. Bound keeps its two other jobs: it orders
-        // the rail (bound modules first, the phase-2
-        // partition above) and drives the module status
-        // line. Bound is the status line's own measure: a
-        // binding between the stage version and the module's
-        // target version, in either direction while a
-        // main-language swap is live (the stored rows may
-        // run stage-ward). The published half of membership
-        // reads the target's status: binding_targets
-        // represents each language group by a published
-        // version whenever the group holds one, so a normal
-        // target stands exactly for "the block holds a
-        // published version in this language".
+        // cards under the module, ready to bind). A language
+        // with neither — nothing bound, no published version
+        // in the block — builds no module; it is reached
+        // through the 新增语言 panel instead, whose rows
+        // jump straight into the bind pick. Bound keeps its
+        // two other jobs: it orders the rail (bound modules
+        // first, the phase-2 partition above) and drives
+        // the module status line. Bound is the status
+        // line's own measure, and since the block-pair
+        // display line (user ruling 2026-12-03) it is a
+        // UNION of two calibers: an explicit binding row
+        // between the stage version and the module's target
+        // version (in either direction while a main-language
+        // swap is live — the stored rows may run stage-ward),
+        // or the block-level positional derivation — the
+        // stage version's pages pairing by slot with the
+        // line's published representative, the same
+        // counterpart fact the language switch resolves by
+        // (see positional_rep). The cards' own bound marks
+        // stay row-only (the × unbind and the click-bind are
+        // the manual valve on stored rows); only the status
+        // line, its count, and the rail order read the
+        // union. The published half of membership reads the
+        // target's status: binding_targets represents each
+        // language group by a published version whenever the
+        // group holds one, so a normal target stands exactly
+        // for "the block holds a published version in this
+        // language".
+        let mut derived_slots: std::collections::HashMap<
+            String,
+            std::collections::HashSet<i64>,
+        > = Default::default();
         {
             let cur_vid = s(&light.version, "id");
+            // The positional derivation per module,
+            // computed once for the frame: the framed
+            // light reads its line representatives off its
+            // own unit detail; an unframed light has no
+            // detail at hand and derives against the
+            // module's displayed target instead (a
+            // published target is a published version of
+            // the line in the block, so the slot rule
+            // applies to it unchanged).
+            for m in &modules {
+                let mut slots = match top_unit {
+                    Some(st) => positional_rep(&st.detail, &light.version, &m.code)
+                        .map(|rep| positional_slots(&light.version, &rep))
+                        .unwrap_or_default(),
+                    None => match &m.target {
+                        Some(t) if s(&t.version, "status") == "normal" => {
+                            positional_slots(&light.version, &t.version)
+                        }
+                        _ => Default::default(),
+                    },
+                };
+                // The resolver's missing-mark veto,
+                // mirrored: a stage page marked missing
+                // toward this line has no positional
+                // counterpart there — the switch reads
+                // the page as missing, so the derivation
+                // must not count it as bound either.
+                slots.retain(|slot| {
+                    !light.bindings.iter().any(|b| {
+                        s(b, "kind") == "missing"
+                            && s(b, "from_version_id") == cur_vid
+                            && i(b, "from_slot") == *slot
+                            && lang_code_of(&binding_group_lang(b, "")) == m.code
+                    })
+                });
+                derived_slots.insert(m.code.clone(), slots);
+            }
             let bound_of = |m: &LangModule| -> bool {
                 m.target.as_ref().is_some_and(|t| {
                     let tid = s(&t.version, "id");
@@ -400,7 +450,9 @@ impl App {
                                 && s(b, "from_version_id") == tid
                                 && s(b, "to_version_id") == cur_vid)
                     })
-                })
+                }) || derived_slots
+                    .get(&m.code)
+                    .is_some_and(|slots| !slots.is_empty())
             };
             let holds_published = |m: &LangModule| -> bool {
                 m.target
@@ -1523,7 +1575,7 @@ impl App {
                                     let bound_count = module.target.as_ref().map_or(0, |t| {
                                         let tid = s(&t.version, "id");
                                         let cur_vid = s(&light.version, "id");
-                                        light
+                                        let rows: Vec<&Value> = light
                                             .bindings
                                             .iter()
                                             .filter(|b| {
@@ -1534,7 +1586,48 @@ impl App {
                                                         && s(b, "to_version_id")
                                                             == cur_vid)
                                             })
-                                            .count()
+                                            .collect();
+                                        let mut count = rows.len();
+                                        // The positional
+                                        // derivation rides on
+                                        // top of the row count
+                                        // (block-pair display
+                                        // line, user ruling
+                                        // 2026-12-03): a
+                                        // derived stage slot
+                                        // counts as bound
+                                        // unless a counted row
+                                        // already binds that
+                                        // stage page — the
+                                        // union caliber the
+                                        // rail's bound
+                                        // predicate reads, so
+                                        // the status and the
+                                        // count never
+                                        // disagree.
+                                        if let Some(slots) =
+                                            derived_slots.get(&module.code)
+                                        {
+                                            let covered: std::collections::HashSet<i64> =
+                                                rows.iter()
+                                                    .map(|b| {
+                                                        if s(b, "from_version_id")
+                                                            == cur_vid
+                                                        {
+                                                            i(b, "from_slot")
+                                                        } else {
+                                                            i(b, "to_slot")
+                                                        }
+                                                    })
+                                                    .collect();
+                                            count += slots
+                                                .iter()
+                                                .filter(|slot| {
+                                                    !covered.contains(slot)
+                                                })
+                                                .count();
+                                        }
+                                        count
                                     });
                                     let status = match &module.target {
                                         None => tr("尚无此语言版本").to_string(),

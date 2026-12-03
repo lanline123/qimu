@@ -255,6 +255,82 @@ pub(super) fn binding_targets(detail: &Value, from_version_id: &str) -> Vec<Unit
     targets
 }
 
+/// The representative version of one language line for
+/// the block-level positional derivation (block-pair
+/// display line, user ruling 2026-12-03): the client
+/// mirror of the representative choice in the core's
+/// `block_positional_counterpart` — a PUBLISHED version
+/// of the block in that language, the one carrying the
+/// stage version's own number when the line has it
+/// (bound counterparts share a number), else the line's
+/// latest published version (number, then creation,
+/// newest first — the core's `block_versions` order).
+/// A version's language is its effective one (its own
+/// stamp, else its rendition's birth language, else
+/// Chinese — the core's `binding_lang_of` caliber, the
+/// same fallback `binding_targets` applies). None when
+/// the block holds no published version in the language.
+pub(super) fn positional_rep(
+    detail: &Value,
+    stage: &Value,
+    lang: &str,
+) -> Option<Value> {
+    let rows = rendition_rows(detail);
+    let mut cands: Vec<&Value> = Vec::new();
+    for row in &rows {
+        for v in &row.versions {
+            if s(v, "status") != "normal" {
+                continue;
+            }
+            let mut code = version_lang_code(row, v);
+            if code.is_empty() {
+                code = "zh".to_string();
+            }
+            if code == lang {
+                cands.push(v);
+            }
+        }
+    }
+    cands.sort_by(|a, b| {
+        semver_key(&s(b, "semver"))
+            .cmp(&semver_key(&s(a, "semver")))
+            .then_with(|| i(b, "created_ms").cmp(&i(a, "created_ms")))
+            .then_with(|| s(b, "id").cmp(&s(a, "id")))
+    });
+    // Same number first, as the core resolves it; an
+    // unnumbered stage (a working draft) has no number
+    // to match, so it takes the line's latest published
+    // version directly.
+    let stage_semver = s(stage, "semver");
+    let same_number = if stage_semver.is_empty() {
+        None
+    } else {
+        let key = semver_key(&stage_semver);
+        cands
+            .iter()
+            .find(|v| semver_key(&s(v, "semver")) == key)
+            .copied()
+    };
+    same_number.or_else(|| cands.first().copied()).cloned()
+}
+
+/// The stage slots the block-level positional derivation
+/// pairs into a representative version (block-pair
+/// display line, user ruling 2026-12-03): a stage page
+/// pairs with the representative's page at its own
+/// slot — the core's `block_positional_counterpart`
+/// slot rule — so the paired slots are the stage's
+/// first `rep_page_count` slots; a slot past the
+/// representative's page count has no counterpart.
+pub(super) fn positional_slots(
+    stage: &Value,
+    rep: &Value,
+) -> std::collections::HashSet<i64> {
+    let rep_pages = i(rep, "page_count").max(0);
+    let stage_pages = i(stage, "page_count").max(0);
+    (0..rep_pages.min(stage_pages)).collect()
+}
+
 pub(super) fn exact_binding(bindings: &[Value], request: &PageBindingRequest) -> Option<Value> {
     bindings
         .iter()
@@ -1809,6 +1885,40 @@ mod tests {
         let targets = binding_targets(&detail, "v-zh");
         assert_eq!(targets.len(), 1);
         assert_eq!(s(&targets[0].version, "id"), "v-en-new");
+    }
+
+    #[test]
+    fn positional_rep_prefers_the_stage_versions_own_number() {
+        // The block-pair display mirror of the core's
+        // representative choice: same number first, else
+        // the line's latest published version; drafts and
+        // recalled versions never represent a line.
+        let detail = json!({"renditions": [
+            {"rendition": {"id": "r-zh", "lang": "zh"}, "versions": [
+                {"id": "v-zh", "status": "normal", "semver": "1.0.0", "page_count": 3}
+            ]},
+            {"rendition": {"id": "r-en", "lang": "en"}, "versions": [
+                {"id": "v-en-11", "status": "normal", "semver": "1.1.0", "page_count": 2},
+                {"id": "v-en-10", "status": "normal", "semver": "1.0.0", "page_count": 4},
+                {"id": "v-en-draft", "status": "draft", "semver": "", "page_count": 9}
+            ]}
+        ]});
+        let stage = json!({"id": "v-zh", "semver": "1.0.0", "page_count": 3});
+        let rep = positional_rep(&detail, &stage, "en").unwrap();
+        assert_eq!(s(&rep, "id"), "v-en-10");
+        // Slots pair positionally, capped by the
+        // representative's page count.
+        let slots = positional_slots(&stage, &rep);
+        assert_eq!(slots.len(), 3);
+        assert!(slots.contains(&0) && slots.contains(&2));
+        // A stage whose number the line does not carry
+        // takes the line's latest published version.
+        let stage2 = json!({"id": "v-zh", "semver": "2.0.0", "page_count": 3});
+        let rep2 = positional_rep(&detail, &stage2, "en").unwrap();
+        assert_eq!(s(&rep2, "id"), "v-en-11");
+        assert_eq!(positional_slots(&stage2, &rep2).len(), 2);
+        // No published version in the language: no rep.
+        assert!(positional_rep(&detail, &stage, "ja").is_none());
     }
 
     #[test]
