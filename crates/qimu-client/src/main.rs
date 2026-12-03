@@ -1299,6 +1299,7 @@ static LOGO_PNG: std::sync::LazyLock<&'static [u8]> =
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        log_gl_identity(cc);
         egui_extras::install_image_loaders(&cc.egui_ctx);
         install_system_fonts(&cc.egui_ctx);
         init_i18n();
@@ -3782,6 +3783,118 @@ fn refresh_v2_enabled() -> bool {
     })
 }
 
+/// #106 post-first-frame hang (present-path diagnosis): the
+/// client ships the glow backend only, and eframe fixes the swap
+/// interval from `glow_options.vsync` when the surface is created
+/// — on Windows that is SwapInterval::Wait(1), so every frame
+/// ends with the UI thread blocked inside swap_buffers waiting
+/// for a vblank. When the GL context is served by a
+/// virtual/software stack (a virtual display adapter enumerated
+/// first, no hardware GL driver in the process), that vblank may
+/// never arrive: the window goes Not Responding (WER AppHang)
+/// with all of the client's own work long finished. Two
+/// defences, both decided in main() before run_native — the
+/// surface does not exist yet at that point, and eframe exposes
+/// no runtime swap-interval handle, so a same-run switch is not
+/// possible without forking eframe:
+///
+/// * `QIMU_NO_VSYNC=1` — manual off switch, for on-site A/B.
+/// * Auto-degrade: `log_gl_identity` (App::new, context exists)
+///   reads GL_RENDERER; a software/virtual stack drops a flag
+///   file, and from the NEXT launch on main() builds the surface
+///   with vsync off. The flag self-clears when a later launch
+///   sees a hardware renderer again (e.g. the virtual adapter
+///   was disabled).
+///
+/// The marker list is deliberately conservative — substrings
+/// that only ever appear in software/virtual GL renderer
+/// strings, never in hardware ones (ANGLE strings name the real
+/// adapter): llvmpipe (Mesa software rasterizer), SwiftShader
+/// (software GL/Vulkan), "Software" (generic software
+/// rasterizers), "Microsoft Basic Render" (the basic display
+/// driver), "GDI Generic" (the legacy generic implementation),
+/// "Virtual" / "GameViewer" (virtual display adapters — the
+/// GameViewer virtual monitor enumerated first on the incident
+/// machine).
+const GL_SOFTWARE_MARKERS: &[&str] = &[
+    "llvmpipe",
+    "swiftshader",
+    "software",
+    "microsoft basic render",
+    "gdi generic",
+    "virtual",
+    "gameviewer",
+];
+
+fn gl_renderer_is_software(renderer: &str) -> bool {
+    let lower = renderer.to_lowercase();
+    GL_SOFTWARE_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn gl_vsync_flag_path() -> std::path::PathBuf {
+    qimu_home().join("gl-vsync-off.flag")
+}
+
+/// The vsync decision for this launch: (enabled, reason). main()
+/// logs it on every launch, so a field report shows which of the
+/// three roads was taken: `env` (QIMU_NO_VSYNC=1),
+/// `software-renderer` (auto-degrade flag from an earlier
+/// detection) or `default`.
+fn gl_vsync_decision() -> (bool, &'static str) {
+    if std::env::var("QIMU_NO_VSYNC")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+    {
+        (false, "env")
+    } else if gl_vsync_flag_path().exists() {
+        (false, "software-renderer")
+    } else {
+        (true, "default")
+    }
+}
+
+/// One-shot GL identity probe (#106 present-path diagnosis): the
+/// log bridge drops the framework's debug-level GL lines, so
+/// read the three strings directly into the startup log — one
+/// field launch then tells us whose GL stack serves the
+/// context. Also maintains the vsync auto-degrade flag (see
+/// gl_vsync_decision). Read-only with respect to the context; a
+/// missing context just logs `unavailable` and changes nothing.
+fn log_gl_identity(cc: &eframe::CreationContext<'_>) {
+    let Some(gl) = cc.gl.as_ref() else {
+        startup_log("gl renderer=unavailable vendor=unavailable version=unavailable");
+        return;
+    };
+    // Same call shape as egui_glow's own Painter::new debug read.
+    let (renderer, vendor, version) = unsafe {
+        (
+            gl.get_parameter_string(eframe::glow::RENDERER),
+            gl.get_parameter_string(eframe::glow::VENDOR),
+            gl.get_parameter_string(eframe::glow::VERSION),
+        )
+    };
+    startup_log(&format!(
+        "gl renderer={renderer} vendor={vendor} version={version}"
+    ));
+    let flag = gl_vsync_flag_path();
+    if gl_renderer_is_software(&renderer) {
+        // Arm the flag only when this launch actually ran with
+        // vsync on — under `env` the off state is a deliberate
+        // one-off experiment and must not turn persistent, and
+        // under an existing flag there is nothing to change.
+        let (vsync_on, _) = gl_vsync_decision();
+        if vsync_on {
+            let _ = std::fs::write(&flag, format!("{renderer}\n"));
+            startup_log(
+                "gl software/virtual renderer detected; vsync auto-off applies from next start",
+            );
+        }
+    } else if flag.exists() {
+        let _ = std::fs::remove_file(&flag);
+        startup_log("gl hardware renderer detected; vsync auto-off flag cleared");
+    }
+}
+
 fn startup_log(msg: &str) {
     let dir = qimu_home();
     let _ = std::fs::create_dir_all(&dir);
@@ -3875,6 +3988,11 @@ fn main() {
     if let Some(icon) = app_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let (gl_vsync, gl_vsync_reason) = gl_vsync_decision();
+    startup_log(&format!(
+        "gl vsync={} reason={gl_vsync_reason}",
+        if gl_vsync { "on" } else { "off" }
+    ));
     let options = eframe::NativeOptions {
         system_font_fallback: false, // The client installs and seeds its own provider.
         // The app's own Ctrl+X/C/V chord handlers (deck_bar.rs)
@@ -3884,6 +4002,13 @@ fn main() {
         // TextEdit's clipboard events working (the handlers stand
         // down while a widget holds focus).
         clipboard_shortcuts_emit_key_events: true,
+        // #106 present-path hang: see gl_vsync_decision — on a
+        // virtual/software GL stack the default Wait(1) swap can
+        // block the UI thread indefinitely waiting for a vblank.
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            vsync: gl_vsync,
+            ..Default::default()
+        },
         viewport,
         ..Default::default()
     };
