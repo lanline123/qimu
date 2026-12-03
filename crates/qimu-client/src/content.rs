@@ -992,7 +992,7 @@ impl App {
         let is_detail = ev.kind == RemoteKind::UnitReloadDetail;
         // Stage the leg into the accumulator.
         let mut failed: Option<String> = None;
-        let mut ready: Option<(Value, Value)> = None;
+        let mut ready: Option<(Value, Vec<Value>)> = None;
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             if st.unit_id != unit_id {
                 return;
