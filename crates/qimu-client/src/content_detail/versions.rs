@@ -414,9 +414,9 @@ pub(crate) enum CutBindAnchor {
 /// refused cut split — nothing pastes, and nothing merges
 /// into the page wall in silence either.
 pub(crate) struct CopySplitRest {
-    same_indices: Vec<usize>,
-    note: String,
-    halt: bool,
+    pub(super) same_indices: Vec<usize>,
+    pub(super) note: String,
+    pub(super) halt: bool,
 }
 
 /// Resolve which rendition version is active for the bottom-bar play /
