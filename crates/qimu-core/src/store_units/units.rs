@@ -343,7 +343,7 @@ impl Store {
     /// stamped with. A missing rendition stamps empty; the
     /// `Store::open` backfill and the read-side fallback
     /// heal an empty stamp, never a wrong one.
-    fn rendition_birth_lang(&self, rendition_id: &str) -> String {
+    pub(super) fn rendition_birth_lang(&self, rendition_id: &str) -> String {
         self.get_rendition(rendition_id)
             .map(|r| r.lang)
             .unwrap_or_default()

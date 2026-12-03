@@ -1,7 +1,7 @@
 use super::*;
 
 impl Store {
-    fn row_to_version(r: &rusqlite::Row) -> rusqlite::Result<VersionRec> {
+    pub(super) fn row_to_version(r: &rusqlite::Row) -> rusqlite::Result<VersionRec> {
         let pages_json: String = r.get(9)?;
         let scripts_json: String = r.get(11)?;
         Ok(VersionRec {
@@ -25,7 +25,7 @@ impl Store {
         })
     }
 
-    const VERSION_COLS: &'static str = "id, rendition_id, semver, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, scripts_json, line_pos, pub_reason, pub_by, pub_at, lang";
+    pub(super) const VERSION_COLS: &'static str = "id, rendition_id, semver, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, scripts_json, line_pos, pub_reason, pub_by, pub_at, lang";
 
     /// Insert a version from a fragment PPTX: computes per-page fingerprints,
     /// titles and searchable text from the fragment itself.

@@ -20,7 +20,7 @@ impl Store {
     /// the new version takes the head (min - 1). An unarranged
     /// line stays position-less, so the stock semver display
     /// order is untouched until the first arrangement.
-    fn birth_line_pos(&self, rendition_id: &str) -> SResult<Option<i64>> {
+    pub(super) fn birth_line_pos(&self, rendition_id: &str) -> SResult<Option<i64>> {
         let min: Option<i64> = self
             .conn
             .query_row(
