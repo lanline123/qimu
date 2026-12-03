@@ -4813,16 +4813,16 @@ mod version_management_tests {
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
 
-        let (store, root) = store();
-        insert_version(&store, "working", "r1", "", "working");
-        insert_version(&store, "partnerw", "r1", "", "working");
+        let (store2, root2) = store();
+        insert_version(&store2, "working", "r1", "", "working");
+        insert_version(&store2, "partnerw", "r1", "", "working");
         assert!(
-            store
+            store2
                 .publish_working_draft("working", "", "tester", None, Some("partnerw"))
                 .is_err()
         );
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
+        drop(store2);
+        std::fs::remove_dir_all(root2).unwrap();
     }
 }
 
