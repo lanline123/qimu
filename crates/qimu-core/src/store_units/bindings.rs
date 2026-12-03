@@ -1120,6 +1120,81 @@ impl Store {
             .filter(|id| !id.is_empty())
     }
 
+    /// The counterpart evidence that vetoes the Kept
+    /// shortcut in `lang_switch_resolve` (user ruling
+    /// 2026-12-03): the fed version's effective language
+    /// already equals the target, so the switch would
+    /// keep the entry as-is without ever consulting the
+    /// bindings — but the version's stamp can disagree
+    /// with its pages' content (a version born in a
+    /// target-language rendition holding source-language
+    /// pages wears the target stamp), and a counterpart
+    /// the user actually made must not be silenced by
+    /// that disagreement. Existence-only, over the
+    /// entry's own pages; any one page suffices:
+    /// (1) a direct binding row naming a DIFFERENT page
+    /// entity for the target language, read by the
+    /// resolver's own rules (`binding_counterpart_for` —
+    /// missing marks never count);
+    /// (2) a version-history state of the page that was
+    /// bound into the target language (the A2 walk,
+    /// `backtrack_counterpart`), again landing on a
+    /// different entity;
+    /// (3) a block-level positional counterpart: a
+    /// PUBLISHED version of the same block in the target
+    /// language standing in a DIFFERENT rendition than
+    /// the source version's — another language line of
+    /// the block — whose page at this page's slot is a
+    /// different entity. The source line's own older or
+    /// newer versions are the same line, never a
+    /// counterpart, so a genuine target-language entry
+    /// standing in a multi-version line of its own
+    /// language raises no evidence and keeps as before.
+    /// A page is never its own counterpart: identity
+    /// pairings are not evidence under any layer.
+    fn has_counterpart_evidence(
+        &self,
+        rows: &[PageBindingRec],
+        block: &[(VersionRec, String)],
+        src: &VersionRec,
+        page_ids: &[String],
+        target: &str,
+    ) -> bool {
+        if target.is_empty() {
+            return false;
+        }
+        for pid in page_ids {
+            if let Some(q) = self.binding_counterpart_for(rows, pid, target) {
+                if q != *pid {
+                    return true;
+                }
+            }
+            if let Some((q, _)) =
+                self.backtrack_counterpart(rows, src, pid, target)
+            {
+                if q != *pid {
+                    return true;
+                }
+            }
+            if let Some(slot) = src.pages.iter().position(|p| &p.id == pid) {
+                for (v, lang) in block {
+                    if v.status != "normal"
+                        || lang != target
+                        || v.rendition_id == src.rendition_id
+                    {
+                        continue;
+                    }
+                    if let Some(p) = v.pages.get(slot) {
+                        if !p.id.is_empty() && p.id != *pid {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Whole-index / whole-showroom language switching
     /// (langswitch line A, user ruling 2026-12-03): resolve
     /// a batch of entry page sets against one target
@@ -1179,7 +1254,12 @@ impl Store {
     /// counterpart has no published home, keeps the whole
     /// entry in its own language and is named in
     /// `missing_pages`; no item ever fails the batch.
-    /// Best-effort throughout, like the home resolver: a
+    /// The kept shortcut (the fed version's own language
+    /// already is the target) is vetoed by counterpart
+    /// evidence (`has_counterpart_evidence`): a stamp can
+    /// disagree with its pages, and a bound counterpart
+    /// must never be short-circuited unheard. Best-effort
+    /// throughout, like the home resolver: a
     /// read failure degrades the affected page or item,
     /// never the call. See `LangSwitchEntryResult` for the
     /// state vocabulary the client faces consume.
@@ -1240,7 +1320,42 @@ impl Store {
                 .into_iter()
                 .filter(|p| !p.is_empty())
                 .collect();
-            if target.is_empty() || target == own_lang {
+            // The Kept shortcut — with the counterpart-
+            // evidence veto (user ruling 2026-12-03): the
+            // shortcut reads the fed version's own
+            // effective language alone, and a version's
+            // stamp can disagree with its pages (a version
+            // born in a target-language rendition can hold
+            // source-language pages and still wear the
+            // target stamp), so a standing counterpart
+            // must not be short-circuited away unheard.
+            // When any of the entry's pages carries
+            // counterpart evidence for the target
+            // language (`has_counterpart_evidence`), the
+            // entry falls through to the full resolution
+            // below; the shortcut stands only when the
+            // resolution provably has nothing to reach.
+            // The check runs on would-be-kept items only
+            // and is existence-only; the no-target
+            // harvest probe never vetoes.
+            let mut keep = target.is_empty() || target == own_lang;
+            if keep && !target.is_empty() {
+                let evidence = {
+                    let rows = rows_cache
+                        .entry(src_unit.clone())
+                        .or_insert_with(|| {
+                            self.list_related_page_bindings(&src_unit)
+                                .unwrap_or_default()
+                        });
+                    self.has_counterpart_evidence(
+                        rows, block, &src, &page_ids, &target,
+                    )
+                };
+                if evidence {
+                    keep = false;
+                }
+            }
+            if keep {
                 // Kept: the entry already stands in the
                 // target language (or no target was named —
                 // the harvest-only probe the faces use to

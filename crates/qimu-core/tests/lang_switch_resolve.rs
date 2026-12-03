@@ -35,6 +35,17 @@
 //! harvest (the union is no longer the rows' alone);
 //! every resolution outcome of the earlier sections is
 //! unchanged.
+//!
+//! The kept-veto section at the end covers the
+//! counterpart-evidence veto on the kept shortcut
+//! (user ruling 2026-12-03): a version whose stamp
+//! disagrees with its pages (born in a target-language
+//! rendition, holding source-language pages) no longer
+//! keeps unheard when a binding or a block-level
+//! positional counterpart stands; a genuine
+//! target-language entry without such evidence keeps
+//! exactly as before, and zh-stamped entries are
+//! untouched in both directions.
 
 use qimu_core::store::{LangSwitchItem, Store};
 use qimu_core::EntryPolicy;
@@ -778,6 +789,180 @@ fn block_harvest_names_block_languages_on_a_kept_probe() {
     assert_eq!(
         out.available_langs,
         vec!["zh".to_string(), "en".to_string()]
+    );
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+// ----------------------------------------------------------------
+// Kept-shortcut veto (user ruling 2026-12-03): the fed
+// version's effective language is read off its stamp
+// alone, and a version born in a target-language
+// rendition can hold source-language pages under that
+// stamp. The plain shortcut kept such an entry without
+// ever consulting its bindings — the user's "明明都绑
+// 定了" case. Standing counterpart evidence (a direct
+// binding, a bound earlier state, or a block-level
+// positional counterpart in another line of the block)
+// now vetoes the shortcut and the entry resolves in
+// full; a genuine target-language entry with no such
+// evidence keeps exactly as before.
+// ----------------------------------------------------------------
+
+#[test]
+fn kept_vetoed_by_binding_when_stamp_disagrees_with_content() {
+    let root = temp_root("kept-veto-binding");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en-b', 'u1', 'alt', 'en');
+             {}
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_z1"], "zh"),
+            version_sql("v-fake", "r-en", "1.0.0", 2, &["pg_z1"], "en"),
+            version_sql("v-en", "r-en-b", "1.0.0", 3, &["pg_e1"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+    // v-fake was born in the English rendition and
+    // wears the en stamp, but the page it holds is the
+    // Chinese page — the same entity the Chinese
+    // version holds. That page, as it stands inside
+    // v-fake, is bound to the genuine English page.
+    store
+        .add_page_binding("u1", "v-fake", 0, "v-en", 0, "manual", "tester")
+        .unwrap();
+
+    // The fed version's own language reads en, so the
+    // plain shortcut would keep the entry unheard; the
+    // standing binding vetoes it and the entry switches
+    // onto the genuine English version.
+    let out = store.lang_switch_resolve(&[item("v-fake")], "en");
+    assert_eq!(
+        out.available_langs,
+        vec!["en".to_string(), "zh".to_string()]
+    );
+    let r = &out.entries[0];
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
+    let entry = r.entry.as_ref().unwrap();
+    assert!(matches!(
+        &entry.policy,
+        EntryPolicy::Locked { version_id } if version_id.0 == "v-en"
+    ));
+    assert_eq!(r.pairs[0].from_page_id, "pg_z1");
+    assert_eq!(r.pairs[0].to_page_id, "pg_e1");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn kept_vetoed_by_block_positional_counterpart() {
+    let root = temp_root("kept-veto-block");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en-a', 'u1', 'std', 'en');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en-b', 'u1', 'alt', 'en');
+             {}
+             {}",
+            version_sql("v-fake", "r-en-a", "1.0.0", 1, &["pg_z1"], "en"),
+            version_sql("v-en", "r-en-b", "1.0.0", 2, &["pg_e1"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+
+    // No binding rows at all. The block nevertheless
+    // holds a second, distinct English line whose page
+    // at the same slot is a different entity: that
+    // positional counterpart is evidence, the shortcut
+    // is vetoed, and the entry lands on the other line
+    // through the ordinary positional layer.
+    let out = store.lang_switch_resolve(&[item("v-fake")], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
+    assert_eq!(r.pairs[0].to_page_id, "pg_e1");
+    assert!(!r.pairs[0].backtracked);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn genuine_target_language_entry_still_keeps() {
+    let root = temp_root("kept-genuine");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             {}
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_z1", "pg_z2"], "zh"),
+            version_sql("v-e-old", "r-en", "1.0.0", 2, &["pg_e0a", "pg_e0b"], "en"),
+            version_sql("v-real", "r-en", "2.0.0", 3, &["pg_e1", "pg_e2"], "en"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+    // The genuine English pages ARE bound — to their
+    // Chinese counterparts. A binding toward another
+    // language is not evidence for this target, and
+    // the older version of the SAME English line is
+    // the same line, never a counterpart: the entry
+    // keeps exactly as before the veto existed.
+    store
+        .add_page_binding("u1", "v-zh", 0, "v-real", 0, "manual", "tester")
+        .unwrap();
+    store
+        .add_page_binding("u1", "v-zh", 1, "v-real", 1, "manual", "tester")
+        .unwrap();
+
+    let out = store.lang_switch_resolve(&[item("v-real")], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "kept");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-real");
+    assert!(r.entry.is_none());
+    assert_eq!(r.pairs[0].to_page_id, "pg_e1");
+    assert_eq!(r.pairs[1].to_page_id, "pg_e2");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn zh_stamped_entry_behavior_unchanged() {
+    let root = temp_root("kept-zh-regression");
+    seed(
+        &root,
+        &format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             {}",
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_z1"], "zh"),
+        ),
+    );
+    let store = Store::open(&root).unwrap();
+
+    // Own language: kept, exactly as before.
+    let kept = store.lang_switch_resolve(&[item("v-zh")], "zh");
+    assert_eq!(kept.entries[0].state, "kept");
+    assert_eq!(kept.entries[0].home.as_ref().unwrap().version_id, "v-zh");
+
+    // A language the block does not hold at all: the
+    // entry reports missing, exactly as before — the
+    // veto only ever guards the kept shortcut, it
+    // never widens or narrows the foreign resolution.
+    let missing = store.lang_switch_resolve(&[item("v-zh")], "en");
+    assert_eq!(missing.entries[0].state, "missing");
+    assert_eq!(
+        missing.entries[0].missing_pages,
+        vec!["pg_z1".to_string()]
     );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
