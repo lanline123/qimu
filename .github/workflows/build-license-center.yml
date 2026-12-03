@@ -49,7 +49,7 @@ jobs:
           export PATH="$HOME/zig-shim:$PATH"
           zig version
           cargo install cargo-zigbuild --locked
-          cargo zigbuild --version
+          cargo zigbuild --help > /dev/null
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
