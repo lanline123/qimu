@@ -5,9 +5,11 @@
 # 落仓须知：本文件须经 PAT Contents API 写入（GitHub App 无
 # workflows 写权限），与 check-rust.yml 同规矩。
 #
-# 注意：check-rust.yml 的 -p 清单是显式枚举（core/client/server/
-# cli），本 crate 暂不在其中；如需把它加进编译门，另行经 PAT
-# 修改 check-rust.yml（见线 A 报告）。
+# glibc 口径（2026-12-03 部署实测补）：部署主机（宝塔）glibc 为
+# 2.32，ubuntu-latest 原生构建的二进制要求 GLIBC 2.33/2.34、在
+# 主机上加载即退。故构建改在 ubuntu:20.04 容器内进行（glibc
+# 2.31 ≤ 2.32），产物可在主机直接运行。本 crate 不依赖 vendor
+# 子模块，checkout 不拉 submodules（容器内无 git，走 API 归档）。
 
 name: build-license-center
 
@@ -17,10 +19,14 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    container: ubuntu:20.04
     steps:
+      - name: Install base tools
+        run: |
+          apt-get update
+          apt-get install -y curl build-essential pkg-config ca-certificates
+
       - uses: actions/checkout@v4
-        with:
-          submodules: true
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -30,7 +36,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: qimu-license-center
+          shared-key: qimu-license-center-20.04
 
       - name: Cargo build (license center, staging profile)
         run: cargo build --profile staging -p qimu-license-center
