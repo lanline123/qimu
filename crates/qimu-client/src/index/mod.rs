@@ -310,6 +310,32 @@ impl LangSwitchMark {
     }
 }
 
+/// One probed language's coverage counts for the switch
+/// menu (langswitch line B; split per the nochip report,
+/// user ruling 2026-12-03): how that language's probe
+/// resolve disposed of every entry — `bound` switched to
+/// a counterpart, `kept` already stood in the language,
+/// `missing` has no usable counterpart, and
+/// `unavailable` never reached the counterpart question
+/// (source version absent from the local library). The
+/// missing sub-kinds `scattered` / `marked` are counted
+/// with the entry cards' own priority (scattered first,
+/// then marked — the chip match's order), so scattered +
+/// marked + the unadorned rest partition `missing`. Kept
+/// is deliberately NOT folded into a covered number: a
+/// kept row whose version stamp disagrees with its pages
+/// is exactly the silent case this split makes visible
+/// in the menu's counts.
+#[derive(Clone, Copy, Default)]
+pub(super) struct LangSwitchCounts {
+    pub(super) bound: usize,
+    pub(super) kept: usize,
+    pub(super) missing: usize,
+    pub(super) scattered: usize,
+    pub(super) marked: usize,
+    pub(super) unavailable: usize,
+}
+
 /// 索引详情帧状态：一个打开的索引的全部工作状态，随帧销毁。
 pub(super) struct IndexDetailState {
     pub(super) index_id: String,
@@ -424,17 +450,15 @@ pub(super) struct IndexDetailState {
     pub(super) view_lang: Option<String>,
     /// The switch probe for this detail load: the
     /// languages the entries can be viewed in (own ∪
-    /// bound, discovery order), each with the number of
-    /// entries that language's view covers and the number
-    /// it cannot reach at all (source version absent from
-    /// the local library — counted separately, never as
-    /// covered; both None when the language was only
-    /// discovered as another call's far end and never
-    /// probed as a target itself), or the reason the
-    /// local lang-resolve route could not answer. None
-    /// until the first related load probes.
+    /// bound, discovery order), each with the per-outcome
+    /// counts of what that language's view does with the
+    /// entries (see LangSwitchCounts; None when the
+    /// language was only discovered as another call's far
+    /// end and never probed as a target itself), or the
+    /// reason the local lang-resolve route could not
+    /// answer. None until the first related load probes.
     pub(super) switch_probe:
-        Option<Result<Vec<(String, Option<usize>, Option<usize>)>, String>>,
+        Option<Result<Vec<(String, Option<LangSwitchCounts>)>, String>>,
     /// While switched: the synthetic resolved_entries the
     /// wall renders (aligned with the detail's own rows —
     /// bound rows carry the counterpart home version,

@@ -526,6 +526,13 @@
 	{lang} · 已跨块绑定	{lang} · bound from another block
 	{n} 个材料	{n} materials
 	{n} 个条目	{n} entries
+	{total} 个条目中 {n} 个可切到{lang}版	Of {total} entries, {n} can switch to the {lang} version
+	{n} 个已是{lang}版	{n} are already the {lang} version
+	{n} 个缺{lang}译	{n} have no {lang} translation
+	对偶散居 {n} 个	{n} with scattered counterparts
+	已标缺译 {n} 个	{n} marked as missing translation
+	{clause}（含{subs}）	{clause} (including {subs})
+	另 {n} 个不在本地库	and {n} are not in the local library
 	{n} 页	{n} pages
 	中文	Chinese
 	主索引	Main index

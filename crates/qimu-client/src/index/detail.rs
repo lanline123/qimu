@@ -276,7 +276,7 @@ impl App {
             return;
         }
         let items = Value::Array(items);
-        let mut langs: Vec<(String, Option<usize>, Option<usize>)> = Vec::new();
+        let mut langs: Vec<(String, Option<LangSwitchCounts>)> = Vec::new();
         let mut failure: Option<String> = None;
         for code in self.lang_priority_codes() {
             let out = match self.call_work(
@@ -292,39 +292,56 @@ impl App {
             };
             if let Some(av) = out.get("available_langs").and_then(|a| a.as_array()) {
                 for c in av.iter().filter_map(|c| c.as_str()) {
-                    if !langs.iter().any(|(x, _, _)| x.as_str() == c) {
-                        langs.push((c.to_string(), None, None));
+                    if !langs.iter().any(|(x, _)| x.as_str() == c) {
+                        langs.push((c.to_string(), None));
                     }
                 }
             }
-            // Coverage for THIS language's view: the
-            // entries its own call switched (bound) or
-            // already stood in it (kept). Entries whose
-            // source version is absent from the local
-            // library (unavailable) are counted on their
-            // own — never folded into the covered number,
-            // so the menu's coverage wording can name them
-            // instead of letting them pass as kept.
-            let states: Vec<&str> = out
-                .get("entries")
-                .and_then(|e| e.as_array())
-                .map(|es| {
-                    es.iter()
-                        .map(|e| e.get("state").and_then(|s| s.as_str()).unwrap_or(""))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let covered = states
-                .iter()
-                .filter(|s| matches!(**s, "bound" | "kept"))
-                .count();
-            let unavailable = states.iter().filter(|s| **s == "unavailable").count();
+            // Coverage for THIS language's view, split by
+            // outcome so the menu can name each kind on its
+            // own: switched (bound), already standing in it
+            // (kept — never folded into a covered number, so
+            // a kept row whose stamp disagrees with its
+            // pages cannot pass as switched), no usable
+            // counterpart (missing — its scattered / marked
+            // sub-kinds counted with the entry cards' own
+            // priority, scattered first, so they partition
+            // missing), and source version absent from the
+            // local library (unavailable).
+            let mut counts = LangSwitchCounts::default();
+            if let Some(es) = out.get("entries").and_then(|e| e.as_array()) {
+                for e in es {
+                    match e.get("state").and_then(|s| s.as_str()).unwrap_or("") {
+                        "bound" => counts.bound += 1,
+                        "kept" => counts.kept += 1,
+                        "unavailable" => counts.unavailable += 1,
+                        "missing" => {
+                            counts.missing += 1;
+                            if e.get("scattered").and_then(|b| b.as_bool()) == Some(true) {
+                                counts.scattered += 1;
+                            } else if e
+                                .get("pairs")
+                                .and_then(|p| p.as_array())
+                                .map(|ps| {
+                                    ps.iter().any(|p| {
+                                        p.get("marked_missing").and_then(|b| b.as_bool())
+                                            == Some(true)
+                                    })
+                                })
+                                .unwrap_or(false)
+                            {
+                                counts.marked += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             if let Some(slot) = langs
                 .iter_mut()
-                .find(|(x, _, _)| x.as_str() == code.as_str())
+                .find(|(x, _)| x.as_str() == code.as_str())
             {
-                slot.1 = Some(covered);
-                slot.2 = Some(unavailable);
+                slot.1 = Some(counts);
             }
         }
         if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
