@@ -7,7 +7,7 @@ use super::*;
 /// holder heartbeats through every list read and every
 /// split step, so two minutes of silence means the holder
 /// is gone or wedged — never merely slow.
-pub(super) const LAZY_LEASE_TTL_MS: i64 = 120_000;
+pub(crate) const LAZY_LEASE_TTL_MS: i64 = 120_000;
 
 /// How long a page edit lock (phase 1, design
 /// ~/workspace/qimu-pagelock/DESIGN.md §5.3) may go without
@@ -18,7 +18,7 @@ pub(super) const LAZY_LEASE_TTL_MS: i64 = 120_000;
 /// wedged — and a holder provably dead on this machine is
 /// taken over at once through the arm's pid_alive fast
 /// path, without waiting the TTL out.
-pub(super) const EDIT_LOCK_TTL_MS: i64 = 120_000;
+pub(crate) const EDIT_LOCK_TTL_MS: i64 = 120_000;
 
 /// This client process's split-lease identity: its pid and
 /// a per-process boot token (the pid plus the process's
@@ -28,7 +28,7 @@ pub(super) const EDIT_LOCK_TTL_MS: i64 = 120_000;
 /// instance's lease is never mistaken for its successor's.
 /// Generated once per process; the worker, the dispatcher
 /// and the UI all read the same value.
-pub(super) fn lazy_lease_id() -> (i64, String) {
+pub(crate) fn lazy_lease_id() -> (i64, String) {
     static ID: std::sync::OnceLock<(i64, String)> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
         let pid = std::process::id() as i64;
@@ -114,7 +114,7 @@ pub(super) fn edit_lock_gate(store: &Store, version_id: &str, what: &str) -> Res
 /// claimed, /v1/showroom/{id}/review is not;
 /// /v1/settings/languages is claimed, the other
 /// /v1/settings/* routes are organization surfaces).
-pub(super) fn claimed_write(method: &str, path: &str) -> bool {
+pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
     if !matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
         return false;
     }

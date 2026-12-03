@@ -73,7 +73,7 @@ fn is_busy_error(e: &str) -> bool {
 /// Option-shaped `dispatch` / `dispatch_ui` keep projecting
 /// both to None for their existing callers; `call_work`
 /// reads the full outcome through `dispatch_ui_outcome`.
-pub(super) enum DispatchOutcome {
+pub(crate) enum DispatchOutcome {
     Answered(Result<Value, String>),
     NoRoute,
     NotHeld,
