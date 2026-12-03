@@ -54,7 +54,7 @@ impl App {
                         if state.cards.is_empty() {
                             ui.centered_and_justified(|ui| {
                                 ui.label(
-                                    egui::RichText::new("还没有卡片，可返回选择内容块。")
+                                    egui::RichText::new("还没有卡片，可返回选择模块。")
                                         .color(palette_color(TEXT_WEAK)),
                                 );
                             });

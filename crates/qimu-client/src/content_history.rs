@@ -4,7 +4,7 @@ use crate::content_detail::page_id_at;
 use crate::content_detail::row_using_version;
 
 // ----------------------------------------------------------------
-// #101 内容块详情 — 历史版本墙簇. Split from content_detail.rs
+// #101 模块详情 — 历史版本墙簇. Split from content_detail.rs
 // (structure audit §4): unit_history_ui, the working / numbered
 // version cards, the history thumbnail strip and drag resolve,
 // plus the vh_* paint helpers the cards share.

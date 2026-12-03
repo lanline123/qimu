@@ -76,7 +76,7 @@ impl App {
     }
 
     /// The full offline cache bundle for one showroom deck (T1
-    /// ruling: 缓存 = 索引 + 内容块（页面）): the assembled deck
+    /// ruling: 缓存 = 索引 + 模块（页面）): the assembled deck
     /// file, the source index's detail JSON, and every resolved
     /// block's fragment — each AES-256-GCM encrypted exactly like
     /// the deck-only snapshot, and all of it counted against the
@@ -230,7 +230,7 @@ impl App {
                 // the next launch will never find.
                 if save_cache_index(&self.cache_entries) {
                     self.msg = format!(
-                        "已缓存到本地（加密）：{title}（含索引与 {} 个内容块）",
+                        "已缓存到本地（加密）：{title}（含索引与 {} 个模块）",
                         blocks.len()
                     );
                 } else {
@@ -685,7 +685,7 @@ impl App {
             self.msg = "缓存失败：导出数据损坏".into();
             return;
         };
-        // 缓存 = 索引 + 内容块（页面）(the user's definition, T1):
+        // 缓存 = 索引 + 模块（页面）(the user's definition, T1):
         // the assembled deck alone is not the cache — the bundle
         // also carries the source index and its blocks, so the
         // cached deck opens and drills down offline.

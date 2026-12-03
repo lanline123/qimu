@@ -176,7 +176,7 @@ impl App {
     /// and keeps the index detail's road.
     fn publish_saved_block(&mut self, pe: &PageEditState, new_version_id: &str, saved_msg: &str) {
         if pe.unit_id.is_empty() {
-            self.msg = format!("{saved_msg}；提交未成：缺少内容块上下文");
+            self.msg = format!("{saved_msg}；提交未成：缺少模块上下文");
             return;
         }
         let Some(local) = &self.local else {
@@ -187,7 +187,7 @@ impl App {
         match hits.len() {
             0 => {
                 self.msg = format!(
-                    "{saved_msg}；提交未成：本地库中没有包含此内容块的索引（先加入索引，或到索引详情提交）"
+                    "{saved_msg}；提交未成：本地库中没有包含此模块的索引（先加入索引，或到索引详情提交）"
                 );
             }
             1 => {
@@ -202,7 +202,7 @@ impl App {
             }
             _ => {
                 self.msg = format!(
-                    "{saved_msg}；提交未成：此内容块属于多个索引，请到索引详情选择提交"
+                    "{saved_msg}；提交未成：此模块属于多个索引，请到索引详情选择提交"
                 );
             }
         }
@@ -263,7 +263,7 @@ impl App {
         }
         if unit_rows == 0 {
             self.msg = format!(
-                "{saved_msg}；提交未成：此内容块不在索引「{index_name}」的发布版中（请先在索引详情重新发布）"
+                "{saved_msg}；提交未成：此模块不在索引「{index_name}」的发布版中（请先在索引详情重新发布）"
             );
             return;
         }

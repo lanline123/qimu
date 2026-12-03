@@ -424,7 +424,7 @@ impl App {
                 }
             };
             if deck.entries.is_empty() {
-                self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+                self.msg = "粘贴失败：新建模块暂无可用版本".into();
                 return;
             }
             for e in deck.entries {
@@ -440,7 +440,7 @@ impl App {
                 .map(|m| s(m, "source"))
                 .unwrap_or_default();
             let name = if source.is_empty() {
-                "剪贴板内容块".to_string()
+                "剪贴板模块".to_string()
             } else {
                 source
             };
@@ -492,7 +492,7 @@ impl App {
                 }))
             });
             let Some(entry) = entry else {
-                self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+                self.msg = "粘贴失败：新建模块暂无可用版本".into();
                 return;
             };
             es.insert(seat, entry);
@@ -692,7 +692,7 @@ impl App {
                 return;
             }
             let block_name = if source.is_empty() {
-                "剪贴板内容块".to_string()
+                "剪贴板模块".to_string()
             } else {
                 source.clone()
             };
@@ -737,7 +737,7 @@ impl App {
             match entry {
                 Some(e) => vec![e],
                 None => {
-                    self.msg = "粘贴失败：新建内容块暂无可用版本".into();
+                    self.msg = "粘贴失败：新建模块暂无可用版本".into();
                     return;
                 }
             }

@@ -644,7 +644,7 @@ impl App {
             TrashFrame::List(state) => state.filter,
             TrashFrame::Preview(_) => usize::MAX,
         };
-        for (filter, label) in [(3, "演示"), (1, "索引"), (2, "页面")] {
+        for (filter, label) in [(3, "演示"), (1, "索引"), (2, "模块")] {
             let count = self
                 .trash
                 .items
@@ -2897,7 +2897,7 @@ impl App {
                 // batch. Composite operations suspend recording
                 // while they run their sub-steps through here.
                 let undo_label = match kind {
-                    "unit" => format!("删除内容块「{}」", self.unit_name(object_id)),
+                    "unit" => format!("删除模块「{}」", self.unit_name(object_id)),
                     "index" => {
                         let name = self
                             .indexes
@@ -3347,7 +3347,7 @@ impl App {
                         let cover_vid = s(t, "cover_version_id");
                         let kind_label = match kind.as_str() {
                             "index" => tr("索引"),
-                            "unit" => tr("内容块"),
+                            "unit" => tr("模块"),
                             "version" => tr("历史版本"),
                             _ => tr("演示稿"),
                         };
@@ -3579,7 +3579,7 @@ impl App {
                 ui.add_space(8.0);
                 let kind_label = match kind.as_str() {
                     "index" => tr("索引"),
-                    "unit" => tr("内容块"),
+                    "unit" => tr("模块"),
                     _ => tr("演示稿"),
                 };
                 ui.label(

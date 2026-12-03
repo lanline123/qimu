@@ -143,7 +143,7 @@ impl App {
         for r in recent_items() {
             let kind = match s(&r, "kind").as_str() {
                 "index" => tr("索引"),
-                "unit" => tr("内容块"),
+                "unit" => tr("模块"),
                 "showroom" => tr("演示稿"),
                 _ => "",
             };

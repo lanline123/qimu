@@ -1538,7 +1538,7 @@ impl App {
                 app.overlays.push(Overlay::Confirm(ConfirmState {
                     title: "发现内容更多的旧库".to_string(),
                     body: format!(
-                        "在旧位置 {} 找到一个旧版本数据库，内容明显多于当前库（旧库：{} 内容块 / {} 版本 / {} 索引；当前库：{} / {} / {}）。切换不会删除当前库：下次启动切换时，它会被完整保留到同目录下的备份文件夹。要在下次启动时切换到旧库吗？",
+                        "在旧位置 {} 找到一个旧版本数据库，内容明显多于当前库（旧库：{} 模块 / {} 版本 / {} 索引；当前库：{} / {} / {}）。切换不会删除当前库：下次启动切换时，它会被完整保留到同目录下的备份文件夹。要在下次启动时切换到旧库吗？",
                         offer.candidate.display(),
                         offer.candidate_counts.units,
                         offer.candidate_counts.versions,
@@ -2287,7 +2287,7 @@ impl eframe::App for App {
                                     self.reload_unit_detail(&uid);
                                 } else {
                                     self.say(format!(
-                                        "{m}（译文已写入该内容块，打开时即为最新）"
+                                        "{m}（译文已写入该模块，打开时即为最新）"
                                     ));
                                 }
                             } else {

@@ -1,6 +1,6 @@
 //! 视图槽位：五视图的存活定义（用户裁定 2026-12-01）——
 //! 同一类型的视图全站只存一份：普通（104）/ 缩略（100）/
-//! 备注（101）/ 内容块视图（31.1）/ 放映（播放与演示者共用一槽）
+//! 备注（101）/ 模块视图（31.1）/ 放映（播放与演示者共用一槽）
 //! 各占 App 上的一槽。开着未关，槽位跨页存活（渲染仍认
 //! 宿主页作用域，出画规则在各视图本体）；开一个新的同类
 //! 型视图时，先备齐新视图的数据、再关旧开新（评估 R2：
@@ -16,7 +16,7 @@
 //! host 作用域迁入槽位（构造与渲染在 present.rs），栈帧
 //! SrFrame::Present 就此退役；索引侧补原生入口构造器
 //! （build_index_notes），索引详情（20.1）/ 索引总览（20）/
-//! 页面墙（30）选中进备注走同一槽、同一 101 实现，不再被
+//! 模块墙（30）选中进备注走同一槽、同一 101 实现，不再被
 //! 演示厅链接管、不走托
 //! 管拒绝、永不外跳。开新关旧时旧视图未提交的编辑先提交
 //! 再回写宿主；保存失败不打断（用户裁定 2026-12-01
@@ -24,7 +24,7 @@
 //! 的待恢复区（~/.qimu/view-recovery/），新视图照常打开，
 //! 下次打开同一对象时恢复。
 //! 其余槽位：普通视图的载荷仍住演示厅栈帧
-//! （SrFrame::Normal），内容块视图仍住 App::embedded_normal，
+//! （SrFrame::Normal），模块视图仍住 App::embedded_normal，
 //! 放映仍住 App::hosted，按评估分期逐期收编（三期放映、
 //! 四期普通）。open_view 是统一打开入口：缩略 / 备注已由
 //! 本模块的槽位路径接入；普通 / 放映暂经 open_bar_view 的
@@ -43,14 +43,14 @@
 //! （present_local_via_deckcraft）的引擎分支本期一并划
 //! 除。设置字段与设置页保留，划界结果见三期报告。
 //!
-//! 四期（普通 / 内容块）：普通槽与内容块槽已迁入——普通
+//! 四期（普通 / 模块）：普通槽与模块槽已迁入——普通
 //! 视图（104）的载荷 SrNormalState 自演示厅栈帧收编（SrFrame::Normal
-//! 退役），内容块视图的载荷 UnitNormalState 自
+//! 退役），模块视图的载荷 UnitNormalState 自
 //! App::embedded_normal 收编（字段已删），两槽各带 home
 //! 作用域、互不关闭。至此五类视图全部入槽，open_view 五
 //! 臂全走槽位路径。
 //!
-//! 改道（用户裁定 2026-12-01 13:36）：内容块视图 31.1
+//! 改道（用户裁定 2026-12-01 13:36）：模块视图 31.1
 //! 废止——open_unit_view 不再构造 UnitNormalState，而是
 //! 把单位目标改道到大图预览 105（content_detail.rs 的
 //! open_unit_light，Unit 上下文）。UnitView 槽自此无入口
@@ -84,7 +84,7 @@ pub(super) enum ViewKind {
     Thumbnails,
     /// 备注视图 (101, the script / notes view).
     Notes,
-    /// 内容块视图 (31.1, the unit view hosted on 31) —
+    /// 模块视图 (31.1, the unit view hosted on 31) —
     /// ABOLISHED (ruling 2026-12-01 13:36): the kind stays
     /// as the bar dispatch's unit arm, but its slot path
     /// now opens the 大图预览 105 (see open_unit_view);

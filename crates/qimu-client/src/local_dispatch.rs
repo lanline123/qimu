@@ -1479,7 +1479,7 @@ impl LocalStore {
                         .get_rendition(rendition_id)
                         .map_err(|_| NOT_FOUND.to_string())?;
                     if rendition.unit_id != *id {
-                        return Err("版本线不属于当前内容块".to_string());
+                        return Err("版本线不属于当前模块".to_string());
                     }
                     let shifts = store.reorder_versions_recorded(
                         rendition_id,
@@ -3530,7 +3530,7 @@ pub(crate) fn entries_deck_spec(
     for e in entries {
         let version = store
             .resolve_entry_version(e)?
-            .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
+            .ok_or_else(|| "有条目无法解析到版本（模块尚无已发布版本）".to_string())?;
         let chosen: Vec<usize> = match &e.excerpt_slots {
             Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
             None => (0..version.pages.len()).collect(),
@@ -3829,7 +3829,7 @@ pub(crate) fn build_deck_local_asof(
             Some(t) => store.resolve_entry_version_at(e, t),
             None => store.resolve_entry_version(e),
         })?
-        .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
+        .ok_or_else(|| "有条目无法解析到版本（模块尚无已发布版本）".to_string())?;
         let singles = store.version_page_packages(&version)?;
         let chosen: Vec<usize> = match &e.excerpt_slots {
             Some(slots) => qimu_core::store::excerpt_positions(&version, slots),

@@ -258,7 +258,7 @@ impl App {
                             "{} · {} {} · {} {}",
                             fmt_time(i(sub, "created_ms")),
                             i(sub, "entry_count"),
-                            tr("个内容块"),
+                            tr("个模块"),
                             i(sub, "page_count"),
                             tr("页")
                         ))
@@ -488,7 +488,7 @@ impl App {
                                 s(sub, "submitter_name"),
                                 fmt_time(i(sub, "created_ms")),
                                 i(sub, "entry_count"),
-                                tr("个内容块"),
+                                tr("个模块"),
                                 i(sub, "page_count"),
                                 tr("页")
                             ))
@@ -1081,7 +1081,7 @@ impl App {
                         s(&sub, "submitter_name"),
                         fmt_time(i(&sub, "created_ms")),
                         i(&sub, "entry_count"),
-                        tr("个内容块"),
+                        tr("个模块"),
                         i(&sub, "page_count"),
                         tr("页")
                     ))

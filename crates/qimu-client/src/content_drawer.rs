@@ -582,7 +582,7 @@ impl App {
                             match owner_row {
                                 Some(r) if is_wall_unit(r) => {
                                     craft_i18n::fmt(
-                                        tr("页面墙 · {name}"),
+                                        tr("模块墙 · {name}"),
                                         &[("name", unit_name.as_str())],
                                     )
                                 }
@@ -1028,7 +1028,7 @@ impl App {
         ui.add_space(8.0);
         ui.add(
             egui::TextEdit::singleline(&mut drawer.query)
-                .hint_text("搜索页标题 / 内容块名")
+                .hint_text("搜索页标题 / 模块名")
                 .desired_width(f32::INFINITY),
         );
         ui.add_space(10.0);
@@ -1042,7 +1042,7 @@ impl App {
             }
             any_shown = true;
             ui.label(
-                egui::RichText::new(format!("内容块 · {unit_name}"))
+                egui::RichText::new(format!("模块 · {unit_name}"))
                     .strong()
                     .size(12.5),
             );
@@ -1059,7 +1059,7 @@ impl App {
             wall.iter().filter(|p| matches_query(p)).collect();
         if !wall_shown.is_empty() {
             any_shown = true;
-            ui.label(egui::RichText::new("页面墙").strong().size(12.5));
+            ui.label(egui::RichText::new("模块墙").strong().size(12.5));
             ui.add_space(6.0);
             for page in wall_shown {
                 self.drawer_card_ui(
@@ -1525,7 +1525,7 @@ impl App {
                 self.content.stack.top(),
                 ContentFrame::Unit(st) if st.unit_id == unit_id
             ) {
-                self.msg = tr("无法打开该内容块详情，绑定未开始").to_string();
+                self.msg = tr("无法打开该模块详情，绑定未开始").to_string();
                 return Some(light);
             }
             before

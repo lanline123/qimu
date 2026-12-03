@@ -18,7 +18,7 @@ impl Page {
             Self::Home => "主页",
             Self::Showroom => "演示厅",
             Self::Products => "产品",
-            Self::Content => "页面",
+            Self::Content => "模块",
             Self::Index => "索引页",
             Self::Trash => "回收站",
             Self::Settings => "设置",
@@ -307,14 +307,14 @@ impl App {
     /// 公共 11 / 我的 12 / 分享 13 / 群组 14; the 我的 and
     /// 分享 sub-views dot under their zone: 12.1–12.4,
     /// 13.1–13.2), index 20 / 21 (总览·按目录 / 派生关系）,
-    /// pages 30–32 （页面墙 30 / 内容块详情 31 / 本地缓存
+    /// pages 30–32 （模块墙 30 / 模块详情 31 / 本地缓存
     /// 32), products 40. Drill-down pages hang off their
     /// logical parent with dotted numbers: 索引详情
     /// 20.1 (its five faces registered
     /// 20.1.1–20.1.5), 新建索引 20.2 已废止
     /// (2026-12-02: the create flow is the #30 wall pick
     /// plus a one-step dialog — there is no create page),
-    /// 内容块视图 31.1 已废止
+    /// 模块视图 31.1 已废止
     /// (2026-12-01 13:36: its entries reroute to the
     /// 大图预览 105; the block detail's in-page 缩略 / 备注
     /// forms stay 31.2 /
@@ -450,7 +450,7 @@ impl App {
             if st.home == self.page {
                 let home_label = match st.home {
                     Page::Index => "索引",
-                    Page::Content => "页面",
+                    Page::Content => "模块",
                     Page::Showroom => "演示厅",
                     _ => "页面",
                 };
@@ -472,7 +472,7 @@ impl App {
             if st.home == self.page {
                 let home_label = match st.home {
                     Page::Index => "索引",
-                    Page::Content => "页面",
+                    Page::Content => "模块",
                     Page::Showroom => "演示厅",
                     _ => "页面",
                 };
@@ -502,7 +502,7 @@ impl App {
             if st.home == self.page {
                 let home_label = match st.home {
                     Page::Index => "索引",
-                    Page::Content => "页面",
+                    Page::Content => "模块",
                     Page::Showroom => "演示厅",
                     _ => "页面",
                 };
@@ -624,9 +624,9 @@ impl App {
                         let parent = self.unit_frame_name(units[units.len() - 2]);
                         format!("子块 · {top_name}（属「{parent}」） · 下钻页")
                     } else {
-                        format!("内容块 · {top_name} · 下钻页")
+                        format!("模块 · {top_name} · 下钻页")
                     };
-                    let mut path = vec!["页面".to_string()];
+                    let mut path = vec!["模块".to_string()];
                     path.extend(units.iter().map(|st| self.unit_frame_name(st)));
                     let mut identity =
                         PageIdentity::new(Some(&self.unit_page_no(&top.unit_id)), name, path);
@@ -639,7 +639,7 @@ impl App {
                     // not the site-wide view slots) — the
                     // badge takes the form's number and name,
                     // and returning to the detail face
-                    // restores 31. (The 内容块视图 31.1 that
+                    // restores 31. (The 模块视图 31.1 that
                     // also rode this block is abolished,
                     // ruling 2026-12-01 13:36: its entries
                     // open the 大图预览 105 instead, and the
@@ -658,7 +658,7 @@ impl App {
                         UnitDeckView::Detail => None,
                     };
                     if let Some(label) = view_label {
-                        identity.name = format!("内容块 · {top_name} · {label}");
+                        identity.name = format!("模块 · {top_name} · {label}");
                         identity.path.push(label.to_string());
                     }
                     identity
@@ -666,10 +666,10 @@ impl App {
                     PageIdentity::new(
                         Some("32"),
                         "本地缓存".into(),
-                        vec!["页面".into(), "本地缓存".into()],
+                        vec!["模块".into(), "本地缓存".into()],
                     )
                 } else {
-                    PageIdentity::new(Some("30"), "页面 · 目录".into(), vec!["页面".into()])
+                    PageIdentity::new(Some("30"), "模块 · 目录".into(), vec!["模块".into()])
                 }
             }
             Page::Index => match self.index.stack.top() {

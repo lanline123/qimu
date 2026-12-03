@@ -114,10 +114,10 @@ pub(crate) fn paste_page_dup_say(
         return None;
     }
     Some(if made > 0 && failed == 0 {
-        format!("已逐页成块：新建 {made} 个内容块，{hits} 页已存在未重复新建")
+        format!("已逐页成块：新建 {made} 个模块，{hits} 页已存在未重复新建")
     } else if made > 0 {
         format!(
-            "逐页成块未全部完成：新建 {made} 个内容块，{hits} 页已存在未重复新建，{failed} 页失败"
+            "逐页成块未全部完成：新建 {made} 个模块，{hits} 页已存在未重复新建，{failed} 页失败"
         )
     } else if failed > 0 {
         format!("未新建：{hits} 页已存在，{failed} 页失败")

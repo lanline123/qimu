@@ -111,7 +111,7 @@ pub(super) fn parse_folder_hex(hex: &str) -> Option<egui::Color32> {
 /// Card tag rows (user ruling 2026-11-30, withdrawing the
 /// 2026-11-25 unit_kind_tag presentation rule): #6 cards and
 /// the insert-order overlay show the page count 「{n} 页」 as
-/// the only page-count expression — no 单页/内容块 type tag,
+/// the only page-count expression — no 单页/模块 type tag,
 /// no folder name, no maintainer on the card (the folder name
 /// already heads the wall section; the maintainer field itself
 /// is unchanged and still drives the Mine-card check).

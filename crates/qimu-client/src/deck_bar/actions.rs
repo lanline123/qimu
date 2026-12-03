@@ -435,7 +435,7 @@ impl App {
                             title: if ordered.len() == 1 {
                                 self.unit_name(&ordered[0])
                             } else {
-                                format!("所选 {blocks} 个内容块")
+                                format!("所选 {blocks} 个模块")
                             },
                             meta: format!("{} 页", pages.len()),
                             pages,
@@ -545,9 +545,9 @@ impl App {
         } else if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
         {
-            "分享给…（先选中要分享的内容块）"
+            "分享给…（先选中要分享的模块）"
         } else if self.page == Page::Content {
-            "分享给…（内容块尚无可分享的版本）"
+            "分享给…（模块尚无可分享的版本）"
         } else if self.page == Page::Products {
             "分享给…（先选中一个产品）"
         } else {
@@ -582,9 +582,9 @@ impl App {
         } else if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
         {
-            "先选中要打开的内容块"
+            "先选中要打开的模块"
         } else if self.page == Page::Content {
-            "内容块尚无可打开的版本"
+            "模块尚无可打开的版本"
         } else if self.page == Page::Products {
             "先选中一个产品"
         } else {
@@ -1140,13 +1140,13 @@ impl App {
         // The bar lays out right-to-left, so the slots are
         // added in reverse of their reading order — read
         // visually (left to right) the group is: 清空选择 ·
-        // 删除 · 组合为内容块 · 组合为索引 · 解除组合 ·
+        // 删除 · 组合为模块 · 组合为索引 · 解除组合 ·
         // 剪切 · 复制 · 整组成块 · 逐页成块.
         if ChromeIcons
             .tool(
                 ui,
                 ChromeIcon::PasteSplit,
-                "逐页成块：剪贴板每页各成一个内容块",
+                "逐页成块：剪贴板每页各成一个模块",
                 has_clip,
                 false,
                 true,
@@ -1301,7 +1301,7 @@ impl App {
                 }
             }
         }
-        // 解除组合 — the inverse of 组合为内容块, sitting
+        // 解除组合 — the inverse of 组合为模块, sitting
         // right beside the two combine slots: the one
         // selected multi-page block is split back into
         // single-page blocks in its own folder and the
@@ -1310,7 +1310,7 @@ impl App {
             .tool(
                 ui,
                 ChromeIcon::Split,
-                "解除组合：将多页内容块拆为单页块",
+                "解除组合：将多页模块拆为单页块",
                 ungroup_target.is_some(),
                 false,
                 true,
@@ -1332,7 +1332,7 @@ impl App {
             .tool(
                 ui,
                 ChromeIcon::NewIndex,
-                "组合为索引：将选中的多个内容块组合为一个新索引",
+                "组合为索引：将选中的多个模块组合为一个新索引",
                 can_combine,
                 false,
                 true,
@@ -1349,7 +1349,7 @@ impl App {
             .tool(
                 ui,
                 ChromeIcon::Combine,
-                "组合为内容块：将选中的多个内容块组合为一个新内容块",
+                "组合为模块：将选中的多个模块组合为一个新模块",
                 can_combine,
                 false,
                 true,
@@ -1366,7 +1366,7 @@ impl App {
         // whatever object the current context has selected is
         // the target — a showroom entry (open deck or plaza
         // card), an index (open detail or overview selection),
-        // wall blocks (单页 and 内容块 alike), or, in the open
+        // wall blocks (单页 and 模块 alike), or, in the open
         // block's detail, the clicked history version when one
         // is selected and the block itself otherwise. It greys
         // only where nothing is selected — the one objectively

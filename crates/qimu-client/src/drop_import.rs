@@ -350,7 +350,7 @@ impl App {
                             .filter(|f| !f.is_empty()),
                     ),
                     _ => (
-                        "页面",
+                        "模块",
                         self.content
                             .folder_filter
                             .clone()

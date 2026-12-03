@@ -444,7 +444,7 @@ pub fn relocate_library(
     let verified = attempt.and_then(|()| match probe_library(dst) {
         Some(c) if c == src_counts => Ok(c),
         Some(c) => Err(format!(
-            "搬迁后计数不一致（源：{} 内容块 / {} 版本 / {} 索引 / {} 页面 / {} 投稿；目标：{} / {} / {} / {} / {}）",
+            "搬迁后计数不一致（源：{} 模块 / {} 版本 / {} 索引 / {} 页面 / {} 投稿；目标：{} / {} / {} / {} / {}）",
             src_counts.units,
             src_counts.versions,
             src_counts.indexes,
@@ -1032,7 +1032,7 @@ fn execute_rescue_switch(
             );
             let mut nb = read_bootstrap();
             nb.relocate_notice = Some(format!(
-                "已切换到旧库 {}（内容核对通过：{} 内容块 / {} 版本 / {} 索引）；切换前的库完整保留在 {}，未删除——如需换回，在设置里把数据目录指到该目录即可",
+                "已切换到旧库 {}（内容核对通过：{} 模块 / {} 版本 / {} 索引）；切换前的库完整保留在 {}，未删除——如需换回，在设置里把数据目录指到该目录即可",
                 candidate.display(),
                 counts.units,
                 counts.versions,

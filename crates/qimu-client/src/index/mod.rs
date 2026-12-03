@@ -143,7 +143,7 @@ pub(super) struct OverviewPartitionCache {
     main_pairs: std::collections::HashSet<(String, String)>,
 }
 
-/// 概览帧状态：卡片墙的选择（与页面墙同一套共用选择模型，
+/// 概览帧状态：卡片墙的选择（与模块墙同一套共用选择模型，
 /// 用户 2026-11-30 裁定全站卡片墙统一）与每组展开的历史开关。
 #[derive(Default)]
 pub(super) struct OverviewState {

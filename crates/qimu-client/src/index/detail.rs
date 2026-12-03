@@ -1384,7 +1384,7 @@ impl App {
                                                         .color(palette_color(ROSE)),
                                                 ),
                                             )
-                                            .on_hover_text("从这个索引移除这个条目（内容块保留）");
+                                            .on_hover_text("从这个索引移除这个条目（模块保留）");
                                         blocked_rects.push(delete_resp.rect);
                                         if delete_resp.clicked() {
                                             st.confirm_remove_entry = Some(pos);
@@ -1397,7 +1397,7 @@ impl App {
                                                     egui::RichText::new("页面维护").size(11.5),
                                                 ),
                                             )
-                                            .on_hover_text("跳到内容页编辑这个内容块");
+                                            .on_hover_text("跳到内容页编辑这个模块");
                                         blocked_rects.push(maint_resp.rect);
                                         if maint_resp.clicked() {
                                             *action = Some(IndexDetailAction::OpenUnit(uid, pos));
@@ -1517,7 +1517,7 @@ impl App {
                                 );
                                 ui.label(
                                     egui::RichText::new(
-                                        "只从这个索引里移除这一个条目，内容库里的内容块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。",
+                                        "只从这个索引里移除这一个条目，内容库里的模块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。",
                                     )
                                     .size(12.0)
                                     .color(palette_color(TEXT_WEAK)),

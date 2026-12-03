@@ -605,7 +605,7 @@ impl App {
         };
 
         settings_card(ui, |ui| {
-            section_title(ui, "内容组", "内容块与索引按内容组隔离；部门默认向下继承授权。");
+            section_title(ui, "内容组", "模块与索引按内容组隔离；部门默认向下继承授权。");
             if !is_super {
                 readonly_admin_notice(ui);
             }

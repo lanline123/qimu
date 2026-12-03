@@ -118,7 +118,7 @@ fn pending_cut_binding_ids(bindings: &[Value], version_id: &str, slots: &[usize]
 
 impl App {
     /// 解除组合：split one multi-page block back into one
-    /// single-page block per page — the inverse of 组合为内容块.
+    /// single-page block per page — the inverse of 组合为模块.
     /// The split/publish machinery is clip_paste's （逐页成块）:
     /// pptx::split into single-page packages, each published as
     /// its own block, named like a per-page paste, but homed in
@@ -205,20 +205,20 @@ impl App {
             if trashed {
                 fully_done = true;
                 self.say(format!(
-                    "已解除组合「{name}」：拆为 {made} 个单页内容块，原内容块已移入回收站"
+                    "已解除组合「{name}」：拆为 {made} 个单页模块，原模块已移入回收站"
                 ));
             } else {
                 self.say(format!(
-                    "已解除组合「{name}」：拆为 {made} 个单页内容块，但原内容块移入回收站失败，仍保留在页面墙上"
+                    "已解除组合「{name}」：拆为 {made} 个单页模块，但原模块移入回收站失败，仍保留在模块墙上"
                 ));
             }
         } else if made > 0 {
             self.say(format!(
-                "解除组合未完成：已新建 {made}/{total} 个单页内容块，原内容块「{name}」保留未动"
+                "解除组合未完成：已新建 {made}/{total} 个单页模块，原模块「{name}」保留未动"
             ));
         } else {
             self.say(format!(
-                "解除组合失败：未能新建任何单页内容块，原内容块「{name}」保留未动"
+                "解除组合失败：未能新建任何单页模块，原模块「{name}」保留未动"
             ));
         }
         // Undo (Ctrl+Z): a full ungroup records one composite
@@ -315,21 +315,21 @@ impl App {
     /// only.
     pub(crate) fn clip_copy_units(&mut self, unit_ids: &[String], cut: bool) -> bool {
         let what = if cut {
-            "剪切内容块"
+            "剪切模块"
         } else {
-            "复制内容块"
+            "复制模块"
         };
         if !self.need_identity_local(what) {
             return false;
         }
         if unit_ids.is_empty() {
-            self.say("先选中内容块");
+            self.say("先选中模块");
             return false;
         }
         let label = if unit_ids.len() == 1 {
             self.unit_name(&unit_ids[0])
         } else {
-            format!("{} 个内容块", unit_ids.len())
+            format!("{} 个模块", unit_ids.len())
         };
         match self.clip_bytes_from_units(unit_ids) {
             Ok(bytes) => {
@@ -403,10 +403,10 @@ impl App {
                 }
                 let all = trashed == unit_ids.len();
                 if all {
-                    self.say(format!("已剪切 {label}（原内容块已移入回收站）"));
+                    self.say(format!("已剪切 {label}（原模块已移入回收站）"));
                 } else {
                     self.say(format!(
-                        "已剪切 {label}，但 {} 个原内容块移入回收站失败，仍保留在页面墙上",
+                        "已剪切 {label}，但 {} 个原模块移入回收站失败，仍保留在模块墙上",
                         unit_ids.len() - trashed
                     ));
                 }
@@ -744,9 +744,9 @@ impl App {
         }
         if total == 0 || pages.len() >= total {
             if self.trash_add("unit", unit_id) {
-                self.say("已剪切全部页面（原内容块已移入回收站）");
+                self.say("已剪切全部页面（原模块已移入回收站）");
             } else {
-                self.say("已剪切全部页面，但原内容块移入回收站失败，仍保留在页面墙上");
+                self.say("已剪切全部页面，但原模块移入回收站失败，仍保留在模块墙上");
             }
             // Phase-1 (design §3.1 point 12).
             self.changed(Change::Units);
@@ -766,7 +766,7 @@ impl App {
                 })),
             ) {
                 Ok(_) => {
-                    self.msg = format!("已剪切 {} 页（原内容块已发布新版本）", pages.len());
+                    self.msg = format!("已剪切 {} 页（原模块已发布新版本）", pages.len());
                     // Phase-1 (design §3.1 point 13).
                     self.changed(Change::Units);
                 }
@@ -897,24 +897,24 @@ impl App {
             return false;
         }
         if unit_ids.len() < 2 {
-            self.say("组合需要至少选中 2 个内容块");
+            self.say("组合需要至少选中 2 个模块");
             return false;
         }
         match self.clip_bytes_from_units(unit_ids) {
             Ok(bytes) => {
                 let name = format!(
-                    "{} 等 {} 个内容块组合",
+                    "{} 等 {} 个模块组合",
                     self.unit_name(&unit_ids[0]),
                     unit_ids.len()
                 );
                 if let Some(new_id) =
                     self.publish_bytes_as_unit(&bytes, &name, "组合新建")
                 {
-                    self.say(format!("已组合为新内容块「{name}」"));
+                    self.say(format!("已组合为新模块「{name}」"));
                     // Undo (Ctrl+Z): the created block files
                     // into the trash (see UndoAction::CreatedUnits).
                     self.push_undo(
-                        format!("组合为内容块「{name}」"),
+                        format!("组合为模块「{name}」"),
                         UndoAction::CreatedUnits { ids: vec![new_id] },
                     );
                     // Phase-1 (design §3.1 point 14).
@@ -945,7 +945,7 @@ impl App {
             return false;
         }
         if unit_ids.len() < 2 {
-            self.say("组合为新索引需要至少选中 2 个内容块");
+            self.say("组合为新索引需要至少选中 2 个模块");
             return false;
         }
         let mut entries = Vec::new();
@@ -969,7 +969,7 @@ impl App {
         }
         let group_id = self.groups.first().map(|g| s(g, "id")).unwrap_or_default();
         let name = format!(
-            "{} 等 {} 个内容块索引",
+            "{} 等 {} 个模块索引",
             self.unit_name(&unit_ids[0]),
             unit_ids.len()
         );

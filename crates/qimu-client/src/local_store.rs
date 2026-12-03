@@ -1102,7 +1102,7 @@ impl LocalStore {
                 let version = store
                     .resolve_entry_version(e)?
                     .ok_or_else(|| {
-                        "有条目无法解析到版本（内容块尚无已发布版本）".to_string()
+                        "有条目无法解析到版本（模块尚无已发布版本）".to_string()
                     })?;
                 let singles = store.version_page_packages(&version)?;
                 let chosen: Vec<usize> = match &e.excerpt_slots {
@@ -1677,7 +1677,7 @@ impl LocalStore {
                     return Err("推送摘要与发布版本不匹配，请重新读取后再提交".into());
                 }
                 if version.status != "normal" {
-                    return Err("推送摘要中的内容块版本已失效，请重新发布后再提交".into());
+                    return Err("推送摘要中的模块版本已失效，请重新发布后再提交".into());
                 }
                 if !units.iter().any(|u| u.id == e.unit_id.0) {
                     let u = store.get_unit(&e.unit_id.0)?;
@@ -2049,7 +2049,7 @@ mod tests {
             let store = local.store.lock().unwrap();
             let unit = store
                 .create_unit(
-                    "内容块",
+                    "模块",
                     None,
                     &local.default_group_id,
                     &local.owner.display_name,

@@ -201,7 +201,7 @@ impl App {
                             };
                             ui.label(
                                 egui::RichText::new(craft_i18n::fmt(
-                                    tr("新建索引 · 选内容块 · 已选 {n} 个"),
+                                    tr("新建索引 · 选模块 · 已选 {n} 个"),
                                     &[("n", n.to_string().as_str())],
                                 ))
                                 .strong()
@@ -573,7 +573,7 @@ impl App {
     pub(crate) fn pick_version_dive(&mut self, item: &Value, now: f64) {
         let uid = s(&item.get("unit").cloned().unwrap_or(json!({})), "id");
         if self.insert_pick_for_item(item).is_none() {
-            self.msg = "该内容块暂无可用版本".into();
+            self.msg = "该模块暂无可用版本".into();
             return;
         }
         if let Some((snap_uid, at, snap)) = self.pick_click_snap.take() {
@@ -731,7 +731,7 @@ impl App {
             return;
         }
         let Some(pick) = self.insert_pick_for_item(item) else {
-            self.msg = "该内容块暂无可用版本".into();
+            self.msg = "该模块暂无可用版本".into();
             return;
         };
         if let Some(PickState::Insert { selected, .. }) = &mut self.pick {
@@ -775,7 +775,7 @@ impl App {
     /// range can never sweep one into the selection.
     pub(crate) fn feed_create_index_pick(&mut self, item: &Value, mods: egui::Modifiers) {
         if self.insert_pick_for_item(item).is_none() {
-            self.msg = "该内容块暂无可用版本".into();
+            self.msg = "该模块暂无可用版本".into();
             return;
         }
         let uid = s(&item.get("unit").cloned().unwrap_or(json!({})), "id");
@@ -868,7 +868,7 @@ impl App {
             }
         }
         if picks.is_empty() {
-            self.msg = "该内容块暂无可用版本".into();
+            self.msg = "该模块暂无可用版本".into();
             return;
         }
         // The create form's group defaults to the first group
@@ -913,7 +913,7 @@ impl App {
             })
             .unwrap_or_else(|| tr("未分类").to_string());
         let subtitle = craft_i18n::fmt(
-            tr("已选 {n} 个内容块 · 归属目录：{folder}"),
+            tr("已选 {n} 个模块 · 归属目录：{folder}"),
             &[
                 ("n", dlg.picks.len().to_string().as_str()),
                 ("folder", folder_label.as_str()),
@@ -1018,7 +1018,7 @@ impl App {
             return;
         };
         if selected.is_empty() {
-            self.msg = "请先选择要插入的内容块".into();
+            self.msg = "请先选择要插入的模块".into();
             return;
         }
         self.overlays
@@ -1037,7 +1037,7 @@ impl App {
             return;
         };
         if selected.is_empty() {
-            self.msg = "请先选择要插入的内容块".into();
+            self.msg = "请先选择要插入的模块".into();
             return;
         }
         let mut es = self.current_entries();

@@ -377,7 +377,7 @@ impl App {
                                 title: if blocks == 1 {
                                     only_title
                                 } else {
-                                    format!("所选 {blocks} 个内容块")
+                                    format!("所选 {blocks} 个模块")
                                 },
                                 pages,
                             })
@@ -595,7 +595,7 @@ impl App {
                     // the clipboard chip below follows the
                     // count). Same sets, text and rule as the
                     // group's label had: the content wall's
-                    // multi set reads 已选 N 个内容块, the index
+                    // multi set reads 已选 N 个模块, the index
                     // detail's effective entry set reads
                     // 已选 N 个条目, and the label renders only
                     // while a selection exists — no selection,
@@ -607,7 +607,7 @@ impl App {
                     let sel_count = if self.page == Page::Content {
                         match self.content.stack.top() {
                             ContentFrame::Wall(w) if !w.multi.is_empty() => {
-                                Some(format!("已选 {} 个内容块", w.multi.len()))
+                                Some(format!("已选 {} 个模块", w.multi.len()))
                             }
                             ContentFrame::Unit(st) => {
                                 // #31 page faces: the page

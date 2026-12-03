@@ -1,7 +1,7 @@
 use super::*;
 
 // ----------------------------------------------------------------
-// #101 内容块详情 — 页面绑定簇. Split from content_detail.rs
+// #101 模块详情 — 页面绑定簇. Split from content_detail.rs
 // (structure audit §4): the bind panel and candidates, the
 // binding request / apply / restore / delete operations, the
 // missing marks, and the bind language helpers.

@@ -198,7 +198,7 @@ impl App {
                     .map(|m| s(m, "source"))
                     .unwrap_or_default();
                 let name = if source.is_empty() {
-                    "剪贴板内容块".to_string()
+                    "剪贴板模块".to_string()
                 } else {
                     source
                 };
@@ -289,15 +289,15 @@ impl App {
             {
                 self.say(line);
             } else if failed == 0 {
-                self.say(format!("已逐页成块：新建 {made} 个内容块"));
+                self.say(format!("已逐页成块：新建 {made} 个模块"));
             } else {
                 self.say(format!(
-                    "逐页成块未全部完成：新建 {made}/{total} 个内容块，{failed} 页失败"
+                    "逐页成块未全部完成：新建 {made}/{total} 个模块，{failed} 页失败"
                 ));
             }
         } else {
             let name = if source.is_empty() {
-                "剪贴板内容块".to_string()
+                "剪贴板模块".to_string()
             } else {
                 source.clone()
             };
@@ -318,7 +318,7 @@ impl App {
                         // line was the button route's last bare msg
                         // write — a second identical group paste
                         // would have shown nothing at all.
-                        self.say("已整组成块：新建 1 个内容块");
+                        self.say("已整组成块：新建 1 个模块");
                     }
                 }
                 GroupPastePlan::Filtered {
@@ -596,7 +596,7 @@ impl App {
                 }
             }
             Err(e) => {
-                self.say(format!("新建内容块失败：{e}"));
+                self.say(format!("新建模块失败：{e}"));
                 None
             }
         }
@@ -661,7 +661,7 @@ impl App {
         let Some(new_unit) =
             self.create_blank_unit_quiet(&Some(folder_id.clone()), &src_name)
         else {
-            fail(self, tr("新建内容块失败").to_string());
+            fail(self, tr("新建模块失败").to_string());
             return;
         };
         let dst_version = self
@@ -673,7 +673,7 @@ impl App {
             // No receiving version: the shell must not stay
             // behind as an orphan block.
             self.trash_add("unit", &new_unit);
-            fail(self, tr("新内容块没有可用的工作版本").to_string());
+            fail(self, tr("新模块没有可用的工作版本").to_string());
             return;
         };
         let dst_before_ids = self
@@ -757,12 +757,12 @@ impl App {
         self.changed(Change::Units);
         if born_formal {
             self.say(craft_i18n::fmt(
-                tr("已把这一页移入文件夹「{folder}」，在其中新建为一个内容块"),
+                tr("已把这一页移入文件夹「{folder}」，在其中新建为一个模块"),
                 &[("folder", folder_name.as_str())],
             ));
         } else {
             self.say(craft_i18n::fmt(
-                tr("已把这一页移入文件夹「{folder}」，在其中新建为一个内容块（暂为草稿，未能生成正式版本）"),
+                tr("已把这一页移入文件夹「{folder}」，在其中新建为一个模块（暂为草稿，未能生成正式版本）"),
                 &[("folder", folder_name.as_str())],
             ));
         }
@@ -836,7 +836,7 @@ impl App {
         let mut fail_note: Option<String> = None;
         for leg in &leg_pages {
             let Some(unit_id) = self.create_blank_unit_quiet(&folder, &src_name) else {
-                fail_note = Some("新建内容块失败".into());
+                fail_note = Some("新建模块失败".into());
                 break;
             };
             let dst_version = self
@@ -853,7 +853,7 @@ impl App {
                 // no refresh of its own — trash_add would
                 // give it all three.
                 let _ = self.undo_trash_created("unit", std::slice::from_ref(&unit_id));
-                fail_note = Some("新内容块没有可用的工作版本".into());
+                fail_note = Some("新模块没有可用的工作版本".into());
                 break;
             };
             prepared.push((unit_id, dst_version, leg.clone()));
@@ -972,7 +972,7 @@ impl App {
             .cloned()
             .collect();
         self.push_undo(
-            format!("移动 {landed_pages} 页到页面墙"),
+            format!("移动 {landed_pages} 页到模块墙"),
             UndoAction::MovedVersionPages {
                 src_version_id: eff_src,
                 src_unit_id: cut.unit_id.clone(),
@@ -990,7 +990,7 @@ impl App {
         // unnumbered draft because its conversion to a
         // first formal version failed.
         let formal_note = if unformal > 0 {
-            format!("（其中 {unformal} 个内容块暂为草稿，未能生成正式版本）")
+            format!("（其中 {unformal} 个模块暂为草稿，未能生成正式版本）")
         } else {
             String::new()
         };
@@ -998,11 +998,11 @@ impl App {
             self.clear_pending_cut();
             if seat_failed {
                 self.say(format!(
-                    "已移动 {landed_pages} 页：新建 {blocks} 个内容块（落座失败，已留在文件夹末尾）{formal_note}"
+                    "已移动 {landed_pages} 页：新建 {blocks} 个模块（落座失败，已留在文件夹末尾）{formal_note}"
                 ));
             } else {
                 self.say(format!(
-                    "已移动 {landed_pages} 页：新建 {blocks} 个内容块{formal_note}"
+                    "已移动 {landed_pages} 页：新建 {blocks} 个模块{formal_note}"
                 ));
             }
         } else {

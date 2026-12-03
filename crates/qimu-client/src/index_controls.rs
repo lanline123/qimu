@@ -693,7 +693,7 @@ impl App {
             ui.set_min_width(330.0);
             let can_submit = match &mut pending {
                 IndexMoreAction::English(name) => {
-                    ui.label(tr("使用各内容块已发布的英文版本创建独立索引。"));
+                    ui.label(tr("使用各模块已发布的英文版本创建独立索引。"));
                     ui.text_edit_singleline(name);
                     !name.trim().is_empty()
                 }
@@ -1107,7 +1107,7 @@ fn recommend_tag_bump(st: &IndexDetailState, branch: &str) -> (usize, String) {
         );
     }
     if max_block_bump == Some(0) {
-        return (0, "包含内容块大版本更新".to_string());
+        return (0, "包含模块大版本更新".to_string());
     }
     if (added + removed > 0 || modified > 0) && has_major_kw {
         return (0, "修订记录标注为大改版".to_string());
@@ -1120,7 +1120,7 @@ fn recommend_tag_bump(st: &IndexDetailState, branch: &str) -> (usize, String) {
             && !page_count_changed
         {
             let reason = if updated_blocks == 1 {
-                "仅单个内容块有修订级更新（页数未变）"
+                "仅单个模块有修订级更新（页数未变）"
             } else if has_patch_kw {
                 "仅局部文字 / 细节修订"
             } else {
@@ -1145,7 +1145,7 @@ fn recommend_tag_bump(st: &IndexDetailState, branch: &str) -> (usize, String) {
     } else if reordered {
         "调整了条目排列顺序".to_string()
     } else if page_count_changed || max_block_bump == Some(1) {
-        "包含内容块小版本更新或页数变化".to_string()
+        "包含模块小版本更新或页数变化".to_string()
     } else {
         "多处内容或条目策略更新".to_string()
     };

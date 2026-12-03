@@ -1197,7 +1197,7 @@ impl App {
                                         .tool(
                                             ui,
                                             ChromeIcon::ChevronLeft,
-                                            "展开语言栏",
+                                            "展开多语言栏",
                                             true,
                                             false,
                                             true,
@@ -1228,12 +1228,46 @@ impl App {
                                     );
                                     return;
                                 }
-                                // ---- Rail header: 语言 + 新增语言 ----
+                                // ---- Rail header: 多语言 + 新增语言 ----
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("语言").strong().size(14.5));
+                                    ui.label(egui::RichText::new("多语言").strong().size(14.5));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
+                                            // Rail fold button
+                                            // (user ruling
+                                            // 2026-12-03): sits
+                                            // beside 新增语言 in
+                                            // the same
+                                            // right-to-left group;
+                                            // the click is
+                                            // recorded for the
+                                            // epilogue like the
+                                            // strip's expand
+                                            // button. The pair's
+                                            // seats were swapped
+                                            // the same day (user
+                                            // ruling 2026-12-03):
+                                            // the fold is added
+                                            // first here, so in
+                                            // the right-to-left
+                                            // group it takes the
+                                            // far-right seat and
+                                            // 新增语言 sits to its
+                                            // left.
+                                            if ChromeIcons
+                                                .tool(
+                                                    ui,
+                                                    ChromeIcon::ChevronRight,
+                                                    "折叠多语言栏",
+                                                    true,
+                                                    false,
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
+                                                rail_toggle = Some(true);
+                                            }
                                             if ChromeIcons
                                                 .tool(
                                                     ui,
@@ -1246,30 +1280,6 @@ impl App {
                                                 .clicked()
                                             {
                                                 light.lang_menu_open = !light.lang_menu_open;
-                                            }
-                                            // Rail fold button
-                                            // (user ruling
-                                            // 2026-12-03): sits
-                                            // beside 新增语言 in
-                                            // the same
-                                            // right-to-left group;
-                                            // the click is
-                                            // recorded for the
-                                            // epilogue like the
-                                            // strip's expand
-                                            // button.
-                                            if ChromeIcons
-                                                .tool(
-                                                    ui,
-                                                    ChromeIcon::ChevronRight,
-                                                    "折叠语言栏",
-                                                    true,
-                                                    false,
-                                                    true,
-                                                )
-                                                .clicked()
-                                            {
-                                                rail_toggle = Some(true);
                                             }
                                         },
                                     );
@@ -1348,7 +1358,7 @@ impl App {
                                                             )),
                                                         )
                                                         .on_hover_text(tr(
-                                                            "单击：从版本中选页绑定 · 双击：从页面墙选页",
+                                                            "单击：从版本中选页绑定 · 双击：从模块墙选页",
                                                         ));
                                                     // The module "+"
                                                     // pattern from
@@ -1561,7 +1571,7 @@ impl App {
                                                     ui,
                                                     ChromeIcon::Plus,
                                                     "选页绑定",
-                                                    "单击：从版本中选页绑定 · 双击：从页面墙选页",
+                                                    "单击：从版本中选页绑定 · 双击：从模块墙选页",
                                                     true,
                                                     false,
                                                     true,

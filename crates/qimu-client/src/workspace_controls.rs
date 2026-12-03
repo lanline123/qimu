@@ -93,7 +93,7 @@ impl SearchTarget {
     fn caption(&self) -> &'static str {
         match self {
             Self::Index(_) => "索引",
-            Self::Unit(_) => "内容块",
+            Self::Unit(_) => "模块",
             Self::Deck(_) => "演示稿",
         }
     }

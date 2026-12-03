@@ -526,7 +526,7 @@ impl App {
         let stem = if specs.len() == 1 {
             names.into_iter().next().unwrap_or_default()
         } else {
-            craft_i18n::fmt(tr("所选 {n} 个内容块"), &[("n", &specs.len().to_string())])
+            craft_i18n::fmt(tr("所选 {n} 个模块"), &[("n", &specs.len().to_string())])
         };
         Some((specs, stem))
     }

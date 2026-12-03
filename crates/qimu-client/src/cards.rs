@@ -10,7 +10,7 @@ use super::*;
 /// 墙卡（用户 2026-11-30 定名）。构成三段——缩略图（封面）+
 /// 名字 + 标签行；本体是 App::std_card（规格 StdCard），骨
 /// 架 standard_card_v、帧 card_frame、封面槽 std_card_cover、
-/// 标签行 card_tag_row 都在本节一处定义。页面墙（30）/ 索
+/// 标签行 card_tag_row 都在本节一处定义。模块墙（30）/ 索
 /// 引（20）/ 演示（10）/ 产品（40）/ 回收站（91）与演示厅各
 /// 区墙都调用这一张。列表形态（审批队列）走 std_list_card，
 /// 不属于标准卡。
@@ -430,7 +430,7 @@ impl App {
 /// 行 B 段同一口径）。左侧是标题本体，一处实现
 /// （App::std_title），缩略（100）/ 备注（101）/ 普通（104）
 /// 三页调用；行右侧是各页自有元素（缩略视图的缓存钮等），经
-/// right 闭包以 right_to_left 填入，不在组件内。内容块详情
+/// right 闭包以 right_to_left 填入，不在组件内。模块详情
 /// （31）的名字槽取同一文本口径（std_title_text），其行机与
 /// 保存通道是它自己的（见 content_detail.rs 的
 /// unit_header_ui）。

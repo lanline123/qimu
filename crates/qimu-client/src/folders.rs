@@ -1712,7 +1712,7 @@ impl App {
                         }
                         for (scope, caption) in [
                             ("showroom", "演示"),
-                            ("content", "页面"),
+                            ("content", "模块"),
                             ("index", "索引"),
                             ("library", "我的"),
                             ("inbox", "分享"),
@@ -1979,7 +1979,7 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("只删除文件夹：里面的子文件夹、内容块和索引提升到上一级；顶层文件夹的内容回到根目录（索引回到「未分类」）。")
+                    egui::RichText::new("只删除文件夹：里面的子文件夹、模块和索引提升到上一级；顶层文件夹的内容回到根目录（索引回到「未分类」）。")
                         .size(13.5)
                         .color(palette_color(TEXT_MAIN)),
                 );

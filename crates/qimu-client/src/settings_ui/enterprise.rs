@@ -827,7 +827,7 @@ impl App {
             let (u, f, i) = self.settings.mig_offer_local.unwrap_or((0, 0, 0));
             ui.label(
                 egui::RichText::new(format!(
-                    "源机将迁入 {nblobs} 项内容（共 {}）。本机现有本地库（{u} 个内容块 / {f} 个文件夹 / {i} 个索引）将被整体替换——迁移不做合并。开始前会先把本机库完整备份，备份失败则自动中止、现行库不受影响。",
+                    "源机将迁入 {nblobs} 项内容（共 {}）。本机现有本地库（{u} 个模块 / {f} 个文件夹 / {i} 个索引）将被整体替换——迁移不做合并。开始前会先把本机库完整备份，备份失败则自动中止、现行库不受影响。",
                     mig_fmt_bytes(total)
                 ))
                 .size(12.5)

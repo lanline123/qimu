@@ -327,7 +327,7 @@ impl App {
     }
 
     /// The rerouted content-block view entry (user ruling
-    /// 2026-12-01 13:36): the 内容块视图 31.1 is abolished —
+    /// 2026-12-01 13:36): the 模块视图 31.1 is abolished —
     /// what used to open it (the bottom bar's 普通视图 button
     /// on a unit target, from the block detail 31, the pages
     /// wall or an index detail's single entry) now opens the

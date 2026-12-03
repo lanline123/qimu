@@ -76,7 +76,7 @@ impl App {
     ///   selection never reaches this list: both callers route
     ///   it to the page delete first, user ruling 2026-12-01.)
     /// - Content, wall: the multi-selection, else the anchor
-    ///   card — 单页 and 内容块 are both "unit" targets.
+    ///   card — 单页 and 模块 are both "unit" targets.
     ///   Unsplit lazy wrappers never appear (their cards take
     ///   no selection; filtered again here so a stale selection
     ///   can never name one).

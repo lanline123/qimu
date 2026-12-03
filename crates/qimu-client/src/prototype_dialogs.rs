@@ -265,7 +265,7 @@ fn classify_share_input(raw: &str) -> Result<ShareFetch, String> {
 fn share_kind_label(kind: &str) -> &'static str {
     match kind {
         "assembly" => "组装",
-        "unit" | "version" => "内容块",
+        "unit" | "version" => "模块",
         "index" => "索引",
         "pages" => "页面序列",
         "product" => "产品",
@@ -505,10 +505,10 @@ pub(super) fn preview_pins(rows: &[Value]) -> Result<Vec<(IndexEntry, String)>, 
     rows.iter()
         .map(|row| {
             let entry = serde_json::from_value(row["entry"].clone())
-                .map_err(|_| "推送摘要缺少内容块条目".to_string())?;
+                .map_err(|_| "推送摘要缺少模块条目".to_string())?;
             let version = s(&row["resolved"], "id");
             if version.is_empty() {
-                return Err("内容块尚无已发布版本，请先发布后再推送".into());
+                return Err("模块尚无已发布版本，请先发布后再推送".into());
             }
             Ok((entry, version))
         })
@@ -1712,7 +1712,7 @@ Err(error) => {
             ShareSubject::Item(_) => "演示稿",
             ShareSubject::Pages { .. } => "演示稿",
             ShareSubject::Index { .. } => "索引",
-            ShareSubject::Version { .. } => "内容块",
+            ShareSubject::Version { .. } => "模块",
             ShareSubject::Product { .. } => "产品",
         };
         self.lan_service.register_offer(super::lan_share::LanOffer {
@@ -1956,7 +1956,7 @@ Err(error) => {
                 let version = json!({ "id": page.version_id });
                 let (bytes, _) = self.load_unit_version_deck(&version)?;
                 let pkg = qimu_core::pptx::Package::load(&bytes)
-                    .map_err(|e| format!("无法读取内容块版本：{e}"))?;
+                    .map_err(|e| format!("无法读取模块版本：{e}"))?;
                 decks.insert(page.version_id.clone(), pkg);
             }
             let full = decks.get(&page.version_id).expect("version deck loaded");
@@ -2515,7 +2515,7 @@ Err(error) => {
                     );
                 } else if state.rows.is_empty() {
                     ui.label(
-                        egui::RichText::new(tr("内容块版本没有变化 · 将按当前发布版重新推送。"))
+                        egui::RichText::new(tr("模块版本没有变化 · 将按当前发布版重新推送。"))
                             .size(12.0)
                             .color(palette_color(TEXT_WEAK)),
                     );

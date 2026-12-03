@@ -1,4 +1,4 @@
-//! #105 大图预览（Light）域：内容块详情的大图预览与语言绑定面。
+//! #105 大图预览（Light）域：模块详情的大图预览与语言绑定面。
 //!
 //! 子模块落点（新功能按域落位，不许把新域塞回任一文件尾部）：
 //! - `state`：LightState 家族类型、打开入口、绑定数据与语言模块派生；
@@ -11,7 +11,7 @@
 use super::*;
 
 // ----------------------------------------------------------------
-// #101 内容块详情 — Light 大图预览簇 (#406 / 105). Split from
+// #101 模块详情 — Light 大图预览簇 (#406 / 105). Split from
 // content_detail.rs (structure audit §4): LightPage / LightCtx /
 // LightState, the light open/save methods, the light stage UI,
 // and the in-page deck views (31.2 缩略 / 31.3 备注 forms) that

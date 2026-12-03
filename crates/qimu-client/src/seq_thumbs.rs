@@ -10,7 +10,7 @@
 //! 的钉版展平，与分享/多选播放同一份），多选序列接目标自带
 //! 的展平页，单块走 version_pages。本视图是只读投影——不注
 //! 册任何拖拽机器、不自创页级调序落盘通道（调序属索引详情
-//! 20.1 条目层 / 内容块详情 31，标题行下的引导文案明示去向）。
+//! 20.1 条目层 / 模块详情 31，标题行下的引导文案明示去向）。
 
 use super::*;
 use std::collections::{HashMap, HashSet};
@@ -297,7 +297,7 @@ impl App {
 
     /// Build the native thumbnails payload for a
     /// wall-context Unit target (20.1's one picked entry, the
-    /// 页面墙 30's one picked block): the version's pages in
+    /// 模块墙 30's one picked block): the version's pages in
     /// order via version_pages; a single-page target is a
     /// one-tile wall (the native unit view's rule — the wall
     /// never short-circuits on count). Builds WITHOUT
@@ -336,7 +336,7 @@ impl App {
             pages,
             ctx,
             selected: None,
-            hint: "页序为该版本的页面顺序；调整请到内容块详情",
+            hint: "页序为该版本的页面顺序；调整请到模块详情",
         }
     }
 

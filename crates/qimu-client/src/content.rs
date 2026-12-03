@@ -1,4 +1,4 @@
-//! 页面墙域（#6）：内容墙状态、墙渲染与流式网格、条目打开与元数据编辑（详情面板在 content_detail.rs）。
+//! 模块墙域（#6）：内容墙状态、墙渲染与流式网格、条目打开与元数据编辑（详情面板在 content_detail.rs）。
 
 use super::*;
 
@@ -897,7 +897,7 @@ impl App {
                         .color(palette_color(TEXT_FAINT)),
                 );
                 ui.label(
-                    egui::RichText::new("新建内容块")
+                    egui::RichText::new("新建模块")
                         .size(13.0)
                         .color(palette_color(TEXT_WEAK)),
                 );
@@ -946,14 +946,14 @@ impl App {
     }
 
     pub(super) fn create_blank_unit(&mut self) {
-        if !self.need_identity_local("新建内容块") {
+        if !self.need_identity_local("新建模块") {
             return;
         }
         let r = self.call_work(
             "POST",
             "/v1/units",
             Some(json!({
-                "name": "未命名内容块",
+                "name": "未命名模块",
                 "group_id": self.content.import_group,
                 // The uncategorized sidebar row carries the
                 // Some("") sentinel; normalize it to None here
@@ -1067,15 +1067,15 @@ impl App {
                 return;
             }
         };
-        if let Some(uid) = self.publish_bytes_as_unit(&bytes, "未命名内容块", "剪贴板粘贴新建")
+        if let Some(uid) = self.publish_bytes_as_unit(&bytes, "未命名模块", "剪贴板粘贴新建")
         {
             // Undo (Ctrl+Z): the pasted block files into the
             // trash (see UndoAction::CreatedUnits).
             self.push_undo(
-                "粘贴新建内容块".to_string(),
+                "粘贴新建模块".to_string(),
                 UndoAction::CreatedUnits { ids: vec![uid.clone()] },
             );
-            self.msg = dup_note.unwrap_or_else(|| "已粘贴新建内容块".to_string());
+            self.msg = dup_note.unwrap_or_else(|| "已粘贴新建模块".to_string());
             // Phase-1 (design §3.1 point 8): same read-after-
             // write shape as point 7.
             self.changed_now(Change::Units);
@@ -1139,7 +1139,7 @@ impl App {
         };
         if uid.is_empty() {
             paste_log("publish", "create unit failed: no id in response");
-            self.say("新建失败：服务器未返回内容块");
+            self.say("新建失败：服务器未返回模块");
             return None;
         }
         match self.call_work(
@@ -2790,15 +2790,15 @@ impl App {
             Some(line) => self.say(line),
             None if move_failed => {
                 self.say(format!(
-                    "已逐页成块：新建 {made} 个内容块（落座失败，已留在文件夹末尾）"
+                    "已逐页成块：新建 {made} 个模块（落座失败，已留在文件夹末尾）"
                 ));
             }
             None if failed == 0 => {
-                self.say(format!("已逐页成块：新建 {made} 个内容块"));
+                self.say(format!("已逐页成块：新建 {made} 个模块"));
             }
             None => {
                 self.say(format!(
-                    "逐页成块未全部完成：新建 {made}/{total} 个内容块，{failed} 页失败"
+                    "逐页成块未全部完成：新建 {made}/{total} 个模块，{failed} 页失败"
                 ));
             }
         }
@@ -2905,9 +2905,9 @@ impl App {
                 self.say(line);
             }
         } else if move_failed {
-            self.say("已整组成块：新建 1 个内容块（落座失败，已留在文件夹末尾）");
+            self.say("已整组成块：新建 1 个模块（落座失败，已留在文件夹末尾）");
         } else {
-            self.say("已整组成块：新建 1 个内容块");
+            self.say("已整组成块：新建 1 个模块");
         }
         Some(uid)
     }
@@ -3009,7 +3009,7 @@ impl App {
                 return;
             }
         }
-        if !self.need_identity_local("移动内容块") {
+        if !self.need_identity_local("移动模块") {
             return;
         }
         // Undo snapshot (Ctrl+Z): move_units renumbers the
@@ -3030,7 +3030,7 @@ impl App {
             })),
         ) {
             Ok(_) => {
-                self.msg = format!("已移动 {} 个内容块", moved);
+                self.msg = format!("已移动 {} 个模块", moved);
                 if let Some(positions) = undo_positions {
                     // Post-image (multi-open §4.5): every unit's
                     // home + seat with the move in effect — the
@@ -3043,9 +3043,9 @@ impl App {
                         .map(|l| l.undo_snapshot_unit_positions())
                         .unwrap_or_default();
                     let label = if moved == 1 {
-                        "移动内容块".to_string()
+                        "移动模块".to_string()
                     } else {
-                        format!("移动 {moved} 个内容块")
+                        format!("移动 {moved} 个模块")
                     };
                     self.push_undo(label, UndoAction::MoveUnits { positions, post });
                 }
@@ -4099,7 +4099,7 @@ impl App {
                             }
                         }
                     }
-                    0 => self.say(tr("该内容块暂无版本，无法整块选择")),
+                    0 => self.say(tr("该模块暂无版本，无法整块选择")),
                     _ => self.say(tr("有多个版本，双击进入选择")),
                 }
             }
@@ -4293,7 +4293,7 @@ impl App {
                         ui.add_enabled(
                             false,
                             egui::Button::new(
-                                "多页内容块请在内容块内按页 / 按卡标记",
+                                "多页模块请在模块内按页 / 按卡标记",
                             ),
                         );
                         return;
@@ -4412,14 +4412,14 @@ impl App {
         }
         if refused > 0 {
             parts.push(format!(
-                "{refused} 个不是单页内容块，未改（请在内容块内按页 / 按卡标记）"
+                "{refused} 个不是单页模块，未改（请在模块内按页 / 按卡标记）"
             ));
         }
         if failed > 0 {
             parts.push(format!("{failed} 个未成功"));
         }
         if parts.is_empty() {
-            parts.push("没有可标记的内容块".to_string());
+            parts.push("没有可标记的模块".to_string());
         }
         self.say(parts.join("；"));
     }
@@ -4627,7 +4627,7 @@ impl App {
                                                     .and_then(|b| b.as_array())
                                                 {
                                                     Some(b) if !b.is_empty() => {
-                                                        format!(" · {} 个内容块", b.len())
+                                                        format!(" · {} 个模块", b.len())
                                                     }
                                                     _ => String::new(),
                                                 }

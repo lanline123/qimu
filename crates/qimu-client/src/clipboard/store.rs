@@ -17,7 +17,7 @@ pub(crate) fn clip_meta_path() -> std::path::PathBuf {
 }
 
 /// Name for a block born from one clipboard page: the page's first
-/// non-empty text run, trimmed — 未命名内容块 when the page carries
+/// non-empty text run, trimmed — 未命名模块 when the page carries
 /// no text at all.
 pub(crate) fn clip_page_name(single: &qimu_core::pptx::Package, idx: usize) -> String {
     if let Ok(runs) = qimu_core::pptx::slide_text_runs(single, 0) {
@@ -29,7 +29,7 @@ pub(crate) fn clip_page_name(single: &qimu_core::pptx::Package, idx: usize) -> S
         }
     }
     let _ = idx;
-    "未命名内容块".to_string()
+    "未命名模块".to_string()
 }
 
 pub(crate) fn load_clip_meta() -> Option<Value> {

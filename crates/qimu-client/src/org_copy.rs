@@ -497,7 +497,7 @@ impl App {
             .cloned()
             .unwrap_or_default();
         if units.len() != server_vids.len() {
-            return Err(tr("本地副本建立失败：内容块数量不一致").to_string());
+            return Err(tr("本地副本建立失败：模块数量不一致").to_string());
         }
         let mut pages: Vec<(String, usize)> = Vec::new();
         let mut versions = serde_json::Map::new();
@@ -506,7 +506,7 @@ impl App {
             let n = i(unit, "pages").max(0) as usize;
             if lvid.is_empty() || n == 0 {
                 return Err(
-                    tr("本地副本建立失败：内容块版本缺失").to_string()
+                    tr("本地副本建立失败：模块版本缺失").to_string()
                 );
             }
             versions.insert(svid.clone(), Value::String(lvid.clone()));

@@ -821,7 +821,7 @@ impl App {
                                                     if rends.is_empty() {
                                                         ui.label(
                                                             egui::RichText::new(
-                                                                "无法加载该内容块的形态列表",
+                                                                "无法加载该模块的形态列表",
                                                             )
                                                             .size(12.0)
                                                             .color(palette_color(

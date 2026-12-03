@@ -103,7 +103,7 @@
 	搜索结果	Search results
 	没有匹配结果	No matching results
 	页面全文搜索失败	Page text search failed
-	内容块	Content block
+	模块	Module
 	演示稿	Presentation
 	更多操作	More actions
 	制作英文版	Create English version
@@ -112,7 +112,7 @@
 	删除索引	Delete index
 	根目录	Root folder
 	已完成	Completed
-	使用各内容块已发布的英文版本创建独立索引。	Create a separate index using the content blocks’ published English versions.
+	使用各模块已发布的英文版本创建独立索引。	Create a separate index using the modules’ published English versions.
 	索引将移到「历史」筛选结果。	The index will appear under the History filter.
 	索引将移到回收站，可从回收站恢复。	The index will move to Trash, where it can be restored.
 	仓库	Repository
@@ -187,7 +187,7 @@
 	下方开关可以预先设置，但订阅开通前不会生效。	The switches below can be set in advance, but they take effect only once the subscription is active.
 	下架	Delist
 	与已选对比	Compare with selected
-	个内容块	content blocks
+	个模块	modules
 	临时预览	Temporary preview
 	主线发布版本	Main-line published version
 	产品	Products
@@ -219,7 +219,7 @@
 	关闭	Close
 	关闭后，工具栏与「视图」菜单不再显示「产品」入口；本机已保存的产品数据不会被删除，重新开启即可继续使用。	After turning this off, the toolbar and the “View” menu no longer show the “Products” entry; product data saved on this computer is not deleted, and you can turn it back on to keep using it.
 	其他	Other
-	内容块版本没有变化 · 将按当前发布版重新申请。	The content block version has not changed · the application will use the current published version.
+	模块版本没有变化 · 将按当前发布版重新申请。	The module version has not changed · the application will use the current published version.
 	内容组授权清单	Group permission list
 	再次输入新密码	Re-enter the new password
 	分享	Share
@@ -460,7 +460,7 @@
 	给收件人补充说明	Add a note for the recipient
 	缓存模式	Cache mode
 	群组全体成员可见可用。	Visible and available to all group members.
-	自上次发布以来的内容块变化	Content block changes since the last publish
+	自上次发布以来的模块变化	Module changes since the last publish
 	至少 8 位	At least 8 characters
 	获取	Fetch
 	落地索引	Landing index
@@ -600,16 +600,16 @@
 	版本管理	Version management
 	第 {n} 个插入	Insertion {n}
 	解除绑定	Unbind
-	页面墙 · {name}	Page wall · {name}
+	模块墙 · {name}	Module wall · {name}
 	打 tag 发布新版本	Tag & publish new version
 	当前分支尚无提交	The current branch has no commits yet
 	最新提交已有 tag	The latest commit already has a tag
 	先打开一个索引	Open an index first
 	为第 {page} 页绑定{lang}页 · 已选 {n} 页	Bind {lang} pages for page {page} · {n} selected
 	确认绑定	Confirm binding
-	本内容块	This content block
-	内容块 · {name}	Content block · {name}
-	页面墙	Page wall
+	本模块	This module
+	模块 · {name}	Module · {name}
+	模块墙	Module wall
 	没有可选的页	No selectable pages
 	这是{lang}页，本次为当前页绑{target}页，不能选	This page is in {lang}; this pick binds {target} pages for the current page, so it can't be selected
 	这一页已绑在其他页上	This page is already bound to another page
@@ -627,8 +627,8 @@
 	确认合并	Confirm merge
 	切换	Switch
 	选页绑定	Pick pages to bind
-	单击：从版本中选页绑定 · 双击：从页面墙选页	Click: pick pages from a version to bind · Double-click: pick pages from the page wall
-	无法打开该内容块详情，绑定未开始	Couldn't open this block's detail; binding not started
+	单击：从版本中选页绑定 · 双击：从模块墙选页	Click: pick pages from a version to bind · Double-click: pick pages from the module wall
+	无法打开该模块详情，绑定未开始	Couldn't open this module's detail; binding not started
 	尚无此语言版本，无法切换	No version in this language yet; can't switch
 	为第 {page} 页绑{lang}页——在下方版本管理中点选或拖动缩略图	Bind {lang} pages for page {page} — pick or drag thumbnails in version management below
 	点选目标版本的页完成绑定，或把页拖到顶部当前页缩略图上	Click a page of the target version to bind it, or drag a page onto the current-page thumbnail at the top
@@ -637,8 +637,8 @@
 	内容组	Content group
 	公开范围	Visibility
 	输入索引名称	Enter an index name
-	新建索引 · 选内容块 · 已选 {n} 个	New index · Pick content blocks · {n} selected
-	已选 {n} 个内容块 · 归属目录：{folder}	{n} content blocks selected · Folder: {folder}
+	新建索引 · 选模块 · 已选 {n} 个	New index · Pick modules · {n} selected
+	已选 {n} 个模块 · 归属目录：{folder}	{n} modules selected · Folder: {folder}
 	已复制 {pages} 页到 PPT 剪贴板（可直接粘贴到 {host}）	Copied {pages} page(s) to the PPT clipboard (paste straight into {host})
 	已复制 {pages} 页到 PPT 剪贴板（PowerPoint 与 WPS 均未运行，未同步到系统剪贴板）	Copied {pages} page(s) to the PPT clipboard (neither PowerPoint nor WPS is running; not synced to the system clipboard)
 	已复制 {pages} 页到 PPT 剪贴板（同步到 PowerPoint / WPS 失败：{e}）	Copied {pages} page(s) to the PPT clipboard (sync to PowerPoint / WPS failed: {e})
@@ -687,10 +687,10 @@
 	只读打开：这一页正被另一个启幕窗口编辑，本次只能查看，修改不会保存。	Read-only: this page is being edited in another Qimu window; this open is view-only and changes will not be saved.
 	移动失败：{e}（源页未动）	Move failed: {e} (the source page was not touched)
 	移动失败：不能把源版本的页面全部移走（至少保留一页）	Move failed: a version's pages cannot all be moved away (keep at least one page)
-	新建内容块失败	Could not create the content block
-	新内容块没有可用的工作版本	The new content block has no usable working version
+	新建模块失败	Could not create the module
+	新模块没有可用的工作版本	The new module has no usable working version
 	把页面移入文件夹「{folder}」	Move the page into the folder “{folder}”
-	已把这一页移入文件夹「{folder}」，在其中新建为一个内容块	Moved this page into the folder “{folder}” as a new content block
+	已把这一页移入文件夹「{folder}」，在其中新建为一个模块	Moved this page into the folder “{folder}” as a new module
 	移动失败：目标文件夹不存在	Move failed: the target folder no longer exists
 	把演示移入文件夹	Move the deck into the folder
 	把 {n} 份演示移入文件夹	Move {n} decks into the folder
@@ -709,8 +709,8 @@
 	这份演示的内容不在本机，联网打开一次后即可离线修改	This deck’s content is not on this machine yet — open it once while online and it can be edited offline afterwards
 	这份演示的本地缓存与正式版不一致，联网打开一次后即可离线修改	The local cache of this deck does not match its published version — open it once while online and it can be edited offline afterwards
 	这份演示没有可复制的页面	This deck has no pages to copy
-	本地副本建立失败：内容块数量不一致	Could not build the local copy: the content-block count does not match
-	本地副本建立失败：内容块版本缺失	Could not build the local copy: a content-block version is missing
+	本地副本建立失败：模块数量不一致	Could not build the local copy: the module count does not match
+	本地副本建立失败：模块版本缺失	Could not build the local copy: a module version is missing
 	本地副本建立失败：副本条目缺失	Could not build the local copy: the copy entry is missing
 	这份演示缺少来源索引，无法建立本地副本	This deck has no source index, so no local copy can be built
 	演示导出数据损坏，无法建立本地副本	The deck export data is damaged, so no local copy can be built
@@ -818,7 +818,7 @@
 	尚未绑定	Not bound yet
 	去绑定	Bind pages
 	内容语言管理	Content language management
-	清单顺序即显示优先级：第 1 位是主要语言，#30、#31、#105 按顺序取内容块拥有的第一种语言显示。拖动排序，有内容的语言不能删除。	List order is display priority: position 1 is the primary language. #30, #31 and #105 show the first language in this order that a block has. Drag to reorder; languages with content cannot be deleted.
+	清单顺序即显示优先级：第 1 位是主要语言，#30、#31、#105 按顺序取模块拥有的第一种语言显示。拖动排序，有内容的语言不能删除。	List order is display priority: position 1 is the primary language. #30, #31 and #105 show the first language in this order that a module has. Drag to reorder; languages with content cannot be deleted.
 	主要语言	Primary language
 	已有内容	Has content
 	设为主要	Set as primary
@@ -845,7 +845,7 @@
 	导出 PDF	Export PDF
 	纯图片导出	Raster-only export
 	已保存	Saved
-	所选 {n} 个内容块	{n} selected blocks
+	所选 {n} 个模块	{n} selected modules
 	这份稿件有 {count} 个字没有覆盖字体（首个：{sample}），带文本层导出会让这些文字在 PDF 里丢失。改用纯图片导出可以继续：版面不变，但文字不可搜索、复制。	This deck has {count} characters with no covering font (first: {sample}); a text-layer export would lose those characters in the PDF. A raster-only export can continue instead: the layout stays the same, but the text will not be searchable or copyable.
 	「{stem}」分割完成	“{stem}” split complete
 	「{stem}」分割完成（自动标注：{marks}）	“{stem}” split complete (auto-detected: {marks})
@@ -874,23 +874,23 @@
 	未设置时握手通道保持静默	When unset, the handshake channel stays silent
 	授权中心地址已保存	License center address saved
 	组织服务器的连接统计不受此开关影响；关闭握手或地址为空时，客户端功能没有任何区别。	Connection statistics on organization servers are not affected by this switch; with the handshake off or the address empty, the client behaves exactly the same.
-	折叠语言栏	Collapse language rail
-	展开语言栏	Expand language rail
+	折叠多语言栏	Collapse language rail
+	展开多语言栏	Expand language rail
 	拖动调整备注栏高度，拖到底关闭	Drag to resize the notes pane; drag all the way down to close it
 	向上拖动打开备注栏	Drag up to reopen the notes pane
 	为第 {page} 页绑定 · 已选 {n} 项	Bind for page {page} · {n} selected
 	已将 {n} 页与当前页成组。	Grouped {n} pages with the current page.
 	已成组 {g} 页、绑定 {b} 页到当前页。	Grouped {g} pages and bound {b} pages to the current page.
 	有多个版本，双击进入选择	Multiple versions — double-click to enter and choose
-	该内容块暂无版本，无法整块选择	This block has no version yet and cannot be taken whole
+	该模块暂无版本，无法整块选择	This module has no version yet and cannot be taken whole
 	为第 {page} 页绑定——双击下方版本卡进入缩略图选页	Binding for page {page} — double-click a version card below to pick pages in the thumbnails view
 	本地功能不可用：该操作尚未接入本地库，本次操作已拦下，不会写入服务器	Local feature unavailable: this operation is not wired into the local library yet; it was stopped and nothing was written to the server
 	这份内容来自服务器，它的演示副本里没有这个版本，无法在本机修改	This content comes from the server, and its presentation copy does not contain this version, so it cannot be changed on this machine
 	这份内容来自服务器，本机还没有它的副本，也找不到它所属的演示，无法建立本地副本	This content comes from the server; this machine has no copy of it yet and cannot find the presentation it belongs to, so no local copy can be built
-	本地副本建立后无法定位内容块	The content block could not be located after its local copy was built
-	无法读取这个内容块的版本线，操作未执行	This block's version lines could not be read; the operation was not performed
+	本地副本建立后无法定位模块	The module could not be located after its local copy was built
+	无法读取这个模块的版本线，操作未执行	This module's version lines could not be read; the operation was not performed
 	这个版本线在本机副本中没有对应版本，操作未执行	This version line has no corresponding version in the local copy; the operation was not performed
-	本地副本建立后无法定位内容块，操作未执行	The content block could not be located after its local copy was built; the operation was not performed
+	本地副本建立后无法定位模块，操作未执行	The module could not be located after its local copy was built; the operation was not performed
 	本地副本建立后读取失败，操作未执行	Reading the local copy failed after it was built; the operation was not performed
 	这个版本在本机副本中没有对应版本，操作未执行	This version has no corresponding version in the local copy; the operation was not performed
 	这个版本线在本机副本中没有对应行，操作未执行	This version line has no corresponding line in the local copy; the operation was not performed

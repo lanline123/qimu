@@ -3,7 +3,7 @@ use super::*;
 use crate::content_history::{HistAddPress, VH_TAG_H};
 
 // ----------------------------------------------------------------
-// #101 内容块详情页 — rebuild2 (user order 2026-11-25 21:09/21:22:
+// #101 模块详情页 — rebuild2 (user order 2026-11-25 21:09/21:22:
 // 推倒重构 + 发布治理数据模型一起建). Written field-by-field
 // from the extracted spec (~/workspace/qimu-101-spec2/SPEC.md;
 // prototype 启幕原型-内容索引页.html, renderDetail @2589) with
@@ -1156,7 +1156,7 @@ impl App {
                 let detail = self
                     .detail_frame_detail(unit_id)
                     .ok_or_else(|| {
-                        tr("无法读取这个内容块的版本线，操作未执行").to_string()
+                        tr("无法读取这个模块的版本线，操作未执行").to_string()
                     })?;
                 let mut ids: Vec<String> = Vec::new();
                 for row in rendition_rows(&detail) {
@@ -1200,7 +1200,7 @@ impl App {
             .next()
             .and_then(|vid| local.local_unit_of_version(vid))
             .ok_or_else(|| {
-                tr("本地副本建立后无法定位内容块，操作未执行").to_string()
+                tr("本地副本建立后无法定位模块，操作未执行").to_string()
             })?;
         // The copy's detail, answered by the local arm (the
         // store holds the unit now): rendition pairing and
@@ -1365,7 +1365,7 @@ impl App {
                 let detail = self
                     .detail_frame_detail(unit_id)
                     .ok_or_else(|| {
-                        tr("无法读取这个内容块的版本线，操作未执行").to_string()
+                        tr("无法读取这个模块的版本线，操作未执行").to_string()
                     })?;
                 let server_row = rendition_rows(&detail)
                     .into_iter()
@@ -2585,7 +2585,7 @@ impl App {
                 })();
                 if seq_has_run(&target, &frag) {
                     self.msg = format!(
-                        "这 {} 页已在该内容块中（同序），未重复插入",
+                        "这 {} 页已在该模块中（同序），未重复插入",
                         frag.len()
                     );
                     return;
@@ -3986,7 +3986,7 @@ impl App {
             return;
         }
         let Some(detail) = self.unit_detail_snapshot(unit_id) else {
-            self.say("并入失败：无法读取内容块（源版本未动）");
+            self.say("并入失败：无法读取模块（源版本未动）");
             return;
         };
         let (Some(src_lang), Some(dst_lang)) = (
@@ -6591,7 +6591,7 @@ pub(super) struct UnitState {
     /// its buffer — the #212 failure discipline.
     pub(super) notes_edit_failed: Option<usize>,
     pub(super) translate_to: String,
-    /// Set by the frame's own close actions （返回 / 删除内容块）;
+    /// Set by the frame's own close actions （返回 / 删除模块）;
     /// the dispatcher pops instead of putting the frame back.
     pub(super) closed: bool,
 }

@@ -597,7 +597,7 @@ impl App {
                                 }
                             } else {
                                 ui.label(
-                                    egui::RichText::new("原内容块已删除")
+                                    egui::RichText::new("原模块已删除")
                                         .color(palette_color(TEXT_WEAK)),
                                 );
                             }
@@ -617,7 +617,7 @@ impl App {
                                 );
                                 ui.label(
                                     egui::RichText::new(if unit_name.is_empty() {
-                                        "（已删除的内容块）".to_string()
+                                        "（已删除的模块）".to_string()
                                     } else {
                                         unit_name.clone()
                                     })
@@ -711,7 +711,7 @@ impl App {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(format!(
-                                        "原引用版本 {} 已删除 · 以同一内容块同一形态的存续版本 v{} 替代展示，不留空位。",
+                                        "原引用版本 {} 已删除 · 以同一模块同一形态的存续版本 v{} 替代展示，不留空位。",
                                         entry
                                             .get("locked_semver")
                                             .and_then(|x| x.as_str())
@@ -728,7 +728,7 @@ impl App {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "原内容块已删除，或当时的版本已不存续，此条目以占位呈现。",
+                                        "原模块已删除，或当时的版本已不存续，此条目以占位呈现。",
                                     )
                                     .size(12.0)
                                     .color(palette_color(TEXT_WEAK)),

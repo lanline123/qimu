@@ -233,7 +233,7 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 //       page_count / draft_versions / published_versions /
 //       seeded_drafts / full_migration /
 //       blocked_renditions: Vec<String> / pages 逐页明细。
-//       核心无「内容块数」「索引引用数」字段：确认框文案
+//       核心无「模块数」「索引引用数」字段：确认框文案
 //       已按核心可给的量降级（见 REPORT 文案新旧对照）。
 //   Store::compress_media_original(&self, hash, tier, author)
 //       -> SResult<MediaOriginalOutcome>
