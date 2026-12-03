@@ -715,7 +715,15 @@ impl App {
     /// back). Versions bound only to versions of OTHER
     /// blocks keep all their local cards: an outside end
     /// cannot collapse a card it does not share the wall
-    /// with. Returns the version ids to hide.
+    /// with. Since the fold-consistency ruling of the same
+    /// day (17:01), the components also take the
+    /// block-level counterpart edges: published versions of
+    /// THIS block carrying the same number in different
+    /// languages are counterparts by the binding
+    /// same-number rule, so a line the dual-route absorb
+    /// landed without page binding rows folds with its
+    /// same-number siblings exactly as if its pages were
+    /// bound. Returns the version ids to hide.
     fn hist_collapsed_versions(
         &self,
         st: &UnitState,
@@ -787,6 +795,58 @@ impl App {
             let (rf, rt) = (uf_find(&mut parent, &f), uf_find(&mut parent, &t));
             if rf != rt {
                 parent.insert(rf, rt);
+            }
+        }
+        // Block-level counterpart edges (user ruling
+        // 2026-12-03 17:01): published versions of this
+        // block with the same number in different languages
+        // are counterparts — the same same-number-first
+        // pairing block_positional_counterpart resolves by
+        // (the number IS the pairing key here, so no second
+        // selection rule is needed). Only published,
+        // parseably numbered versions take part: drafts
+        // carry no number since the 2026-12-03 ruling and
+        // never fold on this layer, and an unparseable
+        // number string proves nothing (no 0.0.0 fallback —
+        // a real 0.0.0 parses and still counts). Versions
+        // of one number in the SAME language get no edge:
+        // they are one line's parallel renditions, not
+        // counterparts.
+        let mut by_number: std::collections::HashMap<
+            qimu_core::semver::SemVer,
+            Vec<(String, String)>,
+        > = std::collections::HashMap::new();
+        for row in rows {
+            for v in &row.versions {
+                if s(v, "status") != "normal" {
+                    continue;
+                }
+                let Some(num) =
+                    qimu_core::semver::SemVer::parse(&s(v, "semver"))
+                else {
+                    continue;
+                };
+                let code = lang_code_of(&hist_version_lang(v, &row.lang));
+                by_number
+                    .entry(num)
+                    .or_default()
+                    .push((s(v, "id"), code));
+            }
+        }
+        for group in by_number.values() {
+            for (i, (id_a, code_a)) in group.iter().enumerate() {
+                for (id_b, code_b) in &group[i + 1..] {
+                    if code_a == code_b {
+                        continue;
+                    }
+                    joined.insert(id_a.clone());
+                    joined.insert(id_b.clone());
+                    let (ra, rb) =
+                        (uf_find(&mut parent, id_a), uf_find(&mut parent, id_b));
+                    if ra != rb {
+                        parent.insert(ra, rb);
+                    }
+                }
             }
         }
         let mut group_min: std::collections::HashMap<String, usize> =
