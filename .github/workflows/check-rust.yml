@@ -77,3 +77,16 @@ jobs:
       # 授权中心是 Linux 侧独立应用 (不进 Windows 包), 用宿主目标单独验编译
       - name: Cargo check (license center, host target)
         run: cargo check --profile staging -p qimu-license-center
+
+      # Cargo.lock 导出（用户 2026-12-03 批准的 CI 测试立项配套）：
+      # 仓库里的 lock 是远程异步化 L0 之前的旧版（无 tokio/reqwest），
+      # CI 每轮靠现场自解析兜底、所以一直绿。本步把本轮 cargo 实际
+      # 解析出的 lock 存成工件，供取回核对后原样提交入库；只加这
+      # 一步，不改任何既有步骤。入库后是否给 CI 加 --locked 另议。
+      - name: Upload Cargo.lock (CI-resolved)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cargo-lock-${{ github.run_id }}
+          path: Cargo.lock
+          if-no-files-found: error
