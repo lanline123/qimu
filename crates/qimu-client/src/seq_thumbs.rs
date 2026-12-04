@@ -508,7 +508,6 @@ impl App {
             }
             let total = st.pages.len();
             let (cols, cell_w) = showroom_columns(ui, 280.0);
-            let inner_w = (cell_w - 4.0).max(120.0);
             for row_start in (0..total).step_by(cols) {
                 let row_end = (row_start + cols).min(total);
                 ui.horizontal_top(|ui| {
@@ -516,77 +515,51 @@ impl App {
                     for idx in row_start..row_end {
                         let page = st.pages[idx].clone();
                         let selected = st.selected == Some(idx);
-                        egui::Frame::NONE
-                            .fill(palette_color(PANEL_BG))
-                            .stroke(egui::Stroke::new(
-                                1.5,
-                                if selected {
-                                    ACCENT
+                        ui.vertical(|ui| {
+                            // The standard page tile (user
+                            // ruling 2026-12-04): this wall
+                            // draws the deck detail page
+                            // wall's tile through
+                            // page_tile_captioned — full
+                            // column width, full 16:9
+                            // height, the selection outline
+                            // in the tile's own outer band,
+                            // the 第 N 页 caption under it.
+                            // The wall's own shorter cards
+                            // (the 2026-12-03 fit-box at
+                            // 0.72 height, inside a framed
+                            // card at width − 4) are retired:
+                            // they were this face's alone,
+                            // which is exactly why the
+                            // index-entered 100 read shorter
+                            // and differently styled from
+                            // the deck wall and 31.2.
+                            let response = self.page_tile_captioned(
+                                ui,
+                                &page,
+                                cell_w,
+                                selected,
+                                false,
+                                idx + 1,
+                            );
+                            if response.clicked() {
+                                st.selected = Some(idx);
+                            }
+                            if response.double_clicked() {
+                                if let Some((uid, ver)) = st
+                                    .ctx
+                                    .get(&page.version_id)
+                                {
+                                    open = Some((
+                                        uid.clone(),
+                                        ver.clone(),
+                                        page.slot,
+                                    ));
                                 } else {
-                                    palette_color(LINE_34)
-                                },
-                            ))
-                            .corner_radius(6)
-                            .inner_margin(egui::Margin::same(0))
-                            .show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_width(inner_w);
-                                    let title = st
-                                        .ctx
-                                        .get(&page.version_id)
-                                        .map(|(_, v)| {
-                                            super::content_detail::page_title(v, page.slot)
-                                        })
-                                        .unwrap_or_else(|| {
-                                            format!(
-                                                "第 {} 页",
-                                                page.slot + 1
-                                            )
-                                        });
-                                    // Shorter cards on this wall
-                                    // (user order 2026-12-03): the
-                                    // tile box is 0.72 of the full
-                                    // 16:9 height and the slide is
-                                    // fitted into it whole (the
-                                    // framed_fit variant) — card
-                                    // total drops from 165 to
-                                    // about 122 at the 280 column
-                                    // width, the page itself is
-                                    // never cropped.
-                                    let response = self
-                                        .thumb_response_art_framed_fit(
-                                            ui,
-                                            &page.version_id,
-                                            page.slot,
-                                            inner_w,
-                                            inner_w * 9.0 / 16.0 * 0.72,
-                                            &format!(
-                                                "{} / {}",
-                                                idx + 1,
-                                                total
-                                            ),
-                                            &title,
-                                        );
-                                    if response.clicked() {
-                                        st.selected = Some(idx);
-                                    }
-                                    if response.double_clicked() {
-                                        if let Some((uid, ver)) = st
-                                            .ctx
-                                            .get(&page.version_id)
-                                        {
-                                            open = Some((
-                                                uid.clone(),
-                                                ver.clone(),
-                                                page.slot,
-                                            ));
-                                        } else {
-                                            self.msg = "该页的版本信息未就绪，无法打开预览".into();
-                                        }
-                                    }
-                                    ui.add_space(10.0);
-                                });
-                            });
+                                    self.msg = "该页的版本信息未就绪，无法打开预览".into();
+                                }
+                            }
+                        });
                     }
                 });
                 if row_end < total {

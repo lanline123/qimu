@@ -891,7 +891,7 @@ impl App {
         width: f32,
         current: bool,
     ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, false, None)
+        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, false)
     }
 
     /// thumb_response with a missing-counterpart alert frame
@@ -916,7 +916,7 @@ impl App {
         current: bool,
         alert: bool,
     ) -> egui::Response {
-        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, alert, None)
+        self.thumb_response_impl(ui, version_id, page, width, current, false, None, true, alert)
     }
 
     /// thumb_response with the slide-art placeholder (visual
@@ -953,15 +953,17 @@ impl App {
             Some((eyebrow, title)),
             true,
             false,
-            None,
         )
     }
 
     /// thumb_response_art for tiles that sit inside a 1.5-stroke
     /// frame which already owns the border in every state — the
-    /// #101 detail page wall, the native thumbnails deck view and
-    /// the kid covers: their frames rest LINE_34 and turn ACCENT
-    /// when selected. The impl's hover-only stroke is an extra
+    /// #101 detail page wall and the kid covers: their frames
+    /// rest LINE_34 and turn ACCENT when selected. (The native
+    /// thumbnails faces — the 100 slot wall and 31.2 — left
+    /// this framed form in the 2026-12-04 convergence: they
+    /// draw the deck page wall's bare tile instead, see
+    /// page_tile_captioned in showroom.rs.) The impl's hover-only stroke is an extra
     /// border that pops in around the thumbnail on hover, which
     /// the user ruled unwanted on #101 (report 2026-11-30), so
     /// this variant passes outline=false. Every call site passed
@@ -986,44 +988,6 @@ impl App {
             Some((eyebrow, title)),
             false,
             false,
-            None,
-        )
-    }
-
-    /// thumb_response_art_framed in a SHORTER box (user order
-    /// 2026-12-03: the native thumbnails view's (100) cards
-    /// read too tall): the tile allocates `box_h` instead of
-    /// the full 16:9 height, and the slide — texture and
-    /// slide-art placeholder alike — is fitted into the flush
-    /// inner rect at its standing 16:9 aspect, centred, never
-    /// cropped and never stretched; the side bands show the
-    /// card's own frame fill. Sole caller: seq_thumbs (the
-    /// native 100 wall). The #101 page wall and the kid
-    /// covers keep the full-height framed variant above —
-    /// this variant exists so the 100 wall's shorter cards
-    /// never leak into them.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn thumb_response_art_framed_fit(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        box_h: f32,
-        eyebrow: &str,
-        title: &str,
-    ) -> egui::Response {
-        self.thumb_response_impl(
-            ui,
-            version_id,
-            page,
-            width,
-            false,
-            true,
-            Some((eyebrow, title)),
-            false,
-            false,
-            Some(box_h),
         )
     }
 
@@ -1057,7 +1021,6 @@ impl App {
             Some((eyebrow, title)),
             false,
             false,
-            None,
         )
     }
 
@@ -1073,42 +1036,15 @@ impl App {
         art: Option<(&str, &str)>,
         outline: bool,
         alert: bool,
-        fit_h: Option<f32>,
     ) -> egui::Response {
-        let full_h = width * 9.0 / 16.0;
-        let h = match fit_h {
-            Some(fh) => fh.clamp(1.0, full_h),
-            None => full_h,
-        };
+        // Every tile allocates the full 16:9 height. (The
+        // shorter fit-box variant the native 100 wall used
+        // until 2026-12-04 is retired: the user ruled the
+        // deck detail page wall's full-height tile THE
+        // standard and all thumbnails faces converge on it,
+        // so no caller shortens the box any more.)
+        let h = width * 9.0 / 16.0;
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
-        // The fit variant's paint rect (thumb_response_art_
-        // framed_fit, the native 100 wall only): the standing
-        // 16:9 slide fitted into the shorter box's flush inner
-        // rect — contain, centred, so the whole slide stays
-        // visible at its own aspect and the bands at the sides
-        // show the card fill beneath. Every paint branch below
-        // (texture, slide-art placeholder, bare ground) paints
-        // this rect instead of the full allocation when it is
-        // set, so the placeholder and the texture that replaces
-        // it keep one seat and one size.
-        let fit_rect = fit_h.map(|_| {
-            let inner = cover_top_rect(rect);
-            let fw = inner.height() * 16.0 / 9.0;
-            if fw <= inner.width() {
-                let x = inner.min.x + (inner.width() - fw) / 2.0;
-                egui::Rect::from_min_size(
-                    egui::pos2(x, inner.min.y),
-                    egui::vec2(fw, inner.height()),
-                )
-            } else {
-                let fh = inner.width() * 9.0 / 16.0;
-                let y = inner.min.y + (inner.height() - fh) / 2.0;
-                egui::Rect::from_min_size(
-                    egui::pos2(inner.min.x, y),
-                    egui::vec2(inner.width(), fh),
-                )
-            }
-        });
         // Bare tiles (outline && !flush_top): the painted image
         // leaves the outer 1.5px band of the allocation empty in
         // EVERY state, and the current outline below is drawn
@@ -1132,14 +1068,7 @@ impl App {
             rect
         };
         if let Some(tex) = self.thumb(version_id, page) {
-            if let Some(fr) = fit_rect {
-                // The fit variant: same inner-arc painter,
-                // into the fitted rect (its top corners ride
-                // the same arc as a full-height cover's; its
-                // bottom corners are interior, hence the same
-                // COVER_TOP_RADIUS with square bottom corners).
-                paint_tex_rounded(ui.painter(), tex.id(), fr, COVER_TOP_RADIUS);
-            } else if flush_top {
+            if flush_top {
                 // Flush at the top of a radius-6 / 1.5-stroke
                 // frame: the square Painter::image quad covered
                 // the frame's rounded top corners (user report
@@ -1165,13 +1094,8 @@ impl App {
             // over title) so a wall of not-yet-rendered pages
             // reads as art, not as flat gray blocks.
             let painter = ui.painter();
-            // The fit variant paints its ground in the fitted
-            // rect, so the placeholder occupies exactly the
-            // seat the texture takes over (see fit_rect above).
-            let arect = fit_rect.unwrap_or(rect);
-            if fit_rect.is_some() {
-                painter.rect_filled(arect, COVER_TOP_RADIUS, palette_color(HOVER_BG));
-            } else if flush_top {
+            let arect = rect;
+            if flush_top {
                 // Same inner-arc ground as the rendered texture,
                 // so the placeholder and the thumbnail that
                 // replaces it wear one corner geometry.
@@ -1226,9 +1150,6 @@ impl App {
                     );
                 }
             }
-        } else if let Some(fr) = fit_rect {
-            ui.painter()
-                .rect_filled(fr, COVER_TOP_RADIUS, palette_color(HOVER_BG));
         } else if flush_top {
             ui.painter().rect_filled(
                 cover_top_rect(rect),

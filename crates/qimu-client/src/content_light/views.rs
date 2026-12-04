@@ -75,14 +75,20 @@ impl App {
 
     /// 缩略视图 (#211) of the bar version, natively in the
     /// detail body: the version's pages as a 280-standard
-    /// tile wall — the same tile the detail's own wall
-    /// draws (frame, art, caption), minus the governance
-    /// strips (bind bar / drag), which belong to the
-    /// detail face. One page is a one-tile wall: the wall
-    /// never short-circuits on count (user report
-    /// 2026-11-30: a single-page drill must still switch).
-    /// Click selects the page (the bar's single-page rule
-    /// follows it), double-click opens #406 on it.
+    /// tile wall — the standard page tile
+    /// (page_tile_captioned: the deck detail page wall's
+    /// bare tile and caption, user ruling 2026-12-04),
+    /// minus the governance strips (bind bar / drag),
+    /// which belong to the detail face. One page is a
+    /// one-tile wall: the wall never short-circuits on
+    /// count (user report 2026-11-30: a single-page drill
+    /// must still switch). Click selects the page (the
+    /// bar's single-page rule follows it), double-click
+    /// opens #406 on it. The pages shown stay the bar
+    /// version's (resolve_unit_bar_version): this face's
+    /// data source is unchanged by the tile convergence —
+    /// it follows no language switch, exactly as before;
+    /// the version it shows is picked on the detail face.
     fn unit_thumbs_view_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
         // No leading add_space(20) (user ruling 2026-12-01):
         // the gap under the header is the std_title B segment
@@ -166,121 +172,113 @@ impl App {
             _ => Vec::new(),
         };
         let (cols, cell_w) = showroom_columns(ui, 280.0);
-        let inner_w = (cell_w - 4.0).max(120.0);
         let mut open_slot: Option<usize> = None;
         for row_start in (0..page_count).step_by(cols) {
             let row_end = (row_start + cols).min(page_count);
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 for slot in row_start..row_end {
-                    egui::Frame::NONE
-                        .fill(palette_color(PANEL_BG))
-                        .stroke(egui::Stroke::new(
-                            1.5,
+                    // The tile's selection state in the
+                    // standard tile's terms (its accent
+                    // current outline): in the bind session
+                    // (see the prelude) the picked and
+                    // bound-to-anchor tiles read selected;
+                    // outside the session, the frame's
+                    // selected page does.
+                    let current = if !bind_keys.is_empty() {
+                        let key = bind_keys.get(slot);
+                        let picked =
+                            key.is_some_and(|k| bind_selected.contains(k));
+                        let bound = matches!(
+                            bind_states.get(slot),
+                            Some(Some(BindPickPageState::Bound))
+                        );
+                        picked || bound
+                    } else {
+                        matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot)
+                    };
+                    ui.vertical(|ui| {
+                        let page = ShowroomPage {
+                            version_id: version_id.clone(),
+                            slot,
+                            note: version["scripts"]
+                                .get(slot)
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                        };
+                        let response = self.page_tile_captioned(
+                            ui,
+                            &page,
+                            cell_w,
+                            current,
+                            false,
+                            slot + 1,
+                        );
+                        if response.clicked() {
                             if !bind_keys.is_empty() {
-                                // The bind session's tile
-                                // states (see the prelude):
-                                // picked and bound-to-anchor
-                                // tiles wear the accent
-                                // stroke; everything else
-                                // keeps the plain line.
-                                let key = bind_keys.get(slot);
-                                let picked = key
-                                    .is_some_and(|k| bind_selected.contains(k));
-                                let bound = matches!(
+                                // The bind session's
+                                // tile click (see the
+                                // prelude): selectable
+                                // tiles only, into the
+                                // session's selection
+                                // model; the frame's
+                                // own page selection is
+                                // not the session's to
+                                // move.
+                                if matches!(
                                     bind_states.get(slot),
-                                    Some(Some(BindPickPageState::Bound))
-                                );
-                                if picked || bound {
-                                    ACCENT
-                                } else {
-                                    palette_color(LINE_34)
-                                }
-                            } else if matches!(&st.visual_sel, Some(UnitVisualSel::Page(s)) if *s == slot) {
-                                ACCENT
-                            } else {
-                                palette_color(LINE_34)
-                            },
-                        ))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin::same(0))
-                        .show(ui, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(inner_w);
-                                let response = self.thumb_response_art_framed(
-                                    ui,
-                                    &version_id,
-                                    slot,
-                                    inner_w,
-                                    &format!("{} / {}", slot + 1, page_count),
-                                    &page_title(&version, slot),
-                                );
-                                if response.clicked() {
-                                    if !bind_keys.is_empty() {
-                                        // The bind session's
-                                        // tile click (see the
-                                        // prelude): selectable
-                                        // tiles only, into the
-                                        // session's selection
-                                        // model; the frame's
-                                        // own page selection is
-                                        // not the session's to
-                                        // move.
-                                        if matches!(
-                                            bind_states.get(slot),
-                                            Some(Some(BindPickPageState::Selectable))
-                                        ) {
-                                            if let Some(key) =
-                                                bind_keys.get(slot).cloned()
-                                            {
-                                                let order: Vec<String> = bind_keys
-                                                    .iter()
-                                                    .zip(bind_states.iter())
-                                                    .filter(|(_, state)| {
-                                                        matches!(
-                                                            state,
-                                                            Some(BindPickPageState::Selectable)
-                                                        )
-                                                    })
-                                                    .map(|(k, _)| k.clone())
-                                                    .collect();
-                                                let mods =
-                                                    ui.input(|i| i.modifiers);
-                                                if let Some(PickState::Bind {
-                                                    anchor,
-                                                    selected,
-                                                    ..
-                                                }) = &mut self.pick
-                                                {
-                                                    apply_wall_select(
-                                                        anchor, selected, &order,
-                                                        &key, mods,
-                                                    );
-                                                }
-                                            }
+                                    Some(Some(BindPickPageState::Selectable))
+                                ) {
+                                    if let Some(key) =
+                                        bind_keys.get(slot).cloned()
+                                    {
+                                        let order: Vec<String> = bind_keys
+                                            .iter()
+                                            .zip(bind_states.iter())
+                                            .filter(|(_, state)| {
+                                                matches!(
+                                                    state,
+                                                    Some(BindPickPageState::Selectable)
+                                                )
+                                            })
+                                            .map(|(k, _)| k.clone())
+                                            .collect();
+                                        let mods =
+                                            ui.input(|i| i.modifiers);
+                                        if let Some(PickState::Bind {
+                                            anchor,
+                                            selected,
+                                            ..
+                                        }) = &mut self.pick
+                                        {
+                                            apply_wall_select(
+                                                anchor, selected, &order,
+                                                &key, mods,
+                                            );
                                         }
-                                    } else {
-                                        st.selected_page = Some(slot);
-                                        st.visual_sel =
-                                            Some(UnitVisualSel::Page(slot));
                                     }
                                 }
-                                if response.double_clicked() && bind_keys.is_empty() {
-                                    open_slot = Some(slot);
-                                }
-                                match bind_states.get(slot) {
-                                    Some(Some(BindPickPageState::Bound)) => {
-                                        response.on_hover_text(tr("已绑到当前页"));
-                                    }
-                                    Some(Some(BindPickPageState::Occupied)) => {
-                                        response
-                                            .on_hover_text(tr("这一页已绑在其他页上"));
-                                    }
-                                    _ => {}
-                                }
-                                ui.add_space(10.0);
-                            });
-                        });
+                            } else {
+                                st.selected_page = Some(slot);
+                                st.visual_sel =
+                                    Some(UnitVisualSel::Page(slot));
+                            }
+                        }
+                        if response.double_clicked() && bind_keys.is_empty() {
+                            open_slot = Some(slot);
+                        }
+                        match bind_states.get(slot) {
+                            Some(Some(BindPickPageState::Bound)) => {
+                                response.on_hover_text(tr("已绑到当前页"));
+                            }
+                            Some(Some(BindPickPageState::Occupied)) => {
+                                response
+                                    .on_hover_text(tr("这一页已绑在其他页上"));
+                            }
+                            _ => {}
+                        }
+                    });
                 }
             });
             ui.add_space(12.0);

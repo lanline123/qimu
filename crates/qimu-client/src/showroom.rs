@@ -3276,23 +3276,19 @@ impl App {
                                 // take the grey 不在本地库 chip
                                 // below and keep the plain frame.
                                 let missing = deck_page_missing(st, index);
-                                let response = self.showroom_page_thumbnail(
+                                let response = self.page_tile_captioned(
                                     ui,
                                     page,
                                     width,
                                     st.selected_page == Some(index),
                                     missing == Some(false),
+                                    index + 1,
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
                                     st.selected_page = Some(index);
                                     open = response.double_clicked();
                                 }
-                                ui.label(
-                                    egui::RichText::new(craft_i18n::fmt(tr("第 {n} 页"), &[("n", &(index + 1).to_string())]))
-                                        .size(11.0)
-                                        .color(palette_color(TEXT_FAINT)),
-                                );
                                 // 整份语言切换 (line C): a
                                 // page whose entry kept its
                                 // original language under
@@ -3590,12 +3586,13 @@ impl App {
                             let tile_w = rail_w - 14.0;
                             let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
                             for (index, page) in st.pages.iter().enumerate() {
-                                let response = self.showroom_page_thumbnail(
+                                let response = self.page_tile_captioned(
                                     ui,
                                     page,
                                     tile_w,
                                     index == sel,
                                     false,
+                                    index + 1,
                                 );
                                 rects.push((index, response.rect));
                                 if response.clicked() && st.page_drag.is_none() {
@@ -3604,11 +3601,6 @@ impl App {
                                         dbl = Some(index);
                                     }
                                 }
-                                ui.label(
-                                    egui::RichText::new(craft_i18n::fmt(tr("第 {n} 页"), &[("n", &(index + 1).to_string())]))
-                                        .size(11.0)
-                                        .color(palette_color(TEXT_FAINT)),
-                                );
                                 ui.add_space(8.0);
                             }
                             // The wall's press/drag resolution
@@ -4000,6 +3992,41 @@ impl App {
     ) -> egui::Response {
         self.thumb_response_alert(ui, &page.version_id, page.slot, width, selected, alert)
             .on_hover_text("单击选定，双击预览")
+    }
+
+    /// The standard page tile, captioned (user ruling
+    /// 2026-12-04: the deck detail page wall's form is THE
+    /// standard every thumbnails face converges on): the
+    /// bare showroom_page_thumbnail at the given width —
+    /// full column width, full 16:9 height, the selection
+    /// outline in the tile's own outer band — over the
+    /// 第 N 页 caption in this wall's form (11px,
+    /// TEXT_FAINT). The deck page wall and its normal-view
+    /// rail, the native 100 slot wall (seq_thumbs) and the
+    /// in-unit thumbnails view (31.2) all draw their tiles
+    /// through this one function; the hosts differ only in
+    /// the pages they feed it (their SeqSrc-style data
+    /// adapters), never in the tile. Returns the tile's
+    /// response (the caption is not part of it).
+    pub(super) fn page_tile_captioned(
+        &mut self,
+        ui: &mut egui::Ui,
+        page: &ShowroomPage,
+        width: f32,
+        selected: bool,
+        alert: bool,
+        no: usize,
+    ) -> egui::Response {
+        let response = self.showroom_page_thumbnail(ui, page, width, selected, alert);
+        ui.label(
+            egui::RichText::new(craft_i18n::fmt(
+                tr("第 {n} 页"),
+                &[("n", &no.to_string())],
+            ))
+            .size(11.0)
+            .color(palette_color(TEXT_FAINT)),
+        );
+        response
     }
 
     /// Open the deck's single-page preview as the ONE #406
