@@ -555,6 +555,8 @@ impl App {
                     // under it too (10.1–10.3); the 全部 row
                     // of a sub-view list is the zone page
                     // itself.
+                    let hall = tr("演示厅");
+                    let org_seg = tr("组织");
                     let (no, name, path): (&str, String, Vec<String>) =
                         match self.showroom.zone.as_str() {
                             "library" => match self.showroom.library_view {
@@ -615,29 +617,29 @@ impl App {
                             "org" => match self.showroom.all_filter {
                                 1 => (
                                     "10.1",
-                                    "演示厅 · 组织 · 全组织".to_string(),
-                                    vec!["演示厅".into(), "组织".into(), "全组织".into()],
+                                    format!("{} · {} · {}", hall, org_seg, tr("全组织")),
+                                    vec![hall.into(), org_seg.into(), tr("全组织").into()],
                                 ),
                                 2 => (
                                     "10.2",
-                                    "演示厅 · 组织 · 部门".to_string(),
-                                    vec!["演示厅".into(), "组织".into(), "部门".into()],
+                                    format!("{} · {} · {}", hall, org_seg, tr("部门")),
+                                    vec![hall.into(), org_seg.into(), tr("部门").into()],
                                 ),
                                 3 => (
                                     "10.3",
-                                    "演示厅 · 组织 · 群组".to_string(),
-                                    vec!["演示厅".into(), "组织".into(), "群组".into()],
+                                    format!("{} · {} · {}", hall, org_seg, tr("群组")),
+                                    vec![hall.into(), org_seg.into(), tr("群组").into()],
                                 ),
                                 _ => (
                                     "10",
-                                    "演示厅 · 组织".to_string(),
-                                    vec!["演示厅".into(), "组织".into()],
+                                    format!("{} · {}", hall, org_seg),
+                                    vec![hall.into(), org_seg.into()],
                                 ),
                             },
                             _ => (
                                 "10",
-                                "演示厅 · 组织".to_string(),
-                                vec!["演示厅".into(), "组织".into()],
+                                format!("{} · {}", hall, org_seg),
+                                vec![hall.into(), org_seg.into()],
                             ),
                         };
                     PageIdentity::new(Some(no), name, path)

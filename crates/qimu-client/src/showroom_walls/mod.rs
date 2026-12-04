@@ -106,7 +106,7 @@ impl App {
             .iter()
             .position(|id| *id == self.showroom.zone)
             .unwrap_or(0);
-        let labels = ["组织", "我的", "分享"];
+        let labels = [tr("组织"), tr("我的"), tr("分享")];
         ui.horizontal(|ui| {
             if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
                 self.showroom.zone = zones[next].to_string();
@@ -257,10 +257,10 @@ impl App {
                 ui.add_space(4.0);
                 let counts = self.all_zone_counts();
                 for (idx, (label, icon)) in [
-                    ("全部", ChromeIcon::Settings),
-                    ("全组织", ChromeIcon::Showroom),
-                    ("部门", ChromeIcon::Directory),
-                    ("群组", ChromeIcon::Folder),
+                    (tr("全部"), ChromeIcon::Settings),
+                    (tr("全组织"), ChromeIcon::Showroom),
+                    (tr("部门"), ChromeIcon::Directory),
+                    (tr("群组"), ChromeIcon::Folder),
                 ]
                 .into_iter()
                 .enumerate()

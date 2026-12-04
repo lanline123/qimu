@@ -25,10 +25,9 @@ impl App {
         let g = space.get("group").cloned().unwrap_or(json!({}));
         let gid = s(&g, "id");
         ui.label(
-            egui::RichText::new(format!(
-                "{} · 组长 {}",
-                s(&g, "name"),
-                s(&g, "owner_name")
+            egui::RichText::new(craft_i18n::fmt(
+                tr("{name} · 组长 {owner}"),
+                &[("name", &s(&g, "name")), ("owner", &s(&g, "owner_name"))],
             ))
             .strong(),
         );
@@ -43,7 +42,10 @@ impl App {
             })
             .unwrap_or_default();
         ui.label(
-            egui::RichText::new(format!("成员：{members}"))
+            egui::RichText::new(craft_i18n::fmt(
+                tr("成员：{members}"),
+                &[("members", &members)],
+            ))
                 .small()
                 .weak(),
         );
@@ -56,7 +58,7 @@ impl App {
                             .iter()
                             .find(|u| s(u, "id") == self.team_member_pick)
                             .map(|u| s(u, "display_name"))
-                            .unwrap_or_else(|| "选择同事".into()),
+                            .unwrap_or_else(|| tr("选择同事").into()),
                     )
                     .show_ui(ui, |ui| {
                         for u in &users {
@@ -70,10 +72,10 @@ impl App {
                 if ui
                     .add_enabled(
                         !self.team_member_pick.is_empty(),
-                        egui::Button::new("加成员").small(),
+                        egui::Button::new(tr("加成员")).small(),
                     )
                     .clicked()
-                    && self.require_org_online("添加成员")
+                    && self.require_org_online(tr("添加成员"))
                 {
                     let pick = self.team_member_pick.clone();
                     self.org_write_submit(
@@ -82,9 +84,9 @@ impl App {
                         format!("/v1/custom-groups/{gid}/members"),
                         Some(json!({ "user_id": pick })),
                         OrgWriteCtx::new(&format!("custom-group:{gid}"))
-                            .plain("成员已加入")
+                            .plain(tr("成员已加入"))
                             .refresh(OrgRefresh::All)
-                            .err_prefix("加成员失败："),
+                            .err_prefix(tr("加成员失败：")),
                     );
                 }
             });

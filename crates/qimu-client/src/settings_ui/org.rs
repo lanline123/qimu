@@ -312,7 +312,11 @@ impl App {
                                 |ui| {
                                     if is_super && uid != self.my_id {
                                         if ui
-                                            .button(if disabled { "启用" } else { "停用" })
+                                            .button(if disabled {
+                                                tr("启用")
+                                            } else {
+                                                tr("停用")
+                                            })
                                             .clicked()
                                         {
                                             toggle_disable = Some((uid.clone(), !disabled));
@@ -332,7 +336,11 @@ impl App {
                                         // on the write itself — plain
                                         // members only.
                                         if ui
-                                            .button(if disabled { "启用" } else { "停用" })
+                                            .button(if disabled {
+                                                tr("启用")
+                                            } else {
+                                                tr("停用")
+                                            })
                                             .clicked()
                                         {
                                             toggle_disable = Some((uid.clone(), !disabled));
@@ -449,13 +457,13 @@ impl App {
             ui.add_space(10.0);
             ui.label(
                 egui::RichText::new(if is_super {
-                    "创建新成员账号"
+                    tr("创建新成员账号")
                 } else {
                     // A dept_admin's form is the relay model's
                     // "add an employee to my department" door:
                     // role and department are already clamped to
                     // member + own subtree above and server-side.
-                    "添加本部门员工"
+                    tr("添加本部门员工")
                 })
                 .strong()
                 .size(13.5),

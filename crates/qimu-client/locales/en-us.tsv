@@ -1039,3 +1039,16 @@
 	已发布	Published
 	下线	Taken offline
 	处理	Processed
+	启用	Enable
+	停用	Disable
+	创建新成员账号	Create a new member account
+	添加本部门员工	Add an employee to my department
+	全组织	All organization
+	部门	Department
+	加成员	Add member
+	选择同事	Select a colleague
+	添加成员	Add member
+	成员已加入	Member added
+	加成员失败：	Failed to add member:
+	{name} · 组长 {owner}	{name} · Group leader {owner}
+	成员：{members}	Members: {members}
