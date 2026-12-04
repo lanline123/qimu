@@ -136,53 +136,43 @@ impl App {
     /// `plaza_wall_body`).
     pub(crate) fn plaza_wall_body_face(&mut self, ui: &mut egui::Ui, face: Option<&str>) {
         let items = self.plaza_wall_items_face(face);
-        // Under 全部 the wall groups by folder with a counted heading, the
-        // way the index overview does — otherwise a folder is only ever
-        // visible by clicking it in the sidebar, and 「全部」 reads as an
-        // undifferentiated pile. The filter state (a double-clicked
-        // anchor) keeps the flat wall (the heading would just repeat
-        // the anchor).
-        let group_under_all = self.showroom.folder_anchor.is_none();
+        // The wall groups by folder under the shared group
+        // header (user ruling 2026-12-05: every wall's
+        // group headers take the #30 form) — in the plain
+        // presentation and in the filter state alike (the
+        // anchor's subtree sections per folder, #30's
+        // filter caliber; the old flat filter wall and the
+        // counted heading are gone with the old form).
+        // Unfiled items close the wall as a header-less
+        // tail group, #30's folder-less tail. Only a
+        // client that knows no folders at all keeps the
+        // flat wall.
         egui::ScrollArea::vertical()
             .id_salt("showroom-plaza")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                if group_under_all {
-                    let groups = self.plaza_folder_groups(&items);
-                    // Nothing is filed yet: one 「未分类」 heading over the
-                    // whole wall is pure noise, so keep the old flat wall.
-                    let all_unfiled = groups.len() <= 1
-                        && groups
-                            .first()
-                            .map(|(id, _, _)| id.is_empty())
-                            .unwrap_or(true);
-                    if all_unfiled {
-                        self.showroom_cards(ui, &items, Self::showroom_plaza_card);
-                    } else {
-                        for (gi, (_fid, label, list)) in groups.iter().enumerate() {
+                let groups = self.plaza_folder_groups(&items);
+                let has_folders = groups.iter().any(|(fid, _, _, _, _)| !fid.is_empty());
+                if !has_folders {
+                    self.showroom_cards(ui, &items, Self::showroom_plaza_card);
+                } else {
+                    for (gi, (fid, name, note, depth, list)) in groups.iter().enumerate() {
+                        if fid.is_empty() {
+                            // The folder-less tail: no
+                            // header, a 14px lead-in when
+                            // it follows a folder block
+                            // (#30's tail rhythm).
                             if gi > 0 {
-                                ui.add_space(16.0);
+                                ui.add_space(14.0);
                             }
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .strong()
-                                        .size(13.5)
-                                        .color(palette_color(TEXT_MAIN)),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!("· {} 份", list.len()))
-                                        .size(12.0)
-                                        .color(palette_color(TEXT_WEAK)),
-                                );
-                            });
-                            ui.add_space(8.0);
                             self.showroom_cards(ui, list, Self::showroom_plaza_card);
+                        } else {
+                            group_header(ui, name, Some(note.as_str()), *depth, |_| {});
+                            self.showroom_cards(ui, list, Self::showroom_plaza_card);
+                            ui.add_space(12.0);
                         }
                     }
-                } else {
-                    self.showroom_cards(ui, &items, Self::showroom_plaza_card);
                 }
                 // Blank click clears the selection (the
                 // shared wall model).

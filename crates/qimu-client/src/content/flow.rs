@@ -180,6 +180,20 @@ impl App {
             &w.flow_edit,
             Some(e) if e.folder_id == fid && e.field == FlowField::Note
         );
+        if !editing_name && !editing_note {
+            // The display path draws through the shared
+            // group header (user ruling 2026-12-05: every
+            // wall's group headers take this one's form) —
+            // the same widgets in the same order, so this
+            // wall's rendering is unchanged. The in-place
+            // editor path below is unreached (see the doc
+            // comment above) and keeps its own drawing.
+            let rect = group_header(ui, &name, Some(&note), depth, |_| {});
+            if scroll_here {
+                ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+            }
+            return;
+        }
         let row = ui.horizontal(|ui| {
             if depth > 0 {
                 ui.add_space(depth as f32 * 16.0);

@@ -51,6 +51,17 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 if section == 0 || section == 1 {
+                    if fav_nonempty {
+                        // Source-group header (user ruling
+                        // 2026-12-05: the library wall's
+                        // groups take the shared #30 header
+                        // form; a source group has no note,
+                        // so the note slot stays empty). An
+                        // empty group still draws nothing —
+                        // the header rides on the group, it
+                        // does not resurrect it.
+                        group_header(ui, tr("收藏"), None, 0, |_| {});
+                    }
                     self.showroom_cards(
                         ui,
                         &self.library_refs.clone(),
@@ -169,6 +180,9 @@ impl App {
                     if section == 0 && fav_nonempty && cache_nonempty {
                         ui.add_space(18.0);
                     }
+                    if cache_nonempty {
+                        group_header(ui, tr("本地缓存"), None, 0, |_| {});
+                    }
                     self.showroom_cards(
                         ui,
                         &self.cache_entries.clone(),
@@ -238,6 +252,9 @@ impl App {
                 if section == 0 || section == 3 {
                     if section == 0 && cache_nonempty && asm_nonempty {
                         ui.add_space(18.0);
+                    }
+                    if asm_nonempty {
+                        group_header(ui, tr("我的组装"), None, 0, |_| {});
                     }
                     self.showroom_cards(
                         ui,
@@ -325,6 +342,9 @@ impl App {
                 if section == 0 || section == 4 {
                     if section == 0 && asm_nonempty && local_nonempty {
                         ui.add_space(18.0);
+                    }
+                    if local_nonempty {
+                        group_header(ui, tr("本地演示"), None, 0, |_| {});
                     }
                     // 本地演示: this library's own showroom rows
                     // (local_showroom, fed by refresh_local),

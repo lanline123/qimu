@@ -947,6 +947,7 @@ impl App {
             &ov.hist_open,
             my_name,
             &self.lang_priority_codes(),
+            folder_set.as_ref(),
         );
         let order: Vec<String> = sections
             .iter()
@@ -1031,6 +1032,7 @@ impl App {
             hist_open,
             &my_name,
             &self.lang_priority_codes(),
+            folder_set.as_ref(),
         );
         sections
             .iter()
@@ -1416,20 +1418,20 @@ impl App {
             let card_h = cover_h + CARD_BODY_H;
             for (idx_sec, sec) in sections.iter().enumerate() {
                 if idx_sec > 0 {
-                    ui.add_space(6.0);
+                    // 8 here plus the 4 after each block
+                    // totals the #30 wall's 12px block gap.
+                    ui.add_space(8.0);
                 }
-                let sec_hdr = ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(&sec.label)
-                            .strong()
-                            .size(13.5)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!("· {} 份", sec.active_count))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
+                // The shared group header (user ruling
+                // 2026-12-05: every wall's group headers
+                // take the #30 form — the folder's bare
+                // name at its depth size, its note beside
+                // it, the full-width rule; the old
+                // 「· N 份」 count goes with the old form).
+                // The history fold chip is a functional
+                // control, not part of the form: it rides
+                // in the header row through the extra slot.
+                let sec_hdr = group_header(ui, &sec.label, sec.note.as_deref(), sec.depth, |ui| {
                     if active_only && sec.history_count > 0 {
                         let expanded = ov.hist_open.contains(&sec.key);
                         let label = if expanded {
@@ -1465,7 +1467,7 @@ impl App {
                         }
                     }
                 });
-                ov.card_rects.push(sec_hdr.response.rect);
+                ov.card_rects.push(sec_hdr);
                 // The click's scroll landing (see the take
                 // at the top): the section whose folder the
                 // sidebar click named — the folder-less
@@ -1480,7 +1482,7 @@ impl App {
                         sec.key == *want
                     };
                     if hit {
-                        ui.scroll_to_rect(sec_hdr.response.rect, Some(egui::Align::TOP));
+                        ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
                     }
                 }
                 let drag_mark = ov.drag_rects.len();
@@ -1489,7 +1491,7 @@ impl App {
                 // its top plus the calibrated height), so the
                 // block region below spans the whole grid
                 // even where virtualization skipped the cards.
-                let mut grid_bottom = sec_hdr.response.rect.bottom();
+                let mut grid_bottom = sec_hdr.bottom();
                 for row in sec.cards.chunks(per_row_n) {
                     let top = ui.cursor().min.y;
                     let known_h = ov.row_h_cal.get(&card_h.to_bits()).copied();
@@ -1550,7 +1552,7 @@ impl App {
                 ov.block_rects.push((
                     sec_folder,
                     egui::Rect::from_min_max(
-                        egui::pos2(wall_clip.left(), sec_hdr.response.rect.top()),
+                        egui::pos2(wall_clip.left(), sec_hdr.top()),
                         egui::pos2(wall_clip.right(), block_bottom),
                     ),
                 ));

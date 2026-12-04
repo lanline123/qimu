@@ -1332,14 +1332,22 @@ impl App {
     }
 
     /// The plaza wall's items bucketed by their folder, in sidebar tree
-    /// order, with unassigned items collected last. Empty folders are
-    /// dropped — a 「0 份」 heading is noise, and the sidebar tree still
-    /// shows them. The label carries the folder's tree indentation so a
-    /// subfolder reads as one even without the sidebar beside it.
+    /// order, with unassigned items collected last in a
+    /// header-less tail group (empty folder id). Every
+    /// folder this client knows heads a group — empty ones
+    /// included (user ruling 2026-12-05, the #30 caliber:
+    /// empty folders show their group header; the old
+    /// drop-empties rationale above is superseded). Under a
+    /// filter anchor the groups narrow to the anchor's
+    /// subtree, the same set the items narrow by. Each
+    /// group carries the folder's own name, its note and
+    /// its tree depth for the shared group header. The
+    /// folder set is this client's own table: folders the
+    /// server has not synced here cannot head a group.
     pub(super) fn plaza_folder_groups(
         &self,
         items: &[Value],
-    ) -> Vec<(String, String, Vec<Value>)> {
+    ) -> Vec<(String, String, String, usize, Vec<Value>)> {
         // Read the folder off the item itself rather than through
         // `plaza_folder_of`, which would re-scan the whole live list per
         // item — the same answer, one pass instead of a quadratic one.
@@ -1353,17 +1361,28 @@ impl App {
                 .cloned()
                 .unwrap_or_default()
         };
-        let mut out: Vec<(String, String, Vec<Value>)> = Vec::new();
-        for (fid, name, depth) in self.plaza_folder_options() {
+        let anchor_set = self
+            .showroom
+            .folder_anchor
+            .as_ref()
+            .map(|a| self.folder_subtree_set("showroom", a));
+        let mut out: Vec<(String, String, String, usize, Vec<Value>)> = Vec::new();
+        for (fid, raw_name, depth) in self.plaza_folder_options() {
+            if let Some(set) = &anchor_set {
+                if !set.contains(&fid) {
+                    continue;
+                }
+            }
             let list: Vec<Value> = items
                 .iter()
                 .filter(|it| folder_of(it) == fid)
                 .cloned()
                 .collect();
-            if list.is_empty() {
-                continue;
-            }
-            out.push((fid, format!("{}{name}", "　".repeat(depth)), list));
+            let (name, note) = match self.folders.iter().find(|f| s(f, "id") == fid) {
+                Some(f) => (self.obj_name(f, "name", None), s(f, "note")),
+                None => (raw_name, String::new()),
+            };
+            out.push((fid, name, note, depth, list));
         }
         // Items whose folder is gone (deleted elsewhere) fall back here
         // rather than disappear from the wall.
@@ -1371,12 +1390,12 @@ impl App {
             .iter()
             .filter(|it| {
                 let f = folder_of(it);
-                f.is_empty() || !out.iter().any(|(id, _, _)| *id == f)
+                f.is_empty() || !out.iter().any(|(id, _, _, _, _)| *id == f)
             })
             .cloned()
             .collect();
         if !rest.is_empty() {
-            out.push((String::new(), tr("未分类").to_string(), rest));
+            out.push((String::new(), tr("未分类").to_string(), String::new(), 0, rest));
         }
         out
     }

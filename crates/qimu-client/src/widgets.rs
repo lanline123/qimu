@@ -192,6 +192,91 @@ pub(super) fn page_title_bar<R>(
         })
 }
 
+/// The one wall group header (user ruling 2026-12-05: every
+/// wall's group headers take the #30 form): the folder /
+/// group name on the left (strong; its size steps down with
+/// tree depth — 15 / 13.5 / 12.5 — and subfolders indent
+/// 16px per level), the folder's note in 12px weak type
+/// beside it, then 6px and a solid 1px full-width rule.
+/// `note` is the note slot: `Some` renders the folder's note
+/// (an empty note shows the faint 「添加备注」 placeholder,
+/// exactly #30's form); `None` leaves the slot out entirely
+/// (pseudo sections with no folder behind them — the index
+/// wall's 根目录 / 未分类 — and the library wall's source
+/// groups). `extra` draws any functional control the caller
+/// keeps in the header row (the index wall's history fold
+/// chip), after the note. Returns the header's full rect
+/// (name row top through the rule's bottom).
+///
+/// The drawing pins the #30 wall's own item spacing (12,12)
+/// for its duration and hands the caller's back untouched:
+/// the walls run different ambient spacing, and the header
+/// must read identically on every one of them — on #30
+/// itself the pin is a no-op, so its rendering is unchanged
+/// byte for byte.
+pub(super) fn group_header(
+    ui: &mut egui::Ui,
+    name: &str,
+    note: Option<&str>,
+    depth: usize,
+    extra: impl FnOnce(&mut egui::Ui),
+) -> egui::Rect {
+    let name_size = match depth {
+        0 => 15.0,
+        1 => 13.5,
+        _ => 12.5,
+    };
+    let saved_spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+    let row = ui.horizontal(|ui| {
+        if depth > 0 {
+            ui.add_space(depth as f32 * 16.0);
+        }
+        let _ = ui.add(
+            egui::Label::new(
+                egui::RichText::new(name)
+                    .strong()
+                    .size(name_size)
+                    .color(palette_color(TEXT_MAIN)),
+            )
+            .sense(egui::Sense::click()),
+        );
+        if let Some(note) = note {
+            ui.add_space(4.0);
+            if note.is_empty() {
+                // An empty note shows a faint hint inside the
+                // control (a control placeholder, not a wall
+                // empty-state text — the distinction the
+                // 2026-11-24 empty-text ruling keeps).
+                let _ = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(tr("添加备注"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK).gamma_multiply(0.55)),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+            } else {
+                let _ = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(note)
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    )
+                    .sense(egui::Sense::click()),
+                );
+            }
+        }
+        extra(ui);
+    });
+    ui.add_space(6.0);
+    let (line, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().rect_filled(line, 0.0, palette_color(SEPARATOR));
+    ui.spacing_mut().item_spacing = saved_spacing;
+    row.response.rect.union(line)
+}
+
 /// Ghost text action — the boards draw secondary actions as plain text
 /// (no box): 开始演示 in accent, the rest in main/weak text color.
 pub(super) fn text_action(ui: &mut egui::Ui, label: &str, color: egui::Color32, size: f32) -> bool {

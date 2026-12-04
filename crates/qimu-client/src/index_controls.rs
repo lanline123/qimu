@@ -1745,7 +1745,21 @@ fn resolve_publish_tag_plan(
 #[derive(Clone)]
 pub(super) struct IndexFolderSection {
     pub(super) key: String,
+    /// The section's display name in the wall group header:
+    /// the folder's OWN name for a real folder (the #30
+    /// caliber — user ruling 2026-12-05: group headers show
+    /// the bare name with depth indentation, never the full
+    /// path); the pseudo sections keep their standing names
+    /// (「根目录」 for the folder-less bucket, 「未分类」 for a
+    /// bucket whose folder is gone).
     pub(super) label: String,
+    /// The folder's note for the group header's note slot;
+    /// `None` for the pseudo sections (no folder behind
+    /// them, so no note slot at all).
+    pub(super) note: Option<String>,
+    /// The folder's tree depth (header name size /
+    /// indentation); 0 for the pseudo sections.
+    pub(super) depth: usize,
     pub(super) active_count: usize,
     pub(super) history_count: usize,
     pub(super) cards: Vec<Value>,
@@ -1804,9 +1818,51 @@ pub(super) fn resolve_folder_path(
     names.join(" / ")
 }
 
+/// Tree depth of a folder in `folders` (its ancestor
+/// count), with a runaway guard against a cyclic parent
+/// chain.
+fn folder_tree_depth(folders: &[Value], folder_id: &str) -> usize {
+    let mut depth = 0;
+    let mut cur = folders
+        .iter()
+        .find(|f| s(f, "id") == folder_id)
+        .map(|f| s(f, "parent_id"))
+        .unwrap_or_default();
+    while !cur.is_empty() && depth <= folders.len() {
+        depth += 1;
+        cur = folders
+            .iter()
+            .find(|f| s(f, "id") == cur)
+            .map(|f| s(f, "parent_id"))
+            .unwrap_or_default();
+    }
+    depth
+}
+
+/// The group-header extras of one section key: the
+/// folder's note for the header's note slot (`None` for
+/// the pseudo sections — the folder-less bucket and a
+/// bucket whose folder is gone) and the folder's tree
+/// depth.
+fn section_header_extras(folders: &[Value], key: &str) -> (Option<String>, usize) {
+    if key == "__root__" {
+        return (None, 0);
+    }
+    match folders.iter().find(|f| s(f, "id") == key) {
+        Some(f) => (Some(s(f, "note")), folder_tree_depth(folders, key)),
+        None => (None, 0),
+    }
+}
+
 /// Group overview indexes into folder sections (with active/history splitting
 /// and inline history toggle support) plus the author's separated private
-/// `我的未公开` sink section (spec §§5.5-5.6).
+/// `我的未公开` sink section (spec §§5.5-5.6). `visible_folders`
+/// is the caller's folder-admission set (the filter
+/// anchor's subtree; `None` admits every folder): an
+/// admitted index folder that no item bucketed under
+/// still heads a header-only section (empty folders show
+/// their group header — user ruling 2026-12-05, the #30
+/// caliber).
 pub(super) fn partition_overview_indexes(
     scoped_items: &[Value],
     folders: &[Value],
@@ -1814,6 +1870,7 @@ pub(super) fn partition_overview_indexes(
     hist_open: &std::collections::HashSet<String>,
     my_name: &str,
     priority: &[String],
+    visible_folders: Option<&std::collections::HashSet<String>>,
 ) -> (Vec<IndexFolderSection>, Vec<Value>) {
     let is_my_private = |x: &Value| {
         IndexScope::of(x) == IndexScope::Private
@@ -1828,10 +1885,8 @@ pub(super) fn partition_overview_indexes(
     let mut buckets: Vec<(String, String, Vec<Value>)> = Vec::new();
     // Bucket lookup by key (the linear find rescanned every
     // bucket per item) and the section label — the folder's
-    // resolved path — computed only when a bucket is created,
-    // once per distinct folder, not once per item (the path
-    // resolution walks the parent chain; per item it was the
-    // partition's quiet quadratic).
+    // own name — computed only when a bucket is created,
+    // once per distinct folder, not once per item.
     let mut bucket_at: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for item in scoped_items.iter().filter(|x| !is_my_private(x)) {
@@ -1844,14 +1899,20 @@ pub(super) fn partition_overview_indexes(
         if let Some(&at) = bucket_at.get(&key) {
             buckets[at].2.push(item.clone());
         } else {
+            // The section label is the folder's OWN name
+            // (group headers show the bare name with depth
+            // indentation, never the resolved path — user
+            // ruling 2026-12-05, the #30 caliber); a bucket
+            // whose folder is gone from the table keeps the
+            // standing 「未分类」 name.
             let label = if folder_id.is_empty() {
                 "根目录".to_string()
             } else {
-                let p = resolve_folder_path(folders, &folder_id, priority);
-                if p.is_empty() {
-                    "未分类".to_string()
-                } else {
-                    p
+                match folders.iter().find(|f| s(f, "id") == folder_id) {
+                    Some(f) => {
+                        crate::content_light::obj_name_resolved(f, "name", None, priority)
+                    }
+                    None => "未分类".to_string(),
                 }
             };
             bucket_at.insert(key.clone(), buckets.len());
@@ -1903,9 +1964,12 @@ pub(super) fn partition_overview_indexes(
             if hist_open.contains(&key) {
                 cards.extend(hist);
             }
+            let (note, depth) = section_header_extras(folders, &key);
             sections.push(IndexFolderSection {
                 key,
                 label,
+                note,
+                depth,
                 active_count,
                 history_count,
                 cards,
@@ -1919,14 +1983,46 @@ pub(super) fn partition_overview_indexes(
                 .iter()
                 .filter(|x| matches!(x["lifecycle"].as_str(), None | Some("" | "active")))
                 .count();
+            let (note, depth) = section_header_extras(folders, &key);
             sections.push(IndexFolderSection {
                 key,
                 label,
+                note,
+                depth,
                 active_count,
                 history_count: 0,
                 cards,
             });
         }
+    }
+    // Empty folders still head a section (user ruling
+    // 2026-12-05, the #30 caliber): every admitted index
+    // folder that no item bucketed under joins as a
+    // header-only section; the rank sort below files it
+    // into tree order like any other section. A folder
+    // whose items were all filtered out by the controls
+    // HAS a bucket, so it does not sprout a section here —
+    // only a folder with nothing in this view's item set
+    // at all does.
+    for f in folders.iter().filter(|f| s(f, "scope") == "index") {
+        let id = s(f, "id");
+        if id.is_empty() || bucket_at.contains_key(&id) {
+            continue;
+        }
+        if let Some(set) = visible_folders {
+            if !set.contains(&id) {
+                continue;
+            }
+        }
+        sections.push(IndexFolderSection {
+            label: crate::content_light::obj_name_resolved(f, "name", None, priority),
+            note: Some(s(f, "note")),
+            depth: folder_tree_depth(folders, &id),
+            active_count: 0,
+            history_count: 0,
+            cards: Vec::new(),
+            key: id,
+        });
     }
     // Section order (folder-order fix, user report
     // 2026-12-02): the sections follow the folder tree —
@@ -2011,7 +2107,7 @@ mod tests {
         ];
         let controls = IndexOverviewControls::default();
         let closed = HashSet::new();
-        let (sections, unpub) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[]);
+        let (sections, unpub) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[], None);
         assert_eq!(unpub.len(), 1);
         assert_eq!(s(&unpub[0], "id"), "idx5");
         assert_eq!(sections.len(), 2);
@@ -2021,13 +2117,61 @@ mod tests {
         // main index sorted first, history hidden while collapsed
         assert_eq!(s(&sections[0].cards[0], "id"), "idx2");
         assert_eq!(sections[0].cards.len(), 2);
-        assert_eq!(sections[1].label, "公司介绍 / 华东");
+        // The section label is the folder's OWN name with
+        // its tree depth (group headers take the #30 form,
+        // user ruling 2026-12-05) — not the resolved path
+        // this assertion used to pin.
+        assert_eq!(sections[1].label, "华东");
+        assert_eq!(sections[1].depth, 1);
+        assert_eq!(sections[0].depth, 0);
 
         let mut open = HashSet::new();
         open.insert("f1".to_string());
-        let (sections_open, _) = partition_overview_indexes(&items, &folders, &controls, &open, "Alice", &[]);
+        let (sections_open, _) = partition_overview_indexes(&items, &folders, &controls, &open, "Alice", &[], None);
         assert_eq!(sections_open[0].cards.len(), 3);
         assert_eq!(s(&sections_open[0].cards[2], "id"), "idx3");
+    }
+
+    #[test]
+    fn overview_partition_empty_folder_heads_a_section() {
+        // Empty folders show their group header (user
+        // ruling 2026-12-05, the #30 caliber): an admitted
+        // index folder with no items joins as a header-only
+        // section carrying its note and depth; a folder
+        // outside the caller's admission set does not.
+        let folders = vec![
+            json!({"id": "f1", "name": "公司介绍", "scope": "index", "note": "总览"}),
+            json!({"id": "f2", "name": "空夹", "parent_id": "f1", "scope": "index"}),
+            json!({"id": "f3", "name": "锚外", "scope": "index"}),
+        ];
+        let items = vec![
+            json!({"id": "idx1", "name": "副索引", "folder_id": "f1", "scope": "company", "lifecycle": "active", "maintainer": "Bob"}),
+        ];
+        let controls = IndexOverviewControls::default();
+        let closed = HashSet::new();
+        let (sections, _) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[], None);
+        let keys: Vec<&str> = sections.iter().map(|sec| sec.key.as_str()).collect();
+        assert_eq!(keys, ["f1", "f2", "f3"]);
+        assert_eq!(sections[1].cards.len(), 0);
+        assert_eq!(sections[1].label, "空夹");
+        assert_eq!(sections[1].depth, 1);
+        assert_eq!(sections[0].note.as_deref(), Some("总览"));
+        assert_eq!(sections[1].note.as_deref(), Some(""));
+
+        let mut admitted = HashSet::new();
+        admitted.insert("f1".to_string());
+        admitted.insert("f2".to_string());
+        let (narrowed, _) = partition_overview_indexes(
+            &items,
+            &folders,
+            &controls,
+            &closed,
+            "Alice",
+            &[],
+            Some(&admitted),
+        );
+        let keys: Vec<&str> = narrowed.iter().map(|sec| sec.key.as_str()).collect();
+        assert_eq!(keys, ["f1", "f2"]);
     }
 
     #[test]
