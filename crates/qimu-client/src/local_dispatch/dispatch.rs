@@ -1468,7 +1468,7 @@ impl LocalStore {
                     // versions follow the materialize-first
                     // discipline, as with local translation).
                     let store = self.store.lock().unwrap();
-                    review_mark_toggle(&store, body)
+                    review_mark_toggle(&store, &body)
                 }
                 ("POST", ["v1", "versions", "move-pages"]) => {
                     // Deferred cut, stage 1 (core
@@ -3271,20 +3271,27 @@ fn review_mark_toggle(
             for m in materials.iter().filter(|m| m.kind == "ppt") {
                 match m.ref_kind.as_str() {
                     "deck" => {
-                        let commit = store.get_showroom(&m.ref_id).ok().and_then(|item| {
-                            let commit = match &item.commit_id {
-                                Some(cid) => store.get_commit(cid).ok(),
-                                None => item
-                                    .source_index_id
-                                    .as_ref()
-                                    .and_then(|id| store.branch_head(id, "main").ok().flatten())
-                                    .and_then(|head| store.get_commit(&head).ok()),
-                            };
-                            commit.map(|c| {
-                                let pins = store.showroom_pins(&item.id).unwrap_or_default();
-                                (c, pins)
-                            })
-                        });
+                        let commit = store
+                            .get_showroom(&m.ref_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|item| {
+                                let commit = match &item.commit_id {
+                                    Some(cid) => store.get_commit(cid).ok(),
+                                    None => item
+                                        .source_index_id
+                                        .as_ref()
+                                        .and_then(|id| {
+                                            store.branch_head(id, "main").ok().flatten()
+                                        })
+                                        .and_then(|head| store.get_commit(&head).ok()),
+                                };
+                                commit.map(|c| {
+                                    let pins =
+                                        store.showroom_pins(&item.id).unwrap_or_default();
+                                    (c, pins)
+                                })
+                            });
                         match commit {
                             Some((commit, pins)) => push_resolved(
                                 &resolved_entries_pinned(store, &commit, &pins),
