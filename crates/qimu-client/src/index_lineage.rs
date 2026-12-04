@@ -266,8 +266,8 @@ impl App {
 /// a hand-drawn copy glyph (two overlapping stroked squares,
 /// after the prototype's inline SVG) and 12px strong amber
 /// text. The prototype's border is dashed; egui frame strokes
-/// have no dash pattern, so it is approximated with a solid
-/// 1px amber stroke. Returns the click.
+/// have no dash pattern, so the four dashed edges are drawn by
+/// hand after the frame (folded in from PR #7). Returns the click.
 fn rg_clone_pill(
     ui: &mut egui::Ui,
     id: &str,
@@ -277,7 +277,6 @@ fn rg_clone_pill(
     let amber = palette_color(CHIP_ORANGE_FG);
     let frame = egui::Frame::NONE
         .fill(palette_color(CHIP_ORANGE_BG))
-        .stroke(egui::Stroke::new(1.0, amber))
         .corner_radius(13)
         .inner_margin(egui::Margin {
             left: 12,
@@ -311,6 +310,21 @@ fn rg_clone_pill(
                 );
             });
         });
+    // The prototype uses a dashed amber outline for .rg-clone.
+    // egui Frame only supports solid strokes, so draw the four
+    // dashed edges explicitly instead of changing it to solid.
+    let border = frame.response.rect.shrink(0.5);
+    let dash = egui::Stroke::new(1.0, amber);
+    for (a, b) in [
+        (border.left_top(), border.right_top()),
+        (border.right_top(), border.right_bottom()),
+        (border.right_bottom(), border.left_bottom()),
+        (border.left_bottom(), border.left_top()),
+    ] {
+        for shape in egui::Shape::dashed_line(&[a, b], dash, 4.0, 3.0) {
+            ui.painter().add(shape);
+        }
+    }
     ui.interact(
         frame.response.rect,
         ui.make_persistent_id(("rg-clone", id)),
@@ -666,7 +680,7 @@ fn lineage_row(
     }
     let frame = egui::Frame::NONE
         .fill(rg_fade(
-            palette_color(if cur { ACCENT_SOFT } else { FIELD_BG }),
+            palette_color(if cur { ACCENT_SOFT } else { CARD_BG }),
             dim,
         ))
         .stroke(egui::Stroke::new(
