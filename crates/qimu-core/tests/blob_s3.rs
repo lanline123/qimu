@@ -284,7 +284,6 @@ fn handle(mut stream: TcpStream, stub: Arc<Stub>) {
         Some((b, k)) => (b.to_string(), percent_decode(k)),
         None => (trimmed.to_string(), String::new()),
     };
-    let head_only = req.method == "HEAD";
     match req.method.as_str() {
         "PUT" => {
             if stub.fail_put_buckets.lock().unwrap().contains(&bucket) {
