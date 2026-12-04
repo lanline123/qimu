@@ -923,4 +923,9 @@ pub(crate) fn install_bb_trace() {
     // gate window the stage markers use, and its per-face stream
     // is what names a pathological system face.
     egui::epaint::set_trace_hook(bb_trace);
+    // #106 probe round 2: prove in the log itself that both
+    // hooks were installed at startup. Written directly, not
+    // through the gate, so its absence from a perf log means
+    // the hooks were never installed at all.
+    crate::perf_log("editor.trace hook live");
 }

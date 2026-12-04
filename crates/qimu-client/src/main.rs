@@ -2333,10 +2333,18 @@ impl eframe::App for App {
         // ended, drop the guest and restore qimu's fonts/visuals;
         // qimu's drill stack was never touched, so the user is back
         // on the exact frame they left.
-        if perf_enabled() {
+        if perf_enabled() && self.view_slots.show.is_some() {
             // #106 black box belt-and-braces: a hosted show owns
             // this frame, so the editor's fork-marker gate must not
             // still be open from an editor frame that never drew.
+            // Probe round 2 correction: this used to fire on every
+            // frame and slammed the gate shut at the top of the
+            // very UI pass the markers exist to observe - every
+            // ui-pass fork/epaint marker (ui_setup, the per-face
+            // installs) was silently dropped, in every session.
+            // Only a frame a show actually owns may close the
+            // gate here; the editor's own pass closes it at frame
+            // end (page_edit_ui).
             hosted_show::bb_set(false);
         }
         if let Some(mut h) = self.view_slots.show.take() {
