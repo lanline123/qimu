@@ -294,6 +294,18 @@ pub(super) struct SrPresentState {
     /// exactly as it is, and the render's scroll identity
     /// salts on it.
     pub(super) view_key: String,
+    /// The host index's id / branch (Index host only; empty
+    /// otherwise): the projection (view ruling 2026-12-04)
+    /// matches the open detail frame on this pair.
+    pub(super) index_id: String,
+    pub(super) branch: String,
+    /// A view-local working order (page identities) left by
+    /// an in-view row reorder: a notes view's order folds
+    /// into its host only at close (sync_present_notes /
+    /// the index script fold), so until then the order
+    /// rides here and re-applies over each fresh per-frame
+    /// derivation.
+    pub(super) view_order: Option<Vec<(String, usize)>>,
 }
 
 /// 演示 deck 帧状态：条目本体 + 已解析的来源索引（可空：个人
@@ -467,8 +479,38 @@ pub(super) struct DeckState {
 /// 拖出的顺序是本帧的工作序、关页时折回详情帧的
 /// DeckState.reorder；讲稿在台下备注框里双击可改（#406 备注
 /// 框形态），失焦经全量 scripts 数组就地保存不升版。
+/// What hosts a 普通视图 opening (view projection, user
+/// ruling 2026-12-04): the view re-reads its host's current
+/// payload every frame — a deck frame's display pages, an
+/// index detail frame's view rows, or, for a temporary
+/// sequence, the sequence itself (it has no host behind it;
+/// the pages ARE the payload and stay in the state).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NormalSrc {
+    Deck,
+    Index,
+    Pages,
+}
+
 pub(super) struct SrNormalState {
     pub(super) item: Value,
+    /// The host this opening projects from (see NormalSrc).
+    pub(super) src: NormalSrc,
+    /// The host index's id / branch (Index source only;
+    /// empty otherwise): the projection matches the open
+    /// detail frame on this pair, the build_index_normal
+    /// discipline.
+    pub(super) index_id: String,
+    pub(super) branch: String,
+    /// A view-local working order (page identities) left by
+    /// a rail reorder on an Index / Pages source: the host
+    /// never absorbs a normal view's order for those hosts
+    /// (the close-out folds order only into a deck frame),
+    /// so the order rides here and re-applies over each
+    /// fresh derivation until the view closes. A deck
+    /// source never sets this — its moves write through to
+    /// the deck frame's own working order at drop time.
+    pub(super) view_order: Option<Vec<(String, usize)>>,
     /// The page this view was opened from (view slots
     /// phase 4): the slot renders only while this page is
     /// the current page — the seq_thumbs home discipline.
@@ -623,8 +665,23 @@ pub(super) fn excerpt_positions_json(version: &Value, tokens: &[Value]) -> Vec<u
 }
 
 pub(super) fn showroom_pages(deck: &Value) -> Vec<ShowroomPage> {
+    showroom_pages_of_rows(
+        deck["resolved_entries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    )
+}
+
+/// The flattened page sequence over one resolved-entries
+/// row set — showroom_pages' core, addressed at the row
+/// slice directly so a switched index frame's synthetic
+/// rows flatten without cloning the whole detail payload
+/// (the view-projection refresh, user ruling 2026-12-04:
+/// views re-read the host's current payload per frame).
+pub(super) fn showroom_pages_of_rows(entries: &[Value]) -> Vec<ShowroomPage> {
     let mut pages = Vec::new();
-    for entry in deck["resolved_entries"].as_array().into_iter().flatten() {
+    for entry in entries {
         let version = &entry["resolved"];
         let version_id = s(version, "id");
         if version_id.is_empty() {
@@ -851,12 +908,90 @@ pub(super) fn normal_move_page(st: &mut SrNormalState, from: usize, target_inser
     st.selected_page = at;
 }
 
+/// A page's identity for view-projection anchoring (user
+/// ruling 2026-12-04: views are a presentation switch over
+/// the host's one payload, never an open-time snapshot):
+/// (version id, slot) — the same pair every fold in this
+/// file already keys on.
+pub(super) fn page_identity(page: &ShowroomPage) -> (String, usize) {
+    (page.version_id.clone(), page.slot)
+}
+
+/// Whether two page sequences are the same pages in the
+/// same order, by identity (notes ride along unchecked —
+/// a note-only change is not a sequence change).
+pub(super) fn same_page_identities(a: &[ShowroomPage], b: &[ShowroomPage]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.version_id == y.version_id && x.slot == y.slot)
+}
+
+/// Apply a view-local working order (a sequence of page
+/// identities collected by an in-view reorder) over a
+/// freshly derived host sequence: pages the order names
+/// come first in its sequence; pages it does not name
+/// (new since the order was collected) follow in host
+/// order; identities the host no longer has drop out.
+pub(super) fn permute_pages_by_order(
+    pages: Vec<ShowroomPage>,
+    order: &[(String, usize)],
+) -> Vec<ShowroomPage> {
+    let mut rest = pages;
+    let mut out: Vec<ShowroomPage> = Vec::with_capacity(rest.len());
+    for id in order {
+        if let Some(pos) = rest
+            .iter()
+            .position(|p| p.version_id == id.0 && p.slot == id.1)
+        {
+            out.push(rest.remove(pos));
+        }
+    }
+    out.extend(rest);
+    out
+}
+
+/// Write one page's saved note into a detail-shaped
+/// payload's resolved entries (the note write-through the
+/// projection needs: a note saved inside a view must land
+/// in the host document the view re-reads every frame, or
+/// the next frame's derivation would revert the display).
+/// Returns whether a matching entry was found.
+pub(super) fn set_note_in_rows(rows: &mut [Value], vid: &str, slot: usize, text: &str) -> bool {
+    let mut hit = false;
+    for entry in rows.iter_mut() {
+        let version = &mut entry["resolved"];
+        if s(version, "id") != vid {
+            continue;
+        }
+        if let Some(arr) = version.get_mut("scripts").and_then(Value::as_array_mut) {
+            if let Some(cell) = arr.get_mut(slot) {
+                *cell = json!(text);
+                hit = true;
+            }
+        }
+    }
+    hit
+}
+
 /// Page titles in the same flattened order showroom_pages
 /// produces (the 讲稿视图's per-row captions): each resolved
 /// version's own page titles at the excerpted slots.
 pub(super) fn showroom_page_titles(deck: &Value) -> Vec<String> {
+    showroom_page_titles_of_rows(
+        deck["resolved_entries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    )
+}
+
+/// showroom_page_titles over a resolved-entries row slice
+/// directly (the projection refresh's switched-rows path —
+/// see showroom_pages_of_rows).
+pub(super) fn showroom_page_titles_of_rows(entries: &[Value]) -> Vec<String> {
     let mut titles = Vec::new();
-    for entry in deck["resolved_entries"].as_array().into_iter().flatten() {
+    for entry in entries {
         let version = &entry["resolved"];
         let version_id = s(version, "id");
         if version_id.is_empty() {
@@ -881,8 +1016,22 @@ pub(super) fn showroom_page_titles(deck: &Value) -> Vec<String> {
 /// version's page count — the base a 讲稿视图 save writes back
 /// (see SrPresentState.scripts).
 pub(super) fn version_scripts_map(deck: &Value) -> std::collections::HashMap<String, Vec<String>> {
+    version_scripts_map_of_rows(
+        deck["resolved_entries"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+    )
+}
+
+/// version_scripts_map over a resolved-entries row slice
+/// directly (the projection refresh's switched-rows path —
+/// see showroom_pages_of_rows).
+pub(super) fn version_scripts_map_of_rows(
+    entries: &[Value],
+) -> std::collections::HashMap<String, Vec<String>> {
     let mut map = std::collections::HashMap::new();
-    for entry in deck["resolved_entries"].as_array().into_iter().flatten() {
+    for entry in entries {
         let version = &entry["resolved"];
         let version_id = s(version, "id");
         if version_id.is_empty() || map.contains_key(&version_id) {
@@ -1379,16 +1528,15 @@ impl App {
             ),
             _ => (false, String::new()),
         };
-        // This deck's open notes opening retires first: its
-        // pages are the pre-switch sequence and its script
-        // saves belong to it. The close folds its saved
-        // scripts back into the deck frame before the pages
-        // move, so nothing it wrote is lost to the switch.
-        if matches!(self.view_slots.notes.as_ref(),
-            Some(n) if matches!(n.host, NotesHost::Deck) && s(&n.item, "id") == deck_id)
-        {
-            self.close_notes_view();
-        }
+        // An open notes view over this deck is NOT retired
+        // by the switch (view projection, user ruling
+        // 2026-12-04: views follow their host — the designed
+        // close-on-switch is abolished). The notes slot
+        // re-derives its pages from this frame on its next
+        // body frame; an in-flight note edit reconciles by
+        // page identity there (commits first when its page
+        // leaves the switched sequence, the refresh's
+        // discipline), so nothing it wrote is lost.
         let Some(target) = target else {
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                 // Async P3: switching back voids any
@@ -1426,10 +1574,7 @@ impl App {
         // the deck's apply sequence and parks the flight
         // token on the deck state; a superseded landing
         // (another switch, a switch back) recognizes itself
-        // by the token and never lands (DESIGN §5.2). The
-        // notes-view close above already ran at submission,
-        // exactly where the synchronous chain ran it — before
-        // the resolve, and whether or not it succeeds.
+        // by the token and never lands (DESIGN §5.2).
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
             d.lang_apply_seq += 1;
         }
@@ -1817,6 +1962,10 @@ impl App {
         let selected_page = selected.min(pages.len() - 1);
         Some(SrNormalState {
             item,
+            src: NormalSrc::Deck,
+            index_id: String::new(),
+            branch: String::new(),
+            view_order: None,
             home: Page::Showroom,
             pages,
             selected_page,
@@ -1905,7 +2054,7 @@ impl App {
                 return None;
             }
         };
-        self.finish_index_normal(detail, view_switched, index_id, name, from)
+        self.finish_index_normal(detail, view_switched, index_id, &branch, name, from)
     }
 
     /// build_index_normal's construction tail (the sync
@@ -1915,6 +2064,7 @@ impl App {
         detail: Value,
         view_switched: bool,
         index_id: &str,
+        branch: &str,
         name: &str,
         from: usize,
     ) -> Option<SrNormalState> {
@@ -1940,6 +2090,10 @@ impl App {
         let selected_page = from.min(pages.len() - 1);
         Some(SrNormalState {
             item: json!({ "id": index_id, "title": title }),
+            src: NormalSrc::Index,
+            index_id: index_id.to_string(),
+            branch: branch.to_string(),
+            view_order: None,
             home: Page::Index,
             pages,
             selected_page,
@@ -1995,6 +2149,10 @@ impl App {
         let selected_page = from.min(pages.len() - 1);
         Some(SrNormalState {
             item: json!({ "id": "", "title": title }),
+            src: NormalSrc::Pages,
+            index_id: String::new(),
+            branch: String::new(),
+            view_order: None,
             home: self.page,
             pages: pages.to_vec(),
             selected_page,
@@ -2215,6 +2373,220 @@ impl App {
         }
     }
 
+    /// Write one page's saved note into the deck frame it
+    /// belongs to (the note write-through, view projection
+    /// 2026-12-04): a note saved inside a view lands in the
+    /// host frame's own pages by identity, so the frame —
+    /// and every view projecting from it — reads the saved
+    /// text without a reload. Identity-checked: a frame
+    /// that is not this deck keeps nothing.
+    pub(super) fn write_note_to_deck_frame(
+        &mut self,
+        item_id: &str,
+        vid: &str,
+        slot: usize,
+        text: &str,
+    ) {
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            if s(&d.item, "id") == item_id {
+                for p in d.pages.iter_mut() {
+                    if p.version_id == vid && p.slot == slot {
+                        p.note = text.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The index-frame sibling of write_note_to_deck_frame:
+    /// the note lands in the detail payload's resolved
+    /// entries AND in the switched rows when the frame
+    /// stands switched (the projection reads whichever of
+    /// the two is current).
+    pub(super) fn write_note_to_index_frame(
+        &mut self,
+        index_id: &str,
+        vid: &str,
+        slot: usize,
+        text: &str,
+    ) {
+        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
+            if d.index_id == index_id {
+                if let Some(rows) = d
+                    .detail
+                    .get_mut("resolved_entries")
+                    .and_then(Value::as_array_mut)
+                {
+                    set_note_in_rows(rows, vid, slot, text);
+                }
+                if let Some(rows) = d.switched_rows.as_mut() {
+                    set_note_in_rows(rows, vid, slot, text);
+                }
+            }
+        }
+    }
+
+    /// Re-derive the open 普通视图's page sequence from its
+    /// host's CURRENT payload (view projection, user ruling
+    /// 2026-12-04: a view is a presentation switch over the
+    /// host's one content, never an open-time snapshot).
+    /// Runs at the top of every normal_slot_body frame —
+    /// the same per-frame read the view's title already
+    /// does for the host's name. A language switch landing,
+    /// a rename-driven reload, a reorder or a page change
+    /// on the host is visible in the view on the very next
+    /// frame, with no hook in any landing path. The
+    /// derivation is a pure flatten of payloads the host
+    /// already holds (deck_display_pages / the detail
+    /// frame's view rows) — no re-parse, no store read.
+    ///
+    /// Anchoring: the reading position and an open note
+    /// editor follow their page by identity; a page that
+    /// left the host falls back to the nearest valid
+    /// position, never silently to page one. An open note
+    /// editor whose page is leaving commits first through
+    /// the standing path; text that still cannot file is
+    /// stashed into the view-recovery area (the 2026-12-01
+    /// discipline), never dropped. When no matching host
+    /// frame stands (the view outlived its host), the last
+    /// derived sequence stands as it is.
+    pub(super) fn refresh_normal_projection(&mut self) {
+        let Some(mut st) = self.view_slots.normal.take() else {
+            return;
+        };
+        let derived: Option<(Vec<ShowroomPage>, bool)> = match st.src {
+            NormalSrc::Deck => match self.showroom.stack.top() {
+                SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => {
+                    if d.view_lang.is_some() {
+                        for (k, arr) in d.lang_scripts.clone() {
+                            st.scripts.entry(k).or_insert(arr);
+                        }
+                    }
+                    Some((deck_display_pages(d), d.view_lang.is_some()))
+                }
+                _ => None,
+            },
+            NormalSrc::Index => match self.index.stack.top() {
+                IndexFrame::Detail(d)
+                    if d.index_id == st.index_id
+                        && (if d.branch.is_empty() {
+                            "main".to_string()
+                        } else {
+                            d.branch.clone()
+                        }) == st.branch =>
+                {
+                    let (rows, switched) = d.view_rows();
+                    for (k, arr) in version_scripts_map_of_rows(rows) {
+                        st.scripts.entry(k).or_insert(arr);
+                    }
+                    Some((showroom_pages_of_rows(rows), switched))
+                }
+                _ => None,
+            },
+            NormalSrc::Pages => None,
+        };
+        if let Some((mut pages, locked)) = derived {
+            st.order_locked = locked;
+            if let Some(order) = &st.view_order {
+                pages = permute_pages_by_order(pages, order);
+            }
+            if same_page_identities(&pages, &st.pages) {
+                // Same pages, fresh notes (host-side folds
+                // land here): take the derivation as it is.
+                st.pages = pages;
+            } else {
+                if st.note_edit.is_some() {
+                    let edit_id = st.pages.get(st.note_edit_page).map(page_identity);
+                    let survives = edit_id.as_ref().is_some_and(|id| {
+                        pages
+                            .iter()
+                            .any(|p| p.version_id == id.0 && p.slot == id.1)
+                    });
+                    if !survives {
+                        self.commit_normal_note(&mut st);
+                        if st.note_edit.is_some() {
+                            let _ = self.stash_normal_recovery(&st);
+                            st.note_edit = None;
+                            self.msg = "上一视图的草稿保存失败，已另存待恢复".into();
+                        }
+                    }
+                }
+                let sel_id = st.pages.get(st.selected_page).map(page_identity);
+                let edit_id = if st.note_edit.is_some() {
+                    st.pages.get(st.note_edit_page).map(page_identity)
+                } else {
+                    None
+                };
+                let old_sel = st.selected_page;
+                st.pages = pages;
+                if st.pages.is_empty() {
+                    st.selected_page = 0;
+                } else {
+                    st.selected_page = match &sel_id {
+                        Some(id) => st
+                            .pages
+                            .iter()
+                            .position(|p| p.version_id == id.0 && p.slot == id.1)
+                            .unwrap_or_else(|| old_sel.min(st.pages.len() - 1)),
+                        None => old_sel.min(st.pages.len() - 1),
+                    };
+                }
+                if let Some(id) = &edit_id {
+                    if let Some(pos) = st
+                        .pages
+                        .iter()
+                        .position(|p| p.version_id == id.0 && p.slot == id.1)
+                    {
+                        st.note_edit_page = pos;
+                    }
+                }
+                // A press / drag in flight addresses the old
+                // sequence positionally: it does not survive
+                // a sequence change.
+                st.page_press = None;
+                st.page_drag = None;
+            }
+        }
+        self.view_slots.normal = Some(st);
+    }
+
+    /// One rail-drag move inside the 普通视图 (the
+    /// renderer's drop): the view's own sequence moves as
+    /// it always did, and the move lands in the host at the
+    /// same moment — a deck host takes it into the deck
+    /// frame's working order through deck_move_page (the
+    /// wall drag's one mechanism, net-zero normalization
+    /// included), so the close-out fold finds nothing left
+    /// to fold; an Index / Pages host never absorbs a
+    /// view's order, so the order is recorded as the
+    /// view-local identity sequence the projection
+    /// re-applies over each fresh derivation.
+    pub(super) fn normal_view_move(
+        &mut self,
+        st: &mut SrNormalState,
+        from: usize,
+        target: usize,
+    ) {
+        let before: Vec<(String, usize)> = st.pages.iter().map(page_identity).collect();
+        normal_move_page(st, from, target);
+        let after: Vec<(String, usize)> = st.pages.iter().map(page_identity).collect();
+        if before == after {
+            return;
+        }
+        match st.src {
+            NormalSrc::Deck => {
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    if s(&d.item, "id") == s(&st.item, "id") {
+                        deck_move_page(d, from, target);
+                    }
+                }
+            }
+            NormalSrc::Index | NormalSrc::Pages => {
+                st.view_order = Some(after);
+            }
+        }
+    }
+
     /// The normal slot's body: covers its home page's body
     /// while open (the workspace dispatch checks
     /// normal_here first, the seq_thumbs pattern). A Light
@@ -2226,6 +2598,12 @@ impl App {
     /// used, and a switch to the notes page opens it over
     /// the deck frame the close-out just restored.
     pub(super) fn normal_slot_body(&mut self, ui: &mut egui::Ui) {
+        // View projection (user ruling 2026-12-04): the
+        // view's pages re-derive from the host's current
+        // payload before anything renders — a Light above
+        // the view included, so closing it lands on a view
+        // that is already current.
+        self.refresh_normal_projection();
         if let Some(light_pos) = self
             .overlays
             .iter()
@@ -2331,8 +2709,22 @@ impl App {
         };
         match self.drive_notes_inline(cont) {
             Some(Ok(merged)) => {
-                st.scripts.insert(vid, merged);
-                st.pages[idx].note = text;
+                st.scripts.insert(vid.clone(), merged);
+                st.pages[idx].note = text.clone();
+                // Projection write-through: the saved note
+                // lands in the host document too, so the
+                // next frame's derivation keeps it.
+                match st.src {
+                    NormalSrc::Deck => {
+                        let item_id = s(&st.item, "id");
+                        self.write_note_to_deck_frame(&item_id, &vid, slot, &text);
+                    }
+                    NormalSrc::Index => {
+                        let index_id = st.index_id.clone();
+                        self.write_note_to_index_frame(&index_id, &vid, slot, &text);
+                    }
+                    NormalSrc::Pages => {}
+                }
                 if !st.saved_once {
                     st.saved_once = true;
                     self.msg = "已就地保存这一页。".into();
@@ -2359,6 +2751,7 @@ impl App {
         &mut self,
         item_id: &str,
         vid: &str,
+        slot: usize,
         idx: usize,
         text: &str,
         edited: &[String],
@@ -2376,12 +2769,27 @@ impl App {
             }
             return;
         }
+        // The slot-side application runs under the slot's
+        // borrow; the projection write-through (a &mut self
+        // call into the host frames) is collected here and
+        // applied after the borrow ends.
+        let mut through: Option<(NormalSrc, String)> = None;
         match result {
             Ok(merged) => {
                 st.scripts.insert(vid.to_string(), merged);
-                if let Some(page) = st.pages.get_mut(idx) {
+                // The page is addressed by identity, not by
+                // the commit-time index: the projection may
+                // have re-derived the sequence while the
+                // save was parked (view ruling 2026-12-04).
+                if let Some(page) = st
+                    .pages
+                    .iter_mut()
+                    .find(|p| p.version_id == vid && p.slot == slot)
+                {
                     page.note = text.to_string();
                 }
+                let _ = idx;
+                through = Some((st.src, st.index_id.clone()));
                 if st.note_edit.as_deref() == Some(text) {
                     st.note_edit = None;
                 }
@@ -2396,6 +2804,20 @@ impl App {
                     st.note_edit = Some(text.to_string());
                 }
                 self.msg = format!("讲稿保存失败：{e}");
+            }
+        }
+        // Projection write-through, commit_normal_note's
+        // discipline: the host document takes the note too,
+        // so the next derivation keeps it.
+        if let Some((src, index_id)) = through {
+            match src {
+                NormalSrc::Deck => {
+                    self.write_note_to_deck_frame(item_id, vid, slot, text);
+                }
+                NormalSrc::Index => {
+                    self.write_note_to_index_frame(&index_id, vid, slot, text);
+                }
+                NormalSrc::Pages => {}
             }
         }
     }
@@ -3305,7 +3727,7 @@ impl App {
                                 if primary_released {
                                     if let Some(from) = st.page_drag.take() {
                                         let target = deck_drag_target(&rects, pos);
-                                        normal_move_page(st, from, target);
+                                        self.normal_view_move(st, from, target);
                                     }
                                     st.page_press = None;
                                 }
@@ -4414,14 +4836,19 @@ impl App {
         match ctx {
             CtorCtx::IndexNormal {
                 index_id,
-                branch: _,
+                branch,
                 name,
                 from,
             } => match ev.outcome {
                 Ok(detail) => {
-                    if let Some(st) =
-                        self.finish_index_normal(detail, false, &index_id, &name, from)
-                    {
+                    if let Some(st) = self.finish_index_normal(
+                        detail,
+                        false,
+                        &index_id,
+                        &branch,
+                        &name,
+                        from,
+                    ) {
                         self.install_normal_slot(st);
                     }
                 }

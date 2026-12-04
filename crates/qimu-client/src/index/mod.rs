@@ -763,6 +763,28 @@ impl IndexDetailState {
         (self.detail.clone(), false)
     }
 
+    /// The view rows the five-view projection flattens
+    /// (user ruling 2026-12-04: views re-read the host's
+    /// current payload per frame): view_payload's row
+    /// choice without the payload clone — the switched
+    /// rows when the frame stands switched and carries
+    /// them, else the detail's own resolved entries. The
+    /// bool reports the switch, exactly view_payload's.
+    pub(super) fn view_rows(&self) -> (&[Value], bool) {
+        if self.view_lang.is_some() {
+            if let Some(rows) = &self.switched_rows {
+                return (rows.as_slice(), true);
+            }
+        }
+        (
+            self.detail["resolved_entries"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            false,
+        )
+    }
+
     /// Whether the card at `pos` renders in the selected state:
     /// the effective-set rule — the multi set decides when it
     /// holds anything, else the anchor alone (a Ctrl-toggled-off

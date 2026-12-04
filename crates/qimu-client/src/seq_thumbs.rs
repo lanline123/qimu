@@ -21,11 +21,26 @@ use std::collections::{HashMap, HashSet};
 /// one closes the old), scoped to its home page — it reads
 /// as open only while that page is current, so its badge and
 /// its lit bar button never leak onto another page.
+/// What a sequence thumbnails opening projects from
+/// (view projection, user ruling 2026-12-04): an index
+/// opening re-reads its detail frame's current view rows
+/// every frame; a Pages / Unit opening's pages ARE the
+/// payload (a taken-over selection / a held version
+/// document) — no live host stands behind them, so their
+/// sequence stands as built.
+pub(super) enum SeqSrc {
+    Index { index_id: String, branch: String },
+    Pages,
+    Unit,
+}
+
 pub(super) struct SeqThumbsState {
     /// The page the view was opened from (Index / Content /
     /// Showroom): the view renders, badges and lights only
     /// while this page is the current page.
     pub(super) home: Page,
+    /// The host this opening projects from (see SeqSrc).
+    pub(super) src: SeqSrc,
     /// The sequence's name (index name / sequence title /
     /// block title) — the identity's middle path segment.
     pub(super) title: String,
@@ -234,6 +249,10 @@ impl App {
         }
         Some(SeqThumbsState {
             home: Page::Index,
+            src: SeqSrc::Index {
+                index_id: index_id.to_string(),
+                branch,
+            },
             title,
             pages,
             ctx,
@@ -279,6 +298,7 @@ impl App {
         };
         SeqThumbsState {
             home: self.page,
+            src: SeqSrc::Pages,
             title: title.to_string(),
             pages,
             ctx,
@@ -332,6 +352,7 @@ impl App {
         }
         SeqThumbsState {
             home: self.page,
+            src: SeqSrc::Unit,
             title: title.to_string(),
             pages,
             ctx,
@@ -355,6 +376,69 @@ impl App {
         self.view_slots.thumbnails = Some(st);
     }
 
+    /// Re-derive an index-hosted opening's tiles from the
+    /// detail frame's CURRENT view rows (view projection,
+    /// user ruling 2026-12-04 — the thumbnails sibling of
+    /// refresh_normal_projection). Runs at the top of every
+    /// seq_thumbs_body frame: a language switch landing or
+    /// an entry change on the detail is visible here on
+    /// the next frame. The clicked tile follows its page
+    /// by identity; a page that left falls back to the
+    /// nearest valid tile. Pages / Unit openings have no
+    /// live host and stand as built. When the detail frame
+    /// does not stand (the view outlived its host), the
+    /// last derived sequence stands.
+    pub(super) fn refresh_seq_thumbs_projection(&mut self) {
+        let Some(mut st) = self.view_slots.thumbnails.take() else {
+            return;
+        };
+        if let SeqSrc::Index { index_id, branch } = &st.src {
+            let frame_pages = match self.index.stack.top() {
+                IndexFrame::Detail(d)
+                    if d.index_id == *index_id
+                        && (if d.branch.is_empty() {
+                            "main".to_string()
+                        } else {
+                            d.branch.clone()
+                        }) == *branch =>
+                {
+                    let (rows, _) = d.view_rows();
+                    Some(showroom_pages_of_rows(rows))
+                }
+                _ => None,
+            };
+            if let Some(pages) = frame_pages {
+                if !same_page_identities(&pages, &st.pages) {
+                    let add = self.held_ctx(&pages);
+                    for (k, v) in add {
+                        st.ctx.entry(k).or_insert(v);
+                    }
+                    let sel_id = st
+                        .selected
+                        .and_then(|i| st.pages.get(i))
+                        .map(page_identity);
+                    let old_sel = st.selected;
+                    st.pages = pages;
+                    st.selected = match (&sel_id, old_sel) {
+                        (Some(id), _) => st
+                            .pages
+                            .iter()
+                            .position(|p| p.version_id == id.0 && p.slot == id.1)
+                            .or_else(|| {
+                                old_sel.map(|o| o.min(st.pages.len().saturating_sub(1)))
+                            }),
+                        (None, o) => o,
+                    };
+                } else {
+                    // Same pages, fresh notes: take the
+                    // derivation as it is.
+                    st.pages = pages;
+                }
+            }
+        }
+        self.view_slots.thumbnails = Some(st);
+    }
+
     /// The sequence thumbnails body: replaces the home
     /// page's body while the view is open (the workspace
     /// dispatch checks seq_thumbs_here first). A Light above
@@ -363,6 +447,10 @@ impl App {
     /// `self` for the render and back in after, the frame
     /// take-out idiom.
     pub(super) fn seq_thumbs_body(&mut self, ui: &mut egui::Ui) {
+        // View projection (user ruling 2026-12-04): the
+        // tiles re-derive from the host's current payload
+        // before anything renders.
+        self.refresh_seq_thumbs_projection();
         if let Some(light_pos) = self
             .overlays
             .iter()

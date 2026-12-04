@@ -84,6 +84,9 @@ impl App {
             host: NotesHost::Deck,
             title,
             view_key: format!("deck:{}", s(item, "id")),
+            index_id: String::new(),
+            branch: String::new(),
+            view_order: None,
         })
     }
 
@@ -226,6 +229,9 @@ impl App {
             host: NotesHost::Index,
             title,
             view_key: format!("index:{index_id}:{branch}"),
+            index_id: index_id.to_string(),
+            branch: branch.clone(),
+            view_order: None,
         })
     }
 
@@ -295,6 +301,9 @@ impl App {
             host: NotesHost::Plain,
             title: title.to_string(),
             view_key: format!("pages:{title}"),
+            index_id: String::new(),
+            branch: String::new(),
+            view_order: None,
         }
     }
 
@@ -377,6 +386,9 @@ impl App {
             host: NotesHost::Plain,
             title: title.to_string(),
             view_key,
+            index_id: String::new(),
+            branch: String::new(),
+            view_order: None,
         }
     }
 
@@ -719,6 +731,214 @@ impl App {
         }
     }
 
+    /// Re-derive the open 备注视图's rows from its host's
+    /// CURRENT payload (view projection, user ruling
+    /// 2026-12-04 — the notes sibling of
+    /// refresh_normal_projection; the designed
+    /// close-on-switch for the deck host is abolished with
+    /// it: the view follows the switch instead). Runs at
+    /// the top of every notes_body frame. Deck host: the
+    /// deck frame's own pages — the sequence
+    /// build_deck_notes was seeded from — with
+    /// adopt_deck_switch_notes' merges applied whenever
+    /// the frame stands switched. Index host: the detail
+    /// frame's current view rows when the frame matches,
+    /// else the detail payload this opening itself holds
+    /// (its saves write through into both). Plain hosts
+    /// have no host behind them — their pages ARE the
+    /// payload and stand.
+    ///
+    /// Row state reconciles by page identity: an edit
+    /// buffer travels with its page (a buffer that differs
+    /// from its page's saved note, the open editor's row
+    /// and a failed row's buffer are never re-seeded), the
+    /// open editor and a failed row re-anchor to their
+    /// page's new position, titles prefer the fresh
+    /// derivation and keep the built value where the
+    /// derivation has none. A row carrying unsaved text
+    /// whose page left the host is stashed into the
+    /// view-recovery area before the swap
+    /// (unsaved_notes_rows is its exact reader), never
+    /// silently dropped.
+    pub(crate) fn refresh_present_projection(&mut self) {
+        let Some(mut st) = self.view_slots.notes.take() else {
+            return;
+        };
+        let derived: Option<(Vec<ShowroomPage>, Vec<String>, bool)> = match st.host {
+            NotesHost::Deck => match self.showroom.stack.top() {
+                SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => {
+                    let switched = d.view_lang.is_some();
+                    if switched {
+                        for (k, arr) in d.lang_scripts.clone() {
+                            st.scripts.entry(k).or_insert(arr);
+                        }
+                    }
+                    let mut titles = if switched {
+                        if d.lang_titles.is_empty() {
+                            st.titles.clone()
+                        } else {
+                            d.lang_titles.clone()
+                        }
+                    } else {
+                        showroom_page_titles(&d.item)
+                    };
+                    titles.resize(d.pages.len(), String::new());
+                    Some((d.pages.clone(), titles, switched))
+                }
+                _ => None,
+            },
+            NotesHost::Index => match self.index.stack.top() {
+                IndexFrame::Detail(d)
+                    if d.index_id == st.index_id
+                        && (if d.branch.is_empty() {
+                            "main".to_string()
+                        } else {
+                            d.branch.clone()
+                        }) == st.branch =>
+                {
+                    let (rows, switched) = d.view_rows();
+                    for (k, arr) in version_scripts_map_of_rows(rows) {
+                        st.scripts.entry(k).or_insert(arr);
+                    }
+                    let pages = showroom_pages_of_rows(rows);
+                    let mut titles = showroom_page_titles_of_rows(rows);
+                    titles.resize(pages.len(), String::new());
+                    Some((pages, titles, switched))
+                }
+                _ => {
+                    let pages = showroom_pages(&st.item);
+                    let mut titles = showroom_page_titles(&st.item);
+                    titles.resize(pages.len(), String::new());
+                    Some((pages, titles, st.order_locked))
+                }
+            },
+            NotesHost::Plain => None,
+        };
+        if let Some((mut pages, mut titles, locked)) = derived {
+            st.order_locked = locked;
+            if let Some(order) = &st.view_order {
+                let mut pairs: Vec<(ShowroomPage, String)> =
+                    pages.into_iter().zip(titles.into_iter()).collect();
+                let mut rest = std::mem::take(&mut pairs);
+                let mut out: Vec<(ShowroomPage, String)> = Vec::with_capacity(rest.len());
+                for id in order {
+                    if let Some(pos) = rest
+                        .iter()
+                        .position(|(p, _)| p.version_id == id.0 && p.slot == id.1)
+                    {
+                        out.push(rest.remove(pos));
+                    }
+                }
+                out.extend(rest);
+                let (p2, t2) = out.into_iter().unzip();
+                pages = p2;
+                titles = t2;
+            }
+            if same_page_identities(&pages, &st.pages) {
+                st.pages = pages;
+                for (i, t) in titles.into_iter().enumerate() {
+                    if !t.is_empty() {
+                        if let Some(cell) = st.titles.get_mut(i) {
+                            *cell = t;
+                        }
+                    }
+                }
+                st.titles.resize(st.pages.len(), String::new());
+            } else {
+                // Unsaved rows whose page is leaving are
+                // stashed before the swap, verbatim.
+                let unsaved = self.unsaved_notes_rows(&st);
+                let vanish = unsaved.iter().any(|r| {
+                    let vid = s(r, "version_id");
+                    let slot =
+                        r.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    !pages
+                        .iter()
+                        .any(|p| p.version_id == vid && p.slot == slot)
+                });
+                if vanish {
+                    let _ = self.stash_notes_recovery(&st);
+                    self.msg = "上一视图的草稿保存失败，已另存待恢复".into();
+                }
+                let old_pages = std::mem::replace(&mut st.pages, pages);
+                let old_edits = std::mem::take(&mut st.edits);
+                let old_titles = std::mem::take(&mut st.titles);
+                let old_editing = st.editing;
+                let old_failed = st.edit_failed;
+                let mut new_edits: Vec<String> = Vec::with_capacity(st.pages.len());
+                let mut new_titles: Vec<String> = Vec::with_capacity(st.pages.len());
+                for (np, nt) in st.pages.iter().zip(titles.into_iter()) {
+                    let id = page_identity(np);
+                    let old_pos = old_pages
+                        .iter()
+                        .position(|p| p.version_id == id.0 && p.slot == id.1);
+                    match old_pos {
+                        Some(op) => {
+                            let buf = old_edits.get(op).cloned().unwrap_or_default();
+                            let live = old_editing == Some(op)
+                                || old_failed == Some(op)
+                                || buf != old_pages[op].note;
+                            new_edits.push(if live { buf } else { np.note.clone() });
+                            let old_t = old_titles.get(op).cloned().unwrap_or_default();
+                            new_titles.push(if nt.is_empty() { old_t } else { nt });
+                        }
+                        None => {
+                            new_edits.push(np.note.clone());
+                            new_titles.push(nt);
+                        }
+                    }
+                }
+                st.edits = new_edits;
+                st.titles = new_titles;
+                let remap = |old: Option<usize>| -> Option<usize> {
+                    let op = old?;
+                    let id = page_identity(&old_pages[op]);
+                    st.pages
+                        .iter()
+                        .position(|p| p.version_id == id.0 && p.slot == id.1)
+                };
+                st.editing = remap(old_editing);
+                st.edit_failed = remap(old_failed);
+                st.page_press = None;
+                st.page_drag = None;
+            }
+        }
+        self.view_slots.notes = Some(st);
+    }
+
+    /// Write one page's saved note through into the
+    /// documents the notes projection re-reads (the deck
+    /// frame's pages / the index frame's payload and this
+    /// opening's held detail), by page identity — a note
+    /// saved inside the view must survive the next frame's
+    /// derivation. Plain hosts have no host document.
+    fn present_note_write_through(
+        &mut self,
+        st: &mut SrPresentState,
+        vid: &str,
+        slot: usize,
+        text: &str,
+    ) {
+        match st.host {
+            NotesHost::Deck => {
+                let item_id = s(&st.item, "id");
+                self.write_note_to_deck_frame(&item_id, vid, slot, text);
+            }
+            NotesHost::Index => {
+                if let Some(rows) = st
+                    .item
+                    .get_mut("resolved_entries")
+                    .and_then(Value::as_array_mut)
+                {
+                    set_note_in_rows(rows, vid, slot, text);
+                }
+                let index_id = st.index_id.clone();
+                self.write_note_to_index_frame(&index_id, vid, slot, text);
+            }
+            NotesHost::Plain => {}
+        }
+    }
+
     /// The 备注视图 body: replaces the home page's body
     /// while the view is open (the workspace dispatch checks
     /// notes_here first). A Light above it renders instead
@@ -726,6 +946,10 @@ impl App {
     /// the state rides out of the slot for the render and
     /// back in after, the frame take-out idiom.
     pub(crate) fn notes_body(&mut self, ui: &mut egui::Ui) {
+        // View projection (user ruling 2026-12-04): the
+        // rows re-derive from the host's current payload
+        // before anything renders.
+        self.refresh_present_projection();
         if let Some(light_pos) = self
             .overlays
             .iter()
@@ -808,8 +1032,12 @@ impl App {
         };
         match self.drive_notes_inline(cont) {
             Some(Ok(merged)) => {
-                st.scripts.insert(vid, merged);
-                st.pages[idx].note = new_text;
+                st.scripts.insert(vid.clone(), merged);
+                st.pages[idx].note = new_text.clone();
+                // Projection write-through: the host
+                // documents take the note too, so the next
+                // frame's derivation keeps it.
+                self.present_note_write_through(st, &vid, slot, &new_text);
                 if !st.saved_once {
                     st.saved_once = true;
                     self.msg = "已就地保存这一页。".into();
@@ -834,6 +1062,7 @@ impl App {
         &mut self,
         item_id: &str,
         vid: &str,
+        slot: usize,
         idx: usize,
         text: &str,
         edited: &[String],
@@ -851,12 +1080,37 @@ impl App {
             }
             return;
         }
+        // The slot-side application runs under the slot's
+        // borrow; the frame write-through (a &mut self call)
+        // is collected and applied after the borrow ends.
+        let mut through = false;
         match result {
             Ok(merged) => {
                 st.scripts.insert(vid.to_string(), merged);
-                if let Some(page) = st.pages.get_mut(idx) {
+                // The page is addressed by identity, not by
+                // the commit-time index: the projection may
+                // have re-derived the rows while the save
+                // was parked (view ruling 2026-12-04).
+                if let Some(page) = st
+                    .pages
+                    .iter_mut()
+                    .find(|p| p.version_id == vid && p.slot == slot)
+                {
                     page.note = text.to_string();
                 }
+                let _ = idx;
+                // The held detail takes the note under the
+                // same borrow (it is part of this state).
+                if matches!(st.host, NotesHost::Index) {
+                    if let Some(rows) = st
+                        .item
+                        .get_mut("resolved_entries")
+                        .and_then(Value::as_array_mut)
+                    {
+                        set_note_in_rows(rows, vid, slot, text);
+                    }
+                }
+                through = true;
                 if !st.saved_once {
                     st.saved_once = true;
                     self.msg = "已就地保存这一页。".into();
@@ -865,6 +1119,19 @@ impl App {
             Err(e) => {
                 st.scripts.insert(vid.to_string(), edited.to_vec());
                 self.msg = format!("讲稿保存失败：{e}");
+            }
+        }
+        let host = st.host;
+        let index_id = st.index_id.clone();
+        if through {
+            match host {
+                NotesHost::Deck => {
+                    self.write_note_to_deck_frame(item_id, vid, slot, text);
+                }
+                NotesHost::Index => {
+                    self.write_note_to_index_frame(&index_id, vid, slot, text);
+                }
+                NotesHost::Plain => {}
             }
         }
     }

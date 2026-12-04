@@ -1599,15 +1599,15 @@ impl App {
                 idx,
                 text,
             } => self.apply_present_note_save(
-                &item_id, &cont.vid, idx, &text, &cont.edited, result,
+                &item_id, &cont.vid, slot, idx, &text, &cont.edited, result,
             ),
             NotesSurface::DeckNormal {
                 item_id,
-                slot: _,
+                slot,
                 idx,
                 text,
             } => self.apply_deck_note_save(
-                &item_id, &cont.vid, idx, &text, &cont.edited, result,
+                &item_id, &cont.vid, slot, idx, &text, &cont.edited, result,
             ),
         }
     }

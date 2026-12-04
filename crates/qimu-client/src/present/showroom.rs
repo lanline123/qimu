@@ -889,6 +889,11 @@ impl App {
             move_one(&mut st.pages, from, seam);
             move_one(&mut st.edits, from, seam);
             move_one(&mut st.titles, from, seam);
+            // The move is view-local until the close folds
+            // it into the host: record it as the identity
+            // sequence the projection re-applies over each
+            // fresh derivation (view ruling 2026-12-04).
+            st.view_order = Some(st.pages.iter().map(page_identity).collect());
         }
     }
 

@@ -3,7 +3,100 @@
 use super::*;
 
 impl App {
+    /// Re-derive a deck-context light's page sequence from
+    /// the deck frame's CURRENT display pages (view
+    /// projection, user ruling 2026-12-04). The light is a
+    /// pager over the deck's sequence: when the host deck
+    /// switches language — or its pages otherwise change —
+    /// under an open light, the sequence follows on the
+    /// next frame instead of paging a frozen copy. The
+    /// current page re-anchors by identity, falling back
+    /// to the nearest valid page; an open note editor
+    /// whose page is leaving commits first through
+    /// save_light_note (the standing path). A page payload
+    /// the item cannot cover keeps the payload the light
+    /// already holds for that version, the builder's own
+    /// fallback discipline. Unit / Plain lights are NOT
+    /// projected: their sequences derive from the light's
+    /// own working document, whose language machinery the
+    /// light itself owns (its stage switch rebuilds the
+    /// sequence), and no host frame changes it while the
+    /// light stands.
+    pub(crate) fn refresh_light_projection(&mut self, light: &mut LightState) {
+        let LightCtx::Deck { item } = &light.ctx else {
+            return;
+        };
+        let item_id = s(item, "id");
+        let (display, values) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
+                (deck_display_pages(d), version_value_map(&d.item))
+            }
+            _ => return,
+        };
+        let cur_id = light
+            .cur_page()
+            .map(|p| (s(&p.version, "id"), p.slot));
+        if let Some(id) = &cur_id {
+            let survives = display
+                .iter()
+                .any(|p| p.version_id == id.0 && p.slot == id.1);
+            if !survives && light.note_edit.is_some() {
+                self.save_light_note(light);
+            }
+        }
+        let new_pages: Vec<LightPage> = display
+            .iter()
+            .map(|p| {
+                let version = values
+                    .get(&p.version_id)
+                    .cloned()
+                    .or_else(|| {
+                        light
+                            .pages
+                            .iter()
+                            .find(|lp| s(&lp.version, "id") == p.version_id)
+                            .map(|lp| lp.version.clone())
+                    })
+                    .unwrap_or_else(|| json!({ "id": p.version_id }));
+                LightPage {
+                    version,
+                    slot: p.slot,
+                    note: p.note.clone(),
+                }
+            })
+            .collect();
+        let same = new_pages.len() == light.pages.len()
+            && new_pages.iter().zip(light.pages.iter()).all(|(a, b)| {
+                s(&a.version, "id") == s(&b.version, "id") && a.slot == b.slot
+            });
+        if same {
+            // Same sequence: only the notes can have moved.
+            for (np, op) in new_pages.into_iter().zip(light.pages.iter_mut()) {
+                op.note = np.note;
+            }
+            return;
+        }
+        let new_index = match &cur_id {
+            Some(id) => new_pages
+                .iter()
+                .position(|p| s(&p.version, "id") == id.0 && p.slot == id.1)
+                .unwrap_or_else(|| light.index.min(new_pages.len().saturating_sub(1))),
+            None => light.index.min(new_pages.len().saturating_sub(1)),
+        };
+        light.pages = new_pages;
+        if light.pages.is_empty() {
+            light.index = 0;
+            return;
+        }
+        light.sync_to(new_index);
+    }
+
     pub(crate) fn light_ui(&mut self, ui: &mut egui::Ui, mut light: LightState) -> Option<Overlay> {
+        // View projection (user ruling 2026-12-04): a
+        // deck-context light's sequence re-derives from the
+        // deck frame's current display pages before
+        // anything renders.
+        self.refresh_light_projection(&mut light);
         let mut request = None;
         let mut unbind = None;
         // The language-module card clicked this frame
