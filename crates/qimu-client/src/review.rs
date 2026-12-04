@@ -1128,7 +1128,10 @@ impl App {
                 self.scope_label(&s(it, "scope"))
             )
         });
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
             let title = item
                 .as_ref()
                 .map(|it| s(it, "title"))
@@ -1400,7 +1403,10 @@ impl App {
                 self.scope_label(&s(sub, "scope"))
             )
         });
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
             let sub = payload
                 .as_ref()
                 .map(|p| p["submission"].clone())

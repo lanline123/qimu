@@ -317,6 +317,8 @@ impl App {
         let items = self.all_wall_items();
         egui::ScrollArea::vertical()
             .id_salt("showroom-all")
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 self.showroom_cards(ui, &items, Self::showroom_org_card);
                 // Blank click clears the selection (the

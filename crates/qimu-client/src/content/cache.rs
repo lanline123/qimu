@@ -88,6 +88,8 @@ impl App {
             let mut act: Option<(String, u8)> = None;
             egui::ScrollArea::vertical()
                 .id_salt("content_cache")
+                // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
                     for e in &entries {
                         let key = s(e, "key");

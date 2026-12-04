@@ -8,6 +8,8 @@ impl App {
         let items = self.inbox_wall_items();
         egui::ScrollArea::vertical()
             .id_salt("showroom-inbox")
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 // Pending LAN shares （待保存） sit above the
                 // server-share wall (lan_share.rs).

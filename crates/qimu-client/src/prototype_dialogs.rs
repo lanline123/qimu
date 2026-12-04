@@ -2402,6 +2402,8 @@ Err(error) => {
                     egui::ScrollArea::vertical()
                         .id_salt("push-change-rows")
                         .max_height(150.0)
+                        // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for (title, from, to) in &state.rows {
                                 ui.horizontal(|ui| {

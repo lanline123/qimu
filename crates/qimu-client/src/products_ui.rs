@@ -676,7 +676,10 @@ impl App {
                     vec![(Some(fid.clone()), title, items.clone())]
                 }
             };
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
             let (columns, width) = showroom_columns(ui, 280.0);
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             for (gi, (gfid, title, group)) in groups.iter().enumerate() {
@@ -1053,7 +1056,10 @@ impl App {
         });
         ui.add_space(12.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
             // ---- product info ----
             if editable {
                 ui.horizontal(|ui| {

@@ -923,7 +923,10 @@ impl App {
         let mut batch: Option<&'static str> = None;
         let mut retry = false;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
             ui.horizontal(|ui| {
                 // No page title here (user ruling 2026-11-24): the
                 // content area starts with the count hint directly.
@@ -1187,7 +1190,10 @@ impl App {
         let mut new_page: Option<usize> = None;
         let mut do_restore = false;
         let mut do_purge = false;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
             ui.add_space(10.0);
             if let Some(d) = crumb_bar(ui, &[&title]) {
                 if d == 0 {

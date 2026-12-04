@@ -240,7 +240,10 @@ impl App {
             // phase 4. The workspace dispatch renders the
             // slot over this page, so this body never runs
             // under it.)
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
                 // pick-pages mode: the entry's currently resolved version,
                 // page by page with checkboxes (initial state = the entry's
                 // existing excerpt, all pages when there is none)

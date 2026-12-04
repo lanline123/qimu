@@ -16,7 +16,10 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(tr("待审队列"))
                             .size(15.0)

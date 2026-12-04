@@ -86,6 +86,8 @@ impl App {
                 };
                 egui::ScrollArea::vertical()
                     .id_salt("showroom-groups")
+                    // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let head_top = ui.cursor().min.y;
                         self.group_space_header(ui, &space);

@@ -47,6 +47,8 @@ impl App {
         let local_nonempty = !local_items.is_empty();
         egui::ScrollArea::vertical()
             .id_salt("showroom-library")
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 if section == 0 || section == 1 {
                     self.showroom_cards(

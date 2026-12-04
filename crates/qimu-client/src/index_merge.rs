@@ -507,6 +507,8 @@ impl App {
                     egui::ScrollArea::vertical()
                         .id_salt(("merge-dlg-scroll", &st.index_id))
                         .max_height(400.0)
+                        // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             if steps.is_empty() {
                                 ui.label(

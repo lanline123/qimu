@@ -481,7 +481,10 @@ impl App {
         // and the row spacing below now runs between rows
         // only, so the last row sits on the frame's 14.
         body_frame().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(st.title.clone())
                     .size(18.0)

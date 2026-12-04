@@ -867,6 +867,8 @@ impl App {
                     }
                     egui::ScrollArea::vertical()
                         .max_height(392.0)
+                        // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for (position, (title, target)) in
                                 controls.search_hits.iter().enumerate()

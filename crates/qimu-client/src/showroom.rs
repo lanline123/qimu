@@ -3271,6 +3271,8 @@ impl App {
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::vertical()
             .id_salt(item["id"].as_str())
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                 let mut open = false;
@@ -3619,6 +3621,8 @@ impl App {
                 |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("showroom-normal-rail")
+                        // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             let tile_w = rail_w - 14.0;
                             let mut rects: Vec<(usize, egui::Rect)> = Vec::new();
@@ -3822,6 +3826,8 @@ impl App {
                     |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("showroom-normal-stage")
+                            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 // The stage is a large view: the
                                 // full-resolution stage render
