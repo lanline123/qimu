@@ -23,29 +23,30 @@
 //! missing mark blocks the walk, and the walk stops at
 //! the nearest bound state without punching through.
 //!
-//! The block-pair section at the end covers the
-//! block-level positional fallback (user ruling
-//! 2026-12-03 16:45): with no binding row at all, a page
-//! pairs with the same slot of its own block's
-//! target-language line — the source version's own
-//! number preferred, else the line's latest published
-//! version — and the available-language union harvests
-//! every language a source block holds a version in.
-//! Two A2-era union assertions changed with that
-//! harvest (the union is no longer the rows' alone);
-//! every resolution outcome of the earlier sections is
-//! unchanged.
+//! The block-pair section at the end ORIGINALLY covered
+//! the block-level positional fallback (user ruling
+//! 2026-12-03 16:45). That layer is RETIRED by the
+//! binding-set model (user ruling 2026-12-05 01:37):
+//! entry resolution reads explicit binding sets only —
+//! a page no binding row speaks for has no counterpart,
+//! however the block around it is populated, and the
+//! available-language union names the entry's own
+//! language, its binding set's languages, and the
+//! languages of the homes its pages actually land on —
+//! never a language the block merely holds. The section
+//! below now pins THAT caliber against the same
+//! fixtures the positional layer was proven on.
 //!
 //! The kept-veto section at the end covers the
 //! counterpart-evidence veto on the kept shortcut
 //! (user ruling 2026-12-03): a version whose stamp
 //! disagrees with its pages (born in a target-language
 //! rendition, holding source-language pages) no longer
-//! keeps unheard when a binding or a block-level
-//! positional counterpart stands; a genuine
-//! target-language entry without such evidence keeps
-//! exactly as before, and zh-stamped entries are
-//! untouched in both directions.
+//! keeps unheard when a binding stands against it; a
+//! merely positional counterpart is no longer evidence
+//! (2026-12-05 set model), so a version whose only
+//! would-be counterpart is positional keeps exactly as
+//! a genuine target-language entry does.
 
 use qimu_core::store::{LangSwitchItem, Store};
 use qimu_core::EntryPolicy;
@@ -240,19 +241,17 @@ fn unbound_and_marked_pages_report_missing() {
     assert!(!r.pairs[1].marked_missing, "the unbound page does not");
     assert!(r.pairs.iter().all(|p| p.to_page_id.is_empty()));
     // The marked page itself contributes nothing and
-    // stays missing — but the union is no longer the
-    // rows' alone (block-pair line, user ruling
-    // 2026-12-03 16:45): the block HOLDS an English
-    // version (v-en3), so English is a language of the
-    // block and enters the union from the block harvest.
-    // (pg_e, unmarked, still lands nowhere: its slot is
-    // past the English version's single page — the
-    // positional fallback's overflow is a miss, not a
-    // clamp.)
-    assert_eq!(
-        out.available_langs,
-        vec!["zh".to_string(), "en".to_string()]
-    );
+    // stays missing — and the union names NO English
+    // (binding-set model, user ruling 2026-12-05
+    // 01:37): the block HOLDS an English version
+    // (v-en3), but no binding row reaches it — the
+    // only row naming it is the missing mark, which is
+    // a declaration of absence, not set membership —
+    // and no page lands there, so English is not
+    // switchable surface for this entry. (Under the
+    // retired block harvest this assert read
+    // [zh, en].)
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -356,14 +355,15 @@ fn backtrack_borrows_nearest_bound_state() {
     assert!(r.pairs[0].backtracked, "the hit came from history");
     assert_eq!(r.pairs[0].via_page_id, "pg_a2");
     assert!(!r.pairs[0].marked_missing);
-    // The backtrack still does not widen the language
-    // union BY ITSELF — a language reachable only
-    // through history stays out of it. English enters
-    // here on the block harvest's account (block-pair
-    // line, user ruling 2026-12-03 16:45): the block
-    // holds standing English versions (v-e1 / v-e2), so
-    // English is a language of the block whether or not
-    // the current page is bound into it.
+    // The union names English because the entry's page
+    // actually LANDS there: a home a page reaches —
+    // by a direct row or, as here, by the backtrack's
+    // borrowing — names its language (binding-set
+    // model, user ruling 2026-12-05 01:37). It is the
+    // landing that speaks, not the block: the standing
+    // English versions v-e1 / v-e2 merely existing in
+    // the block would name nothing by themselves (the
+    // retired block harvest did exactly that).
     assert_eq!(
         out.available_langs,
         vec!["zh".to_string(), "en".to_string()]
@@ -535,10 +535,10 @@ fn backtrack_uses_merge_predecessor_binding() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-// ---------- block-pair: block-level positional fallback ----------
+// ---------- block-pair: no positional fallback (set model) ----------
 
 #[test]
-fn block_positional_pairs_same_slot_without_any_binding() {
+fn unbound_same_block_pair_stays_missing() {
     let root = temp_root("bp-basic");
     seed(
         &root,
@@ -554,42 +554,36 @@ fn block_positional_pairs_same_slot_without_any_binding() {
     );
     let store = Store::open(&root).unwrap();
 
-    // Zero binding rows: both pages pair positionally
-    // with the English line's same slots and the entry
-    // switches whole onto the English version.
+    // Zero binding rows: under the binding-set model
+    // (user ruling 2026-12-05 01:37) the same-slot
+    // English pages are NOT counterparts — no row
+    // speaks for them — so the entry stays in its own
+    // language and names both pages. (The retired
+    // positional layer switched this fixture whole
+    // onto v-en.) The version's set is itself alone,
+    // so the base fallback has nothing to offer and no
+    // home is named; the union names only the entry's
+    // own language.
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
-    assert_eq!(
-        out.available_langs,
-        vec!["zh".to_string(), "en".to_string()]
-    );
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
-    let entry = r.entry.as_ref().unwrap();
-    assert!(matches!(
-        &entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == "v-en"
-    ));
-    assert_eq!(
-        entry.excerpt_slots.as_deref(),
-        Some(&["pg_1e".to_string(), "pg_2e".to_string()][..])
-    );
+    assert_eq!(r.state, "missing");
+    assert!(r.entry.is_none());
+    assert!(r.home.is_none());
     assert_eq!(r.pairs.len(), 2);
-    assert_eq!(r.pairs[0].to_page_id, "pg_1e");
-    assert_eq!(r.pairs[0].to_slot, 0);
-    assert_eq!(r.pairs[1].to_page_id, "pg_2e");
-    assert_eq!(r.pairs[1].to_slot, 1);
-    // A positional hit is contemporary, not borrowed
-    // history: no backtrack dressing on either pair.
+    assert!(r.pairs.iter().all(|p| p.to_page_id.is_empty()));
     assert!(r.pairs.iter().all(|p| !p.backtracked));
     assert!(r.pairs.iter().all(|p| p.via_page_id.is_empty()));
-    assert!(r.missing_pages.is_empty());
+    assert_eq!(
+        r.missing_pages,
+        vec!["pg_1".to_string(), "pg_2".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn block_positional_prefers_the_source_versions_own_number() {
+fn no_number_preference_without_bindings() {
     let root = temp_root("bp-number");
     seed(
         &root,
@@ -611,19 +605,26 @@ fn block_positional_prefers_the_source_versions_own_number() {
 
     let out = store.lang_switch_resolve(&[item("v-zh2")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    // The line's latest is 3.0.0, but the source stands
-    // at 2.0.0 and bound counterparts share a number:
-    // the pairs land on the 2.0.0 line.
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-e2");
-    assert_eq!(r.pairs[0].to_page_id, "pg_a2e");
-    assert_eq!(r.pairs[1].to_page_id, "pg_b2e");
+    // Three English versions stand in the block — the
+    // source's own number (2.0.0) among them — but no
+    // binding row names any of them: under the set
+    // model there is no positional same-number
+    // preference to land by, and the entry stays
+    // missing. (The retired layer landed on v-e2 by
+    // the shared number.)
+    assert_eq!(r.state, "missing");
+    assert!(r.home.is_none());
+    assert_eq!(
+        r.missing_pages,
+        vec!["pg_a".to_string(), "pg_b".to_string()]
+    );
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn block_positional_falls_back_to_the_lines_latest_published() {
+fn latest_published_line_does_not_pair_without_bindings() {
     let root = temp_root("bp-latest");
     seed(
         &root,
@@ -650,19 +651,24 @@ fn block_positional_falls_back_to_the_lines_latest_published() {
     drop(conn);
     let store = Store::open(&root).unwrap();
 
-    // No 1.0.0 on the English line: the latest
-    // PUBLISHED version (2.0.0) is the representative.
+    // No 1.0.0 on the English line and nothing bound:
+    // the latest PUBLISHED version (2.0.0) does not
+    // represent the line for an unbound entry — the
+    // retired layer's fallback landed there; the set
+    // model has no such landing, and the entry stays
+    // missing.
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-e2");
-    assert_eq!(r.pairs[0].to_page_id, "pg_a2e");
+    assert_eq!(r.state, "missing");
+    assert!(r.home.is_none());
+    assert_eq!(r.missing_pages, vec!["pg_a".to_string()]);
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn block_positional_slot_overflow_stays_missing() {
+fn unbound_pages_all_report_missing_no_overflow_clamp() {
     let root = temp_root("bp-overflow");
     seed(
         &root,
@@ -678,23 +684,28 @@ fn block_positional_slot_overflow_stays_missing() {
     );
     let store = Store::open(&root).unwrap();
 
-    // Overflow is a miss, never a clamp onto the last
-    // page: page 3 has no counterpart and the entry
-    // stays in its own language, naming it.
+    // No bindings at all: EVERY page reports missing —
+    // the in-range pages pair with nothing either (the
+    // retired layer paired pages 1–2 positionally and
+    // named only the overflowing page 3). There is no
+    // overflow question left to clamp: unbound is
+    // unbound, at every slot.
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     let r = &out.entries[0];
     assert_eq!(r.state, "missing");
-    assert_eq!(r.missing_pages, vec!["pg_3".to_string()]);
-    assert_eq!(r.pairs[0].to_page_id, "pg_1e");
-    assert_eq!(r.pairs[1].to_page_id, "pg_2e");
-    assert!(r.pairs[2].to_page_id.is_empty());
+    assert_eq!(
+        r.missing_pages,
+        vec!["pg_1".to_string(), "pg_2".to_string(), "pg_3".to_string()]
+    );
+    assert!(r.pairs.iter().all(|p| p.to_page_id.is_empty()));
     assert!(!r.pairs[2].marked_missing);
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn block_positional_explicit_binding_still_wins() {
+fn explicit_binding_pairs_only_its_own_page() {
     let root = temp_root("bp-explicit");
     seed(
         &root,
@@ -717,15 +728,23 @@ fn block_positional_explicit_binding_still_wins() {
 
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
+    // The explicit row pairs its own page — to the
+    // English page at slot 1, exactly as written. The
+    // second page has no row: under the set model it
+    // pairs with NOTHING (the retired layer paired it
+    // positionally with the same pg_2e), so the entry
+    // as a whole stays missing, naming that page. The
+    // set {v-zh, v-en} holds a published English
+    // member, so the base fallback does not fire and
+    // no home is named.
+    assert_eq!(r.state, "missing");
+    assert!(r.home.is_none());
     assert_eq!(
         r.pairs[0].to_page_id, "pg_2e",
-        "the row wins over the positional pg_1e"
+        "the row pairs its page as written"
     );
-    assert_eq!(
-        r.pairs[1].to_page_id, "pg_2e",
-        "the unbound page pairs positionally"
-    );
+    assert!(r.pairs[1].to_page_id.is_empty());
+    assert_eq!(r.missing_pages, vec!["pg_2".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -764,7 +783,7 @@ fn block_positional_marked_missing_stays_missing() {
 }
 
 #[test]
-fn block_harvest_names_block_languages_on_a_kept_probe() {
+fn kept_probe_names_only_own_and_bound_languages() {
     let root = temp_root("bp-probe");
     seed(
         &root,
@@ -780,16 +799,14 @@ fn block_harvest_names_block_languages_on_a_kept_probe() {
     );
     let store = Store::open(&root).unwrap();
 
-    // The harvest-only probe (no target) still learns
-    // the block's languages from its standing versions:
-    // English is offered for this block although no
-    // binding row names it.
+    // The harvest-only probe (no target) learns the
+    // entry's own language and its binding set's —
+    // nothing else. English stands in this block but
+    // no binding row names it, so it is NOT offered
+    // (the retired block harvest offered it).
     let out = store.lang_switch_resolve(&[item("v-zh")], "");
     assert_eq!(out.entries[0].state, "kept");
-    assert_eq!(
-        out.available_langs,
-        vec!["zh".to_string(), "en".to_string()]
-    );
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -802,11 +819,13 @@ fn block_harvest_names_block_languages_on_a_kept_probe() {
 // stamp. The plain shortcut kept such an entry without
 // ever consulting its bindings — the user's "明明都绑
 // 定了" case. Standing counterpart evidence (a direct
-// binding, a bound earlier state, or a block-level
-// positional counterpart in another line of the block)
-// now vetoes the shortcut and the entry resolves in
-// full; a genuine target-language entry with no such
-// evidence keeps exactly as before.
+// binding or a bound earlier state) vetoes the
+// shortcut and the entry resolves in full; a genuine
+// target-language entry with no such evidence keeps
+// exactly as before. A block-level positional
+// counterpart was evidence too until the binding-set
+// model retired the positional layer (user ruling
+// 2026-12-05 01:37) — it vetoes nothing now.
 // ----------------------------------------------------------------
 
 #[test]
@@ -842,10 +861,14 @@ fn kept_vetoed_by_binding_when_stamp_disagrees_with_content() {
     // standing binding vetoes it and the entry switches
     // onto the genuine English version.
     let out = store.lang_switch_resolve(&[item("v-fake")], "en");
-    assert_eq!(
-        out.available_langs,
-        vec!["en".to_string(), "zh".to_string()]
-    );
+    // The union names the version's own language and
+    // its binding set's: v-fake's set is {v-fake, v-en},
+    // both English. Chinese stands in the block (v-zh
+    // holds the same page entity) but no binding path
+    // reaches it from this version, so it is not
+    // switchable surface (the retired block harvest
+    // named it).
+    assert_eq!(out.available_langs, vec!["en".to_string()]);
     let r = &out.entries[0];
     assert_eq!(r.state, "bound");
     assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
@@ -861,7 +884,7 @@ fn kept_vetoed_by_binding_when_stamp_disagrees_with_content() {
 }
 
 #[test]
-fn kept_vetoed_by_block_positional_counterpart() {
+fn kept_stands_when_the_only_counterpart_is_positional() {
     let root = temp_root("kept-veto-block");
     seed(
         &root,
@@ -877,17 +900,19 @@ fn kept_vetoed_by_block_positional_counterpart() {
     );
     let store = Store::open(&root).unwrap();
 
-    // No binding rows at all. The block nevertheless
-    // holds a second, distinct English line whose page
-    // at the same slot is a different entity: that
-    // positional counterpart is evidence, the shortcut
-    // is vetoed, and the entry lands on the other line
-    // through the ordinary positional layer.
+    // No binding rows at all. The block holds a second,
+    // distinct English line whose page at the same slot
+    // is a different entity — but under the binding-set
+    // model (user ruling 2026-12-05 01:37) a positional
+    // counterpart is NOT evidence: nothing vetoes the
+    // kept shortcut, and the entry stands in its own
+    // (stamped) language with identity pairs. (The
+    // retired positional layer vetoed the shortcut and
+    // landed this fixture on v-en.)
     let out = store.lang_switch_resolve(&[item("v-fake")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
-    assert_eq!(r.pairs[0].to_page_id, "pg_e1");
+    assert_eq!(r.state, "kept");
+    assert_eq!(r.pairs[0].to_page_id, "pg_z1");
     assert!(!r.pairs[0].backtracked);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();

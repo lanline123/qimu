@@ -326,8 +326,13 @@ fn unknown_version_is_unavailable() {
 
 /// The empty-target harvest probe delegates wholesale to
 /// the working resolution: same kept verdicts, same
-/// available-language union (bindings included), so the
-/// switch menus never learn a second dialect.
+/// available-language union, so the switch menus never
+/// learn a second dialect. The union itself follows the
+/// working resolution's binding-set caliber (user ruling
+/// 2026-12-05 01:37): this fixture's English version is
+/// merely HELD by the block, bound by no row, so the
+/// union names Chinese only — the retired block harvest
+/// named English here.
 #[test]
 fn empty_target_delegates_to_working_resolution() {
     let root = temp_root("probe");
@@ -348,5 +353,5 @@ fn empty_target_delegates_to_working_resolution() {
     let working = store.lang_switch_resolve(&[item("v-zh1")], "");
     assert_eq!(published.entries[0].state, working.entries[0].state);
     assert_eq!(published.available_langs, working.available_langs);
-    assert!(published.available_langs.iter().any(|l| l == "en"));
+    assert_eq!(published.available_langs, vec!["zh".to_string()]);
 }

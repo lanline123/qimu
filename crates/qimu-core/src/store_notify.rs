@@ -1321,19 +1321,38 @@ impl Store {
             author,
             "单页并入改绑：条目改钉并入草稿",
             &|entry| {
-                if entry.rendition_id.0 != src_rend.id {
-                    return None;
-                }
-                if self.entry_anchor_lang(entry) != lang {
+                // A stock mark naming a version this
+                // dissolve kills comes off wherever the
+                // entry stands (the retired sweep's second
+                // branch); an entry the move below claims
+                // loses its mark there instead.
+                let mark_dead = entry
+                    .provisional
+                    .as_ref()
+                    .map(|w| dead_drafts.contains(&w.draft_id.0))
+                    .unwrap_or(false);
+                if entry.rendition_id.0 != src_rend.id
+                    || self.entry_anchor_lang(entry) != lang
+                {
+                    if mark_dead {
+                        let mut e = entry.clone();
+                        e.provisional = None;
+                        return Some(e);
+                    }
                     return None;
                 }
                 if let crate::model::EntryPolicy::Locked { version_id } = &entry.policy {
-                    if dead_drafts.contains(&version_id.0) {
+                    // Only the merged page's own version
+                    // converts; a pin on an older version of
+                    // the line names a row the dissolve does
+                    // not carry into the landing.
+                    if version_id.0 != src_ver.id {
+                        if mark_dead {
+                            let mut e = entry.clone();
+                            e.provisional = None;
+                            return Some(e);
+                        }
                         return None;
-                    }
-                    match self.get_version(&version_id.0) {
-                        Ok(v) if v.rendition_id == src_rend.id => {}
-                        _ => return None,
                     }
                 }
                 let mut e = entry.clone();
@@ -1445,6 +1464,7 @@ impl Store {
             frag_bytes: Vec<u8>,
             lang: String,
             rendition_id: String,
+            src_version_id: String,
         }
         let mut lines: Vec<MergeLine> = Vec::new();
         for rend in &src_rends {
@@ -1505,6 +1525,7 @@ impl Store {
                     frag_bytes,
                     lang,
                     rendition_id: rend.id.clone(),
+                    src_version_id: ver.id.clone(),
                 });
             }
         }
@@ -1563,6 +1584,7 @@ impl Store {
         // published line's draft is the one entries wait
         // for when both exist).
         let mut move_keys: Vec<(String, String, String)> = Vec::new();
+        let mut line_src: Vec<(String, String)> = Vec::new();
         for line in &lines {
             let basis_revision = match self.latest_version(&tgt_rend.id)? {
                 Some(head) => head.basis_revision,
@@ -1589,6 +1611,7 @@ impl Store {
                     draft.id.clone(),
                 ));
             }
+            line_src.push((line.src_version_id.clone(), draft.id.clone()));
             created.push(draft);
         }
         // --- re-point references standing on the merged
@@ -1605,31 +1628,73 @@ impl Store {
             author,
             "整块并入改绑：条目改钉并入草稿",
             &|entry| {
+                // A stock mark naming a version this
+                // dissolve kills comes off wherever the
+                // entry stands (the retired sweep's second
+                // branch); a claimed entry loses its mark
+                // in the conversion instead.
+                let mark_dead = entry
+                    .provisional
+                    .as_ref()
+                    .map(|w| dead_drafts.contains(&w.draft_id.0))
+                    .unwrap_or(false);
+                let clear_only = |entry: &crate::model::IndexEntry| {
+                    if mark_dead {
+                        let mut e = entry.clone();
+                        e.provisional = None;
+                        Some(e)
+                    } else {
+                        None
+                    }
+                };
                 let on_src = entry.unit_id.0 == source_id
                     || src_rend_ids.contains(&entry.rendition_id.0);
                 if !on_src {
-                    return None;
+                    return clear_only(entry);
                 }
+                // A locked entry converts only when its
+                // pin names a line's own source version —
+                // the draft born for THAT version's line;
+                // a pin on an older version of the line
+                // names a row the dissolve does not carry.
+                if let crate::model::EntryPolicy::Locked { version_id } = &entry.policy {
+                    let Some((_, draft_id)) =
+                        line_src.iter().find(|(vid, _)| vid == &version_id.0)
+                    else {
+                        return clear_only(entry);
+                    };
+                    let mut e = entry.clone();
+                    e.unit_id = crate::model::Id(target_id.to_string());
+                    e.rendition_id = crate::model::Id(tgt_rend.id.clone());
+                    e.policy = crate::model::EntryPolicy::Locked {
+                        version_id: crate::model::Id(draft_id.clone()),
+                    };
+                    e.provisional = None;
+                    return Some(e);
+                }
+                // FollowLatest: the draft born for the
+                // entry's (rendition, anchor language)
+                // line, else the rendition's first born
+                // draft (the retired sweep's own fallback).
                 let lang = self.entry_anchor_lang(entry);
-                let Some((_, _, draft_id)) = move_keys
+                let draft_id = move_keys
                     .iter()
                     .find(|(r, l, _)| r == &entry.rendition_id.0 && l == &lang)
-                else {
-                    return None;
+                    .or_else(|| {
+                        move_keys
+                            .iter()
+                            .find(|(r, _, _)| r == &entry.rendition_id.0)
+                    })
+                    .map(|(_, _, d)| d.clone());
+                let Some(draft_id) = draft_id else {
+                    return clear_only(entry);
                 };
-                if let crate::model::EntryPolicy::Locked { version_id } = &entry.policy {
-                    if dead_drafts.contains(&version_id.0) {
-                        return None;
-                    }
-                }
                 let mut e = entry.clone();
                 e.unit_id = crate::model::Id(target_id.to_string());
                 e.rendition_id = crate::model::Id(tgt_rend.id.clone());
-                if matches!(e.policy, crate::model::EntryPolicy::FollowLatest) {
-                    if let Ok(Some(head)) = self.latest_version(&entry.rendition_id.0) {
-                        if !head.semver.is_empty() {
-                            e.locked_semver = Some(head.semver.clone());
-                        }
+                if let Ok(Some(head)) = self.latest_version(&entry.rendition_id.0) {
+                    if !head.semver.is_empty() {
+                        e.locked_semver = Some(head.semver.clone());
                     }
                 }
                 e.policy = crate::model::EntryPolicy::Locked {
@@ -2064,6 +2129,7 @@ impl Store {
             let src_rend_ids: HashSet<String> =
                 snap.renditions.iter().map(|r| r.id.clone()).collect();
             let simple_semver = simple.map(|(_, t)| t.semver.clone());
+            let simple_src_rend = simple.map(|(s, _)| s.rendition_id.clone());
             let entry_rebinds = self.scan_entries_rewrite(
                 author,
                 "模块合并改绑：条目按身份改引存活模块",
@@ -2118,6 +2184,31 @@ impl Store {
                             }
                         }
                         crate::model::EntryPolicy::FollowLatest => {
+                            // Direct-bind case (the settled
+                            // simple-case rule): a follow
+                            // entry on the bound row's own
+                            // rendition follows the row into
+                            // the twin rendition and KEEPS
+                            // following — the pair stands
+                            // published, so the follow has a
+                            // live head from the start. Only
+                            // the else branch converts follows
+                            // into identity pins.
+                            if let Some(sr) = &simple_src_rend {
+                                if e.rendition_id.0 == *sr {
+                                    if let Some(dst) = simple_row
+                                        .as_deref()
+                                        .and_then(|id| row_dst.get(id))
+                                    {
+                                        e.unit_id =
+                                            crate::model::Id(target_id.to_string());
+                                        e.rendition_id =
+                                            crate::model::Id(dst.clone());
+                                        e.provisional = None;
+                                        return Some(e);
+                                    }
+                                }
+                            }
                             let lang = self.entry_anchor_lang(&e);
                             if let Some(head) =
                                 line_heads.get(&(e.rendition_id.0.clone(), lang))

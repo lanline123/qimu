@@ -1423,9 +1423,17 @@ impl Store {
             // ruling 2026-12-05 01:37): a language the
             // block merely HOLDS, with no binding row
             // reaching it, is not switchable surface for
-            // an entry — the per-page walk below notes
-            // every language a binding row actually
-            // reaches.
+            // an entry. What names a language here: the
+            // entry's own, every language of its explicit
+            // BINDING SET (the set is the entry's
+            // counterpart truth), and — in the homes loop
+            // below — the language of every home a page
+            // actually lands on, backtrack borrowings
+            // included.
+            for member in self.bound_version_set(&src.id) {
+                let member_lang = self.binding_lang_of(&member.id);
+                note_available(&mut available, &member_lang);
+            }
             let page_ids: Vec<String> = item
                 .pages
                 .clone()
@@ -1592,6 +1600,14 @@ impl Store {
                         .clone(),
                     None => None,
                 };
+                // A landed home names its language for the
+                // union: the entry can be presented in it,
+                // whether the page reached it by a direct
+                // row or by the backtrack's borrowing.
+                if let Some(h) = &h {
+                    let home_lang = self.binding_lang_of(&h.version_id);
+                    note_available(&mut available, &home_lang);
+                }
                 homes.push(h);
             }
             let mut missing_pages: Vec<String> = Vec::new();

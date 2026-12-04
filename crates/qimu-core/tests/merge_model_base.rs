@@ -357,10 +357,10 @@ fn base_lang_order_generates_from_priority_and_sync_appends() {
         .set_setting("languages", &serde_json::json!(["英语", "中文", "法语"]).to_string())
         .unwrap();
     let appended = store.sync_base_languages().unwrap();
-    assert_eq!(appended, vec!["fr"]);
+    assert_eq!(appended, vec!["法语"], "an unlisted language's code is its name");
     assert_eq!(
         store.base_lang_order(),
-        vec!["zh", "en", "ja", "fr"],
+        vec!["zh", "en", "ja", "法语"],
         "the stored order stands; the new language rides last"
     );
     // A second sync appends nothing.
@@ -369,84 +369,124 @@ fn base_lang_order_generates_from_priority_and_sync_appends() {
     // then appends configured languages the table does
     // not name (ja left the content list above, so it
     // no longer rides the read-merge at all).
-    store.set_base_lang_order(&["fr".into(), "zh".into()]).unwrap();
-    assert_eq!(store.base_lang_order(), vec!["fr", "zh", "en"]);
+    store.set_base_lang_order(&["法语".into(), "zh".into()]).unwrap();
+    assert_eq!(store.base_lang_order(), vec!["法语", "zh", "en"]);
 }
 
 #[test]
 fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() {
-    let (_root, store) = temp_store("setbase");
-    let group = store.create_group("G").unwrap();
-    let (unit_id, rend_id, zh_id) =
-        import_one_unit(&store, &group.id, "u.pptx", &["第一页", "第二页"]);
-    let zh = store.get_version(&zh_id).unwrap();
-    let rend = store.get_rendition(&rend_id).unwrap();
-    let en_rend = store
-        .get_or_create_rendition(&unit_id, &rend.form, "en")
+    // Seeded rows (the lang_switch test files' pattern):
+    // counterpart versions hold DISTINCT page entities,
+    // as real translated versions do — a page home is
+    // found by entity, so shared ids would land wrongly.
+    let root = {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qimu-mergemodel-setbase-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    };
+    fn version_sql(
+        id: &str,
+        rendition: &str,
+        created_ms: i64,
+        pages: &[&str],
+        lang: &str,
+    ) -> String {
+        let pages_json: Vec<String> = pages
+            .iter()
+            .map(|p| {
+                format!("{{\"id\":\"{p}\",\"fp\":\"fp-{p}\",\"title\":\"{p}\"}}")
+            })
+            .collect();
+        format!(
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES('{id}', '{rendition}', '1.0.0', 1, 0, 0, 1, 'tester', '', {created_ms}, '', {}, '[{}]', 'normal', '{lang}');",
+            pages.len(),
+            pages_json.join(",")
+        )
+    }
+    {
+        let store = Store::open(&root).unwrap();
+        drop(store);
+        let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'std', 'en');
+             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-ja', 'u1', 'std', 'ja');
+             {}
+             {}
+             {}",
+            version_sql("v-zh", "r-zh", 1, &["pg_1", "pg_2"], "zh"),
+            version_sql("v-en", "r-en", 2, &["pg_1e", "pg_2e"], "en"),
+            version_sql("v-ja", "r-ja", 3, &["pg_1j"], "ja"),
+        ))
         .unwrap();
-    let en = insert_version(&store, &en_rend.id, SemVer::new(1, 0, 0), &zh);
-    let en = store.set_version_language(&en.id, "en").unwrap();
-    let ja_rend = store
-        .get_or_create_rendition(&unit_id, &rend.form, "ja")
-        .unwrap();
-    let ja = insert_version(&store, &ja_rend.id, SemVer::new(1, 0, 0), &zh);
-    assert_eq!(ja.lang, "ja");
+        drop(conn);
+    }
+    let store = Store::open(&root).unwrap();
+    let item = |v: &str| LangSwitchItem {
+        version_id: v.to_string(),
+        pages: None,
+    };
 
     // No bindings anywhere: switching zh -> en is
     // MISSING with no home — the retired positional
     // derivation would have paired the same-block rows.
-    let out = store.lang_switch_resolve(
-        &[LangSwitchItem { version_id: zh.id.clone(), pages: None }],
-        "en",
-    );
+    // (The version's binding set is itself alone, so
+    // the base fallback has nothing to offer either.)
+    let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     assert_eq!(out.entries[0].state, "missing");
     assert!(
         out.entries[0].home.as_ref().map(|h| h.version_id.is_empty()).unwrap_or(true),
         "an unbound pair names no home: {:?}",
         out.entries[0].home
     );
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
 
     // Bind zh <-> en page by page: both directions
     // switch as bound.
-    store.add_page_binding(&unit_id, &zh.id, 0, &en.id, 0, "manual", "tester").unwrap();
-    store.add_page_binding(&unit_id, &zh.id, 1, &en.id, 1, "manual", "tester").unwrap();
-    let out = store.lang_switch_resolve(
-        &[LangSwitchItem { version_id: zh.id.clone(), pages: None }],
-        "en",
-    );
+    store.add_page_binding("u1", "v-zh", 0, "v-en", 0, "manual", "tester").unwrap();
+    store.add_page_binding("u1", "v-zh", 1, "v-en", 1, "manual", "tester").unwrap();
+    let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     assert_eq!(out.entries[0].state, "bound");
-    assert_eq!(out.entries[0].home.as_ref().unwrap().version_id, en.id);
-    let back = store.lang_switch_resolve(
-        &[LangSwitchItem { version_id: en.id.clone(), pages: None }],
-        "zh",
-    );
+    assert_eq!(out.entries[0].home.as_ref().unwrap().version_id, "v-en");
+    let back = store.lang_switch_resolve(&[item("v-en")], "zh");
     assert_eq!(back.entries[0].state, "bound");
-    assert_eq!(back.entries[0].home.as_ref().unwrap().version_id, zh.id);
+    assert_eq!(back.entries[0].home.as_ref().unwrap().version_id, "v-zh");
 
     // Bind ja into the set (one page): the set is now
-    // {zh, en, ja}. A language with no member (fr)
-    // falls back to the set's BASE version — zh, the
-    // earliest in the default base order — presented
-    // as a missing result carrying the base home, its
-    // entry locked to the base, pairs marked missing.
-    store.add_page_binding(&unit_id, &zh.id, 0, &ja.id, 0, "manual", "tester").unwrap();
-    let out = store.lang_switch_resolve(
-        &[LangSwitchItem { version_id: en.id.clone(), pages: None }],
-        "fr",
-    );
+    // {v-zh, v-en, v-ja}. A language with no member (fr)
+    // falls back to the set's BASE version — v-zh, the
+    // earliest in the default base order — presented as
+    // a missing result carrying the base home, its entry
+    // locked to the base, its pairs marked missing.
+    store.add_page_binding("u1", "v-zh", 0, "v-ja", 0, "manual", "tester").unwrap();
+    let out = store.lang_switch_resolve(&[item("v-en")], "fr");
     let r = &out.entries[0];
     assert_eq!(r.state, "missing");
     let home = r.home.as_ref().expect("the fallback names a home");
-    assert_eq!(home.version_id, zh.id, "the base is the set's earliest base-order member");
+    assert_eq!(home.version_id, "v-zh", "the base is the set's earliest base-order member");
     let fb_entry = r.entry.as_ref().expect("the fallback carries an entry");
     assert!(matches!(
         &fb_entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == zh.id
+        EntryPolicy::Locked { version_id } if version_id.0 == "v-zh"
     ));
     assert!(
         r.pairs.iter().all(|p| p.marked_missing),
         "fallback pairs are marked missing: {:?}",
         r.pairs
+    );
+    // The union names the whole set: own language first,
+    // then the set's members in standing order.
+    assert_eq!(
+        out.available_langs,
+        vec!["en".to_string(), "zh".to_string(), "ja".to_string()]
     );
 
     // Reorder the base table (ja first): the base of
@@ -454,15 +494,14 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
     store
         .set_base_lang_order(&["ja".into(), "zh".into(), "en".into()])
         .unwrap();
-    let out = store.lang_switch_resolve(
-        &[LangSwitchItem { version_id: en.id.clone(), pages: None }],
-        "fr",
-    );
+    let out = store.lang_switch_resolve(&[item("v-en")], "fr");
     assert_eq!(
         out.entries[0].home.as_ref().unwrap().version_id,
-        ja.id,
+        "v-ja",
         "the base follows the base order, not the content priority"
     );
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
