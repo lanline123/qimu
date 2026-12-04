@@ -117,7 +117,8 @@ use content_detail::{
     resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
     store_my_note, unit_note_shown, unit_notes_payload, unit_page_is_selected,
     unit_page_note_click, unit_page_targets, unit_versions, ContentWriteCtx, DetailAct,
-    RendRow, UnitDeckView, UnitState, UnitVersion, UnitVisualSel,
+    RendRow, TranslateBatch, TranslateJob, TranslatePlan, UnitDeckView, UnitState,
+    UnitVersion, UnitVisualSel,
 };
 use content_light::{light_pages_of, BindCardHit, LightCtx, LightPage, LightState};
 use deck_bar::*;
@@ -442,6 +443,12 @@ enum ConfirmAction {
     /// the message (its body carries the cache file's
     /// path), and confirming it changes nothing.
     Acknowledge,
+    /// Toolbar AI translation (user ruling 2026-12-04):
+    /// the affirmative answer to the batch's ONE
+    /// "already has the target language" confirmation —
+    /// the listed per-version jobs join the translate
+    /// batch (or start it).
+    TranslateExisting(Vec<TranslateJob>),
     /// Page edit lock (phase 1, design §5.5): the
     /// contention dialog's affirmative answer — try the
     /// claim again for the same unit/version/page; still
@@ -480,6 +487,10 @@ struct IndexCover {
 enum TranslateEvent {
     Progress(u64, usize, usize),
     Done(u64, Result<Value, String>),
+    /// The toolbar seat's classification of one selection
+    /// (prep worker): which versions translate at once and
+    /// which wait for the re-translate confirmation.
+    Prep(u64, TranslatePlan),
 }
 
 struct App {
@@ -1049,6 +1060,18 @@ struct App {
     /// worker at spawn; events from an older generation belong to
     /// the previous account and are dropped, never applied.
     translate_gen: u64,
+    /// Toolbar AI translation (convergence, user ruling
+    /// 2026-12-04): the standing batch a toolbar pick set
+    /// running — per-version jobs drained one at a time
+    /// through the same worker channel as every other run.
+    translate_batch: Option<TranslateBatch>,
+    /// A selection classification (prep) is in flight: the
+    /// seat shows its busy face until the plan lands.
+    translate_prepping: bool,
+    /// (refused, same-language) tallies held while the
+    /// re-translate confirmation stands open, so the batch
+    /// its affirmative answer starts can report them.
+    translate_prep_notes: Option<(usize, usize)>,
     /// PPT import: worker channel plus, while an import runs on
     /// its worker thread, the deck name for the in-progress
     /// readout. The import itself (base64, parse, split, verify,
@@ -1554,6 +1577,9 @@ impl App {
             translate_rx,
             translating: None,
             translate_gen: 0,
+            translate_batch: None,
+            translate_prepping: false,
+            translate_prep_notes: None,
             import_tx,
             import_rx,
             importing: None,
@@ -2536,55 +2562,19 @@ impl eframe::App for App {
                         continue;
                     }
                     let finished = self.translating.take();
-                    match res {
-                        Ok(v) => {
-                            let runs = i(&v, "translated_runs");
-                            let gloss = v.get("glossary");
-                            let gget = |k: &str| {
-                                gloss
-                                    .and_then(|g| g.get(k))
-                                    .and_then(|x| x.as_i64())
-                                    .unwrap_or(0)
-                            };
-                            let mut m = if s(&v, "provider") == "stub" {
-                                format!("已生成 stub 占位草稿（{runs} 个文本；未配置真实 AI，仅供流程预览，待校对）")
-                            } else {
-                                format!("译文草稿已生成（{runs} 个文本，待校对）")
-                            };
-                            if gget("repaired") > 0 {
-                                m += &format!("；术语已强制修正 {} 处", gget("repaired"));
-                            }
-                            if gget("unresolved") > 0 {
-                                m += &format!("；术语未命中 {} 处，请人工校对", gget("unresolved"));
-                            }
-                            if let Some((uid, _, _)) = finished {
-                                // Reload in place ONLY when the
-                                // translated block's detail frame is
-                                // the one on screen (audit H1): from
-                                // anywhere else, navigating there
-                                // would pop the frame the user is on
-                                // and silently discard its unsaved
-                                // drafts. The translation is saved
-                                // server-side; opening the block
-                                // later reads it fresh.
-                                let on_frame = matches!(
-                                    self.content.stack.top(),
-                                    ContentFrame::Unit(st) if st.unit_id == uid
-                                );
-                                if on_frame {
-                                    self.say(m);
-                                    self.reload_unit_detail(&uid);
-                                } else {
-                                    self.say(format!(
-                                        "{m}（译文已写入该模块，打开时即为最新）"
-                                    ));
-                                }
-                            } else {
-                                self.say(m);
-                            }
-                        }
-                        Err(e) => self.say(format!("翻译失败：{e}")),
+                    // The landing itself lives with the seat
+                    // (content_detail/translate.rs): inside a
+                    // toolbar batch it records and kicks the
+                    // next job; outside one it speaks the
+                    // single-run result exactly as before.
+                    self.on_translate_done(res, finished);
+                }
+                TranslateEvent::Prep(g, plan) => {
+                    if g != self.translate_gen {
+                        continue;
                     }
+                    self.translate_prepping = false;
+                    self.apply_translate_plan(plan);
                 }
             }
             ctx.request_repaint();
@@ -3329,6 +3319,9 @@ impl App {
         if confirmed {
             match c.action {
                 ConfirmAction::Acknowledge => {}
+                ConfirmAction::TranslateExisting(jobs) => {
+                    self.enqueue_translate_existing(jobs)
+                }
                 ConfirmAction::RetryEditOpen {
                     unit,
                     version,

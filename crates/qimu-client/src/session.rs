@@ -1405,6 +1405,13 @@ impl App {
         // this context (audit H1).
         self.translating = None;
         self.translate_gen += 1;
+        // The toolbar translation batch and its prep belong
+        // to the same context: a standing batch must not
+        // land its summary (or its confirmation's jobs) in
+        // the next account's library.
+        self.translate_batch = None;
+        self.translate_prepping = false;
+        self.translate_prep_notes = None;
         // Phase-1 (design §5.1): the dirty set dies with the
         // context that marked it — same point as the generation
         // bumps — or the next frame would consume the previous

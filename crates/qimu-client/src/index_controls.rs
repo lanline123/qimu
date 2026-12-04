@@ -812,6 +812,12 @@ impl App {
                     st.wall_lang_pin = None;
                 }
             }
+            // AI translation seat (user ruling 2026-12-04):
+            // one standing toolbar button beside this Swap
+            // seat — the current selection decides the
+            // objects, the seat's own language menu decides
+            // this run's target language.
+            self.translate_toolbar_seat(ui, icons);
             tool_vsep(ui);
             self.index.overview_controls.ui(ui, icons, overview);
         });

@@ -83,7 +83,6 @@ impl App {
         // (.dsec margin-top 20, DIFFERENCES 差 25) stacked on
         // top of the framed box's own composite.
         self.unit_thumbs_ui(ui, st, &rows, &shown, &mut acts);
-        self.unit_translate_ui(ui, st, &shown);
         self.unit_history_ui(ui, st, &mut acts);
         let unit_id = st.unit_id.clone();
         // The bind confirm flow reads the frame's own binding

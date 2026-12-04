@@ -1055,3 +1055,19 @@
 	加成员失败：	Failed to add member:
 	{name} · 组长 {owner}	{name} · Group leader {owner}
 	成员：{members}	Members: {members}
+	翻译中…	Translating…
+	先选择要翻译的对象	Select content to translate first
+	这些模块已有目标语言版本	These modules already have a version in the target language
+	以下模块已有目标语言版本	The following modules already have a version in the target language
+	等 {n} 个模块	and {n} modules in total
+	重新翻译将再生成一份译文草稿，已有版本不会被改动。	Re-translating will generate a new translation draft; existing versions will not be changed.
+	继续翻译	Translate anyway
+	所选版本已是{lang}，无需翻译	The selected version is already in {lang}; nothing to translate
+	未找到可翻译的版本	No translatable version was found
+	已生成 {n} 份 stub 占位草稿（未配置真实 AI，仅供流程预览，待校对）	Generated {n} stub placeholder drafts (no real AI configured; flow preview only, pending proofreading)
+	译文草稿已生成 {n} 份（共 {runs} 个文本，待校对）	Generated {n} translation drafts ({runs} text runs in total, pending proofreading)
+	术语已强制修正 {n} 处	Glossary forcibly corrected in {n} places
+	术语未命中 {n} 处，请人工校对	{n} glossary terms missed; please proofread manually
+	{n} 个模块翻译失败（{name}：{err}）	{n} modules failed to translate ({name}: {err})
+	另有 {n} 个模块不在本地库中，已跳过	{n} more modules are not in the local library and were skipped
+	语言切换查看中，请先切回原文	Language switch view is active; switch back to the original language first

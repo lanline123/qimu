@@ -55,6 +55,7 @@ pub(super) use actions::*;
 pub(super) use write::*;
 pub(super) use select::*;
 pub(super) use state::*;
+pub(super) use translate::{TranslateBatch, TranslateJob, TranslatePlan};
 
 #[cfg(test)]
 mod tests {

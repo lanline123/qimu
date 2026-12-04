@@ -229,7 +229,6 @@ pub(crate) struct UnitState {
     /// not file (a failed save): its editor stays open with
     /// its buffer — the #212 failure discipline.
     pub(crate) notes_edit_failed: Option<usize>,
-    pub(crate) translate_to: String,
     /// Set by the frame's own close actions （返回 / 删除模块）;
     /// the dispatcher pops instead of putting the frame back.
     pub(crate) closed: bool,
@@ -291,7 +290,6 @@ impl UnitState {
             notes_tracks: std::collections::HashMap::new(),
             notes_mine_edit: std::collections::HashMap::new(),
             notes_edit_failed: None,
-            translate_to: String::new(),
             closed: false,
         }
     }
