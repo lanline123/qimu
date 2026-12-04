@@ -20,8 +20,18 @@ mod pick;
 
 
 pub(super) struct IndexState {
-    /// 概览按文件夹筛选（页级：概览帧与导航树共用）。
+    /// 概览文件夹选择（页级：概览帧与导航树共用）——双态口径
+    /// （用户裁定 2026-12-04）下这是定位/落点选择：详情态的
+    /// 归属夹回显、新建索引的落点读它；它本身不再筛选墙面。
     pub(super) overview_folder: Option<String>,
+    /// 文件夹筛选锚点（双击进入）：概览分区与显示序按它算
+    /// 子树集（index_selection_folder_set）。None = 不筛选。
+    pub(super) overview_filter: Option<String>,
+    /// 概览的一次性滚动意图（单击文件夹登记，概览渲染时
+    /// 消费）：Some(None) = 回到顶部，Some(Some(id)) = 滚到
+    /// 该夹的节（"" = 根目录节）。与 #30 scroll_intent 同
+    /// 纪律：滚动由手势驱动，永不由选择差派生。
+    pub(super) overview_scroll: Option<Option<String>>,
     pub(super) overview_controls: IndexOverviewControls,
     pub(super) stack: NavStack<IndexFrame>,
 }
@@ -30,6 +40,8 @@ impl Default for IndexState {
     fn default() -> Self {
         Self {
             overview_folder: None,
+            overview_filter: None,
+            overview_scroll: None,
             overview_controls: IndexOverviewControls::default(),
             stack: NavStack::new(IndexFrame::Overview(OverviewState::default())),
         }
@@ -1166,7 +1178,23 @@ impl App {
             _ => (false, self.index.overview_folder.clone()),
         };
         let previous = selected.clone();
-        self.folder_tree(ui, &mut selected, true, "index");
+        let anchor = self.index.overview_filter.clone();
+        let gestures = self.folder_tree(ui, &mut selected, true, "index", anchor.as_deref());
+        if let Some(dbl) = gestures.double_clicked {
+            // 双击：进入（或换锚）筛选态——概览只显该夹子树
+            // （双态口径，用户裁定 2026-12-04，取代 2026-12-02
+            // 的「点父夹即筛选」：筛选的门改在双击上）。
+            self.index.overview_filter = Some(dbl);
+        } else if gestures.clicked.is_some() {
+            // 单击：默认态——退出筛选，墙面回全量；概览帧上
+            // 的单击同时登记一次性滚动意图，滚到该夹的节。
+            // 详情态的单击只弹回概览（与 #30 详情点夹不滚的
+            // 纪律一致），不登记滚动。
+            self.index.overview_filter = None;
+            if !in_detail {
+                self.index.overview_scroll = Some(selected.clone());
+            }
+        }
         if in_detail && selected != previous {
             self.index.stack.pop_to(0);
         }

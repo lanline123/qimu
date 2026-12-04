@@ -11,6 +11,16 @@ use super::*;
 /// on push, destroyed on pop).
 pub(crate) struct ContentState {
     pub(crate) folder_filter: Option<String>,
+    /// The folder tree's filter anchor (dual-state tree,
+    /// user ruling 2026-12-04): set by a double-click on a
+    /// folder row, cleared by any plain click. While it is
+    /// Some, the wall narrows to the anchor's subtree (each
+    /// subtree folder still rendering its own block); the
+    /// Some("") sentinel anchors on the folder-less tail
+    /// group alone. `folder_filter` above stays the plain
+    /// selection — the locate / create / import landing —
+    /// in both states.
+    pub(crate) folder_anchor: Option<String>,
     /// One-shot scroll intent for the content wall, registered
     /// by exactly one action: a sidebar folder click made while
     /// the wall itself is the visible frame (see ct_nav_body).
@@ -45,6 +55,7 @@ impl Default for ContentState {
     fn default() -> Self {
         Self {
             folder_filter: None,
+            folder_anchor: None,
             scroll_intent: None,
             import_group: String::new(),
             cache_open: false,

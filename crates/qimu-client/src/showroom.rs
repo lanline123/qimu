@@ -32,6 +32,15 @@ pub(super) struct ShowroomState {
     /// the org zone afterwards is never overridden.
     pub(super) org_landing_done: bool,
     pub(super) folder: Option<String>,
+    /// The org zone tree's filter anchor (dual-state tree,
+    /// user ruling 2026-12-04): set by a double-click on a
+    /// showroom-scope folder row, cleared by any plain
+    /// click (and by the sidebar's scope / group picks,
+    /// which clear `folder` the same way). While it is
+    /// Some, the org wall shows the anchor's subtree in
+    /// the folder presentation; `folder` above stays the
+    /// plain selection in both states.
+    pub(super) folder_anchor: Option<String>,
     /// Selected folder of the library scope's tree (rendered in
     /// the 我的 zone below its fixed view rows; folderfix
     /// 2026-11-30 — the tree is the scope's only listing
@@ -42,8 +51,18 @@ pub(super) struct ShowroomState {
     /// honors under a selected folder (move-to-folder, user
     /// ruling 2026-12-02).
     pub(super) library_folder: Option<String>,
+    /// The library tree's filter anchor (dual-state tree,
+    /// user ruling 2026-12-04): while it is Some, the
+    /// library wall's local-decks group narrows to the
+    /// anchor's subtree; the plain selection above no
+    /// longer narrows anything by itself.
+    pub(super) library_anchor: Option<String>,
     /// Same, for the inbox scope's tree in the 分享 zone.
     pub(super) inbox_folder: Option<String>,
+    /// The inbox tree's filter anchor (dual-state tree,
+    /// user ruling 2026-12-04): while it is Some, the
+    /// inbox wall narrows to the anchor's subtree.
+    pub(super) inbox_anchor: Option<String>,
     pub(super) library_view: usize,
     pub(super) share_source: usize,
     /// The org zone's sidebar scope filter (org slice
@@ -114,8 +133,11 @@ impl Default for ShowroomState {
             zone: std::env::var("QIMU_ZONE").unwrap_or_else(|_| "org".into()),
             org_landing_done: false,
             folder: None,
+            folder_anchor: None,
             library_folder: None,
+            library_anchor: None,
             inbox_folder: None,
+            inbox_anchor: None,
             library_view: 0,
             share_source: 0,
             all_filter: 0,

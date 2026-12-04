@@ -1452,6 +1452,9 @@ impl App {
         self.showroom.multi.clear();
         self.showroom.group_id = None;
         self.showroom.folder = None;
+        self.showroom.folder_anchor = None;
+        self.showroom.library_anchor = None;
+        self.showroom.inbox_anchor = None;
         // Derived caches (refetched / rebuilt on next refresh).
         self.index_covers.clear();
         self.index_tags.clear();
@@ -1461,6 +1464,8 @@ impl App {
         // (view state only — the data itself is local, below).
         self.index.stack = NavStack::new(IndexFrame::Overview(OverviewState::default()));
         self.index.overview_folder = None;
+        self.index.overview_filter = None;
+        self.index.overview_scroll = None;
         self.workspace_controls = WorkspaceControls::default();
         // Working lists: local-library property while it is open
         // (refresh_local owns them); server-fed in the fallback.

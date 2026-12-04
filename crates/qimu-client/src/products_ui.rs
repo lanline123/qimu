@@ -426,6 +426,21 @@ impl App {
             });
         }
         ui.add_space(2.0);
+        // Dual-state rows (user ruling 2026-12-04), the
+        // product tree's own form of the shared caliber:
+        // a plain click selects (create target / delete
+        // focus), retires any filter and registers the
+        // wall's scroll landing; a double-click anchors
+        // the filter on the row's folder — drawn with the
+        // shared tree's anchor mark, a short accent bar at
+        // the row's right edge.
+        let paint_anchor = |ui: &egui::Ui, rect: egui::Rect| {
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(rect.max.x - 6.0, rect.center().y - 7.0),
+                egui::pos2(rect.max.x - 3.0, rect.center().y + 7.0),
+            );
+            ui.painter().rect_filled(bar, 2.0, palette_color(ACCENT));
+        };
         if tree_row(
             ui,
             self.products.folder_sel.is_none(),
@@ -437,6 +452,7 @@ impl App {
         .clicked()
         {
             self.products.folder_sel = None;
+            self.products.folder_filter = None;
             self.products.stack.pop_to(0);
         }
         for f in self.products.folders.clone() {
@@ -447,17 +463,25 @@ impl App {
                 .iter()
                 .filter(|p| s(p, "folder_id") == fid)
                 .count();
-            if tree_row(
+            let resp = tree_row(
                 ui,
                 self.products.folder_sel.as_deref() == Some(fid.as_str()),
                 0.0,
                 Some(ChromeIcon::Folder),
                 &format!("{} · {}", s(&f, "name"), count),
                 12.5,
-            )
-            .clicked()
-            {
-                self.products.folder_sel = Some(fid);
+            );
+            if self.products.folder_filter.as_deref() == Some(fid.as_str()) {
+                paint_anchor(ui, resp.rect);
+            }
+            if resp.double_clicked() {
+                self.products.folder_sel = Some(fid.clone());
+                self.products.folder_filter = Some(fid);
+                self.products.stack.pop_to(0);
+            } else if resp.clicked() {
+                self.products.folder_sel = Some(fid.clone());
+                self.products.folder_filter = None;
+                self.products.folder_scroll = Some(fid);
                 self.products.stack.pop_to(0);
             }
         }
@@ -467,17 +491,25 @@ impl App {
             .iter()
             .filter(|p| p["folder_id"].is_null())
             .count();
-        if tree_row(
+        let resp = tree_row(
             ui,
             self.products.folder_sel.as_deref() == Some(""),
             0.0,
             Some(ChromeIcon::Folder),
             &format!("未分组 · {unfiled}"),
             12.5,
-        )
-        .clicked()
-        {
+        );
+        if self.products.folder_filter.as_deref() == Some("") {
+            paint_anchor(ui, resp.rect);
+        }
+        if resp.double_clicked() {
             self.products.folder_sel = Some(String::new());
+            self.products.folder_filter = Some(String::new());
+            self.products.stack.pop_to(0);
+        } else if resp.clicked() {
+            self.products.folder_sel = Some(String::new());
+            self.products.folder_filter = None;
+            self.products.folder_scroll = Some(String::new());
             self.products.stack.pop_to(0);
         }
         if let Some(fid) = self.products.folder_sel.clone() {
@@ -490,6 +522,9 @@ impl App {
                         Some(json!({})),
                     ) {
                         Ok(_) => {
+                            if self.products.folder_filter.as_deref() == Some(fid.as_str()) {
+                                self.products.folder_filter = None;
+                            }
                             self.products.folder_sel = None;
                             self.products.stale = true;
                             self.msg = "文件夹已删除，产品已移出分组".into();
@@ -531,7 +566,10 @@ impl App {
         self.products
             .items
             .iter()
-            .filter(|p| match &self.products.folder_sel {
+            // The filter anchor narrows the list (dual-state
+            // tree, user ruling 2026-12-04); the plain
+            // selection no longer does.
+            .filter(|p| match &self.products.folder_filter {
                 None => true,
                 Some(fid) if fid.is_empty() => p["folder_id"].is_null(),
                 Some(fid) => s(p, "folder_id") == *fid,
@@ -543,6 +581,11 @@ impl App {
 
     fn pd_wall(&mut self, ui: &mut egui::Ui) {
         self.products.frame_rects.clear();
+        // The sidebar click's one-shot scroll landing
+        // (dual-state tree, user ruling 2026-12-04), spent
+        // on the matching group inside the scroll area
+        // below.
+        let scroll_target = self.products.folder_scroll.take();
         let items = self.pd_filtered_items();
         page_title_bar(ui, |ui| {
             ui.horizontal(|ui| {
@@ -576,64 +619,81 @@ impl App {
         // Folder-grouped flow (user ruling 2026-12-01): the
         // wall takes the page board's content-box form — each
         // folder's products render as one block under a folder
-        // title row, instead of one flat grid. The sidebar
-        // selection keeps its filtering semantics (it stays
-        // the create target and the delete focus); what
-        // changes is only that the shown set carries its
-        // folder titles: 全部 shows every non-empty folder
-        // group in sidebar order plus the unfiled products as
-        // one untitled closing group (the page flow's
-        // folder-less group wears no fake title either), a
-        // selected folder shows its own title row, and 未分组
-        // shows no title. A product whose folder_id points at
-        // a folder the list no longer holds joins the unfiled
-        // group, so 全部 never drops a card the flat grid
-        // showed.
-        let groups: Vec<(Option<String>, Vec<Value>)> = match &self.products.folder_sel {
-            None => {
-                let mut out: Vec<(Option<String>, Vec<Value>)> = Vec::new();
-                for f in &self.products.folders {
-                    let fid = s(f, "id");
-                    let group: Vec<Value> = items
+        // title row, instead of one flat grid. The shown set
+        // carries its folder titles: with no filter anchor,
+        // every non-empty folder group renders in sidebar
+        // order plus the unfiled products as one untitled
+        // closing group (the page flow's folder-less group
+        // wears no fake title either); a folder anchor shows
+        // its own title row, and the 未分组 anchor shows no
+        // title. Under the dual-state tree (user ruling
+        // 2026-12-04) the grouping keys on the filter anchor,
+        // not the selection — the selection stays the create
+        // target and the delete focus only. A product whose
+        // folder_id points at a folder the list no longer
+        // holds joins the unfiled group, so the unfiltered
+        // wall never drops a card the flat grid showed.
+        // Each group also carries its folder id (None for
+        // the unfiled group) so the scroll landing can find
+        // its group.
+        let groups: Vec<(Option<String>, Option<String>, Vec<Value>)> =
+            match &self.products.folder_filter {
+                None => {
+                    let mut out: Vec<(Option<String>, Option<String>, Vec<Value>)> = Vec::new();
+                    for f in &self.products.folders {
+                        let fid = s(f, "id");
+                        let group: Vec<Value> = items
+                            .iter()
+                            .filter(|p| s(p, "folder_id") == fid)
+                            .cloned()
+                            .collect();
+                        if !group.is_empty() {
+                            out.push((Some(fid), Some(s(f, "name")), group));
+                        }
+                    }
+                    let unfiled: Vec<Value> = items
                         .iter()
-                        .filter(|p| s(p, "folder_id") == fid)
+                        .filter(|p| {
+                            let fid = s(p, "folder_id");
+                            fid.is_empty()
+                                || !self
+                                    .products
+                                    .folders
+                                    .iter()
+                                    .any(|f| s(f, "id") == fid)
+                        })
                         .cloned()
                         .collect();
-                    if !group.is_empty() {
-                        out.push((Some(s(f, "name")), group));
+                    if !unfiled.is_empty() {
+                        out.push((None, None, unfiled));
                     }
+                    out
                 }
-                let unfiled: Vec<Value> = items
-                    .iter()
-                    .filter(|p| {
-                        let fid = s(p, "folder_id");
-                        fid.is_empty()
-                            || !self
-                                .products
-                                .folders
-                                .iter()
-                                .any(|f| s(f, "id") == fid)
-                    })
-                    .cloned()
-                    .collect();
-                if !unfiled.is_empty() {
-                    out.push((None, unfiled));
+                Some(fid) if fid.is_empty() => vec![(None, None, items.clone())],
+                Some(fid) => {
+                    let name = self.product_folder_name(fid);
+                    let title = if name.is_empty() { None } else { Some(name) };
+                    vec![(Some(fid.clone()), title, items.clone())]
                 }
-                out
-            }
-            Some(fid) if fid.is_empty() => vec![(None, items.clone())],
-            Some(fid) => {
-                let name = self.product_folder_name(fid);
-                let title = if name.is_empty() { None } else { Some(name) };
-                vec![(title, items.clone())]
-            }
-        };
+            };
         egui::ScrollArea::vertical().show(ui, |ui| {
             let (columns, width) = showroom_columns(ui, 280.0);
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-            for (gi, (title, group)) in groups.iter().enumerate() {
+            for (gi, (gfid, title, group)) in groups.iter().enumerate() {
                 if gi > 0 {
                     ui.add_space(14.0);
+                }
+                if let Some(want) = &scroll_target {
+                    // The click's landing: this group is the
+                    // one the sidebar click named (the
+                    // unfiled group answers to "").
+                    let hit = match gfid {
+                        None => want.is_empty(),
+                        Some(f) => f == want,
+                    };
+                    if hit {
+                        ui.scroll_to_rect(ui.cursor(), Some(egui::Align::TOP));
+                    }
                 }
                 if let Some(name) = title {
                     // The folder title row, in the page wall's
@@ -1469,8 +1529,22 @@ impl App {
 /// not hold — shared or dispatched ones).
 pub(super) struct ProductsState {
     /// Folder selection: None = every folder; Some(id) = that
-    /// folder; Some("") = 未分组 (folder_id null).
+    /// folder; Some("") = 未分组 (folder_id null). Under the
+    /// dual-state tree (user ruling 2026-12-04) this is the
+    /// plain selection only — the create target and the
+    /// delete focus; it no longer filters the wall.
     pub(super) folder_sel: Option<String>,
+    /// The folder tree's filter anchor (dual-state tree,
+    /// user ruling 2026-12-04): set by a double-click on a
+    /// folder row (product folders are flat, so the anchor's
+    /// subtree is the folder itself; Some("") anchors on
+    /// 未分组）, cleared by any plain click. While it is
+    /// Some, the wall and the item filter narrow to it.
+    pub(super) folder_filter: Option<String>,
+    /// One-shot scroll intent for the wall (a plain folder
+    /// click): the folder id to land on, "" for the 未分组
+    /// group. Taken by pd_wall on its next render.
+    pub(super) folder_scroll: Option<String>,
     pub(super) search: String,
     /// The product list cache (list payload rows, each with
     /// material_count). Fed by reread_products.
@@ -1506,6 +1580,8 @@ impl Default for ProductsState {
     fn default() -> Self {
         Self {
             folder_sel: None,
+            folder_filter: None,
+            folder_scroll: None,
             search: String::new(),
             items: Vec::new(),
             folders: Vec::new(),

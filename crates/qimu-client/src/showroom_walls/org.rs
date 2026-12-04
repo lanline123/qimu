@@ -43,7 +43,7 @@ impl App {
     /// plaza zone's cards assumed.
     pub(crate) fn org_order_mode(&self) -> bool {
         self.showroom.zone == "org"
-            && self.showroom.folder.is_none()
+            && self.showroom.folder_anchor.is_none()
             && matches!(self.showroom.all_filter, 0 | 2)
     }
 
@@ -51,7 +51,13 @@ impl App {
     /// four presentations of the one derived visible set,
     /// picked by the sidebar state. See the module doc.
     pub(crate) fn org_view(&mut self, ui: &mut egui::Ui) {
-        if self.showroom.folder.is_some() {
+        if self.showroom.folder_anchor.is_some() {
+            // The filter state (dual-state tree, user
+            // ruling 2026-12-04): the anchor's subtree in
+            // the folder presentation. The plain folder
+            // selection no longer routes the wall here —
+            // without an anchor the presentations below
+            // run regardless of it.
             self.plaza_wall_body(ui);
             return;
         }

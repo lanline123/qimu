@@ -2434,11 +2434,26 @@ impl eframe::App for App {
                         if self.content.folder_filter.as_deref() == Some(id.as_str()) {
                             self.content.folder_filter = None;
                         }
+                        if self.content.folder_anchor.as_deref() == Some(id.as_str()) {
+                            self.content.folder_anchor = None;
+                        }
                         if self.showroom.folder.as_deref() == Some(id.as_str()) {
                             self.showroom.folder = None;
                         }
+                        if self.showroom.folder_anchor.as_deref() == Some(id.as_str()) {
+                            self.showroom.folder_anchor = None;
+                        }
+                        if self.showroom.library_anchor.as_deref() == Some(id.as_str()) {
+                            self.showroom.library_anchor = None;
+                        }
+                        if self.showroom.inbox_anchor.as_deref() == Some(id.as_str()) {
+                            self.showroom.inbox_anchor = None;
+                        }
                         if self.index.overview_folder.as_deref() == Some(id.as_str()) {
                             self.index.overview_folder = None;
+                        }
+                        if self.index.overview_filter.as_deref() == Some(id.as_str()) {
+                            self.index.overview_filter = None;
                         }
                         // Plaza assignments homed in the deleted
                         // folder follow the same lift/trash

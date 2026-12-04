@@ -273,15 +273,23 @@ impl App {
     /// passes everything, exactly as before), shared by the
     /// wall render and the selection display order.
     pub(crate) fn inbox_wall_items(&self) -> Vec<Value> {
+        // Dual-state tree (user ruling 2026-12-04): the
+        // folder test narrows on the inbox tree's filter
+        // anchor's subtree only; the plain folder
+        // selection filters nothing (it is the tree's
+        // locate / drag seat).
+        let anchor_set = self
+            .showroom
+            .inbox_anchor
+            .as_ref()
+            .map(|a| self.folder_subtree_set("inbox", a));
         self.inbox
             .iter()
             .filter(|item| Self::share_matches_source(item, self.showroom.share_source))
             .filter(|item| !self.showroom.inbox_unsaved_only || !self.share_in_library(item))
-            .filter(|item| {
-                self.folder_filter_ok(
-                    &self.showroom.inbox_folder,
-                    &self.inbox_folder_of(&s(item, "item_id")),
-                )
+            .filter(|item| match &anchor_set {
+                None => true,
+                Some(set) => set.contains(&self.inbox_folder_of(&s(item, "item_id"))),
             })
             .cloned()
             .collect()

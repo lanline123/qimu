@@ -28,6 +28,33 @@ pub(super) struct FolderEdit {
 }
 
 
+/// The gestures one folder_tree pass reports to its
+/// consumer (dual-state tree, user ruling 2026-12-04):
+/// the tree itself keeps owning the `selected` write (the
+/// click half of every gesture, the long-press drag arm,
+/// the collapse retreat), and the consumer reads the
+/// gestures to run the two states the selection now
+/// carries — a plain click is the default state (locate /
+/// landing only, never a display filter), a double-click
+/// names the folder the wall's filter state anchors on.
+/// The two can arrive on the same frame (a double-click's
+/// release is also a click); the consumer gives the
+/// double-click precedence.
+#[derive(Clone, Default)]
+pub(super) struct TreeGestures {
+    /// A row was plain-clicked this frame — a folder row,
+    /// the 未分类 sentinel, or the 全部 row. The value is
+    /// the selection the click produced (None = 全部).
+    pub(super) clicked: Option<Option<String>>,
+    /// A folder row (or the 未分类 sentinel) was
+    /// double-clicked this frame: the filter anchor it
+    /// names ("" = the 未分类 sentinel). Double-click no
+    /// longer renames anywhere (user ruling 2026-12-04);
+    /// renaming lives on the rows' right-click menu alone.
+    pub(super) double_clicked: Option<String>,
+}
+
+
 /// A finished folder delete, posted by its worker thread:
 /// (generation, folder id, mode, result). See
 /// `App::folder_delete_window` for why the delete runs off the
@@ -51,6 +78,43 @@ impl App {
             .unwrap_or_default()
     }
 
+    /// The subtree id set of `root` within one folder
+    /// scope (the root itself included), over the loaded
+    /// folder table: the membership the dual-state tree's
+    /// filter state shows (user ruling 2026-12-04 — a
+    /// double-clicked folder displays its whole subtree).
+    /// The "" root is the 未分类 sentinel: its set is
+    /// itself alone, because top-level folders carry
+    /// parent_id "" too and are NOT its children (the
+    /// index set's standing caliber, index_selection_
+    /// folder_set, which keeps its own copy beside the
+    /// overview partition cache).
+    pub(super) fn folder_subtree_set(
+        &self,
+        scope: &str,
+        root: &str,
+    ) -> std::collections::HashSet<String> {
+        let mut set = std::collections::HashSet::new();
+        set.insert(root.to_string());
+        if root.is_empty() {
+            return set;
+        }
+        let mut frontier = vec![root.to_string()];
+        while let Some(parent) = frontier.pop() {
+            for f in self
+                .folders
+                .iter()
+                .filter(|f| s(f, "scope") == scope && s(f, "parent_id") == parent)
+            {
+                let id = s(f, "id");
+                if set.insert(id.clone()) {
+                    frontier.push(id);
+                }
+            }
+        }
+        set
+    }
+
 }
 
 impl App {
@@ -64,14 +128,39 @@ impl App {
     /// addition — the prototype tree is always fully expanded;
     /// user ruling 2026-12-02): the arrow folds the subtree away
     /// and persists in `folder_collapsed`.
+    /// Click states (dual-state tree, user ruling 2026-12-04):
+    /// the tree writes the click half of every gesture into
+    /// `selected` as it always has, and reports the pass's
+    /// gestures (see TreeGestures) for the consumer's two
+    /// states — plain click = locate / landing, double-click
+    /// = the wall filter's anchor. `anchor` is the consumer's
+    /// live filter anchor, painted on its row as an accent
+    /// bar at the row's right edge so the filter state is
+    /// visible in the tree itself.
     pub(super) fn folder_tree(
         &mut self,
         ui: &mut egui::Ui,
         selected: &mut Option<String>,
         uncat: bool,
         scope: &str,
-    ) {
+        anchor: Option<&str>,
+    ) -> TreeGestures {
         ui.spacing_mut().item_spacing.y = 2.0;
+        let mut gestures = TreeGestures::default();
+        // The filter anchor's mark: a short accent bar at
+        // the row's right edge (the name end stays free for
+        // the origin badge, the indent band for the
+        // collapse arrow).
+        let paint_anchor = |ui: &egui::Ui, rect: egui::Rect| {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(rect.max.x - 6.0, rect.center().y - 7.0),
+                    egui::vec2(3.0, 14.0),
+                ),
+                2.0,
+                palette_color(ACCENT),
+            );
+        };
         enum Act {
             NewChild(String),
             NewSibling(Option<String>, Option<String>),
@@ -172,6 +261,7 @@ impl App {
                 );
                 if response.clicked() {
                     *selected = None;
+                    gestures.clicked = Some(None);
                 }
 
                 // (No add button on this row any more — it lives on
@@ -198,8 +288,18 @@ impl App {
             } else {
                 ChromeIcon::Folder
             };
-            if tree_row(ui, uncat_sel, 0.0, Some(uncat_icon), "未分类", 12.5).clicked() {
+            let uncat_resp = tree_row(ui, uncat_sel, 0.0, Some(uncat_icon), "未分类", 12.5);
+            if anchor == Some("") {
+                paint_anchor(ui, uncat_resp.rect);
+            }
+            if uncat_resp.clicked() {
                 *selected = Some(String::new());
+                gestures.clicked = Some(Some(String::new()));
+            }
+            if uncat_resp.double_clicked() {
+                // The sentinel double-clicks like a folder:
+                // its filter is the folder-less set alone.
+                gestures.double_clicked = Some(String::new());
             }
         }
         // Sidebar isolation (user ruling 2026-11-24): the tree
@@ -357,6 +457,9 @@ impl App {
                     12.5,
                     egui::Sense::click(),
                 );
+                if anchor == Some(fid.as_str()) {
+                    paint_anchor(ui, resp.rect);
+                }
                 if s(f, "origin") == "server" {
                     // Origin badge (user ruling 2026-11-25): a
                     // small globe right after the name marks a
@@ -486,15 +589,18 @@ impl App {
                 });
                 if resp.clicked() && !ptr_in_arrow {
                     *selected = Some(fid.clone());
+                    gestures.clicked = Some(Some(fid.clone()));
                 }
                 if resp.double_clicked() && !ptr_in_arrow {
-                    // Double-click renames (user ruling
-                    // 2026-11-24) — the same inline editor as the
-                    // context menu's 重命名. Collapse lives on
-                    // the arrow's own hot zone, fenced out above,
+                    // Double-click names the wall filter's
+                    // anchor (dual-state tree, user ruling
+                    // 2026-12-04) — it no longer renames:
+                    // renaming lives on the context menu's
+                    // 重命名 alone. Collapse lives on the
+                    // arrow's own hot zone, fenced out above,
                     // so nothing is displaced; the click half
                     // still just selects.
-                    action = Some(Act::Rename(fid.clone(), fname.clone()));
+                    gestures.double_clicked = Some(fid.clone());
                 }
                 let (a, b, c, dd) = (
                     fid.clone(),
@@ -1123,8 +1229,8 @@ impl App {
                     // ruling 2026-12-02): when the selection
                     // sits inside the subtree being folded away,
                     // it steps out to the folder being collapsed
-                    // itself — what the tree shows selected is
-                    // what the wall filters by.
+                    // itself — the tree never shows a selection
+                    // it has folded away.
                     if let Some(sel) = selected.as_deref() {
                         if sel != id && chain_hits(&folders, sel, &id) {
                             *selected = Some(id.clone());
@@ -1179,6 +1285,7 @@ impl App {
             None => {}
         }
         self.folder_delete_window(ui);
+        gestures
     }
 
     /// One inline folder-name editor row (rename or new folder).

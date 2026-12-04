@@ -129,6 +129,7 @@ impl App {
                     "org" => {
                         self.showroom.all_filter = 0;
                         self.showroom.folder = None;
+                        self.showroom.folder_anchor = None;
                     }
                     "library" => self.showroom.library_view = 0,
                     _ => self.showroom.share_source = 0,
@@ -186,7 +187,19 @@ impl App {
                 // the header button or the tree's own menus,
                 // rename / delete / color / drag included).
                 let mut lib_sel = self.showroom.library_folder.clone();
-                self.folder_tree(ui, &mut lib_sel, false, "library");
+                let lib_anchor = self.showroom.library_anchor.clone();
+                let gestures = self.folder_tree(
+                    ui,
+                    &mut lib_sel,
+                    false,
+                    "library",
+                    lib_anchor.as_deref(),
+                );
+                if let Some(dbl) = gestures.double_clicked {
+                    self.showroom.library_anchor = Some(dbl);
+                } else if gestures.clicked.is_some() {
+                    self.showroom.library_anchor = None;
+                }
                 self.showroom.library_folder = lib_sel;
             }
             "inbox" => {
@@ -231,7 +244,19 @@ impl App {
                 // The tree below is their home; it renders the
                 // new-folder editor itself.
                 let mut inbox_sel = self.showroom.inbox_folder.clone();
-                self.folder_tree(ui, &mut inbox_sel, false, "inbox");
+                let inbox_anchor = self.showroom.inbox_anchor.clone();
+                let gestures = self.folder_tree(
+                    ui,
+                    &mut inbox_sel,
+                    false,
+                    "inbox",
+                    inbox_anchor.as_deref(),
+                );
+                if let Some(dbl) = gestures.double_clicked {
+                    self.showroom.inbox_anchor = Some(dbl);
+                } else if gestures.clicked.is_some() {
+                    self.showroom.inbox_anchor = None;
+                }
                 self.showroom.inbox_folder = inbox_sel;
             }
             _ => {
@@ -267,7 +292,8 @@ impl App {
                 {
                     if tree_row(
                         ui,
-                        self.showroom.folder.is_none() && self.showroom.all_filter == idx,
+                        self.showroom.folder_anchor.is_none()
+                            && self.showroom.all_filter == idx,
                         0.0,
                         Some(icon),
                         &format!("{label} · {}", counts[idx]),
@@ -277,13 +303,30 @@ impl App {
                     {
                         self.showroom.all_filter = idx;
                         self.showroom.folder = None;
+                        self.showroom.folder_anchor = None;
                         self.showroom.stack.pop_to(0);
                     }
                 }
                 ui.add_space(8.0);
                 self.sr_folder_header(ui, "showroom");
                 let mut selected = self.showroom.folder.clone();
-                self.folder_tree(ui, &mut selected, false, "showroom");
+                let anchor = self.showroom.folder_anchor.clone();
+                let gestures =
+                    self.folder_tree(ui, &mut selected, false, "showroom", anchor.as_deref());
+                if let Some(dbl) = gestures.double_clicked {
+                    // Double-click: the org wall's filter
+                    // state anchors on this folder's subtree
+                    // (dual-state tree, user ruling
+                    // 2026-12-04); the change handling below
+                    // runs on the gesture's click half as
+                    // before.
+                    self.showroom.folder_anchor = Some(dbl);
+                } else if gestures.clicked.is_some() {
+                    // Plain click: the default state — a
+                    // live filter retires (the filters take
+                    // turns; a folder pick is the last touch).
+                    self.showroom.folder_anchor = None;
+                }
                 if selected != self.showroom.folder {
                     self.showroom.stack.pop_to(0);
                     self.showroom.selected_card = None;
@@ -346,7 +389,7 @@ impl App {
                     );
                     if tree_row(
                         ui,
-                        self.showroom.folder.is_none()
+                        self.showroom.folder_anchor.is_none()
                             && self.showroom.all_filter == 3
                             && active_group.as_ref() == Some(&id),
                         0.0,
@@ -359,6 +402,7 @@ impl App {
                         self.showroom.group_id = Some(id);
                         self.showroom.all_filter = 3;
                         self.showroom.folder = None;
+                        self.showroom.folder_anchor = None;
                         self.showroom.stack.pop_to(0);
                     }
                 }
@@ -430,7 +474,7 @@ impl App {
                 .map(|x| s(x, "item_id"))
                 .collect(),
             "org" => {
-                if self.showroom.folder.is_some() {
+                if self.showroom.folder_anchor.is_some() {
                     // The folder presentation reads the
                     // server list's own order.
                     self.plaza_wall_items()
@@ -1237,16 +1281,6 @@ impl App {
             save_client_settings(json!({
                 "plaza_item_folders": self.plaza_item_folders.clone(),
             }));
-        }
-    }
-
-    /// Does an item whose home is `folder_id` pass the folder filter?
-    /// The filter Some("") is the index page's 未分类 node: it
-    /// matches exactly the items whose folder_id is empty (NULL).
-    pub(super) fn folder_filter_ok(&self, filter: &Option<String>, folder_id: &str) -> bool {
-        match filter {
-            None => true,
-            Some(f) => f == folder_id,
         }
     }
 

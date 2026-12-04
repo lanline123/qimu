@@ -14,16 +14,26 @@ impl App {
     /// filter), shared by the wall render and the
     /// selection display order.
     pub(crate) fn plaza_wall_items(&self) -> Vec<Value> {
-        self.showroom_live
-            .iter()
-            .filter(|item| {
-                self.folder_filter_ok(
-                    &self.showroom.folder,
-                    &self.plaza_folder_of(&s(item, "id")),
-                )
-            })
-            .cloned()
-            .collect()
+        // Dual-state tree (user ruling 2026-12-04): the
+        // list narrows on the filter anchor's subtree
+        // only — the anchor folder's own items plus every
+        // descendant folder's, by the item's own folder
+        // assignment (the plaza_folder_of caliber). The
+        // plain folder selection filters nothing here any
+        // more: it is the tree's locate / drag seat, and
+        // the un-narrowed presentations (grouped under
+        // 全组织， merged under 全部/部门） read this list
+        // whole.
+        if let Some(anchor) = &self.showroom.folder_anchor {
+            let set = self.folder_subtree_set("showroom", anchor);
+            return self
+                .showroom_live
+                .iter()
+                .filter(|item| set.contains(&self.plaza_folder_of(&s(item, "id"))))
+                .cloned()
+                .collect();
+        }
+        self.showroom_live.iter().cloned().collect()
     }
 
     /// `plaza_wall_items` narrowed to one derived face
@@ -124,9 +134,10 @@ impl App {
         // Under 全部 the wall groups by folder with a counted heading, the
         // way the index overview does — otherwise a folder is only ever
         // visible by clicking it in the sidebar, and 「全部」 reads as an
-        // undifferentiated pile. Picking a folder in the sidebar keeps the
-        // flat wall (the heading would just repeat the selection).
-        let group_under_all = self.showroom.folder.is_none();
+        // undifferentiated pile. The filter state (a double-clicked
+        // anchor) keeps the flat wall (the heading would just repeat
+        // the anchor).
+        let group_under_all = self.showroom.folder_anchor.is_none();
         egui::ScrollArea::vertical()
             .id_salt("showroom-plaza")
             .show(ui, |ui| {

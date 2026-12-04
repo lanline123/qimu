@@ -147,9 +147,15 @@ impl App {
     /// One folder block header in the content wall's folder flow:
     /// the folder name on the left (strong; its size steps down
     /// with tree depth) with the folder's note in small type
-    /// beside it, and a solid rule underneath. Both texts edit in
-    /// place on double-click (FlowEdit). `scroll_here` positions
-    /// this block at the top of the wall (sidebar selection).
+    /// beside it, and a solid rule underneath. The texts are
+    /// display-only: the in-place editor a header double-click
+    /// used to open was retired by the dual-state tree ruling
+    /// (user ruling 2026-12-04 — a double-click names the
+    /// filter anchor now, and renaming lives on the tree
+    /// rows' right-click menu); the FlowEdit state, field and
+    /// commit path stay in place below, unreached. `scroll_here`
+    /// positions this block at the top of the wall (sidebar
+    /// selection).
     pub(crate) fn flow_folder_header(
         &mut self,
         ui: &mut egui::Ui,
@@ -181,7 +187,10 @@ impl App {
             if editing_name {
                 self.flow_edit_field(ui, w, name_size);
             } else {
-                let resp = ui.add(
+                // Display only (dual-state tree, user ruling
+                // 2026-12-04): a header double-click no longer
+                // opens the in-place name editor.
+                let _ = ui.add(
                     egui::Label::new(
                         egui::RichText::new(&name)
                             .strong()
@@ -190,25 +199,17 @@ impl App {
                     )
                     .sense(egui::Sense::click()),
                 );
-                if resp.double_clicked() {
-                    w.flow_edit = Some(FlowEdit {
-                        folder_id: fid.clone(),
-                        field: FlowField::Name,
-                        text: name.clone(),
-                    });
-                    w.flow_edit_focus = true;
-                }
             }
             ui.add_space(4.0);
             if editing_note {
                 self.flow_edit_field(ui, w, 12.0);
             } else if note.is_empty() {
-                // An empty note still needs its double-click
-                // target: a faint hint inside the control (a
-                // control placeholder, not a wall empty-state
-                // text — the distinction the 2026-11-24
-                // empty-text ruling keeps).
-                let resp = ui.add(
+                // An empty note shows a faint hint inside the
+                // control (a control placeholder, not a wall
+                // empty-state text — the distinction the
+                // 2026-11-24 empty-text ruling keeps). It is
+                // display-only now, like the name (see above).
+                let _ = ui.add(
                     egui::Label::new(
                         egui::RichText::new(tr("添加备注"))
                             .size(12.0)
@@ -216,16 +217,8 @@ impl App {
                     )
                     .sense(egui::Sense::click()),
                 );
-                if resp.double_clicked() {
-                    w.flow_edit = Some(FlowEdit {
-                        folder_id: fid.clone(),
-                        field: FlowField::Note,
-                        text: String::new(),
-                    });
-                    w.flow_edit_focus = true;
-                }
             } else {
-                let resp = ui.add(
+                let _ = ui.add(
                     egui::Label::new(
                         egui::RichText::new(&note)
                             .size(12.0)
@@ -233,14 +226,6 @@ impl App {
                     )
                     .sense(egui::Sense::click()),
                 );
-                if resp.double_clicked() {
-                    w.flow_edit = Some(FlowEdit {
-                        folder_id: fid.clone(),
-                        field: FlowField::Note,
-                        text: note.clone(),
-                    });
-                    w.flow_edit_focus = true;
-                }
             }
         });
         if scroll_here {

@@ -779,15 +779,36 @@ impl App {
         // folder from the range-select order while the wall
         // shows them in its tail group; the shared builder
         // closes that drift.)
+        // The folder filter anchor narrows the flattening
+        // exactly as it narrows the render (dual-state tree,
+        // user ruling 2026-12-04): a range selection can
+        // never reach a card the filter state hides.
         let derived = WallDerived::build(&self.folders, &self.units);
         let mut out: Vec<String> = Vec::new();
-        for group in derived.groups.iter().chain(std::iter::once(&derived.root)) {
+        let mut push_group = |group: &[Value]| {
             for it in group {
                 out.push(
                     it.get("unit")
                         .map(|u| s(u, "id"))
                         .unwrap_or_default(),
                 );
+            }
+        };
+        match self.content.folder_anchor.as_deref() {
+            None => {
+                for group in derived.groups.iter() {
+                    push_group(group);
+                }
+                push_group(&derived.root);
+            }
+            Some("") => push_group(&derived.root),
+            Some(a) => {
+                let set = self.folder_subtree_set("content", a);
+                for (f, group) in derived.folders.iter().zip(derived.groups.iter()) {
+                    if set.contains(&s(f, "id")) {
+                        push_group(group);
+                    }
+                }
             }
         }
         out

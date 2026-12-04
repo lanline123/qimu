@@ -660,24 +660,28 @@ impl App {
         open
     }
 
-    /// The folder set the #20 sidebar selection displays
-    /// (user ruling 2026-12-02): selecting a folder shows
-    /// its whole subtree — the folder itself plus every
-    /// descendant folder of the index scope — with each
-    /// folder still sectioned separately downstream (the
-    /// partition buckets by folder_id as before, and the
-    /// batch38 section order keeps the subtree's relative
-    /// DFS order). None (the tree's 全部 row) yields None
-    /// here and passes every index; the Some("") 未分类
-    /// sentinel yields just the empty id, so folder-less
-    /// indexes alone pass, exactly as the strict equality
-    /// test read before this ruling. The set is a pure
-    /// function of the selection and the folder table, so
-    /// the partition cache's key (the selection plus
-    /// folders_gen) already covers its invalidation — no
-    /// key change. A selection whose folder has left the
-    /// table degrades to the singleton set: the strict
-    /// behavior for that folder alone.
+    /// The folder set the #20 overview's filter state
+    /// displays: the anchor folder's whole subtree — the
+    /// folder itself plus every descendant folder of the
+    /// index scope — with each folder still sectioned
+    /// separately downstream (the partition buckets by
+    /// folder_id as before, and the batch38 section order
+    /// keeps the subtree's relative DFS order). The
+    /// subtree caliber is the 2026-12-02 ruling's; what
+    /// the dual-state ruling (user ruling 2026-12-04)
+    /// changed is the input: the set keys on the filter
+    /// anchor (a double-click) instead of the plain
+    /// selection, and a None anchor yields None here and
+    /// passes every index. The Some("") 未分类 sentinel
+    /// yields just the empty id, so folder-less indexes
+    /// alone pass, exactly as the strict equality test
+    /// read before. The set is a pure function of the
+    /// anchor and the folder table, so the partition
+    /// cache's key (the anchor plus folders_gen) already
+    /// covers its invalidation — no key change. An anchor
+    /// whose folder has left the table degrades to the
+    /// singleton set: the strict behavior for that folder
+    /// alone.
     fn index_selection_folder_set(
         &self,
         filter: &Option<String>,
@@ -796,12 +800,12 @@ impl App {
     /// multi-selection in the order the user sees (user
     /// ruling 2026-12-02).
     pub(crate) fn index_overview_display_order(&self) -> Vec<String> {
-        let filter = self.index.overview_folder.clone();
-        // One selection semantics for both faces of the
+        let filter = self.index.overview_filter.clone();
+        // One filter semantics for both faces of the
         // index pages (subtree, see
         // index_selection_folder_set): the relationships
         // list below and the overview partition further
-        // down read the same sidebar selection, so they
+        // down read the same filter anchor, so they
         // must not disagree about what it covers.
         let folder_set = self.index_selection_folder_set(&filter);
         if self.index.overview_controls.relationships {
@@ -1063,7 +1067,15 @@ impl App {
         ov.card_rects.clear();
         ov.drag_rects.clear();
         ov.block_rects.clear();
-        let filter = self.index.overview_folder.clone();
+        // One-shot scroll intent from a sidebar folder
+        // click (dual-state tree, user ruling 2026-12-04):
+        // taken here, spent inside the scroll area below —
+        // on the section the click named, or at the top
+        // for the 全部 row. A frame on the relationships
+        // face retires it unspent (that face has no folder
+        // sections to land on).
+        let overview_scroll = self.index.overview_scroll.take();
+        let filter = self.index.overview_filter.clone();
         let folder_set = self.index_selection_folder_set(&filter);
         // No leading spacers (top-height unification, user
         // ruling 2026-11-28): the overview's first section head
@@ -1170,6 +1182,9 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
+            if matches!(overview_scroll, Some(None)) {
+                ui.scroll_to_cursor(Some(egui::Align::TOP));
+            }
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             let avail = ui.available_width();
             // The wall's horizontal extent, for the folder
@@ -1264,6 +1279,23 @@ impl App {
                     }
                 });
                 ov.card_rects.push(sec_hdr.response.rect);
+                // The click's scroll landing (see the take
+                // at the top): the section whose folder the
+                // sidebar click named — the folder-less
+                // bucket's section answers to the 未分类
+                // sentinel. Section headers always build
+                // (only card rows virtualize), so the rect
+                // is real even in a long wall.
+                if let Some(Some(want)) = &overview_scroll {
+                    let hit = if want.is_empty() {
+                        sec.key == "__root__"
+                    } else {
+                        sec.key == *want
+                    };
+                    if hit {
+                        ui.scroll_to_rect(sec_hdr.response.rect, Some(egui::Align::TOP));
+                    }
+                }
                 let drag_mark = ov.drag_rects.len();
                 // The section's grid bottom over built AND
                 // spacer rows alike (a spacer row's bottom is

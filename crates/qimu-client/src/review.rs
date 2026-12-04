@@ -689,6 +689,7 @@ impl App {
             self.page = Page::Showroom;
             self.showroom.zone = "org".into();
             self.showroom.folder = None;
+            self.showroom.folder_anchor = None;
         }
     }
 

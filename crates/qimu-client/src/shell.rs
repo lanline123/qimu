@@ -193,6 +193,9 @@ impl App {
         match page {
             Page::Showroom => {
                 self.showroom.folder = None;
+                self.showroom.folder_anchor = None;
+                self.showroom.library_anchor = None;
+                self.showroom.inbox_anchor = None;
                 self.showroom.library_view = 0;
                 self.showroom.share_source = 0;
                 self.showroom.all_filter = 0;
@@ -200,9 +203,12 @@ impl App {
             }
             Page::Index => {
                 self.index.overview_folder = None;
+                self.index.overview_filter = None;
+                self.index.overview_scroll = None;
             }
             Page::Content => {
                 self.content.folder_filter = None;
+                self.content.folder_anchor = None;
                 // Navigation never carries a pending wall
                 // scroll: the reset above changes the selection
                 // only (user ruling 2026-11-26, direction B).
@@ -210,6 +216,8 @@ impl App {
             }
             Page::Products => {
                 self.products.folder_sel = None;
+                self.products.folder_filter = None;
+                self.products.folder_scroll = None;
                 self.products.search.clear();
                 self.products.stale = true;
             }
@@ -251,6 +259,7 @@ impl App {
                     self.showroom.zone = "org".to_string();
                     self.showroom.all_filter = 0;
                     self.showroom.folder = None;
+                    self.showroom.folder_anchor = None;
                 } else {
                     self.showroom.zone = "library".to_string();
                     self.showroom.library_view = 0;

@@ -13,21 +13,39 @@ impl App {
         // tree carries the sentinel row like the index tree —
         // it is the explicit "no folder" target for imports
         // (selected == Some(""), read as folder_id None by the
-        // import entries; see act_import_ppt). The wall never
-        // display-filters on folder_filter (folder flow ruling
-        // 2026-11-24), so the row changes create / import
-        // targets only, never what renders.
-        self.folder_tree(ui, &mut selected, true, "content");
-        let changed = self.content.folder_filter != selected;
-        if changed && self.content.stack.depth() == 1 {
-            // The wall itself is the visible frame and the user
-            // just clicked a sidebar folder: the one action
+        // import entries; see act_import_ppt). The selection
+        // changes create / import targets only; what renders
+        // is governed by the filter anchor below, never by
+        // the selection (folder flow ruling 2026-11-24, kept
+        // as the dual-state default).
+        let anchor = self.content.folder_anchor.clone();
+        let gestures = self.folder_tree(ui, &mut selected, true, "content", anchor.as_deref());
+        if let Some(dbl) = gestures.double_clicked {
+            // Double-click: enter the filter state on this
+            // folder (or move the anchor to it) — the wall
+            // narrows to its subtree (dual-state tree, user
+            // ruling 2026-12-04). The gesture's click half
+            // already wrote the selection, so the landing
+            // and the anchor agree.
+            self.content.folder_anchor = Some(dbl);
+        } else if gestures.clicked.is_some() {
+            // Plain click: the default state. A live filter
+            // retires, and the click is the one action
             // allowed to scroll the wall (user ruling
-            // 2026-11-26, direction B). Register the one-shot
-            // intent; content_wall takes it later in this same
-            // frame (the sidebar renders before the body).
-            self.content.scroll_intent = Some(selected.clone());
+            // 2026-11-26, direction B): register the one-shot
+            // intent — on any plain click, not only on a
+            // selection change, because exiting the filter
+            // on the anchor folder itself changes no
+            // selection yet must still land on its block.
+            // content_wall takes the intent later in this
+            // same frame (the sidebar renders before the
+            // body).
+            self.content.folder_anchor = None;
+            if self.content.stack.depth() == 1 {
+                self.content.scroll_intent = Some(selected.clone());
+            }
         }
+        let changed = self.content.folder_filter != selected;
         if changed && self.pick.is_none() && self.content.stack.depth() > 1 {
             // A folder click inside a drill-down pops back to
             // the wall and changes the selection, but registers
@@ -562,6 +580,16 @@ impl App {
                     // sidebar selection only scrolls the matching
                     // block into view; it stays the create / import
                     // target folder, never a display filter.
+                    // Dual-state addendum (user ruling
+                    // 2026-12-04): a double-clicked anchor DOES
+                    // narrow the flow — to the anchor's subtree,
+                    // every subtree folder still rendering its
+                    // own block (empty ones their placeholder),
+                    // fully expanded, in the same DFS order; the
+                    // tail group closes the flow only outside
+                    // the filter, except when the anchor is the
+                    // 未分类 sentinel, whose filter is the tail
+                    // group alone.
                     // Scope isolation (user ruling 2026-11-25): the
                     // flow shows the content board's own folders
                     // only — the same set as the page's left
@@ -593,6 +621,22 @@ impl App {
                         _ => WallDerived::build(&self.folders, &self.units),
                     };
                     let ordered = &derived.folders;
+                    // The filter anchor's subtree set (see the
+                    // folder-flow note above): None renders the
+                    // full flow; Some("") — the 未分类 anchor —
+                    // is the empty set, so no folder block
+                    // passes and the tail gate below carries
+                    // the whole filter.
+                    let anchor_set: Option<std::collections::HashSet<String>> =
+                        match self.content.folder_anchor.as_deref() {
+                            None => None,
+                            Some("") => Some(std::collections::HashSet::new()),
+                            Some(a) => Some(self.folder_subtree_set("content", a)),
+                        };
+                    let show_tail = !matches!(
+                        self.content.folder_anchor.as_deref(),
+                        Some(a) if !a.is_empty()
+                    );
                     // A paste scroll target whose block has
                     // left the wall before its row ever
                     // rendered (the paste undone, the block
@@ -662,6 +706,11 @@ impl App {
                     let mut first_block = true;
                     for (fi, f) in ordered.iter().enumerate() {
                         let fid = s(f, "id");
+                        if let Some(set) = &anchor_set {
+                            if !set.contains(&fid) {
+                                continue;
+                            }
+                        }
                         let depth = derived.depths[fi];
                         let items = &derived.groups[fi];
                         if !first_block {
@@ -708,9 +757,9 @@ impl App {
                             let y0 = ui.cursor().min.y;
                             self.flow_folder_header(ui, w, f, depth, is_anchor);
                             // The header row is content for
-                            // the blank-click hit test (its
-                            // double-click rename must never
-                            // read as a background click).
+                            // the blank-click hit test (a press
+                            // on it must never read as a
+                            // background click).
                             w.header_rects.push(egui::Rect::from_min_max(
                                 egui::pos2(clip.min.x, y0),
                                 egui::pos2(clip.max.x, ui.cursor().min.y),
@@ -963,7 +1012,7 @@ impl App {
                     // group instead of vanishing (orphan check
                     // 2026-11-30).
                     let root_items = &derived.root;
-                    if !root_items.is_empty() {
+                    if show_tail && !root_items.is_empty() {
                         if !first_block {
                             ui.add_space(14.0);
                         }

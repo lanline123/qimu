@@ -19,21 +19,28 @@ impl App {
         let cache_nonempty = !self.cache_entries.is_empty();
         let asm_nonempty = !self.my_assemblies.is_empty();
         // Local decks are the library tree's filing species
-        // (move-to-folder, user ruling 2026-12-02): with a
-        // library folder selected, the group shows only the
-        // decks filed into it — the plaza wall's
-        // folder_filter_ok semantics; no selection passes
-        // everything, exactly as before. The group's emptiness
-        // follows the filtered list, so a folder with nothing
-        // filed into it draws no separator either.
+        // (move-to-folder, user ruling 2026-12-02). Under
+        // the dual-state tree (user ruling 2026-12-04) the
+        // group narrows on the library tree's filter
+        // anchor's subtree only — the anchor's own decks
+        // plus every descendant folder's; the plain folder
+        // selection narrows nothing (it is the tree's
+        // locate / drag seat), and no anchor passes
+        // everything, exactly as before. The group's
+        // emptiness follows the filtered list, so a folder
+        // with nothing filed into it draws no separator
+        // either.
+        let lib_anchor_set = self
+            .showroom
+            .library_anchor
+            .as_ref()
+            .map(|a| self.folder_subtree_set("library", a));
         let local_items: Vec<Value> = self
             .local_showroom
             .iter()
-            .filter(|e| {
-                self.folder_filter_ok(
-                    &self.showroom.library_folder,
-                    &self.library_folder_of(&s(e, "id")),
-                )
+            .filter(|e| match &lib_anchor_set {
+                None => true,
+                Some(set) => set.contains(&self.library_folder_of(&s(e, "id"))),
             })
             .cloned()
             .collect();
