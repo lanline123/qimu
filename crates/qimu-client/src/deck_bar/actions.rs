@@ -245,9 +245,7 @@ impl App {
             None
         };
         let plaza_item: Option<Value> =
-            if self.page == Page::Showroom
-                && (self.showroom.zone == "plaza" || self.showroom.zone == "all")
-            {
+            if self.page == Page::Showroom && self.showroom.zone == "org" {
                 self.showroom.selected_card.as_ref().and_then(|id| {
                     self.showroom_live
                         .iter()

@@ -124,7 +124,7 @@ impl App {
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
         if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
-            || (self.showroom.zone == "all"
+            || (self.org_order_mode()
                 && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
         {
             ui.painter().rect_filled(
@@ -138,8 +138,8 @@ impl App {
         // showroom_wall's housekeeping arms it and the
         // sidebar's inbox tree consumes the drop into the
         // inbox assignment map. Only the inbox zone arms one
-        // — the groups wall and the 全部 wall render this
-        // same card with no inbox folder tree beside them.
+        // — the org wall renders this same card with no inbox
+        // folder tree beside it.
         // The dragged set is the wall's effective selection
         // when this card belongs to it, this card alone
         // otherwise (the content wall's CardDrag rule).
@@ -182,12 +182,12 @@ impl App {
         // The #10 order drag (user ruling 2026-12-02): on
         // the merged wall the same long-press watch starts
         // an order press instead — the folder tree the home
-        // zone's press feeds does not stand beside this
-        // wall. The dragged set is the wall's effective
-        // selection when this card belongs to it, this card
-        // alone otherwise (the content wall's CardDrag rule,
-        // read in the merged wall's selection space).
-        if self.showroom.zone == "all"
+        // mode's press feeds does not serve this mode. The
+        // dragged set is the wall's effective selection when
+        // this card belongs to it, this card alone otherwise
+        // (the content wall's CardDrag rule, read in the
+        // merged wall's selection space).
+        if self.org_order_mode()
             && self.showroom.order_press.is_none()
             && ui.input(|i| {
                 i.pointer.primary_pressed()
@@ -220,7 +220,7 @@ impl App {
         // An armed order drag owns this card's gesture the
         // same way the home zone's drag does: no open, no
         // select — all_wall's resolve performs the drop.
-        let order_armed = self.showroom.zone == "all"
+        let order_armed = self.org_order_mode()
             && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let inbox_armed = matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx())

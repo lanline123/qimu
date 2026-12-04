@@ -21,7 +21,16 @@ pub(super) struct DeckInfoState {
 /// are page-level; the deck is a frame. The live/pending lists
 /// stay App-level data caches, like units/indexes.
 pub(super) struct ShowroomState {
-    pub(super) zone: String, // all | plaza | library | inbox | groups
+    pub(super) zone: String, // org | library | inbox
+    /// One-shot landing correction for the org zone (org
+    /// slice convergence, 2026-12-04): the state is born on
+    /// the org wall, but a client with no organisation
+    /// presence at all (no saved connection, no session, no
+    /// org list) lands on the library wall instead — the
+    /// local layer is that client's whole product. Runs
+    /// once, on the first wall render; an explicit pick of
+    /// the org zone afterwards is never overridden.
+    pub(super) org_landing_done: bool,
     pub(super) folder: Option<String>,
     /// Selected folder of the library scope's tree (rendered in
     /// the 我的 zone below its fixed view rows; folderfix
@@ -37,12 +46,15 @@ pub(super) struct ShowroomState {
     pub(super) inbox_folder: Option<String>,
     pub(super) library_view: usize,
     pub(super) share_source: usize,
-    /// The 全部 zone's sidebar filter (user ruling
-    /// 2026-11-30): 0 = every zone, 1..=4 = plaza / library /
-    /// inbox / groups only. A pure presentation filter over
-    /// the merged wall — the zone itself stays "all".
+    /// The org zone's sidebar scope filter (org slice
+    /// convergence, 2026-12-04; the field keeps its name —
+    /// it is the same seat the retired 全部 zone's filter
+    /// sat in): 0 = the whole derived visible set, 1 =
+    /// 全组织面 only, 2 = 部门面 only, 3 = group spaces
+    /// only. A pure presentation filter over the org wall —
+    /// the zone itself stays "org".
     pub(super) all_filter: usize,
-    /// The 全部 zone's sidebar search text (title match).
+    /// The org zone's sidebar search text (title match).
     pub(super) all_search: String,
     /// The 分享 (inbox) zone's 待保存 filter (user ruling
     /// 2026-11-30): when on, the inbox wall shows only the
@@ -79,15 +91,16 @@ pub(super) struct ShowroomState {
     /// consumes the drop and retires it.
     pub(super) deck_press: Option<DeckPress>,
     /// In-progress long-press drag of a card on the merged
-    /// 全部 wall (#10), toward an in-wall reorder (user
+    /// org wall (#10), toward an in-wall reorder (user
     /// ruling 2026-12-02: #30's complete drag, wired to #10
-    /// as well): created by the zone card fns under the
-    /// "all" zone, run by showroom_wall's housekeeping, and
-    /// resolved against `order_rects` after the wall renders
-    /// — the content wall's press discipline, one wall over.
+    /// as well): created by the org wall's card fns in the
+    /// wall's merged mode, run by showroom_wall's
+    /// housekeeping, and resolved against `order_rects`
+    /// after the wall renders — the content wall's press
+    /// discipline, one wall over.
     pub(super) order_press: Option<DeckOrderPress>,
     /// (selection id, outer rect) of every card the merged
-    /// 全部 wall built this frame, in display order: the
+    /// org wall built this frame, in display order: the
     /// reorder resolve's geometry, the way the content
     /// wall's card_rects serve its own resolve. Rebuilt by
     /// every showroom_wall render beside `frame_rects`.
@@ -98,7 +111,8 @@ pub(super) struct ShowroomState {
 impl Default for ShowroomState {
     fn default() -> Self {
         Self {
-            zone: std::env::var("QIMU_ZONE").unwrap_or_else(|_| "all".into()),
+            zone: std::env::var("QIMU_ZONE").unwrap_or_else(|_| "org".into()),
+            org_landing_done: false,
             folder: None,
             library_folder: None,
             inbox_folder: None,

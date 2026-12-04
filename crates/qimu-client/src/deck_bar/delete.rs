@@ -214,14 +214,14 @@ impl App {
                     // wall-level remove for a share.
                     let mut out = Vec::new();
                     let zone = self.showroom.zone.clone();
-                    let all_entries = if zone == "all" {
+                    let all_entries = if zone == "org" {
                         self.all_zone_entries()
                     } else {
                         Vec::new()
                     };
                     for id in self.showroom.targets() {
                         match zone.as_str() {
-                            "inbox" | "groups" => {}
+                            "inbox" => {}
                             "library" => {
                                 if let Some(e) = self
                                     .library_refs
@@ -245,7 +245,7 @@ impl App {
                                     });
                                 }
                             }
-                            "all" => {
+                            "org" => {
                                 let src = all_entries
                                     .iter()
                                     .find(|e| Self::sr_entry_sel_id(e) == id)

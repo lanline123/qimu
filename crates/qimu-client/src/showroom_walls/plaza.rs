@@ -1,4 +1,10 @@
-//! 公共墙（广场）：墙面与广场卡片。
+//! 服务器列表墙面：组织墙的文件夹/分组形态与广场卡片。
+//!
+//! 公共（广场）作为独立区已退役（中转模型收敛，
+//! 2026-12-04）：服务器列表条目是组织墙可见集的一源，
+//! 本文件的墙面形态（文件夹平铺 / 按文件夹分组）由
+//! org_view 在对应侧栏状态下调用，卡片（showroom_
+//! plaza_card）是组织墙上服务器条目的卡。
 
 use crate::*;
 use super::*;
@@ -20,6 +26,22 @@ impl App {
             .collect()
     }
 
+    /// `plaza_wall_items` narrowed to one derived face
+    /// (org slice convergence): the org wall's 全组织
+    /// presentation shows the org face only. `None` is
+    /// the unnarrowed list (the folder presentation,
+    /// where filing is orthogonal to face).
+    pub(crate) fn plaza_wall_items_face(&self, face: Option<&str>) -> Vec<Value> {
+        let items = self.plaza_wall_items();
+        match face {
+            None => items,
+            Some(f) => items
+                .into_iter()
+                .filter(|item| Self::org_face_of(item) == f)
+                .collect(),
+        }
+    }
+
     pub(crate) fn showroom_wall(&mut self, ui: &mut egui::Ui) {
         self.deck_drag_housekeep(ui);
         // Per-frame content rects for the blank-click hit
@@ -28,6 +50,24 @@ impl App {
         self.showroom.order_rects.clear();
         self.inbox_drag_housekeep(ui);
         self.all_order_housekeep(ui);
+        // Zone normalisation (org slice convergence,
+        // 2026-12-04): the retired zone values (all / plaza
+        // / groups — an old QIMU_ZONE, a stale writer) land
+        // on the org zone, their successor.
+        if !matches!(self.showroom.zone.as_str(), "org" | "library" | "inbox") {
+            self.showroom.zone = "org".into();
+        }
+        // One-shot landing correction: a client with no
+        // organisation presence at all opens the showroom
+        // on its local layer (see ShowroomState::
+        // org_landing_done). An explicit org pick later is
+        // never overridden — this runs exactly once.
+        if !self.showroom.org_landing_done {
+            self.showroom.org_landing_done = true;
+            if self.showroom.zone == "org" && !self.org_presence() {
+                self.showroom.zone = "library".into();
+            }
+        }
         // No zone-name heading here: content areas never display
         // board/zone names (user ruling 2026-11-24); the sidebar
         // segmented control already says which zone this is.
@@ -40,7 +80,7 @@ impl App {
             });
             ui.add_space(4.0);
         }
-        if self.anon_active() && self.showroom.zone == "plaza" {
+        if self.anon_active() && self.showroom.zone == "org" {
             ui.label(
                 egui::RichText::new(tr("匿名连接：仅显示公开内容，发布与审批需实名登录"))
                     .size(12.0)
@@ -48,8 +88,8 @@ impl App {
             );
             ui.add_space(4.0);
         }
-        if self.showroom.zone == "all" {
-            self.all_wall(ui);
+        if self.showroom.zone == "org" {
+            self.org_view(ui);
             return;
         }
         if self.showroom.zone == "library" {
@@ -60,18 +100,27 @@ impl App {
             self.inbox_view(ui);
             return;
         }
-        if self.showroom.zone == "groups" {
-            self.groups_view(ui);
-            return;
-        }
-        // Plaza folder filtering is by the item's OWN folder
-        // assignment (option (a), 2026-11-25): the sidebar's
-        // "showroom"-scope folders are the plaza's own tree, so
-        // filtering by the source index's folder — a disjoint
-        // id space since sidebar isolation — could only ever
-        // empty the wall. 全部 (None) passes everything;
-        // unassigned items pass only there.
-        let items = self.plaza_wall_items();
+    }
+
+    /// The server-list wall in its folder form (the org
+    /// wall's folder-selected and 全组织 presentations).
+    /// Folder filtering is by the item's OWN folder
+    /// assignment (option (a), 2026-11-25): the sidebar's
+    /// "showroom"-scope folders are the plaza's own tree, so
+    /// filtering by the source index's folder — a disjoint
+    /// id space since sidebar isolation — could only ever
+    /// empty the wall. 全部 (None) passes everything;
+    /// unassigned items pass only there.
+    pub(crate) fn plaza_wall_body(&mut self, ui: &mut egui::Ui) {
+        self.plaza_wall_body_face(ui, None);
+    }
+
+    /// `plaza_wall_body` over one derived face (the org
+    /// wall's 全组织 presentation passes Some("org"); the
+    /// folder presentation passes None through
+    /// `plaza_wall_body`).
+    pub(crate) fn plaza_wall_body_face(&mut self, ui: &mut egui::Ui, face: Option<&str>) {
+        let items = self.plaza_wall_items_face(face);
         // Under 全部 the wall groups by folder with a counted heading, the
         // way the index overview does — otherwise a folder is only ever
         // visible by clicking it in the sidebar, and 「全部」 reads as an
@@ -236,7 +285,7 @@ impl App {
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
         if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
-            || (self.showroom.zone == "all"
+            || (self.org_order_mode()
                 && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
         {
             ui.painter().rect_filled(
@@ -300,13 +349,15 @@ impl App {
         // long-press watch; showroom_wall's housekeeping arms
         // it and the sidebar's showroom tree consumes the
         // drop — the same plaza assignment the menu above
-        // applies, so drag and menu can never disagree. Only
-        // the plaza zone arms one: the 全部 wall renders this
-        // same card with no folder tree beside it. The
-        // dragged set is the wall's effective selection when
-        // this card belongs to it, this card alone otherwise
-        // (the content wall's CardDrag rule).
-        if self.showroom.zone == "plaza"
+        // applies, so drag and menu can never disagree. The
+        // org wall's merged mode arms the order drag instead
+        // (its cards reorder in place); every other org mode
+        // has the folder tree beside the wall and arms this
+        // one. The dragged set is the wall's effective
+        // selection when this card belongs to it, this card
+        // alone otherwise (the content wall's CardDrag rule).
+        if self.showroom.zone == "org"
+            && !self.org_order_mode()
             && self.showroom.deck_press.is_none()
             && ui.input(|i| {
                 i.pointer.primary_pressed()
@@ -346,12 +397,12 @@ impl App {
         // The #10 order drag (user ruling 2026-12-02): on
         // the merged wall the same long-press watch starts
         // an order press instead — the folder tree the home
-        // zone's press feeds does not stand beside this
-        // wall. The dragged set is the wall's effective
-        // selection when this card belongs to it, this card
-        // alone otherwise (the content wall's CardDrag rule,
-        // read in the merged wall's selection space).
-        if self.showroom.zone == "all"
+        // mode's press feeds does not serve this mode. The
+        // dragged set is the wall's effective selection when
+        // this card belongs to it, this card alone otherwise
+        // (the content wall's CardDrag rule, read in the
+        // merged wall's selection space).
+        if self.org_order_mode()
             && self.showroom.order_press.is_none()
             && ui.input(|i| {
                 i.pointer.primary_pressed()
@@ -384,7 +435,7 @@ impl App {
         // An armed order drag owns this card's gesture the
         // same way the home zone's drag does: no open, no
         // select — all_wall's resolve performs the drop.
-        let order_armed = self.showroom.zone == "all"
+        let order_armed = self.org_order_mode()
             && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())

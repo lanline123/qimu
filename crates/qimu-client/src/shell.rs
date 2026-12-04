@@ -233,18 +233,28 @@ impl App {
         self.navigate_to(page);
         match page {
             Page::Showroom => {
-                // The showroom home is the 全部 wall, the
-                // module's first zone: the zone-entry
-                // sequence sr_nav_body performs when 全部
-                // is picked, minus the segmented control
-                // (navigate_to above already reset the
-                // per-zone sidebar selections).
-                self.showroom.zone = "all".to_string();
+                // The showroom home is the org wall when the
+                // client has any organisation presence, the
+                // library wall when it has none (org slice
+                // convergence, 2026-12-04: a standalone
+                // client's home is its local layer): the
+                // zone-entry sequence sr_nav_body performs
+                // when the zone is picked, minus the
+                // segmented control (navigate_to above
+                // already reset the per-zone sidebar
+                // selections).
                 self.showroom.inbox_unsaved_only = false;
                 self.showroom.selected_card = None;
                 self.showroom.multi.clear();
                 self.showroom.stack.pop_to(0);
-                self.showroom.all_filter = 0;
+                if self.org_presence() {
+                    self.showroom.zone = "org".to_string();
+                    self.showroom.all_filter = 0;
+                    self.showroom.folder = None;
+                } else {
+                    self.showroom.zone = "library".to_string();
+                    self.showroom.library_view = 0;
+                }
             }
             Page::Index => {
                 // The index home is the overview's 按目录
@@ -536,13 +546,15 @@ impl App {
                     )
                 }
                 SrFrame::Wall => {
-                    // Zones take the 10 segment in navigation
-                    // order (renumber 2026-12-01): 全部 10 /
-                    // 公共 11 / 我的 12 / 分享 13 / 群组 14.
-                    // The 我的 and 分享 zones' sidebar
-                    // sub-views dot under their zone (12.1–
-                    // 12.4, 13.1–13.2); the 全部 row of a
-                    // sub-view list is the zone page itself.
+                    // Zones take the 10 segment (renumber
+                    // 2026-12-01; org convergence 2026-12-04):
+                    // 组织 10 / 我的 12 / 分享 13. The 我的
+                    // and 分享 zones' sidebar sub-views dot
+                    // under their zone (12.1–12.4, 13.1–
+                    // 13.2), the org zone's scope filters dot
+                    // under it too (10.1–10.3); the 全部 row
+                    // of a sub-view list is the zone page
+                    // itself.
                     let (no, name, path): (&str, String, Vec<String>) =
                         match self.showroom.zone.as_str() {
                             "library" => match self.showroom.library_view {
@@ -589,20 +601,43 @@ impl App {
                                     vec!["演示厅".into(), "分享".into()],
                                 ),
                             },
-                            "groups" => (
-                                "14",
-                                "演示厅 · 群组".to_string(),
-                                vec!["演示厅".into(), "群组".into()],
-                            ),
-                            "all" => (
-                                "10",
-                                "演示厅 · 全部".to_string(),
-                                vec!["演示厅".into(), "全部".into()],
-                            ),
+                            // The org zone takes the 10
+                            // segment (org slice convergence,
+                            // 2026-12-04): the zone page is
+                            // 10, its scope filters dot under
+                            // it the way the other zones' sub-
+                            // views do (10.1 全组织 / 10.2 部门
+                            // / 10.3 群组). The retired zones'
+                            // numbers (公共 11, 群组 14) are
+                            // not reused; a legacy zone value
+                            // reads as the org page through the
+                            // default arm.
+                            "org" => match self.showroom.all_filter {
+                                1 => (
+                                    "10.1",
+                                    "演示厅 · 组织 · 全组织".to_string(),
+                                    vec!["演示厅".into(), "组织".into(), "全组织".into()],
+                                ),
+                                2 => (
+                                    "10.2",
+                                    "演示厅 · 组织 · 部门".to_string(),
+                                    vec!["演示厅".into(), "组织".into(), "部门".into()],
+                                ),
+                                3 => (
+                                    "10.3",
+                                    "演示厅 · 组织 · 群组".to_string(),
+                                    vec!["演示厅".into(), "组织".into(), "群组".into()],
+                                ),
+                                _ => (
+                                    "10",
+                                    "演示厅 · 组织".to_string(),
+                                    vec!["演示厅".into(), "组织".into()],
+                                ),
+                            },
                             _ => (
-                                "11",
-                                "演示厅 · 公共".to_string(),
-                                vec!["演示厅".into(), "公共".into()],
+                                "10",
+                                "演示厅 · 组织".to_string(),
+                                vec!["演示厅".into(), "组织".into()],
                             ),
                         };
                     PageIdentity::new(Some(no), name, path)

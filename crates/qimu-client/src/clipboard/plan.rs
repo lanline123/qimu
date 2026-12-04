@@ -608,11 +608,11 @@ impl App {
                         // The 我的 wall: the fragment
                         // becomes a new local deck.
                         "library" => Some(PasteLanding::LocalWall { from_all: false }),
-                        // The 全部 wall follows 我的 (plan
+                        // The org wall follows 我的 (plan
                         // §3): same creation, the product
                         // homed in 我的 and the completion
                         // line names the destination.
-                        "all" => Some(PasteLanding::LocalWall { from_all: true }),
+                        "org" => Some(PasteLanding::LocalWall { from_all: true }),
                         // The other zones are read walls of
                         // other people's decks: no landing.
                         _ => None,

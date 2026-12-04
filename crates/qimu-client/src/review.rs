@@ -664,7 +664,7 @@ impl App {
         }
         if goto_showroom {
             self.page = Page::Showroom;
-            self.showroom.zone = "plaza".into();
+            self.showroom.zone = "org".into();
             self.showroom.folder = None;
         }
     }

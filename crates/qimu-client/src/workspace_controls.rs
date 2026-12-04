@@ -191,7 +191,7 @@ impl App {
         ui.menu_button(egui::RichText::new(tr("演示")).size(12.0), |ui| {
             if menu_item(ui, "演示厅") {
                 self.navigate_to(Page::Showroom);
-                self.showroom.zone = "plaza".into();
+                self.showroom.zone = "org".into();
                 self.showroom.stack.pop_to(0);
             }
         })

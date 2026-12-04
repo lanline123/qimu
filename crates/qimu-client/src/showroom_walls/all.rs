@@ -1,9 +1,38 @@
-//! 全部墙：五区聚合、计数与全部卡片。
+//! 组织墙的合并集机器：可见集推导、计数与组织卡片。
+//!
+//! 文件与函数保留 `all_*` 命名（合并集的缓存、座位表与
+//! 持久化键都以此为名，改名即丢用户数据），语义已按
+//! 中转模型收敛（2026-12-04）：合并集不再是四区列表的
+//! 拼接，而是**账号可见的组织内容集**——服务器列表
+//! （showroom_live，服务器已按账号访问过滤）与群组空间
+//! 条目两源去重合并，每条按其发布范围派生所属面
+//! （`_face`：org = 全组织面 / dept = 部门面），来源记
+//! 在 `_zone` / `_src`。本地层（我的）与分享通道
+//! （分享给我的）各有其墙，不进此集。
 
 use crate::*;
 use super::*;
 
 impl App {
+    /// The face a live (server-listed) item presents on
+    /// the org wall, derived at merge time from its
+    /// publication scope (org-model vocabulary, the same
+    /// one `scope_label` reads): `org_public` — and the
+    /// empty scope of rows published before scopes existed,
+    /// which were org-visible by construction — is the
+    /// 全组织面; every restricted scope (`scoped:` dept
+    /// anchors, `users:` named members, `private`) is the
+    /// 部门面 in the two-face presentation: visible to a
+    /// bounded audience, not the whole organisation. When
+    /// the visibility-derivation line lands its server-side
+    /// computation, this client derivation is replaced by
+    /// the server's answer; the stamp shape stays.
+    pub(crate) fn org_face_of(item: &Value) -> &'static str {
+        match s(item, "scope").as_str() {
+            "" | "org_public" => "org",
+            _ => "dept",
+        }
+    }
     /// Whether an inbox share already sits in my library:
     /// the server's own in_library flag, or a library entry
     /// pointing at the same item — the one predicate behind
@@ -17,19 +46,23 @@ impl App {
                 .any(|entry| entry["item_id"] == item["item_id"])
     }
 
-    /// The 全部 wall's items under the sidebar zone filter
-    /// and search (all_wall's own filter), shared by the
-    /// wall render and the selection display order.
+    /// The org wall's merged-mode items under the
+    /// sidebar scope filter and search (org_wall's own
+    /// filter), shared by the wall render and the
+    /// selection display order. Filter seats: 1 = 全组织面
+    /// (live items of the org face), 2 = 部门面 (live
+    /// items of the dept face), 3 = group spaces; the
+    /// group-focus render reads the active group directly
+    /// and does not pass through here.
     pub(crate) fn all_wall_items(&self) -> Vec<Value> {
         let filter = self.showroom.all_filter;
         let query = self.showroom.all_search.trim().to_lowercase();
         self.all_zone_entries_cached()
             .iter()
             .filter(|e| match filter {
-                1 => s(e, "_zone") == "plaza",
-                2 => s(e, "_zone") == "library",
-                3 => s(e, "_zone") == "inbox",
-                4 => s(e, "_zone") == "groups",
+                1 => s(e, "_face") == "org",
+                2 => s(e, "_face") == "dept" && s(e, "_zone") == "plaza",
+                3 => s(e, "_zone") == "groups",
                 _ => true,
             })
             .filter(|e| query.is_empty() || s(e, "title").to_lowercase().contains(&query))
@@ -63,8 +96,8 @@ impl App {
             })
     }
 
-    /// The 全部 wall's merged entries, through the
-    /// shared cache (`all_zone_cache`): while the four
+    /// The org wall's merged visible set, through the
+    /// shared cache (`all_zone_cache`): while the two
     /// source lists stand, every caller — the sidebar
     /// counts, the wall list, the selection order, the
     /// deck-bar delete resolution — reads the one merge
@@ -93,13 +126,13 @@ impl App {
         entries
     }
 
-    /// Content fingerprint of the four 全部 source
-    /// lists: a structural FNV-1a walk over every record
-    /// (the group spaces' nested items included), so any
-    /// change to any source changes the fingerprint. The
-    /// walk allocates nothing apart from number
-    /// formatting and is far cheaper than the merge it
-    /// guards (four lists cloned, stamped, deduped and
+    /// Content fingerprint of the org visible set's two
+    /// source lists: a structural FNV-1a walk over every
+    /// record (the group spaces' nested items included),
+    /// so any change to either source changes the
+    /// fingerprint. The walk allocates nothing apart from
+    /// number formatting and is far cheaper than the merge
+    /// it guards (two lists cloned, stamped, deduped and
     /// sorted).
     pub(crate) fn all_zone_sources_fingerprint(&self) -> u64 {
         fn byte(hash: &mut u64, b: u8) {
@@ -150,12 +183,7 @@ impl App {
             }
         }
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for list in [
-            &self.local_showroom,
-            &self.group_spaces,
-            &self.inbox,
-            &self.showroom_live,
-        ] {
+        for list in [&self.group_spaces, &self.showroom_live] {
             num(&mut hash, list.len() as u64);
             for item in list {
                 value(&mut hash, item);
@@ -175,56 +203,57 @@ impl App {
         hash
     }
 
-    /// The 全部 wall's merged entries (user ruling
-    /// 2026-11-30): the four zones' loaded showroom entries
-    /// in one list, deduped by entry id — a share record's
-    /// entry id is its `item_id`, the other lists carry it
-    /// in `id`. Ownership priority 我的 > 群组 > 分享 >
-    /// 公共: the highest-priority zone's record wins, and
-    /// the winner is stamped with `_zone` / `_src` so the
-    /// wall renders it with its owning zone's card and the
-    /// tag row carries the source chip. Sorted newest first
-    /// (updated_ms when a record carries one, else
+    /// The org wall's derived visible set (org slice
+    /// convergence, 2026-12-04): the organisation content
+    /// the signed-in account can see, in one list, deduped
+    /// by entry id — a group-space record's entry id is
+    /// its `item_id`, the server list carries it in `id`.
+    /// Two sources, one derivation: the server showroom
+    /// list (already access-filtered by the server for
+    /// this account; each item's face derived from its
+    /// publication scope by `org_face_of`) and the group
+    /// spaces' items (membership-bounded, hence the dept
+    /// face). Ownership priority 群组 > 服务器列表: a
+    /// group record wins over the same deck's list record
+    /// (the merged wall's standing priority, kept), and
+    /// the winner is stamped with `_zone` (source) /
+    /// `_face` (derived face) / `_src` (the chip label) so
+    /// the wall renders it with its source's card and the
+    /// tag row carries the source chip. Sorted newest
+    /// first (updated_ms when a record carries one, else
     /// created_ms — no list's records carry an updated
     /// stamp today), then re-seated by the wall's manual
     /// seat list when one stands (see all_wall_seats). The
-    /// library zone contributes its own
-    /// showroom rows (local_showroom): its 收藏 are
-    /// references into the other zones' entries (already
-    /// represented by the owning records), and its 缓存 /
-    /// 组装 are a local cache list and assembly records,
-    /// not showroom entries.
+    /// local layer and the share inbox are NOT sources:
+    /// local decks live on the library wall, shares on
+    /// the inbox wall — the two layers stay unmerged
+    /// (relay model §3).
     pub(crate) fn compute_all_zone_entries(&self) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<Value> = Vec::new();
-        let mut push = |item: &Value, id: String, zone: &str, label: &str| {
+        let mut push = |item: &Value, id: String, zone: &str, face: &str, label: &str| {
             if id.is_empty() || !seen.insert(id) {
                 return;
             }
             let mut entry = item.clone();
             entry["_zone"] = json!(zone);
+            entry["_face"] = json!(face);
             entry["_src"] = json!(label);
             out.push(entry);
         };
-        for item in &self.local_showroom {
-            let id = s(item, "id");
-            push(item, id, "library", "我的");
-        }
         for space in &self.group_spaces {
             if let Some(items) = space["items"].as_array() {
                 for item in items {
                     let id = s(item, "item_id");
-                    push(item, id, "groups", "群组");
+                    push(item, id, "groups", "dept", "群组");
                 }
             }
         }
-        for item in &self.inbox {
-            let id = s(item, "item_id");
-            push(item, id, "inbox", "分享");
-        }
         for item in &self.showroom_live {
             let id = s(item, "id");
-            push(item, id, "plaza", "公共");
+            let face = Self::org_face_of(item);
+            let label = if face == "org" { "全组织" } else { "部门" };
+            push(item, id, "plaza", face, label);
         }
         out.sort_by(|a, b| {
             let key = |e: &Value| {
@@ -260,36 +289,36 @@ impl App {
         out
     }
 
-    /// Per-filter entry counts for the 全部 sidebar rows,
-    /// after the wall's dedupe: [全部, 公共, 我的, 分享,
-    /// 群组].
-    pub(crate) fn all_zone_counts(&self) -> [usize; 5] {
+    /// Per-filter entry counts for the org sidebar's
+    /// scope rows, after the wall's dedupe: [全部, 全组织,
+    /// 部门, 群组] — the same seats `all_wall_items`
+    /// filters by.
+    pub(crate) fn all_zone_counts(&self) -> [usize; 4] {
         let entries = self.all_zone_entries_cached();
-        let mut counts = [0usize; 5];
+        let mut counts = [0usize; 4];
         counts[0] = entries.len();
         for e in entries.iter() {
-            match s(e, "_zone").as_str() {
-                "plaza" => counts[1] += 1,
-                "library" => counts[2] += 1,
-                "inbox" => counts[3] += 1,
-                "groups" => counts[4] += 1,
+            match (s(e, "_face").as_str(), s(e, "_zone").as_str()) {
+                ("org", _) => counts[1] += 1,
+                ("dept", "plaza") => counts[2] += 1,
+                (_, "groups") => counts[3] += 1,
                 _ => {}
             }
         }
         counts
     }
 
-    /// The 全部 wall: the merged entries under the sidebar's
-    /// zone filter and search text. No zone heading — the
-    /// content area never names zones (user ruling
-    /// 2026-11-24); each card's source chip carries its
-    /// zone instead.
-    pub(crate) fn all_wall(&mut self, ui: &mut egui::Ui) {
+    /// The org wall's merged mode: the derived visible
+    /// set under the sidebar's scope filter and search
+    /// text. No zone heading — the content area never
+    /// names zones (user ruling 2026-11-24); each card's
+    /// source chip carries its face instead.
+    pub(crate) fn org_wall(&mut self, ui: &mut egui::Ui) {
         let items = self.all_wall_items();
         egui::ScrollArea::vertical()
             .id_salt("showroom-all")
             .show(ui, |ui| {
-                self.showroom_cards(ui, &items, Self::showroom_all_card);
+                self.showroom_cards(ui, &items, Self::showroom_org_card);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {
@@ -307,10 +336,11 @@ impl App {
             });
     }
 
-    /// One card on the 全部 wall: dispatched to the owning
-    /// zone's own card, so the entry keeps its zone's action
-    /// set and delete semantics (user ruling 2026-11-30).
-    pub(crate) fn showroom_all_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
+    /// One card on the org wall: dispatched to the owning
+    /// source's own card, so the entry keeps its source's
+    /// action set and delete semantics (user ruling
+    /// 2026-11-30, carried over the convergence).
+    pub(crate) fn showroom_org_card(&mut self, ui: &mut egui::Ui, item: &Value, width: f32) {
         // The order drag's geometry: showroom_card files
         // every card it builds into frame_rects, so the
         // first rect this dispatch adds is this entry's —
@@ -318,8 +348,7 @@ impl App {
         // resolve.
         let built = self.showroom.frame_rects.len();
         match s(item, "_zone").as_str() {
-            "library" => self.showroom_local_card(ui, item, width),
-            "inbox" | "groups" => self.showroom_shared_card(ui, item, width),
+            "groups" => self.showroom_shared_card(ui, item, width),
             _ => self.showroom_plaza_card(ui, item, width),
         }
         if self.showroom.frame_rects.len() > built {

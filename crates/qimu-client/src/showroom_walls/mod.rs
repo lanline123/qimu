@@ -1,22 +1,25 @@
-//! 演示厅墙面域：五区墙与聚合、卡片与封面（impl App 自 showroom.rs 拆出）。
+//! 演示厅墙面域：三区墙与聚合、卡片与封面（impl App 自 showroom.rs 拆出）。
 //!
-//! 子模块划分（2026-12-03 拆分，纯搬移、零行为改动）：
-//! - `all` — 全部墙：五区聚合、计数与全部卡片。
-//! - `plaza` — 公共墙（广场）：墙面与广场卡片。
-//! - `library` — 我的墙：`library_view` 与本地卡片。
-//! - `inbox` — 收件墙：收件视图与分享卡片。
-//! - `groups` — 群组墙。
+//! 子模块划分（2026-12-03 拆分；2026-12-04 中转模型收敛改组）：
+//! - `org` — 组织墙：可见集的四种摆法分发（文件夹 / 全组织分组 / 群组 / 合并）。
+//! - `all` — 组织墙的合并集机器：可见集推导、计数与组织卡片（命名沿革见文件头）。
+//! - `plaza` — 服务器列表墙面形态（文件夹平铺/分组）与广场卡片。
+//! - `library` — 我的墙：`library_view` 与本地卡片（本地层，不收敛）。
+//! - `inbox` — 收件墙：收件视图与分享卡片（分享通道，不收敛）。
+//! - `groups` — 群组空间的头（成员与组长加成员），由组织墙调用。
 //! - `review` — 审核面。
 //! 新功能落点规矩：新墙面独立成子模块；跨墙共用的文件夹 / 顺序 / 卡片机器留在 mod.rs，不复制进各墙。
 
 use super::*;
 
+mod org;
 mod all;
 mod plaza;
 mod library;
 mod inbox;
 mod groups;
 mod review;
+pub(crate) use org::*;
 pub(crate) use all::*;
 pub(crate) use plaza::*;
 pub(crate) use library::*;
@@ -98,12 +101,12 @@ impl App {
     }
 
     pub(super) fn sr_nav_body(&mut self, ui: &mut egui::Ui) {
-        let zones = ["all", "plaza", "library", "inbox", "groups"];
+        let zones = ["org", "library", "inbox"];
         let active = zones
             .iter()
             .position(|id| *id == self.showroom.zone)
             .unwrap_or(0);
-        let labels = ["全部", "公共", "我的", "分享", "群组"];
+        let labels = ["组织", "我的", "分享"];
         ui.horizontal(|ui| {
             if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
                 self.showroom.zone = zones[next].to_string();
@@ -112,82 +115,32 @@ impl App {
                 self.showroom.multi.clear();
                 self.showroom.stack.pop_to(0);
                 // Entering a zone lands on its 全部 selection
-                // (user ruling 2026-11-24); the groups zone has
-                // no 全部 row and keeps its current group.
+                // (user ruling 2026-11-24).
                 match zones[next] {
-                    // Entering 全部 lands on its unfiltered
-                    // wall over the four zones' lists as they
-                    // stand — no re-read on entry (fix
+                    // Entering 组织 lands on its unfiltered
+                    // merged wall over the visible set's lists
+                    // as they stand — no re-read on entry (fix
                     // 2026-11-30: the entry re-read froze the
                     // switch frame on a full local reload plus
                     // four serial blocking requests). The
                     // lists are kept current by the same
                     // refresh paths the other zones rely on,
                     // exactly like entering any other zone.
-                    "all" => self.showroom.all_filter = 0,
-                    "plaza" => self.showroom.folder = None,
+                    "org" => {
+                        self.showroom.all_filter = 0;
+                        self.showroom.folder = None;
+                    }
                     "library" => self.showroom.library_view = 0,
-                    "inbox" => self.showroom.share_source = 0,
-                    _ => {}
+                    _ => self.showroom.share_source = 0,
                 }
             }
         });
         ui.add_space(8.0);
         match self.showroom.zone.as_str() {
-            "all" => {
-                // The 全部 sidebar (user ruling 2026-11-30):
-                // a create header, a search box, and the zone
-                // filter rows — NO folder tree (the zone owns
-                // no folders; a folder created here is created
-                // with the library scope and lands in the
-                // library tree). The filter rows are a pure
-                // presentation filter over the merged wall;
-                // the zone itself stays "all".
-                if self.sr_header_row(ui, "全部", ChromeIcon::FolderPlus, tr("新建文件夹")) {
-                    self.sr_new_folder("library");
-                }
-                if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none())
-                {
-                    self.folder_edit_row(
-                        ui,
-                        0.0,
-                        ChromeIcon::Folder,
-                        palette_color(ICON_TINT),
-                    );
-                    ui.add_space(2.0);
-                }
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.showroom.all_search)
-                        .hint_text(tr("搜索"))
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                let counts = self.all_zone_counts();
-                for (idx, (label, icon)) in [
-                    ("全部", ChromeIcon::Settings),
-                    ("公共", ChromeIcon::Showroom),
-                    ("我的", ChromeIcon::Folder),
-                    ("分享", ChromeIcon::Share),
-                    ("群组", ChromeIcon::Directory),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if tree_row(
-                        ui,
-                        self.showroom.all_filter == idx,
-                        0.0,
-                        Some(icon),
-                        &format!("{label} · {}", counts[idx]),
-                        12.5,
-                    )
-                    .clicked()
-                    {
-                        self.showroom.all_filter = idx;
-                        self.showroom.stack.pop_to(0);
-                    }
-                }
-            }
+            // The org arm is the match's default: a legacy
+            // zone value (all / plaza / groups) reads as org
+            // here for the one frame before showroom_wall
+            // normalises the stored value.
             "library" => {
                 if self.sr_header_row(ui, "目录", ChromeIcon::FolderPlus, tr("新建文件夹")) {
                     self.sr_new_folder("library");
@@ -281,11 +234,70 @@ impl App {
                 self.folder_tree(ui, &mut inbox_sel, false, "inbox");
                 self.showroom.inbox_folder = inbox_sel;
             }
-            "groups" => {
-                // The header row's button creates a GROUP (user
-                // ruling 2026-11-24), not a folder; it toggles an
-                // inline name editor under the header that submits
-                // through the same path as the groups view's form.
+            _ => {
+                // The org sidebar (org slice convergence,
+                // 2026-12-04): one face's controls in one
+                // column — a search box and the scope filter
+                // rows over the derived visible set, the
+                // showroom-scope folder tree (the wall's
+                // folder filter and the deck drag's drop
+                // target), and the group list with its create
+                // seat. The filters take turns — the last one
+                // touched wins: a scope pick clears the
+                // folder, a group pick clears both and
+                // focuses the wall on that group, a folder
+                // pick leaves the scope rows behind (the wall
+                // follows the folder; the rows then show no
+                // active seat).
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.showroom.all_search)
+                        .hint_text(tr("搜索"))
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                let counts = self.all_zone_counts();
+                for (idx, (label, icon)) in [
+                    ("全部", ChromeIcon::Settings),
+                    ("全组织", ChromeIcon::Showroom),
+                    ("部门", ChromeIcon::Directory),
+                    ("群组", ChromeIcon::Folder),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if tree_row(
+                        ui,
+                        self.showroom.folder.is_none() && self.showroom.all_filter == idx,
+                        0.0,
+                        Some(icon),
+                        &format!("{label} · {}", counts[idx]),
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        self.showroom.all_filter = idx;
+                        self.showroom.folder = None;
+                        self.showroom.stack.pop_to(0);
+                    }
+                }
+                ui.add_space(8.0);
+                self.sr_folder_header(ui, "showroom");
+                let mut selected = self.showroom.folder.clone();
+                self.folder_tree(ui, &mut selected, false, "showroom");
+                if selected != self.showroom.folder {
+                    self.showroom.stack.pop_to(0);
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                    self.showroom.folder = selected;
+                }
+                ui.add_space(8.0);
+                // The group list (the retired groups zone's
+                // sidebar, kept whole): the header row's
+                // button creates a GROUP (user ruling
+                // 2026-11-24), not a folder; it toggles an
+                // inline name editor under the header that
+                // submits through the same path as the
+                // groups view's form.
                 if self.sr_header_row(ui, "群组", ChromeIcon::Directory, tr("新建群组")) {
                     self.team_create_open = !self.team_create_open;
                 }
@@ -321,7 +333,7 @@ impl App {
                     });
                     ui.add_space(2.0);
                 }
-                let active = self
+                let active_group = self
                     .active_showroom_group()
                     .map(|space| s(&space["group"], "id"));
                 for space in &self.group_spaces {
@@ -334,7 +346,9 @@ impl App {
                     );
                     if tree_row(
                         ui,
-                        active.as_ref() == Some(&id),
+                        self.showroom.folder.is_none()
+                            && self.showroom.all_filter == 3
+                            && active_group.as_ref() == Some(&id),
                         0.0,
                         Some(ChromeIcon::Folder),
                         &label,
@@ -343,19 +357,10 @@ impl App {
                     .clicked()
                     {
                         self.showroom.group_id = Some(id);
+                        self.showroom.all_filter = 3;
+                        self.showroom.folder = None;
                         self.showroom.stack.pop_to(0);
                     }
-                }
-            }
-            _ => {
-                self.sr_folder_header(ui, "showroom");
-                let mut selected = self.showroom.folder.clone();
-                self.folder_tree(ui, &mut selected, false, "showroom");
-                if selected != self.showroom.folder {
-                    self.showroom.stack.pop_to(0);
-                    self.showroom.selected_card = None;
-                    self.showroom.multi.clear();
-                    self.showroom.folder = selected;
                 }
             }
         }
@@ -378,7 +383,7 @@ impl App {
 
     /// Showroom content slot, including the optional review queue.
     pub(super) fn sr_main_body(&mut self, ui: &mut egui::Ui) {
-        if self.showroom.zone == "plaza"
+        if self.showroom.zone == "org"
             && matches!(self.showroom.stack.top(), SrFrame::Wall)
             && self.role() == "super"
             && (!self.showroom_pending.is_empty() || !self.submissions_pending.is_empty())
@@ -412,28 +417,43 @@ impl App {
         }
     }
 
-    /// Display-order selection ids of the merged showroom
-    /// walls (plaza / 全部 / inbox / groups, by zone): the
+    /// Display-order selection ids of the showroom walls
+    /// (org by its presentation mode / inbox): the
     /// Shift+click range reads it. The library zone's
     /// groups keep their own orders (the refs list, the
     /// local rows) at their click sites.
     pub(super) fn sr_wall_order(&self) -> Vec<String> {
         match self.showroom.zone.as_str() {
-            "all" => self
-                .all_wall_items()
-                .iter()
-                .map(Self::sr_entry_sel_id)
-                .collect(),
             "inbox" => self
                 .inbox_wall_items()
                 .iter()
                 .map(|x| s(x, "item_id"))
                 .collect(),
-            "groups" => self
-                .active_showroom_group()
-                .and_then(|space| space["items"].as_array())
-                .map(|items| items.iter().map(|x| s(x, "item_id")).collect())
-                .unwrap_or_default(),
+            "org" => {
+                if self.showroom.folder.is_some() {
+                    // The folder presentation reads the
+                    // server list's own order.
+                    self.plaza_wall_items()
+                        .iter()
+                        .map(|x| s(x, "id"))
+                        .collect()
+                } else if self.showroom.all_filter == 1 {
+                    self.plaza_wall_items_face(Some("org"))
+                        .iter()
+                        .map(|x| s(x, "id"))
+                        .collect()
+                } else if self.showroom.all_filter == 3 {
+                    self.active_showroom_group()
+                        .and_then(|space| space["items"].as_array())
+                        .map(|items| items.iter().map(|x| s(x, "item_id")).collect())
+                        .unwrap_or_default()
+                } else {
+                    self.all_wall_items()
+                        .iter()
+                        .map(Self::sr_entry_sel_id)
+                        .collect()
+                }
+            }
             _ => self
                 .plaza_wall_items()
                 .iter()
@@ -952,7 +972,7 @@ impl App {
     /// Escape aborts an armed drag. No payload is set:
     /// nothing outside the wall consumes this drag.
     pub(super) fn all_order_housekeep(&mut self, ui: &mut egui::Ui) {
-        if self.showroom.zone != "all" {
+        if !self.org_order_mode() {
             self.showroom.order_press = None;
             return;
         }
