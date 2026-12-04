@@ -800,7 +800,30 @@ impl App {
                             .max_height(220.0)
                             .show(ui, |ui| {
                                 if self.my_teams.is_empty() {
-                                    ui.label(tr("还没有加入任何群组"));
+                                    // The "no groups" line is only
+                                    // honest when the list is known
+                                    // empty — a session whose server
+                                    // stopped answering (or failed
+                                    // validation at launch) and has
+                                    // no floor to show says so
+                                    // instead of claiming the user
+                                    // never joined a group.
+                                    let unreachable = !self.org_online()
+                                        && self
+                                            .active
+                                            .and_then(|i| self.conns.get(i))
+                                            .is_some_and(|c| {
+                                                matches!(
+                                                    c.status,
+                                                    ConnStatus::Connected
+                                                        | ConnStatus::Failed
+                                                )
+                                            });
+                                    if unreachable {
+                                        ui.label(tr("暂时连不上服务器，群组名单暂不可用"));
+                                    } else {
+                                        ui.label(tr("还没有加入任何群组"));
+                                    }
                                 }
                                 for group in &self.my_teams {
                                     let id = s(group, "id");

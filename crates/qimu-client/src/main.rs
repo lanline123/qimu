@@ -88,6 +88,7 @@ mod lan_share;
 mod library_discovery;
 mod local_dispatch;
 mod local_store;
+mod org_floor;
 mod org_copy;
 mod org_write;
 mod modal_kit;
@@ -124,6 +125,7 @@ use drag::*;
 use ext_open::*;
 use fonts::*;
 use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx};
+use org_floor::*;
 use org_copy::{
     MatCont, MatCtx, MatGate, MatJob, NotesCont, NotesSurface, ResolveJob, ResolveMode,
     ResolveThen,

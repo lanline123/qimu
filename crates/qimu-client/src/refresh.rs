@@ -702,6 +702,7 @@ impl App {
         // the import-group default, the message mirror re-read).
         if self.conns.is_empty() {
             self.backfill_showroom_from_cache();
+            self.backfill_org_lists_floor();
             self.reread_cache_index();
             self.default_import_group();
             self.refresh_messages();
@@ -721,6 +722,7 @@ impl App {
         // and keeps loading either way.)
         if self.org_patrol_blocked() {
             self.backfill_showroom_from_cache();
+            self.backfill_org_lists_floor();
             self.reread_cache_index();
             self.default_import_group();
             self.refresh_messages();
@@ -1447,33 +1449,45 @@ impl App {
                         json!({ "subscribed": false, "features": {} });
                 }
             },
-            RemoteKind::SweepInbox => {
-                if let Ok(v) = outcome {
+            RemoteKind::SweepInbox => match outcome {
+                Ok(v) => {
                     self.inbox = v
                         .get("shares")
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.persist_org_floor();
                 }
-            }
-            RemoteKind::SweepGroupSpaces => {
-                if let Ok(v) = outcome {
+                Err(_) => {
+                    self.backfill_org_lists_floor();
+                }
+            },
+            RemoteKind::SweepGroupSpaces => match outcome {
+                Ok(v) => {
                     self.group_spaces = v
                         .get("spaces")
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.persist_org_floor();
                 }
-            }
-            RemoteKind::SweepMyTeams => {
-                if let Ok(v) = outcome {
+                Err(_) => {
+                    self.backfill_org_lists_floor();
+                }
+            },
+            RemoteKind::SweepMyTeams => match outcome {
+                Ok(v) => {
                     self.my_teams = v
                         .get("groups")
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.persist_org_floor();
                 }
-            }
+                Err(_) => {
+                    self.backfill_org_lists_floor();
+                }
+            },
             RemoteKind::SweepLibrary => {
                 if let Ok(v) = outcome {
                     self.library_refs = v

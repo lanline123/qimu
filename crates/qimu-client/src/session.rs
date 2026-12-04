@@ -632,6 +632,16 @@ impl App {
         if self.local.is_some() {
             self.refresh_local();
         }
+        // Startup floor for the three organization faces
+        // (org_floor): whatever refresh path the restore took
+        // above — full sweep on a validated connection, guest
+        // refresh on a failed one — the faces start from the
+        // last successfully landed lists when this machine has
+        // them for the picked connection's account, so a server
+        // that is down at launch does not present as "never
+        // connected". Fill-if-empty: a sweep landing later in
+        // the session overwrites with live data as usual.
+        self.backfill_org_lists_floor();
     }
 
     pub(super) fn fetch_add_server_name(&mut self) {
@@ -1333,6 +1343,11 @@ impl App {
         self.inbox.clear();
         self.group_spaces.clear();
         self.my_teams.clear();
+        // The three faces' persisted floor belongs to the
+        // identity being left, exactly like the in-memory lists
+        // above: forget it in the same funnel so no later
+        // identity on this machine inherits it.
+        org_floor_forget();
         self.library_refs.clear();
         self.new_team_name.clear();
         self.team_member_pick.clear();
