@@ -124,7 +124,12 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
         // its own copy and answers its reads and writes
         // with no server at all. It stays last so this list
         // remains a subsequence of SETTINGS_SECTIONS_ALL.
-        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言"];
+        // AI 翻译 joins it on the same ground (localization
+        // 甲案， user ruling 2026-12-04): signed out, the
+        // section shows its LOCAL card — this machine's own
+        // key and glossary — while the organization card
+        // inside stays signed-in-only.
+        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言", "AI 翻译"];
     }
     let mut sections: Vec<&'static str> = vec![
         "个人偏好",
@@ -363,6 +368,39 @@ impl App {
                 if let Ok(v) = ev.outcome {
                     self.ai_status = Some(v);
                     self.say("AI 服务状态已刷新");
+                }
+            }
+            RemoteKind::SettingsAiLocal => {
+                if let Ok(v) = ev.outcome {
+                    let untouched = self.settings.loc_ai_snap.as_ref().is_some_and(|snap| {
+                        snap.0 == self.settings.loc_ai_provider
+                            && snap.1 == self.settings.loc_ai_endpoint
+                            && snap.2 == self.settings.loc_ai_model
+                            && snap.3 == self.settings.loc_ai_has_key
+                    });
+                    if untouched {
+                        self.settings.loc_ai_provider = s(&v, "provider");
+                        self.settings.loc_ai_endpoint = s(&v, "endpoint");
+                        self.settings.loc_ai_model = s(&v, "model");
+                        self.settings.loc_ai_has_key =
+                            v.get("has_key").and_then(|x| x.as_bool()).unwrap_or(false);
+                    }
+                }
+            }
+            RemoteKind::SettingsGlossaryLocal => {
+                if let Ok(v) = ev.outcome {
+                    let untouched = self.settings.loc_ai_snap.as_ref().is_some_and(|snap| {
+                        snap.4 == self.settings.loc_glossary_text
+                    });
+                    if untouched {
+                        if let Some(pairs) = v.get("pairs").and_then(|x| x.as_array()) {
+                            self.settings.loc_glossary_text = pairs
+                                .iter()
+                                .map(|pr| format!("{}={}", s(pr, "src"), s(pr, "dst")))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                        }
+                    }
                 }
             }
             RemoteKind::SettingsStorage => {
@@ -751,7 +789,7 @@ mod tests {
         let anon = sections_for_context(false, "member");
         assert_eq!(
             anon,
-            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言"]
+            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言", "AI 翻译"]
         );
 
         let member = sections_for_context(true, "member");
@@ -847,6 +885,24 @@ pub(super) struct SettingsState {
     pub(super) ai_key: String,
     pub(super) ai_has_key: bool,
     pub(super) ai_loaded: bool,
+    /// AI 翻译本地卡 (AI-translation localization, user
+    /// ruling 2026-12-04, 甲案）: this machine's own AI
+    /// configuration — read from and written to the LOCAL
+    /// library through the local dispatcher's settings/ai
+    /// arm, never the organization server. The organization
+    /// card keeps the ai_* fields above and its REST route.
+    /// Same echo discipline as the server card: ai_key's
+    /// local twin only ever holds what the user just typed;
+    /// has_key carries the standing truth.
+    pub(super) loc_ai_provider: String,
+    pub(super) loc_ai_endpoint: String,
+    pub(super) loc_ai_model: String,
+    pub(super) loc_ai_key: String,
+    pub(super) loc_ai_has_key: bool,
+    pub(super) loc_ai_loaded: bool,
+    pub(super) loc_glossary_text: String,
+    pub(super) loc_glossary_src: String,
+    pub(super) loc_glossary_dst: String,
     /// Pending-submission retention days & global self-maintenance policy
     /// (server setting, super-only section 「高级功能与备份」); loaded on first open.
     pub(super) sub_ttl_days: i64,
@@ -925,6 +981,7 @@ pub(super) struct SettingsState {
     /// snapshot is what keeps it impossible).
     pub(super) ent_snap: Option<(bool, BTreeMap<String, bool>, i64)>,
     pub(super) ai_snap: Option<(String, String, String, bool, String)>,
+    pub(super) loc_ai_snap: Option<(String, String, String, bool, String)>,
     pub(super) sub_snap: Option<(i64, bool, String, String)>,
     pub(super) dept_name: String,
     pub(super) dept_rename: String,

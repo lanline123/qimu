@@ -281,6 +281,14 @@ pub(super) enum RemoteKind {
     SettingsGlossary,
     /// Settings: the AI status GET (「刷新状态」 button).
     SettingsAiStatus,
+    /// Settings: the LOCAL AI settings GET (lang.rs local
+    /// card first read, AI-translation localization
+    /// 2026-12-04): rides the WORK route, so the local
+    /// dispatcher's own settings/ai arm answers it.
+    SettingsAiLocal,
+    /// Settings: the LOCAL glossary GET riding the local
+    /// card's first read (same localization).
+    SettingsGlossaryLocal,
     /// Settings: the company contacts GET (personal.rs
     /// picker first read).
     SettingsOrgContacts,
@@ -2117,6 +2125,8 @@ impl App {
             | RemoteKind::SettingsAi
             | RemoteKind::SettingsGlossary
             | RemoteKind::SettingsAiStatus
+            | RemoteKind::SettingsAiLocal
+            | RemoteKind::SettingsGlossaryLocal
             | RemoteKind::SettingsOrgContacts
             | RemoteKind::SettingsLanguages
             | RemoteKind::SettingsStorage

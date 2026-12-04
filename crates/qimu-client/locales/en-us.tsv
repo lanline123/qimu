@@ -984,3 +984,11 @@
 	条失败未列出	failures not listed
 	全量迁移已开始	Full migration started
 	把本地旧仓中云端尚缺的存量文件一次性搬进当前桶池；本地原件保留不删。迁移期间读到老文件仍会自动回填。	Move every legacy local file the cloud pool still lacks into the current pool in one pass; the local originals are kept, never deleted. Until then, legacy files read through and backfill automatically.
+	保存本地 AI 设置	Save local AI settings
+	本地 AI 设置已保存	Local AI settings saved
+	保存本地术语表	Save local glossary
+	本地术语表已保存	Local glossary saved
+	生成译文草稿	Generate translation draft
+	已有翻译正在进行，请稍候	A translation is already in progress, please wait
+	本地库未打开，无法本地翻译	The local library is not open, so local translation is unavailable
+	先选择目标语言	Pick a target language first

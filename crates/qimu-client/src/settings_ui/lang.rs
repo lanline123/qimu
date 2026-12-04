@@ -432,8 +432,37 @@ impl App {
     }
 
     pub(crate) fn settings_ai(&mut self, ui: &mut egui::Ui) {
-        let is_super = self.role() == "super";
-        if !self.settings.ai_loaded {
+        // AI-translation localization (user ruling
+        // 2026-12-04, 甲案）: this section carries TWO
+        // configurations. The LOCAL card — this machine's
+        // own provider + key + glossary, held by the local
+        // library and used by the client's in-process
+        // translation — renders in every context, signed
+        // out included. The ORGANIZATION card — the server's
+        // hosted configuration, kept as the optional path
+        // for server-held objects — renders only while a
+        // session stands, with its standing super gate.
+        if !self.settings.loc_ai_loaded {
+            self.settings.loc_ai_loaded = true;
+            self.settings.loc_ai_snap = Some((
+                self.settings.loc_ai_provider.clone(),
+                self.settings.loc_ai_endpoint.clone(),
+                self.settings.loc_ai_model.clone(),
+                self.settings.loc_ai_has_key,
+                self.settings.loc_glossary_text.clone(),
+            ));
+            let _ = self.remote_submit_work_get(
+                RemoteKind::SettingsAiLocal,
+                "settings",
+                "/v1/settings/ai".to_string(),
+            );
+            let _ = self.remote_submit_work_get(
+                RemoteKind::SettingsGlossaryLocal,
+                "settings",
+                "/v1/settings/glossary".to_string(),
+            );
+        }
+        if self.token.is_some() && !self.settings.ai_loaded {
             self.settings.ai_loaded = true;
             // Async P1-B: both first reads ride the TM; the
             // fill-ins apply through the pre-submit snapshot,
@@ -446,7 +475,7 @@ impl App {
                 self.settings.ai_has_key,
                 self.settings.glossary_text.clone(),
             ));
-            if is_super {
+            if self.role() == "super" {
                 let _ = self.remote_submit_get(
                     RemoteKind::SettingsAi,
                     "settings",
@@ -460,11 +489,261 @@ impl App {
             );
         }
 
+        self.settings_ai_local(ui);
+        ui.add_space(12.0);
+        self.settings_glossary_local(ui);
+        if self.token.is_some() {
+            ui.add_space(12.0);
+            self.settings_ai_org(ui);
+            ui.add_space(12.0);
+            self.settings_glossary_org(ui);
+        }
+    }
+
+    /// The LOCAL AI card: provider / endpoint / model / key
+    /// for translations THIS client runs itself. The badge
+    /// is a local, self-contained judgment over the card's
+    /// own fields (the organization card's /v1/ai/status
+    /// signal describes the server, never this machine).
+    /// The save rides the work channel into the local
+    /// dispatcher's settings/ai arm — no online gate: with
+    /// no local library open there is nowhere lawful for a
+    /// local key to land, and the save is refused in local
+    /// words, exactly as the language manager's save is.
+    fn settings_ai_local(&mut self, ui: &mut egui::Ui) {
         settings_card(ui, |ui| {
             section_title(
                 ui,
-                "AI 翻译服务",
-                "译文一律先生成草稿待人工校对，不会自动发布或覆盖现有绑定。",
+                "本地 AI 翻译",
+                "本机翻译用的服务配置：填入你自己的密钥后，客户端直接在本机执行翻译，不经过组织服务器。译文一律先生成草稿待人工校对。",
+            );
+            let prov = self.settings.loc_ai_provider.clone();
+            let configured = prov == "openai-compat"
+                && !self.settings.loc_ai_endpoint.trim().is_empty()
+                && !self.settings.loc_ai_model.trim().is_empty()
+                && self.settings.loc_ai_has_key;
+            ui.horizontal(|ui| {
+                badge(
+                    ui,
+                    if configured {
+                        "本地服务已配置就绪"
+                    } else if prov.is_empty() || prov == "stub" {
+                        "当前使用本地占位 (stub)"
+                    } else {
+                        "本地配置未完整"
+                    },
+                    if configured {
+                        BadgeTone::Ok
+                    } else {
+                        BadgeTone::Warn
+                    },
+                );
+                ui.label(
+                    egui::RichText::new(if self.settings.loc_ai_model.is_empty() {
+                        format!("提供方：{}", if prov.is_empty() { "stub" } else { prov.as_str() })
+                    } else {
+                        format!("提供方：{prov} · 模型：{}", self.settings.loc_ai_model)
+                    })
+                    .size(12.0)
+                    .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
+                    .color(palette_color(TEXT_WEAK)),
+                );
+            });
+            ui.add_space(10.0);
+            egui::Grid::new("loc_ai_grid")
+                .num_columns(2)
+                .spacing([14.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label("提供方");
+                    egui::ComboBox::from_id_salt("loc_ai_provider")
+                        .selected_text(if self.settings.loc_ai_provider.is_empty() {
+                            "stub".to_string()
+                        } else {
+                            self.settings.loc_ai_provider.clone()
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.settings.loc_ai_provider,
+                                "stub".into(),
+                                "stub（本地占位）",
+                            );
+                            ui.selectable_value(
+                                &mut self.settings.loc_ai_provider,
+                                "openai-compat".into(),
+                                "OpenAI 兼容接口",
+                            );
+                        });
+                    ui.end_row();
+                    ui.label("接口地址");
+                    ui.add_sized(
+                        [340.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.settings.loc_ai_endpoint)
+                            .hint_text("https://api.openai.com"),
+                    );
+                    ui.end_row();
+                    ui.label("模型");
+                    ui.add_sized(
+                        [340.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.settings.loc_ai_model)
+                            .hint_text("例如：gpt-4o-mini"),
+                    );
+                    ui.end_row();
+                    ui.label("API 密钥");
+                    ui.add_sized(
+                        [340.0, 26.0],
+                        egui::TextEdit::singleline(&mut self.settings.loc_ai_key).password(true),
+                    );
+                    ui.end_row();
+                });
+            ui.label(
+                egui::RichText::new(if self.settings.loc_ai_has_key {
+                    "密钥：已设置（留空保存则不更换）"
+                } else {
+                    "密钥：未设置"
+                })
+                .small()
+                .color(palette_color(TEXT_WEAK)),
+            );
+            ui.add_space(8.0);
+            if btn_primary(ui, tr("保存本地 AI 设置")).clicked() {
+                if self.local.is_none() {
+                    // The architecture wall in its own words
+                    // (the language manager's save carries the
+                    // same verdict): a local configuration with
+                    // no local library open has nowhere to land
+                    // and must never fall through to the server.
+                    self.msg = tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string();
+                } else {
+                    let mut body = json!({
+                        "provider": if self.settings.loc_ai_provider.is_empty() {
+                            "stub".to_string()
+                        } else {
+                            self.settings.loc_ai_provider.clone()
+                        },
+                        "endpoint": self.settings.loc_ai_endpoint,
+                        "model": self.settings.loc_ai_model,
+                    });
+                    if !self.settings.loc_ai_key.is_empty() {
+                        body["api_key"] = json!(self.settings.loc_ai_key);
+                    }
+                    let key_sent = !self.settings.loc_ai_key.is_empty();
+                    let key_snap = self.settings.loc_ai_key.clone();
+                    let mut ai_ctx = OrgWriteCtx::new("settings:ai-local")
+                        .say("本地 AI 设置已保存")
+                        .shape(OrgShape::AiLocalSave { key_sent });
+                    if key_sent {
+                        ai_ctx = ai_ctx.clear(OrgField::AiKeyLocal, key_snap);
+                    }
+                    self.org_write_submit(
+                        OrgChannel::WorkAny,
+                        "PUT",
+                        "/v1/settings/ai".to_string(),
+                        Some(body),
+                        ai_ctx,
+                    );
+                }
+            }
+        });
+    }
+
+    /// The LOCAL glossary card: this machine's own copy of
+    /// the term base, enforced by local translations.
+    fn settings_glossary_local(&mut self, ui: &mut egui::Ui) {
+        settings_card(ui, |ui| {
+            let pair_count = self
+                .settings
+                .loc_glossary_text
+                .lines()
+                .filter(|l| l.contains('='))
+                .count();
+            section_title(
+                ui,
+                &format!("本地术语库（共 {pair_count} 条）"),
+                "每行一条：源词=译词；若希望专有名词不译，可写成「源词=源词」。本机翻译时强制校验参照。",
+            );
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [150.0, 26.0],
+                    egui::TextEdit::singleline(&mut self.settings.loc_glossary_src)
+                        .hint_text("源词（如：启幕）"),
+                );
+                ui.label("=");
+                ui.add_sized(
+                    [150.0, 26.0],
+                    egui::TextEdit::singleline(&mut self.settings.loc_glossary_dst)
+                        .hint_text("译词（如：Qimu）"),
+                );
+                if btn_default_enabled(
+                    ui,
+                    !self.settings.loc_glossary_src.trim().is_empty()
+                        && !self.settings.loc_glossary_dst.trim().is_empty(),
+                    tr("＋ 加入术语表"),
+                )
+                .clicked()
+                {
+                    let line = format!(
+                        "{}={}",
+                        self.settings.loc_glossary_src.trim(),
+                        self.settings.loc_glossary_dst.trim()
+                    );
+                    if !self.settings.loc_glossary_text.is_empty()
+                        && !self.settings.loc_glossary_text.ends_with('\n')
+                    {
+                        self.settings.loc_glossary_text.push('\n');
+                    }
+                    self.settings.loc_glossary_text.push_str(&line);
+                    self.settings.loc_glossary_src.clear();
+                    self.settings.loc_glossary_dst.clear();
+                }
+            });
+            ui.add_space(8.0);
+            ui.add_sized(
+                [480.0, 140.0],
+                egui::TextEdit::multiline(&mut self.settings.loc_glossary_text),
+            );
+            ui.add_space(8.0);
+            if btn_primary(ui, tr("保存本地术语表")).clicked() {
+                if self.local.is_none() {
+                    self.msg = tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string();
+                } else {
+                    let pairs: Vec<Value> = self
+                        .settings
+                        .loc_glossary_text
+                        .lines()
+                        .filter_map(|l| {
+                            let (a, b) = l.split_once('=')?;
+                            let a = a.trim();
+                            let b = b.trim();
+                            if a.is_empty() || b.is_empty() {
+                                return None;
+                            }
+                            Some(json!({ "src": a, "dst": b }))
+                        })
+                        .collect();
+                    self.org_write_submit(
+                        OrgChannel::WorkAny,
+                        "PUT",
+                        "/v1/settings/glossary".to_string(),
+                        Some(json!({ "pairs": pairs })),
+                        OrgWriteCtx::new("settings:glossary-local").say("本地术语表已保存"),
+                    );
+                }
+            }
+        });
+    }
+
+    /// The ORGANIZATION AI card (the standing server-hosted
+    /// configuration, kept as the optional path for
+    /// server-held objects under 甲案）: unchanged seats —
+    /// the /v1/ai/status badge, the super-only form, the
+    /// REST save behind the online gate.
+    fn settings_ai_org(&mut self, ui: &mut egui::Ui) {
+        let is_super = self.role() == "super";
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "组织 AI 翻译服务（服务器）",
+                "组织服务器代调的配置：服务器持有的对象走这条路翻译。本机对象的翻译用上面的本地配置。译文一律先生成草稿待人工校对，不会自动发布或覆盖现有绑定。",
             );
             if !is_super {
                 readonly_admin_notice(ui);
@@ -593,8 +872,12 @@ impl App {
                 }
             }
         });
+    }
 
-        ui.add_space(12.0);
+    /// The ORGANIZATION glossary card (the standing
+    /// server-held term base, super-edited, REST-saved).
+    fn settings_glossary_org(&mut self, ui: &mut egui::Ui) {
+        let is_super = self.role() == "super";
         settings_card(ui, |ui| {
             let pair_count = self
                 .settings

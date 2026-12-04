@@ -71,6 +71,10 @@ pub(super) enum OrgField {
     MatTitle,
     MatRef,
     AiKey,
+    /// The LOCAL AI card's key field (AI-translation
+    /// localization 2026-12-04): same guarded clear as
+    /// AiKey, against the local card's own buffer.
+    AiKeyLocal,
     PwOld,
     PwNew,
     PwNew2,
@@ -114,6 +118,12 @@ pub(super) enum OrgShape {
     /// success, and the save chains the silent status
     /// re-read the synchronous seat folded in.
     AiSave { key_sent: bool },
+    /// LOCAL AI settings (AI-translation localization
+    /// 2026-12-04): a submitted key flips `loc_ai_has_key`
+    /// on success. No status chain — the local card's badge
+    /// is computed from its own fields, there is no server
+    /// status to re-read.
+    AiLocalSave { key_sent: bool },
     /// Object-storage settings save (settings_ui/
     /// objstore.rs): the response carries the standing
     /// config, which rebuilds the section's working copy
@@ -469,6 +479,11 @@ impl App {
                                 "/v1/ai/status".to_string(),
                             );
                         }
+                        OrgShape::AiLocalSave { key_sent } => {
+                            if key_sent {
+                                self.settings.loc_ai_has_key = true;
+                            }
+                        }
                         OrgShape::TeamCreate => {
                             self.team_create_open = false;
                         }
@@ -550,6 +565,7 @@ impl App {
                 OrgField::MatTitle => &mut self.settings.pd_admin_mat_title,
                 OrgField::MatRef => &mut self.settings.pd_admin_mat_ref,
                 OrgField::AiKey => &mut self.settings.ai_key,
+                OrgField::AiKeyLocal => &mut self.settings.loc_ai_key,
                 OrgField::PwOld => &mut self.settings.pw_old,
                 OrgField::PwNew => &mut self.settings.pw_new,
                 OrgField::PwNew2 => &mut self.settings.pw_new2,

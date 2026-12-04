@@ -21,8 +21,7 @@ tempfile = "3"
 # HTTP call. ureq 2 is already in the workspace tree via
 # qimu-client, so this adds no new crate to the graph.
 ureq = { version = "2", features = ["json"] }
-# craft-ai-integrations (storytold@db30646, MIT OR Apache-2.0): the
-# OpenAI-compatible provider adapter + core contract drive the AI
-# translation provider layer (step 4 of design/组件接入台账.md).
-craft-ai-core = { git = "https://github.com/storytold/craft-ai-integrations", rev = "db30646d9df2ae5d36d74f3feed6dc6f00d3ef6b" }
-craft-ai-openai = { git = "https://github.com/storytold/craft-ai-integrations", rev = "db30646d9df2ae5d36d74f3feed6dc6f00d3ef6b" }
+# The craft-ai-integrations provider deps moved to qimu-core with
+# the OpenAiCompat implementation (AI-translation localization,
+# user ruling 2026-12-04): this crate reaches the provider through
+# qimu_core::translate and keeps no direct craft-ai edge.

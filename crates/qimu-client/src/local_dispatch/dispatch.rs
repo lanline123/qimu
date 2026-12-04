@@ -1998,6 +1998,83 @@ impl LocalStore {
                     store.set_setting("languages", &json!(names).to_string())?;
                     Ok(json!({ "ok": true }))
                 }
+                // ---- settings: AI translation, LOCAL card
+                // (AI-translation localization, user ruling
+                // 2026-12-04, 甲案） ----
+                // The local library's own AI configuration: the
+                // same four settings keys and the same payload
+                // shapes as the server's routes_ai handlers, but
+                // answered from THIS library — a user with no
+                // organization session at all configures a key
+                // here and the client translates in-process
+                // against it (content_detail's local translate
+                // worker). The echo discipline is the server's:
+                // GET returns has_key only, the plaintext key
+                // never leaves the store; on PUT an absent
+                // api_key field keeps the stored key. The
+                // organization server's own card keeps riding
+                // pure REST and never lands here (its submit
+                // door does not consult this dispatcher).
+                ("GET", ["v1", "settings", "ai"]) => {
+                    let store = self.lock_timed("GET /v1/settings/ai");
+                    let get = |k: &str| {
+                        store.get_setting(k).ok().flatten().unwrap_or_default()
+                    };
+                    let p = get("ai_provider");
+                    Ok(json!({
+                        "provider": if p.is_empty() { "stub".to_string() } else { p },
+                        "endpoint": get("ai_endpoint"),
+                        "model": get("ai_model"),
+                        "has_key": !get("ai_api_key").is_empty(),
+                    }))
+                }
+                ("PUT", ["v1", "settings", "ai"]) => {
+                    let provider = str_field(&body, "provider")
+                        .ok_or_else(|| "缺少 provider".to_string())?;
+                    let store = self.lock_timed("PUT /v1/settings/ai");
+                    store.set_setting("ai_provider", &provider)?;
+                    if let Some(e) = opt_str_field(&body, "endpoint") {
+                        store.set_setting("ai_endpoint", e)?;
+                    }
+                    if let Some(m) = opt_str_field(&body, "model") {
+                        store.set_setting("ai_model", m)?;
+                    }
+                    if let Some(k) = opt_str_field(&body, "api_key") {
+                        store.set_setting("ai_api_key", k)?;
+                    }
+                    Ok(json!({ "ok": true }))
+                }
+                // ---- settings: glossary, LOCAL card (same
+                // localization) ----
+                // The local library's own glossary, stored
+                // under the same `glossary` settings key the
+                // server route uses, in the same JSON shape
+                // (an array of {src, dst} pairs).
+                ("GET", ["v1", "settings", "glossary"]) => {
+                    let store = self.lock_timed("GET /v1/settings/glossary");
+                    let pairs: Vec<qimu_core::translate::GlossaryPair> = store
+                        .get_setting("glossary")
+                        .ok()
+                        .flatten()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default();
+                    Ok(json!({ "pairs": pairs }))
+                }
+                ("PUT", ["v1", "settings", "glossary"]) => {
+                    let raw = body
+                        .get("pairs")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]));
+                    let pairs: Vec<qimu_core::translate::GlossaryPair> =
+                        serde_json::from_value(raw)
+                            .map_err(|e| format!("术语表格式不合法：{e}"))?;
+                    let store = self.lock_timed("PUT /v1/settings/glossary");
+                    store.set_setting(
+                        "glossary",
+                        &serde_json::to_string(&pairs).unwrap_or_default(),
+                    )?;
+                    Ok(json!({ "ok": true }))
+                }
                 // ---- trash ----
                 ("GET", ["v1", "trash"]) => {
                     let store = self.lock_timed("GET /v1/trash");

@@ -45,6 +45,15 @@ craft-atomic = { git = "https://github.com/lanline123/craft-libs", rev = "b9c7b6
 # redirect the source to the lanline123 fork at this same rev.
 craft-opc = { git = "https://github.com/lanline123/craft-libs", rev = "b9c7b6970382acb1da090d83eb21e51f7006763a" }
 craft-xml = { git = "https://github.com/lanline123/craft-libs", rev = "b9c7b6970382acb1da090d83eb21e51f7006763a" }
+# craft-ai-integrations (storytold@db30646, MIT OR Apache-2.0): the
+# OpenAI-compatible provider adapter + core contract behind the AI
+# translation provider (step 4 of design/组件接入台账.md). The
+# provider implementation moved from qimu-server into core with the
+# AI-translation localization (user ruling 2026-12-04, 甲案） so the
+# client executes translations in-process; the server references the
+# same core type for its hosted path.
+craft-ai-core = { git = "https://github.com/storytold/craft-ai-integrations", rev = "db30646d9df2ae5d36d74f3feed6dc6f00d3ef6b" }
+craft-ai-openai = { git = "https://github.com/storytold/craft-ai-integrations", rev = "db30646d9df2ae5d36d74f3feed6dc6f00d3ef6b" }
 # Media compression engine (media compression line, user ruling
 # 2026-12-02): PNG/JPEG decode, downscale and re-encode for the
 # derivative registry and the explicit in-place line in

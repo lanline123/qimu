@@ -154,6 +154,157 @@ impl Translator for StubTranslator {
     }
 }
 
+/// OpenAI-compatible chat-completions provider, driven through the
+/// craft-ai-integrations adapter layer (storytold/craft-ai-integrations
+/// @db30646, MIT OR Apache-2.0; step 4 of design/组件接入台账.md): the
+/// provider owns the HTTP call, request shaping and job lifecycle; this
+/// struct only maps qimu's settings + translation prompt contract onto
+/// its `text.complete` capability. The settings keys and the prompt /
+/// JSON-array contract are unchanged from the previous hand-rolled ureq
+/// implementation. (The ecosystem's AiClient/ToolDesk orchestration is
+/// a desktop-launcher layer — shared store + OS keychain + consent —
+/// and does not fit a headless caller; the adapter layer is the part
+/// that replaces our provider code.)
+///
+/// This implementation lived in qimu-server until the AI-translation
+/// localization (user ruling 2026-12-04, 甲案）: it now sits beside the
+/// pipeline it serves so the client can execute translations in its
+/// own process with a locally entered key; the server references this
+/// same type for its organization-optional hosted path — one
+/// implementation, two callers.
+pub struct OpenAiCompat {
+    endpoint: String, // base URL, e.g. https://api.openai.com
+    api_key: String,
+    model: String,
+}
+
+impl OpenAiCompat {
+    pub fn new(endpoint: String, api_key: String, model: String) -> Self {
+        Self {
+            endpoint,
+            api_key,
+            model,
+        }
+    }
+
+    fn complete(&self, system: &str, user: &str) -> Result<String, String> {
+        use craft_ai_core::{
+            CapabilityId, CapabilitySpec, Features, InputRole, JobState, ModelId, ModelInfo,
+            Payload, Provider, Request, SecretString,
+        };
+        // The configured model may be any OpenAI-compatible id, known to
+        // the adapter's catalog or not: declare it as a chat model with
+        // the same text.complete spec the catalog builds for known ids.
+        let cap = CapabilityId::parse("text.complete").map_err(|e| e.to_string())?;
+        let spec = CapabilitySpec::new(cap.clone())
+            .accepting(InputRole::Prompt, 64)
+            .requiring(InputRole::Prompt)
+            .accepting(InputRole::Context, 64)
+            .accepting(InputRole::System, 1)
+            .with_features(Features {
+                streaming: true,
+                tools: true,
+                structured_output: true,
+            });
+        let model_id =
+            ModelId::new(self.model.clone()).map_err(|e| format!("模型名不合法：{e}"))?;
+        let mut info = ModelInfo::new(model_id.clone(), self.model.clone());
+        info.capabilities = vec![spec];
+        // The settings field holds the service base (e.g.
+        // https://api.openai.com); tolerate an admin pasting the
+        // /v1-suffixed form instead of failing with /v1/v1 requests.
+        let base = self.endpoint.trim().trim_end_matches('/');
+        let base = base.strip_suffix("/v1").unwrap_or(base);
+        let config = craft_ai_openai::OpenAiConfig::new(format!("{base}/v1"))
+            .with_key(SecretString::new(self.api_key.clone()))
+            .with_models(vec![info]);
+        let provider = craft_ai_openai::OpenAiProvider::new(config)
+            .map_err(|e| format!("翻译服务配置不合法：{e}"))?;
+        let request = Request::new(cap)
+            .with_input(InputRole::System, Payload::text(system))
+            .with_input(InputRole::Prompt, Payload::text(user))
+            .with_param("temperature", serde_json::json!(0.2));
+        let job = provider
+            .submit(&model_id, &request)
+            .map_err(|e| format!("翻译服务请求失败：{e}"))?;
+        // The adapter runs the request on its own worker; poll to a
+        // terminal state (its request timeout bounds the wait). Poll
+        // events are incremental: a plain chat reply arrives as
+        // TextDelta events (a structured one as a JSON output), so the
+        // text is accumulated across polls.
+        let mut text = String::new();
+        for _ in 0..6000 {
+            let snap = provider
+                .poll(&job)
+                .map_err(|e| format!("翻译服务请求失败：{e}"))?;
+            for ev in &snap.events {
+                match ev {
+                    craft_ai_core::Event::TextDelta { text: delta } => text.push_str(delta),
+                    craft_ai_core::Event::Output(o) => match &o.payload {
+                        Payload::Text { text: t } => text.push_str(t),
+                        Payload::Inline { data, .. } => {
+                            if let Ok(s) = std::str::from_utf8(data) {
+                                text.push_str(s);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            match snap.state {
+                JobState::Succeeded => {
+                    if text.is_empty() {
+                        return Err("翻译服务返回格式异常".into());
+                    }
+                    return Ok(text);
+                }
+                JobState::Failed { error } => {
+                    return Err(format!("翻译服务请求失败：{error}"));
+                }
+                JobState::Cancelled => {
+                    return Err("翻译服务请求失败：任务被取消".into());
+                }
+                _ => std::thread::sleep(std::time::Duration::from_millis(200)),
+            }
+        }
+        Err("翻译服务请求失败：等待结果超时".into())
+    }
+}
+
+impl Translator for OpenAiCompat {
+    fn translate(
+        &self,
+        texts: &[String],
+        target_lang: &str,
+        glossary: &[GlossaryPair],
+    ) -> Result<Vec<String>, String> {
+        let gloss = glossary
+            .iter()
+            .map(|g| format!("{} -> {}", g.src, g.dst))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let system = format!(
+            "You translate presentation slide text into {target_lang}. \
+             Return ONLY a JSON array of strings with exactly the same length and order as the input array. \
+             Preserve {{{{placeholders}}}}, numbers, units and line breaks. \
+             Never translate these terms differently: {gloss}. \
+             If a string is empty or whitespace, return it unchanged."
+        );
+        let user = serde_json::to_string(texts).unwrap_or_default();
+        let content = self.complete(&system, &user)?;
+        let content = content
+            .trim()
+            .trim_start_matches("```json")
+            .trim_start_matches("```")
+            .trim_end_matches("```")
+            .trim();
+        let out: Vec<String> =
+            serde_json::from_str(content).map_err(|e| format!("翻译服务未返回 JSON 数组：{e}"))?;
+        Ok(out)
+    }
+}
+
 /// Collect every <a:t> run text of every slide, in deck order.
 fn collect_runs(pkg: &Package) -> Result<Vec<(String, String)>, String> {
     // (slide_part, run_text)
