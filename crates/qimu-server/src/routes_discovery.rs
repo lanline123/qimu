@@ -349,7 +349,7 @@ mod collaboration_tests {
                 "Alice",
                 "live",
                 None,
-                qimu_core::store::SCOPE_ORG_PUBLIC,
+                "private",
             )
             .unwrap();
         let now = qimu_core::auth::now_ms();
