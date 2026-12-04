@@ -725,6 +725,60 @@ impl Store {
         Ok(())
     }
 
+    /// A folder's (scope, owner_id, origin) triple. The owner
+    /// is meaningful only for products-scope folders (the
+    /// product folder domain's per-user visibility, carried
+    /// into the shared table by the 2026-12-05 convergence):
+    /// every other scope leaves it empty. Returns None when
+    /// the folder does not exist.
+    pub fn folder_scope_owner(
+        &self,
+        folder_id: &str,
+    ) -> SResult<Option<(String, String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT scope, COALESCE(owner_id,''), origin FROM folders WHERE id=?1",
+            )
+            .map_err(db_err)?;
+        let row = stmt
+            .query_row(params![folder_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .ok();
+        Ok(row)
+    }
+
+    /// Stamp a products-scope folder's owner and origin (the
+    /// `set_folder_dept` pattern): the server face calls this
+    /// when a folder is born into the products tree through
+    /// the shared folder doors, so the product faces'
+    /// visibility filter (own folders + the admin catalog)
+    /// keeps seeing exactly the rows it saw before the
+    /// convergence.
+    pub fn set_folder_owner(
+        &self,
+        folder_id: &str,
+        owner_id: &str,
+        origin: &str,
+    ) -> SResult<()> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE folders SET owner_id=?2, origin=?3 WHERE id=?1",
+                params![folder_id, owner_id, origin],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err("文件夹不存在".into());
+        }
+        Ok(())
+    }
+
     /// The server face's folder delete: the core layer
     /// re-checks the caller's department reach
     /// (`actor_can_delete_folder`) before deleting, so no
@@ -1332,6 +1386,14 @@ impl Store {
                     params![id, parent],
                 )
                 .map_err(db_err)?;
+                // Products homed in the folder lift with the
+                // other contents (products-scope folders hold
+                // products the way content folders hold units).
+                tx.execute(
+                    "UPDATE products SET folder_id=?2 WHERE folder_id=?1",
+                    params![id, parent],
+                )
+                .map_err(db_err)?;
                 tx.execute("DELETE FROM folders WHERE id=?1", params![id])
                     .map_err(db_err)?;
                 tx.commit().map_err(db_err)?;
@@ -1432,6 +1494,18 @@ impl Store {
                     tx.execute(
                         "INSERT OR IGNORE INTO trash_items(id, kind, object_id, title, origin, deleted_by, deleted_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                         params![new_id("trs"), kind, oid, title, origin, deleted_by, now],
+                    )
+                    .map_err(db_err)?;
+                }
+                // Products are never trashed with a folder
+                // (the product domain has no trash): products
+                // homed anywhere in the subtree are unfiled
+                // instead — the retired product-folder
+                // delete's 「产品保留」 semantics, kept.
+                for fid in &subtree {
+                    tx.execute(
+                        "UPDATE products SET folder_id=NULL WHERE folder_id=?1",
+                        params![fid],
                     )
                     .map_err(db_err)?;
                 }

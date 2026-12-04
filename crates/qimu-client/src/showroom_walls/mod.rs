@@ -266,12 +266,11 @@ impl App {
                     "library",
                     lib_anchor.as_deref(),
                 );
-                if let Some(dbl) = gestures.double_clicked {
-                    self.showroom.library_anchor = Some(dbl);
-                } else if gestures.clicked.is_some() {
-                    self.showroom.library_anchor = None;
-                }
-                self.showroom.library_folder = lib_sel;
+                // The shared landing (user ruling 2026-12-05):
+                // a click returns to the wall from any depth
+                // and lands on the 本地演示 group; a
+                // double-click anchors the filter.
+                self.tree_click_landing(TreeDomain::ShowroomLibrary, &gestures, lib_sel);
             }
             "inbox" => {
                 if self.sr_header_row(ui, "分享来源", ChromeIcon::FolderPlus, tr("新建文件夹"))
@@ -323,12 +322,14 @@ impl App {
                     "inbox",
                     inbox_anchor.as_deref(),
                 );
-                if let Some(dbl) = gestures.double_clicked {
-                    self.showroom.inbox_anchor = Some(dbl);
-                } else if gestures.clicked.is_some() {
-                    self.showroom.inbox_anchor = None;
-                }
-                self.showroom.inbox_folder = inbox_sel;
+                // The shared landing (user ruling 2026-12-05):
+                // a click returns to the wall from any depth
+                // (this tree's clicks used to leave a drill
+                // frame standing); a double-click anchors the
+                // filter. The inbox wall is one flat flow with
+                // no folder groups, so no scroll intent rides
+                // the landing — the wall itself is the target.
+                self.tree_click_landing(TreeDomain::ShowroomInbox, &gestures, inbox_sel);
             }
             _ => {
                 // The org sidebar (org slice convergence,
@@ -384,26 +385,17 @@ impl App {
                 let anchor = self.showroom.folder_anchor.clone();
                 let gestures =
                     self.folder_tree(ui, &mut selected, false, "showroom", anchor.as_deref());
-                if let Some(dbl) = gestures.double_clicked {
-                    // Double-click: the org wall's filter
-                    // state anchors on this folder's subtree
-                    // (dual-state tree, user ruling
-                    // 2026-12-04); the change handling below
-                    // runs on the gesture's click half as
-                    // before.
-                    self.showroom.folder_anchor = Some(dbl);
-                } else if gestures.clicked.is_some() {
-                    // Plain click: the default state — a
-                    // live filter retires (the filters take
-                    // turns; a folder pick is the last touch).
-                    self.showroom.folder_anchor = None;
-                }
-                if selected != self.showroom.folder {
-                    self.showroom.stack.pop_to(0);
-                    self.showroom.selected_card = None;
-                    self.showroom.multi.clear();
-                    self.showroom.folder = selected;
-                }
+                // The shared landing (user ruling 2026-12-05):
+                // a plain click retires a live filter (the
+                // filters take turns; a folder pick is the
+                // last touch), returns to the wall from any
+                // depth — the resident folder included — and
+                // registers the scroll intent the grouped
+                // presentation spends on the folder's group;
+                // a double-click anchors the filter state on
+                // the folder's subtree (dual-state tree, user
+                // ruling 2026-12-04).
+                self.tree_click_landing(TreeDomain::ShowroomOrg, &gestures, selected);
                 ui.add_space(8.0);
                 // The group list (the retired groups zone's
                 // sidebar, kept whole): the header row's

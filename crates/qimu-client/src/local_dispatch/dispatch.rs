@@ -1920,6 +1920,28 @@ impl LocalStore {
                         opt_str_field(&body, "scope").unwrap_or("showroom"),
                         opt_str_field(&body, "after_id"),
                     )?;
+                    // Products-scope births stamp their
+                    // ownership (the server face's rule,
+                    // mirrored): a child inherits its
+                    // parent's owner and origin, a root is
+                    // the local owner's personal folder.
+                    // Without the stamp the product face's
+                    // visibility filter could not see the
+                    // folder this tree just made.
+                    if f.scope == "products" {
+                        let (owner, origin) = match f
+                            .parent_id
+                            .as_deref()
+                            .and_then(|pid| {
+                                store.folder_scope_owner(pid).ok().flatten()
+                            }) {
+                            Some((_, owner, origin)) => (owner, origin),
+                            None => {
+                                (self.owner.id.clone(), "personal".to_string())
+                            }
+                        };
+                        store.set_folder_owner(&f.id, &owner, &origin)?;
+                    }
                     Ok(payload_with_names(
                         &store,
                         "folder",
@@ -3120,10 +3142,15 @@ impl LocalStore {
                 }
                 ("GET", ["v1", "product-folders"]) => {
                     let store = self.store.lock().unwrap();
+                    // Shared FolderRec rows under the
+                    // product domain's visibility rule (the
+                    // filter lives in core now), matching
+                    // the server face exactly: the client
+                    // feeds these rows to the shared folder
+                    // tree.
                     let out: Vec<Value> = store
-                        .list_product_folders()?
+                        .list_product_folder_recs(&self.owner.id)?
                         .into_iter()
-                        .filter(|f| f.owner_id == self.owner.id || f.origin == "admin")
                         .map(|f| serde_json::to_value(&f).unwrap_or(Value::Null))
                         .collect();
                     Ok(json!({ "folders": out }))

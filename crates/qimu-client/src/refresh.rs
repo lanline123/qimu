@@ -1380,6 +1380,20 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    // The products scope rides its own
+                    // owner-filtered face, not this one (the
+                    // server's generic face serves no
+                    // products rows): keep the slice the
+                    // product face last landed, or the
+                    // products tree would blank whenever a
+                    // folders sweep lands in REST-fallback
+                    // mode (left-sidebar convergence, user
+                    // ruling 2026-12-05).
+                    if !self.products.folders.is_empty() {
+                        self.folders.retain(|f| s(f, "scope") != "products");
+                        self.folders
+                            .extend(self.products.folders.iter().cloned());
+                    }
                     self.folders_gen += 1;
                 }
             }

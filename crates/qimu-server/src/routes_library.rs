@@ -67,6 +67,35 @@ pub(crate) fn need_org_maintainer(user: &UserRec) -> Result<(), (StatusCode, Jso
     }
 }
 
+/// The products scope's write gate for the shared folder
+/// doors (left-sidebar convergence, user ruling 2026-12-05):
+/// product folders are per-user property inside the shared
+/// table, so their doors answer to the product domain's
+/// standing rule — the owner maintains their own folders,
+/// the admin catalog (origin 'admin') is super's alone, and
+/// a folder that is neither is not reachable through these
+/// doors at all. Returns Ok(true) when the target IS a
+/// products folder and the caller may write it; Ok(false)
+/// when the target is not a products folder (the caller's
+/// standing gates apply unchanged); Err when it is one and
+/// the caller may not.
+fn product_folder_gate(
+    store: &Store,
+    user: &UserRec,
+    id: &str,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    match store.folder_scope_owner(id).map_err(bad)? {
+        Some((scope, owner, origin)) if scope == "products" => {
+            if user.role == "super" || (origin != "admin" && owner == user.id) {
+                Ok(true)
+            } else {
+                Err(forbidden())
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
 pub(crate) async fn folders(
     State(st): State<St>,
     headers: HeaderMap,
@@ -82,6 +111,16 @@ pub(crate) async fn folders(
         None => store.list_folders(),
     }
     .map_err(bad)?;
+    // Products-scope rows never ride this face (left-sidebar
+    // convergence, user ruling 2026-12-05): they are per-user
+    // property, served by the owner-filtered product face —
+    // serving them here would also hand every member's
+    // product folder names to the folder-sync dialog, which
+    // reads this list whole.
+    let list: Vec<_> = list
+        .into_iter()
+        .filter(|f| f.scope != "products")
+        .collect();
     let folders: Vec<Value> = list
         .iter()
         .map(|f| payload_with_names(&store, "folder", &f.id, json!(f)))
@@ -107,9 +146,23 @@ pub(crate) async fn create_folder(
     Json(req): Json<FolderReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
     let store = st.store.lock().unwrap();
+    // Products-scope creations answer to the product
+    // domain's owner gate, not the org-maintainer gate (see
+    // product_folder_gate): the effective scope is the
+    // parent's when a parent is named (a child always lives
+    // in its parent's tree), the requested scope otherwise.
+    let parent_triple = match req.parent_id.as_deref() {
+        Some(pid) => store.folder_scope_owner(pid).map_err(bad)?,
+        None => None,
+    };
+    let products_create = match &parent_triple {
+        Some((scope, _, _)) => scope == "products",
+        None => req.scope.as_deref() == Some("products"),
+    };
+    if !products_create {
+        need_org_maintainer(&user)?;
+    }
     let mut f = store
         .create_folder(
             &req.name,
@@ -118,12 +171,22 @@ pub(crate) async fn create_folder(
             req.after_id.as_deref(),
         )
         .map_err(bad)?;
+    if products_create {
+        // Stamp the ownership the product faces filter on:
+        // a child inherits its parent's owner and origin, a
+        // root is born the creator's personal folder.
+        let (owner, origin) = match &parent_triple {
+            Some((_, owner, origin)) => (owner.clone(), origin.clone()),
+            None => (user.id.clone(), "personal".to_string()),
+        };
+        store.set_folder_owner(&f.id, &owner, &origin).map_err(bad)?;
+    }
     // Relay-model folder scoping (audit G2): a dept_admin's
     // folders are born into their own department — stamp the
     // creator's department when the new folder carries no
     // inherited one, so the delete scope has something to
     // bite on. Super creations stay organisation-level.
-    if user.role == "dept_admin" && f.dept_id.is_none() {
+    if user.role == "dept_admin" && f.dept_id.is_none() && f.scope != "products" {
         if let Some(dept) = user.dept_id.as_deref() {
             store.set_folder_dept(&f.id, Some(dept)).map_err(bad)?;
             f.dept_id = Some(dept.to_string());
@@ -146,9 +209,10 @@ pub(crate) async fn rename_folder(
     Json(req): Json<RenameReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
     let store = st.store.lock().unwrap();
+    if !product_folder_gate(&store, &user, &id)? {
+        need_org_maintainer(&user)?;
+    }
     store
         .rename_folder(&id, &req.name, req.lang.as_deref())
         .map_err(bad)?;
@@ -226,9 +290,10 @@ pub(crate) async fn set_folder_note(
     Json(req): Json<NoteReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
     let store = st.store.lock().unwrap();
+    if !product_folder_gate(&store, &user, &id)? {
+        need_org_maintainer(&user)?;
+    }
     store.set_folder_note(&id, &req.note).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -250,9 +315,10 @@ pub(crate) async fn move_folder(
     Json(req): Json<MoveFolderReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
     let store = st.store.lock().unwrap();
+    if !product_folder_gate(&store, &user, &id)? {
+        need_org_maintainer(&user)?;
+    }
     store
         .move_folder(&id, req.parent_id.as_deref(), req.before_id.as_deref())
         .map_err(bad)?;
@@ -479,6 +545,19 @@ pub(crate) async fn delete_folder(
     Path(id): Path<String>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
+    // Products-scope folders delete under the product
+    // domain's owner rule (see product_folder_gate), not
+    // the admin rule below: the owner's own folder is
+    // theirs to delete in the shared tree now.
+    {
+        let store = st.store.lock().unwrap();
+        if product_folder_gate(&store, &user, &id)? {
+            store
+                .delete_folder(&id, FolderDeleteMode::Lift, &user.id)
+                .map_err(bad)?;
+            return Ok(Json(json!({ "ok": true })));
+        }
+    }
     // Deleting a folder through the server removes the ORIGINAL
     // (user ruling 2026-11-25): admins only. Copies already
     // synced into a client's local library are not affected —
@@ -519,6 +598,24 @@ pub(crate) async fn delete_folder_mode(
     Json(req): Json<DeleteFolderReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
+    let mode = match req.mode.as_str() {
+        "lift" => FolderDeleteMode::Lift,
+        "trash" => FolderDeleteMode::Trash,
+        other => return Err(bad(format!("unknown delete mode: {other}"))),
+    };
+    // Products-scope folders delete under the product
+    // domain's owner rule in both modes (see
+    // product_folder_gate): the dept reach and the trash
+    // mode's per-object capability sweep below speak for
+    // org content only — a products subtree holds folders
+    // and products, and products are unfiled, never trashed.
+    {
+        let store = st.store.lock().unwrap();
+        if product_folder_gate(&store, &user, &id)? {
+            store.delete_folder(&id, mode, &user.id).map_err(bad)?;
+            return Ok(Json(json!({ "ok": true })));
+        }
+    }
     // Same original-deletion gate as DELETE /v1/folders/:id
     // (user ruling 2026-11-25): removing a folder on the server
     // is an admin act in both modes; the per-object capability
@@ -526,11 +623,6 @@ pub(crate) async fn delete_folder_mode(
     if user.role != "super" && user.role != "dept_admin" {
         return Err(forbidden());
     }
-    let mode = match req.mode.as_str() {
-        "lift" => FolderDeleteMode::Lift,
-        "trash" => FolderDeleteMode::Trash,
-        other => return Err(bad(format!("unknown delete mode: {other}"))),
-    };
     // Relay-model folder scoping (audit G2), same as the
     // DELETE route: a dept_admin reaches only their own
     // department subtree, in both modes, decided before any
@@ -624,9 +716,10 @@ pub(crate) async fn set_folder_color(
     Json(req): Json<FolderColorReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
     let store = st.store.lock().unwrap();
+    if !product_folder_gate(&store, &user, &id)? {
+        need_org_maintainer(&user)?;
+    }
     store
         .set_folder_color(&id, req.color.as_deref())
         .map_err(bad)?;

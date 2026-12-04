@@ -135,6 +135,14 @@ impl App {
     /// folder presentation passes None through
     /// `plaza_wall_body`).
     pub(crate) fn plaza_wall_body_face(&mut self, ui: &mut egui::Ui, face: Option<&str>) {
+        // The unified landing's one-shot scroll intent
+        // (user ruling 2026-12-05), spent here — the one
+        // render every org grouped presentation shares, in
+        // the shared idiom: Some(None) returns to the top,
+        // Some(Some(id)) scrolls that folder's group header
+        // to the top (folder groups always build, empty
+        // included, so the header's rect is real).
+        let folder_scroll = self.showroom.folder_scroll.take();
         let items = self.plaza_wall_items_face(face);
         // The wall groups by folder under the shared group
         // header (user ruling 2026-12-05: every wall's
@@ -152,6 +160,9 @@ impl App {
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                if matches!(folder_scroll, Some(None)) {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 let groups = self.plaza_folder_groups(&items);
                 let has_folders = groups.iter().any(|(fid, _, _, _, _)| !fid.is_empty());
                 if !has_folders {
@@ -168,7 +179,10 @@ impl App {
                             }
                             self.showroom_cards(ui, list, Self::showroom_plaza_card);
                         } else {
-                            group_header(ui, name, Some(note.as_str()), *depth, |_| {});
+                            let hdr = group_header(ui, name, Some(note.as_str()), *depth, |_| {});
+                            if matches!(&folder_scroll, Some(Some(want)) if want == fid) {
+                                ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
+                            }
                             self.showroom_cards(ui, list, Self::showroom_plaza_card);
                             ui.add_space(12.0);
                         }

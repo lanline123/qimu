@@ -18,11 +18,20 @@ use std::path::{Path, PathBuf};
 
 pub type SResult<T> = Result<T, String>;
 
-/// The five sidebar folder trees (sidebar isolation, user ruling
-/// 2026-11-24). A root folder's scope must be one of these;
-/// anything else is refused instead of minting a folder that no
-/// sidebar lists (audit round-2 N4).
-pub const FOLDER_SCOPES: [&str; 5] = ["showroom", "library", "inbox", "content", "index"];
+/// The six sidebar folder trees (sidebar isolation, user ruling
+/// 2026-11-24; the products tree joined the shared table under
+/// the left-sidebar convergence, user ruling 2026-12-05). A root
+/// folder's scope must be one of these; anything else is refused
+/// instead of minting a folder that no sidebar lists (audit
+/// round-2 N4).
+pub const FOLDER_SCOPES: [&str; 6] = [
+    "showroom",
+    "library",
+    "inbox",
+    "content",
+    "index",
+    "products",
+];
 
 pub(crate) fn validate_folder_scope(scope: &str) -> SResult<String> {
     if FOLDER_SCOPES.contains(&scope) {
@@ -2377,7 +2386,7 @@ CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT N
 CREATE TABLE IF NOT EXISTS user_depts(user_id TEXT NOT NULL, dept_id TEXT NOT NULL, PRIMARY KEY(user_id, dept_id));
 CREATE TABLE IF NOT EXISTS org_audit(id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, target_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT);
-CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', dept_id TEXT);
+CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', dept_id TEXT, owner_id TEXT);
 CREATE TABLE IF NOT EXISTS groups_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, capability TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lead_lang TEXT NOT NULL DEFAULT 'zh', description TEXT NOT NULL DEFAULT '', current_revision INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
@@ -2586,6 +2595,7 @@ impl Store {
             ("indexes_tbl", "note", "TEXT NOT NULL DEFAULT ''"),
             ("indexes_tbl", "seat", "INTEGER NOT NULL DEFAULT 0"),
             ("folders", "origin", "TEXT NOT NULL DEFAULT ''"),
+            ("folders", "owner_id", "TEXT"),
             ("index_branches", "source_index_id", "TEXT"),
             ("index_branches", "source_branch", "TEXT"),
             ("index_branches", "fork_commit_id", "TEXT"),
@@ -2710,6 +2720,11 @@ impl Store {
             ))),
         };
         store.backfill_folder_scopes()?;
+        // Product folders move into the shared folders table
+        // (left-sidebar convergence, user ruling 2026-12-05):
+        // idempotent — the legacy table is drained by the move,
+        // so later opens find nothing to carry over.
+        store.migrate_product_folders()?;
         // The page-entity migration is best-effort by design
         // (audit N6): a content-layer failure in one version, or
         // a transient DB error inside the migration, must never
@@ -5310,6 +5325,77 @@ mod product_tests {
         let on = store.set_product_status(&p.id, "on").unwrap();
         assert_eq!(on.status, "on");
 
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod product_folder_migration_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qimu-product-folders-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// The 2026-12-05 convergence: legacy product_folders
+    /// rows land in the shared folders table with ids,
+    /// owners and origins intact, product references
+    /// unremapped, and the product faces' visibility rule
+    /// (own + admin catalog) reads the same set as before.
+    #[test]
+    fn product_folders_migrate_into_the_shared_table() {
+        let root = temp_root("mig");
+        let store = Store::open(&root).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO product_folders(id, name, owner_id, origin, sort, created_ms) VALUES('prf_a','甲','u1','personal',1,10),('prf_b','乙','','admin',2,20);
+                 INSERT INTO products(id, name, folder_id, created_ms) VALUES('prd_1','品','prf_a',1);",
+            )
+            .unwrap();
+        store.migrate_product_folders().unwrap();
+        let mine = store.list_product_folder_recs("u1").unwrap();
+        assert_eq!(mine.len(), 2);
+        let other = store.list_product_folder_recs("u2").unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].id, "prf_b");
+        assert_eq!(other[0].scope, "products");
+        let p = store.get_product("prd_1").unwrap();
+        assert_eq!(p.folder_id.as_deref(), Some("prf_a"));
+        let left: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM product_folders", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        // Idempotent: a second run changes nothing.
+        store.migrate_product_folders().unwrap();
+        assert_eq!(store.list_product_folder_recs("u1").unwrap().len(), 2);
+        // The rerouted CRUD round-trips through the shared
+        // table, and the Lift delete unfiles the member
+        // product instead of deleting it.
+        let f = store.create_product_folder("丙", "u1", "personal").unwrap();
+        assert_eq!(store.get_product_folder(&f.id).unwrap().name, "丙");
+        store
+            .conn
+            .execute(
+                "UPDATE products SET folder_id=?1 WHERE id='prd_1'",
+                params![f.id],
+            )
+            .unwrap();
+        store.delete_product_folder(&f.id).unwrap();
+        assert!(store.get_product_folder(&f.id).is_err());
+        assert!(store.get_product("prd_1").unwrap().folder_id.is_none());
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

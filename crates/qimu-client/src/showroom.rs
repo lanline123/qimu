@@ -41,6 +41,21 @@ pub(super) struct ShowroomState {
     /// the folder presentation; `folder` above stays the
     /// plain selection in both states.
     pub(super) folder_anchor: Option<String>,
+    /// One-shot scroll intent for the org wall's grouped
+    /// presentation (the unified landing, user ruling
+    /// 2026-12-05): registered by a plain click on the org
+    /// tree, from any depth. The shared slot shape —
+    /// Some(None) = the wall's top, Some(Some(id)) = that
+    /// folder's group. Spent by plaza_wall_body_face, the
+    /// one render both org grouped presentations share.
+    pub(super) folder_scroll: Option<Option<String>>,
+    /// One-shot scroll intent for the library wall (the
+    /// unified landing, user ruling 2026-12-05): a plain
+    /// click on the library tree lands on the 本地演示
+    /// group — the one group that holds folder-filed
+    /// decks — so a bare flag is the whole slot. Spent by
+    /// library_view on that group's header.
+    pub(super) library_scroll: bool,
     /// Selected folder of the library scope's tree (rendered in
     /// the 我的 zone below its fixed view rows; folderfix
     /// 2026-11-30 — the tree is the scope's only listing
@@ -147,6 +162,8 @@ impl Default for ShowroomState {
             org_landing_done: false,
             folder: None,
             folder_anchor: None,
+            folder_scroll: None,
+            library_scroll: false,
             library_folder: None,
             library_anchor: None,
             inbox_folder: None,

@@ -54,6 +54,175 @@ pub(super) struct TreeGestures {
     pub(super) double_clicked: Option<String>,
 }
 
+/// The sidebar folder trees whose click landings run
+/// through the one outlet below — one variant per tree.
+/// The domains' seats (selection / filter anchor / scroll
+/// slot / drill stack) stay on their own states; the
+/// outlet is the single place that reads a tree gesture
+/// into them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TreeDomain {
+    Content,
+    Index,
+    ShowroomOrg,
+    ShowroomLibrary,
+    ShowroomInbox,
+    Products,
+}
+
+impl App {
+    /// THE folder-click landing (user ruling 2026-12-05,
+    /// superseding the 2026-11-26 discipline — deep pages
+    /// not scrolling, the resident folder not reacting —
+    /// wholesale): every sidebar folder tree reports its
+    /// gestures here, and this one function decides what a
+    /// click does, for every domain, from any depth:
+    ///
+    /// - double-click: the domain's filter state anchors
+    ///   on the folder (the dual-state caliber, user ruling
+    ///   2026-12-04, carried through unchanged), and the
+    ///   view returns to the domain's wall, from any depth.
+    /// - plain click: the filter state retires, a one-shot
+    ///   scroll intent is registered for the clicked
+    ///   folder, and the view returns to the domain's wall,
+    ///   from any depth. The intent is registered on the
+    ///   click itself, never derived from a selection
+    ///   difference — clicking the folder you already sit
+    ///   in lands exactly like any other click.
+    ///
+    /// The scroll slots share one shape across the walls
+    /// (Option<Option<String>>: Some(None) = scroll to the
+    /// wall's top, Some(Some(id)) = that folder's group,
+    /// "" = the folder-less group) and one consumption
+    /// idiom (the wall takes the slot at its top; the
+    /// target group always builds for real; its header
+    /// scrolls to the top). Two domains carry no folder
+    /// groups on their walls and so register no intent:
+    /// the inbox wall is one flat flow (the landing is the
+    /// wall itself), and the library wall's folder-filed
+    /// decks live in its 本地演示 source group, so its
+    /// intent is a bare flag spent on that group's header.
+    ///
+    /// `selected` is the selection the tree wrote for the
+    /// gesture (its click half, or its drag arm); the
+    /// outlet writes it back onto the domain's seat — the
+    /// seat is the locate / create landing in both states,
+    /// never a display filter.
+    pub(super) fn tree_click_landing(
+        &mut self,
+        domain: TreeDomain,
+        gestures: &TreeGestures,
+        selected: Option<String>,
+    ) {
+        let gestured = gestures.clicked.is_some() || gestures.double_clicked.is_some();
+        if let Some(dbl) = &gestures.double_clicked {
+            let dbl = dbl.clone();
+            match domain {
+                TreeDomain::Content => {
+                    self.content.folder_anchor = Some(dbl);
+                    if self.pick.is_none() && self.content.stack.depth() > 1 {
+                        self.close_unit_detail();
+                    }
+                }
+                TreeDomain::Index => {
+                    self.index.overview_filter = Some(dbl);
+                    self.index.stack.pop_to(0);
+                }
+                TreeDomain::ShowroomOrg => {
+                    self.showroom.folder_anchor = Some(dbl);
+                    self.showroom.stack.pop_to(0);
+                }
+                TreeDomain::ShowroomLibrary => {
+                    self.showroom.library_anchor = Some(dbl);
+                    self.showroom.stack.pop_to(0);
+                }
+                TreeDomain::ShowroomInbox => {
+                    self.showroom.inbox_anchor = Some(dbl);
+                    self.showroom.stack.pop_to(0);
+                }
+                TreeDomain::Products => {
+                    self.products.folder_filter = Some(dbl);
+                    self.products.stack.pop_to(0);
+                }
+            }
+        } else if gestures.clicked.is_some() {
+            match domain {
+                TreeDomain::Content => {
+                    self.content.folder_anchor = None;
+                    if self.pick.is_none() {
+                        self.content.scroll_intent = Some(selected.clone());
+                        if self.content.stack.depth() > 1 {
+                            self.close_unit_detail();
+                        }
+                    } else if self.content.stack.depth() == 1 {
+                        // A pick session standing on the wall
+                        // itself keeps its standing landing:
+                        // the pick wall follows the click (the
+                        // session is the working surface, not
+                        // a depth to return from), and nothing
+                        // pops under it.
+                        self.content.scroll_intent = Some(selected.clone());
+                    }
+                }
+                TreeDomain::Index => {
+                    self.index.overview_filter = None;
+                    self.index.overview_scroll = Some(selected.clone());
+                    self.index.stack.pop_to(0);
+                }
+                TreeDomain::ShowroomOrg => {
+                    self.showroom.folder_anchor = None;
+                    self.showroom.folder_scroll = Some(selected.clone());
+                    self.showroom.stack.pop_to(0);
+                }
+                TreeDomain::ShowroomLibrary => {
+                    self.showroom.library_anchor = None;
+                    // Land on the all-groups presentation:
+                    // the folder's decks live in the 本地演示
+                    // group, which a single-section view may
+                    // not be showing.
+                    self.showroom.library_view = 0;
+                    self.showroom.library_scroll = true;
+                    self.showroom.stack.pop_to(0);
+                }
+                TreeDomain::ShowroomInbox => {
+                    self.showroom.inbox_anchor = None;
+                    self.showroom.stack.pop_to(0);
+                }
+                TreeDomain::Products => {
+                    self.products.folder_filter = None;
+                    self.products.folder_scroll = Some(selected.clone());
+                    self.products.stack.pop_to(0);
+                }
+            }
+        }
+        match domain {
+            TreeDomain::Content => self.content.folder_filter = selected,
+            TreeDomain::Index => {
+                // Off the overview the seat follows the tree
+                // every frame (the drill stack's derivation
+                // is the nav body's, and a drag arm's write
+                // must land); in a detail, only a gesture
+                // moves it — the pre-convergence conditional,
+                // kept.
+                let in_detail = matches!(self.index.stack.top(), IndexFrame::Detail(_));
+                if !in_detail || gestured {
+                    self.index.overview_folder = selected;
+                }
+            }
+            TreeDomain::ShowroomOrg => {
+                if self.showroom.folder != selected {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
+                self.showroom.folder = selected;
+            }
+            TreeDomain::ShowroomLibrary => self.showroom.library_folder = selected,
+            TreeDomain::ShowroomInbox => self.showroom.inbox_folder = selected,
+            TreeDomain::Products => self.products.folder_sel = selected,
+        }
+    }
+}
+
 
 /// A finished folder delete, posted by its worker thread:
 /// (generation, folder id, mode, result). See
@@ -288,7 +457,16 @@ impl App {
             } else {
                 ChromeIcon::Folder
             };
-            let uncat_resp = tree_row(ui, uncat_sel, 0.0, Some(uncat_icon), "未分类", 12.5);
+            // The product domain's word for the folder-less
+            // seat is 未分组 (its wall's tail group has
+            // always gone by it); every other tree says
+            // 未分类.
+            let uncat_label = if scope == "products" {
+                tr("未分组")
+            } else {
+                tr("未分类")
+            };
+            let uncat_resp = tree_row(ui, uncat_sel, 0.0, Some(uncat_icon), uncat_label, 12.5);
             if anchor == Some("") {
                 paint_anchor(ui, uncat_resp.rect);
             }

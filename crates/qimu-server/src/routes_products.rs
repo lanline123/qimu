@@ -234,11 +234,16 @@ pub(crate) async fn delete_product_material_h(
 pub(crate) async fn list_product_folders_h(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
+    // Shared FolderRec rows under the product domain's
+    // standing visibility rule (own folders + the admin
+    // catalog — the filter now lives in core's
+    // list_product_folder_recs): since the convergence the
+    // client feeds these rows to the shared folder tree,
+    // which reads the shared record shape.
     let out: Vec<Value> = store
-        .list_product_folders()
+        .list_product_folder_recs(&user.id)
         .map_err(bad)?
         .into_iter()
-        .filter(|f| f.owner_id == user.id || f.origin == "admin")
         .map(|f| serde_json::to_value(&f).unwrap_or(Value::Null))
         .collect();
     Ok(Json(json!({ "folders": out })))

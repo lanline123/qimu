@@ -6,6 +6,13 @@ use super::*;
 impl App {
     pub(crate) fn library_view(&mut self, ui: &mut egui::Ui) {
         let section = self.showroom.library_view;
+        // The unified landing's one-shot intent (user
+        // ruling 2026-12-05): a library tree click lands
+        // on the 本地演示 group — the one group holding
+        // folder-filed decks — spent on its header below.
+        // The landing set the section to the all-groups
+        // view, so the group is on this render.
+        let library_scroll = std::mem::take(&mut self.showroom.library_scroll);
         // Group emptiness, read up front (user feedback
         // 2026-11-30): in the all-groups view (section 0) the
         // 18px separator between two groups is added only when
@@ -344,7 +351,10 @@ impl App {
                         ui.add_space(18.0);
                     }
                     if local_nonempty {
-                        group_header(ui, tr("本地演示"), None, 0, |_| {});
+                        let hdr = group_header(ui, tr("本地演示"), None, 0, |_| {});
+                        if library_scroll {
+                            ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
+                        }
                     }
                     // 本地演示: this library's own showroom rows
                     // (local_showroom, fed by refresh_local),

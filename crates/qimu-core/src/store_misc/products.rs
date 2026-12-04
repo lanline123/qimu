@@ -195,6 +195,17 @@ impl Store {
         Ok(())
     }
 
+    /// Product folders live in the shared folders table
+    /// under the "products" scope (left-sidebar convergence,
+    /// user ruling 2026-12-05; the migration in Store::open
+    /// carried the legacy product_folders rows over with
+    /// their ids, owners and origins intact). The four
+    /// functions below keep the product domain's own record
+    /// shape for its faces; the tree, the ordering and the
+    /// delete machinery are the shared ones now. The shared
+    /// table carries no created_ms for folders, so the
+    /// record's created_ms reads 0 — no surface ever showed
+    /// it.
     pub fn create_product_folder(
         &self,
         name: &str,
@@ -205,15 +216,15 @@ impl Store {
         let sort: i64 = self
             .conn
             .query_row(
-                "SELECT COALESCE(MAX(sort),0)+1 FROM product_folders",
+                "SELECT COALESCE(MAX(sort),0)+1 FROM folders WHERE scope='products'",
                 [],
                 |r| r.get(0),
             )
             .map_err(db_err)?;
         self.conn
             .execute(
-                "INSERT INTO product_folders(id, name, owner_id, origin, sort, created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![id, name, owner_id, origin, sort, now_ms()],
+                "INSERT INTO folders(id, name, parent_id, sort, scope, origin, owner_id) VALUES(?1,?2,NULL,?3,'products',?4,?5)",
+                params![id, name, sort, origin, owner_id],
             )
             .map_err(db_err)?;
         self.get_product_folder(&id)
@@ -222,7 +233,7 @@ impl Store {
     pub fn get_product_folder(&self, id: &str) -> SResult<ProductFolderRec> {
         self.conn
             .query_row(
-                "SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders WHERE id=?1",
+                "SELECT id, name, COALESCE(owner_id,''), origin, sort FROM folders WHERE id=?1 AND scope='products'",
                 params![id],
                 |r| {
                     Ok(ProductFolderRec {
@@ -231,7 +242,7 @@ impl Store {
                         owner_id: r.get(2)?,
                         origin: r.get(3)?,
                         sort: r.get(4)?,
-                        created_ms: r.get(5)?,
+                        created_ms: 0,
                     })
                 },
             )
@@ -241,7 +252,7 @@ impl Store {
     pub fn list_product_folders(&self) -> SResult<Vec<ProductFolderRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, name, owner_id, origin, sort, created_ms FROM product_folders ORDER BY sort, created_ms")
+            .prepare("SELECT id, name, COALESCE(owner_id,''), origin, sort FROM folders WHERE scope='products' ORDER BY sort, name")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -251,7 +262,7 @@ impl Store {
                     owner_id: r.get(2)?,
                     origin: r.get(3)?,
                     sort: r.get(4)?,
-                    created_ms: r.get(5)?,
+                    created_ms: 0,
                 })
             })
             .map_err(db_err)?
@@ -260,18 +271,78 @@ impl Store {
         Ok(rows)
     }
 
-    /// Delete a product folder: member products are unfiled,
-    /// never deleted with it.
-    pub fn delete_product_folder(&self, id: &str) -> SResult<()> {
-        self.conn
-            .execute(
-                "UPDATE products SET folder_id=NULL WHERE folder_id=?1",
-                params![id],
+    /// The product faces' folder list in the shared
+    /// FolderRec shape (what the client's shared folder
+    /// tree consumes), under the product domain's standing
+    /// visibility rule: the caller's own folders plus the
+    /// admin catalog (origin 'admin') — the exact filter
+    /// the retired product_folders faces applied.
+    pub fn list_product_folder_recs(&self, owner_id: &str) -> SResult<Vec<FolderRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, parent_id, sort, main_index_id, scope, color, note, origin, dept_id FROM folders \
+                 WHERE scope='products' AND (owner_id=?1 OR origin='admin') ORDER BY sort, name",
             )
             .map_err(db_err)?;
-        self.conn
-            .execute("DELETE FROM product_folders WHERE id=?1", params![id])
+        let rows = stmt
+            .query_map(params![owner_id], |r| {
+                Ok(FolderRec {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    sort: r.get(3)?,
+                    main_index_id: r.get(4)?,
+                    scope: r.get(5)?,
+                    color: r.get(6)?,
+                    note: r.get(7)?,
+                    origin: r.get(8)?,
+                    dept_id: r.get(9)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// Delete a product folder: the shared folder delete in
+    /// its Lift form — child folders and member products
+    /// move up to the deleted folder's parent (folder-less
+    /// at the root: the retired delete's unfile), and
+    /// products are never deleted with it.
+    pub fn delete_product_folder(&self, id: &str) -> SResult<()> {
+        self.delete_folder(id, FolderDeleteMode::Lift, "")
+    }
+
+    /// Carry the legacy product_folders rows into the
+    /// shared folders table (Store::open, idempotent).
+    /// Ids are preserved verbatim (the "prf" prefix never
+    /// collides with the shared table's "fld" ids), so
+    /// every product's folder_id reference stays valid
+    /// with no remapping; owner and origin ride along, so
+    /// the product faces' visibility rule reads the same
+    /// rows it read before. The legacy table is drained
+    /// by the move — a second open finds nothing to do.
+    pub fn migrate_product_folders(&self) -> SResult<()> {
+        let pending: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM product_folders", [], |r| r.get(0))
+            .map_err(db_err)?;
+        if pending == 0 {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+        tx.execute(
+            "INSERT INTO folders(id, name, parent_id, sort, main_index_id, scope, color, note, origin, dept_id, owner_id) \
+             SELECT id, name, NULL, sort, NULL, 'products', NULL, '', origin, NULL, owner_id FROM product_folders \
+             WHERE NOT EXISTS (SELECT 1 FROM folders WHERE folders.id = product_folders.id)",
+            [],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM product_folders", [])
+            .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 

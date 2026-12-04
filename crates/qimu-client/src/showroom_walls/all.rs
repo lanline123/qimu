@@ -314,12 +314,24 @@ impl App {
     /// names zones (user ruling 2026-11-24); each card's
     /// source chip carries its face instead.
     pub(crate) fn org_wall(&mut self, ui: &mut egui::Ui) {
+        // The unified landing's intent, when the merged
+        // presentation is the one standing (user ruling
+        // 2026-12-05): the org tree's 全部 row is the only
+        // click that lands here — its Some(None) is spent
+        // as a return to the top, in the shared idiom. A
+        // folder click never reaches this render with an
+        // intent pending: the selection routes org_view to
+        // the grouped presentation first.
+        let to_top = matches!(self.showroom.folder_scroll.take(), Some(None));
         let items = self.all_wall_items();
         egui::ScrollArea::vertical()
             .id_salt("showroom-all")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
+                if to_top {
+                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                }
                 self.showroom_cards(ui, &items, Self::showroom_org_card);
                 // Blank click clears the selection (the
                 // shared wall model).

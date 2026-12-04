@@ -22,17 +22,17 @@ pub(crate) struct ContentState {
     /// in both states.
     pub(crate) folder_anchor: Option<String>,
     /// One-shot scroll intent for the content wall, registered
-    /// by exactly one action: a sidebar folder click made while
-    /// the wall itself is the visible frame (see ct_nav_body).
-    /// `Some(None)` = scroll to the top (the 全部 row);
-    /// `Some(Some(id))` = scroll to that folder's block. The
-    /// wall takes it in the same frame it was registered (the
-    /// sidebar renders before the body), so it can never
-    /// survive into a drill-down return, a page re-entry or
-    /// any other later render — those change the selection
-    /// only and never scroll (user ruling 2026-11-26,
-    /// direction B: scrolling is event-driven, never derived
-    /// from a selection difference).
+    /// by exactly one action: a sidebar folder click, from any
+    /// depth (the unified landing in tree_click_landing, user
+    /// ruling 2026-12-05). `Some(None)` = scroll to the top
+    /// (the 全部 row); `Some(Some(id))` = scroll to that
+    /// folder's block. The wall takes it in the same frame it
+    /// was registered (the sidebar renders before the body),
+    /// so it can never survive into a drill-down return, a
+    /// page re-entry or any other later render — those change
+    /// the selection only and never scroll (scrolling is
+    /// event-driven, never derived from a selection
+    /// difference).
     pub(crate) scroll_intent: Option<Option<String>>,
     pub(crate) import_group: String,
     /// Content page mode: the local-cache management view

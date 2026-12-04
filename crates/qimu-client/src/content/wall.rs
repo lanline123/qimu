@@ -20,40 +20,13 @@ impl App {
         // as the dual-state default).
         let anchor = self.content.folder_anchor.clone();
         let gestures = self.folder_tree(ui, &mut selected, true, "content", anchor.as_deref());
-        if let Some(dbl) = gestures.double_clicked {
-            // Double-click: enter the filter state on this
-            // folder (or move the anchor to it) — the wall
-            // narrows to its subtree (dual-state tree, user
-            // ruling 2026-12-04). The gesture's click half
-            // already wrote the selection, so the landing
-            // and the anchor agree.
-            self.content.folder_anchor = Some(dbl);
-        } else if gestures.clicked.is_some() {
-            // Plain click: the default state. A live filter
-            // retires, and the click is the one action
-            // allowed to scroll the wall (user ruling
-            // 2026-11-26, direction B): register the one-shot
-            // intent — on any plain click, not only on a
-            // selection change, because exiting the filter
-            // on the anchor folder itself changes no
-            // selection yet must still land on its block.
-            // content_wall takes the intent later in this
-            // same frame (the sidebar renders before the
-            // body).
-            self.content.folder_anchor = None;
-            if self.content.stack.depth() == 1 {
-                self.content.scroll_intent = Some(selected.clone());
-            }
-        }
-        let changed = self.content.folder_filter != selected;
-        if changed && self.pick.is_none() && self.content.stack.depth() > 1 {
-            // A folder click inside a drill-down pops back to
-            // the wall and changes the selection, but registers
-            // no scroll intent — the wall keeps the position it
-            // had when the drill-down was opened.
-            self.close_unit_detail();
-        }
-        self.content.folder_filter = selected;
+        // The landing is the shared outlet's now (user
+        // ruling 2026-12-05): from any depth a click returns
+        // to the wall and scrolls to the folder's block —
+        // the 2026-11-26 deep-page discipline is superseded.
+        // content_wall takes the intent later in this same
+        // frame (the sidebar renders before the body).
+        self.tree_click_landing(TreeDomain::Content, &gestures, selected);
     }
 
     pub(crate) fn ct_main_body(&mut self, ui: &mut egui::Ui) {
@@ -652,12 +625,14 @@ impl App {
                     if scroll_target_alive == Some(false) {
                         w.scroll_to_unit = None;
                     }
-                    // Scroll positioning is event-driven (user
-                    // ruling 2026-11-26, direction B): take the
-                    // one-shot intent a sidebar folder click
-                    // registered while this wall was showing, and
-                    // act on it exactly once. Every other change
-                    // of `folder_filter` — drill-down returns,
+                    // Scroll positioning is event-driven: take
+                    // the one-shot intent a sidebar folder click
+                    // registered (the unified landing, user
+                    // ruling 2026-12-05 — a deep-page click
+                    // registers it in the same gesture that
+                    // pops back to this wall), and act on it
+                    // exactly once. Every other change of
+                    // `folder_filter` — drill-down returns,
                     // page re-entry resets, deep-jump presets,
                     // folder-delete drains — reaches this render
                     // with no intent pending and leaves the

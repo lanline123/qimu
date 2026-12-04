@@ -3,9 +3,11 @@
 //! 员工看到的组织内容只有这一面：账号可见的全部组织
 //! 内容按可见性规则推导成一个集（推导在 all.rs 的合并
 //! 机器里），本文件只负责按侧栏状态把这一面摆出来——
-//! 四种摆法同源一集：
-//! - 文件夹选中时：该文件夹的服务器条目平铺（原公共墙
-//!   的文件夹语义，文件夹树就在侧栏）；
+//! 五种摆法同源一集：
+//! - 筛选锚点在位（双击文件夹）：锚点子树的分组呈现；
+//! - 文件夹被选中（单击）：全集按文件夹分组，滚到该夹
+//!   的组（统一落点，用户裁定 2026-12-05——组织墙自此
+//!   有真滚动定位，与其余各墙同机）；
 //! - 范围过滤 = 全组织：服务器条目按文件夹分组（原公共
 //!   墙的分组形态）；
 //! - 范围过滤 = 群组且有活动群组：该群组的头（成员与
@@ -44,6 +46,7 @@ impl App {
     pub(crate) fn org_order_mode(&self) -> bool {
         self.showroom.zone == "org"
             && self.showroom.folder_anchor.is_none()
+            && self.showroom.folder.is_none()
             && matches!(self.showroom.all_filter, 0 | 2)
     }
 
@@ -68,10 +71,21 @@ impl App {
         if self.showroom.folder_anchor.is_some() {
             // The filter state (dual-state tree, user
             // ruling 2026-12-04): the anchor's subtree in
-            // the folder presentation. The plain folder
-            // selection no longer routes the wall here —
-            // without an anchor the presentations below
-            // run regardless of it.
+            // the folder presentation.
+            self.plaza_wall_body(ui);
+            return;
+        }
+        if self.showroom.folder.is_some() {
+            // The plain folder selection's presentation
+            // (unified landing, user ruling 2026-12-05):
+            // the whole visible set grouped by folder,
+            // scrolled to the selected folder's group by
+            // the intent the sidebar click registered —
+            // the org wall's true scroll-locate. The route
+            // holds while the folder is the sidebar's last
+            // touch: the scope rows and the group rows
+            // clear the selection when they take their
+            // turn, and the presentations below run then.
             self.plaza_wall_body(ui);
             return;
         }

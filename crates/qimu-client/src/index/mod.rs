@@ -1258,40 +1258,26 @@ impl App {
         // 目录 header row, same pattern as the other folder-tree
         // sidebars (user ruling 2026-11-24).
         self.sr_folder_header(ui, "index");
-        let (in_detail, mut selected) = match self.index.stack.top() {
+        let mut selected = match self.index.stack.top() {
             IndexFrame::Detail(detail) => {
                 let folder = self.index_folder_of(&detail.index_id);
                 // A folder-less index's home is 未分类: keep the
                 // Some("") sentinel so the tree highlights the
                 // 未分类 node rather than 全部.
-                (true, Some(folder))
+                Some(folder)
             }
-            _ => (false, self.index.overview_folder.clone()),
+            _ => self.index.overview_folder.clone(),
         };
-        let previous = selected.clone();
         let anchor = self.index.overview_filter.clone();
         let gestures = self.folder_tree(ui, &mut selected, true, "index", anchor.as_deref());
-        if let Some(dbl) = gestures.double_clicked {
-            // 双击：进入（或换锚）筛选态——概览只显该夹子树
-            // （双态口径，用户裁定 2026-12-04，取代 2026-12-02
-            // 的「点父夹即筛选」：筛选的门改在双击上）。
-            self.index.overview_filter = Some(dbl);
-        } else if gestures.clicked.is_some() {
-            // 单击：默认态——退出筛选，墙面回全量；概览帧上
-            // 的单击同时登记一次性滚动意图，滚到该夹的节。
-            // 详情态的单击只弹回概览（与 #30 详情点夹不滚的
-            // 纪律一致），不登记滚动。
-            self.index.overview_filter = None;
-            if !in_detail {
-                self.index.overview_scroll = Some(selected.clone());
-            }
-        }
-        if in_detail && selected != previous {
-            self.index.stack.pop_to(0);
-        }
-        if !in_detail || selected != previous {
-            self.index.overview_folder = selected;
-        }
+        // The landing is the shared outlet's now (user ruling
+        // 2026-12-05): from any depth — the detail included,
+        // and on the resident folder too — a plain click
+        // returns to the overview and scrolls to the folder's
+        // section; a double-click anchors the filter there
+        // （双态口径，用户裁定 2026-12-04). The detail-state
+        // no-scroll discipline of 2026-11-26 is superseded.
+        self.tree_click_landing(TreeDomain::Index, &gestures, selected);
     }
 
 }
