@@ -1306,6 +1306,7 @@ impl App {
             _ => None,
         };
         let Some(srcs) = srcs else { return };
+        let stand_now = self.pref_lang();
         let seq = match self.products.stack.top_mut() {
             ProductsFrame::Detail(d) if d.product_id == pid => {
                 d.lang_apply_seq += 1;
@@ -1315,7 +1316,7 @@ impl App {
                 // (the deck face's own language never
                 // moves either).
                 if d.view_lang.is_none() {
-                    d.lang_stand = self.pref_lang();
+                    d.lang_stand = stand_now;
                 }
                 d.lang_apply_seq
             }
