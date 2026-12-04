@@ -81,49 +81,52 @@ impl App {
         self.shell_chrome(ui);
         self.shell_sidebar(ui);
         self.page_footer(ui);
-        // The base-language light notice (user ruling
-        // 2026-12-05 01:37): ONE merged banner for every
-        // language appended to the base table's end since
-        // this client last looked — never a blocking
-        // popup, never one banner per language. 去排序
-        // jumps straight to the base card in settings;
-        // 知道了 dismisses it.
-        if let Some(added) = self.base_lang_notice.clone() {
-            egui::TopBottomPanel::top("base_lang_notice")
-                .frame(
-                    egui::Frame::NONE
-                        .fill(palette_color(HOVER_BG))
-                        .inner_margin(egui::Margin::symmetric(12, 6)),
-                )
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(craft_i18n::fmt(
-                                tr("基准语言表新增：{langs}，已排在末尾"),
-                                &[("langs", &added.join("、"))],
-                            ))
-                            .size(12.5)
-                            .color(palette_color(TEXT_MAIN)),
-                        );
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button(tr("知道了")).clicked() {
-                                    self.base_lang_notice = None;
-                                }
-                                if ui.button(tr("去排序")).clicked() {
-                                    self.base_lang_notice = None;
-                                    self.navigate_to(Page::Settings);
-                                    self.select_settings_section("个人偏好");
-                                }
-                            },
-                        );
-                    });
-                });
-        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette_color(APP_BG)))
             .show(ui, |ui| {
+                // The base-language light notice (user
+                // ruling 2026-12-05 01:37): ONE merged
+                // banner strip at the content area's top
+                // for every language appended to the base
+                // table's end since this client last
+                // looked — never a blocking popup, never
+                // one banner per language. 去排序 jumps
+                // straight to the base card in settings;
+                // 知道了 dismisses it. (A strip inside the
+                // central panel, not a TopBottomPanel: the
+                // fork's egui root does not re-export that
+                // panel type.)
+                if let Some(added) = self.base_lang_notice.clone() {
+                    egui::Frame::NONE
+                        .fill(palette_color(HOVER_BG))
+                        .inner_margin(egui::Margin::symmetric(12, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(craft_i18n::fmt(
+                                        tr("基准语言表新增：{langs}，已排在末尾"),
+                                        &[("langs", &added.join("、"))],
+                                    ))
+                                    .size(12.5)
+                                    .color(palette_color(TEXT_MAIN)),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button(tr("知道了")).clicked() {
+                                            self.base_lang_notice = None;
+                                        }
+                                        if ui.button(tr("去排序")).clicked() {
+                                            self.base_lang_notice = None;
+                                            self.navigate_to(Page::Settings);
+                                            self.select_settings_section("个人偏好");
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
                 ui.push_id(self.page.label(), |ui| {
                     // The native sequence thumbnails view
                     // (#100 convergence, user ruling

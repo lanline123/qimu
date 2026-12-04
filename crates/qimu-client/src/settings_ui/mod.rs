@@ -489,6 +489,7 @@ impl App {
                 }
             }
             RemoteKind::SettingsLanguages => {
+                let languages_landed_ok = matches!(ev.outcome, Ok(_));
                 match ev.outcome {
                     Ok(v) => {
                         self.settings.lang_mgmt_state = CallState::Idle;
@@ -531,7 +532,7 @@ impl App {
                 // notice. A gated or refused chain simply
                 // does not land; the settings card's own
                 // read retries at its own cadence.
-                if matches!(ev.outcome, Ok(_)) {
+                if languages_landed_ok {
                     let _ = self.remote_submit_read_fresh(
                         RemoteKind::SettingsBaseLanguages,
                         "settings",

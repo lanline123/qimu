@@ -2092,7 +2092,7 @@ impl LocalStore {
                         .map(|c| {
                             names
                                 .iter()
-                                .find(|n| lang_code_of(n) == c)
+                                .find(|n| lang_code_of(n) == *c)
                                 .cloned()
                                 .unwrap_or_else(|| c.clone())
                         })
