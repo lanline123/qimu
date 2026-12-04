@@ -1294,11 +1294,17 @@ impl App {
     /// its as-of rows and no wiring. What a row shows is
     /// decided by the feed (EntryCardRow); this body only
     /// paints it: the frame, the cover tiles, the title
-    /// row, the status row — and, live only, the title
-    /// row's action buttons, the remove confirmation and
-    /// the version quick strip. The wall-level layers
-    /// (insert seams, selection / drag arbitration, the
-    /// missing-counterpart frame) stay with the wall.
+    /// row, the status row, the row's meta / note lines
+    /// (snapshot-fed, diagnosis R1/R2) — and, live only,
+    /// the title row's action buttons and the remove
+    /// confirmation. The quick strip paints for both:
+    /// live it switches the entry (and previews on
+    /// double-click); on the snapshot it only switches
+    /// the card's own presentation over the row's as-of
+    /// line, reported back through the outcome. The
+    /// wall-level layers (insert seams, selection / drag
+    /// arbitration, the missing-counterpart frame) stay
+    /// with the wall.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn entry_card(
         &mut self,
@@ -1326,10 +1332,14 @@ impl App {
             substituted,
             marks,
             no_version_label,
+            meta,
+            note,
+            line,
         } = row;
         let live = live.as_ref();
 
         let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+        let mut strip_pick: Option<String> = None;
         let frame_resp = card_frame_square()
             .inner_margin(egui::Margin {
                 left: 12,
@@ -1640,6 +1650,31 @@ impl App {
                             }
                         }
                     });
+                    // The row's meta line and disclosure
+                    // note (snapshot-fed; the wall feeds
+                    // None and paints neither): the
+                    // pre-refactor snapshot card's own
+                    // lines under its status chips,
+                    // restored (diagnosis R1/R2) — form ·
+                    // lang · the presented version, then
+                    // the substitution's long form or the
+                    // placeholder note.
+                    if let Some(meta) = &meta {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(meta.as_str())
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    if let Some(note) = &note {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(note.as_str())
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
                     if let Some(live) = live {
                         if st.confirm_remove_entry == Some(pos) {
                             ui.add_space(4.0);
@@ -1685,10 +1720,28 @@ impl App {
                     // to old — thumbnail + version
                     // number; the current one carries
                     // the accent frame; overflow goes
-                    // to the 更多 version manager.
-                    if let Some(live) = live {
-                        let versions = live.versions;
-                        let read_only = live.read_only;
+                    // to the 更多 version manager. Two
+                    // feeds paint it: the wall's live
+                    // versions (a click switches the
+                    // entry, a double-click previews in
+                    // #406), and the snapshot's as-of
+                    // line (diagnosis R4, user ruling
+                    // 2026-12-04 09:01: the strip is
+                    // restored there too) — there a click
+                    // only switches this card's own
+                    // presentation, reported back
+                    // through the outcome; the face is
+                    // read-only, the strip writes
+                    // nothing, and the 更多 seat stays
+                    // off (it is a door into the version
+                    // manager, an edit seat).
+                    let strip: Option<(&[Value], bool)> = match live {
+                        Some(l) => Some((l.versions, false)),
+                        None if !line.is_empty() => Some((line.as_slice(), true)),
+                        _ => None,
+                    };
+                    if let Some((versions, present_only)) = strip {
+                        let read_only = live.map(|l| l.read_only).unwrap_or(true);
                         if !versions.is_empty() {
                             let cur_id = if ver.is_object() {
                                 s(&ver, "id")
@@ -1711,15 +1764,32 @@ impl App {
                                             // 用户 2026-11-30：速览缩略图 118 -> 160。
                                             self.thumb_response(ui, &vid, 0, 160.0, is_cur);
                                         blocked_rects.push(thumb_resp.rect);
-                                        // User ruling 2026-11-30: a
-                                        // double-click previews this
-                                        // version in #406 and does NOT
-                                        // switch (egui reports
-                                        // double_clicked and clicked in
-                                        // the same frame — the branch
-                                        // order is the arbitration); a
-                                        // single click keeps switching.
-                                        if thumb_resp.double_clicked() {
+                                        if present_only {
+                                            // Presentation only:
+                                            // the pick rides the
+                                            // outcome back to the
+                                            // snapshot wall, which
+                                            // re-presents this
+                                            // card over the picked
+                                            // version. A double
+                                            // click lands here too
+                                            // (it contains a click)
+                                            // and does no more —
+                                            // the snapshot's
+                                            // tiles open no
+                                            // preview.
+                                            if thumb_resp.clicked() {
+                                                strip_pick = Some(vid.clone());
+                                            }
+                                        } else if thumb_resp.double_clicked() {
+                                            // User ruling 2026-11-30: a
+                                            // double-click previews this
+                                            // version in #406 and does NOT
+                                            // switch (egui reports
+                                            // double_clicked and clicked in
+                                            // the same frame — the branch
+                                            // order is the arbitration); a
+                                            // single click keeps switching.
                                             // Bind data rides along
                                             // (language module phase 1,
                                             // PLAN §2.6): read directly
@@ -1745,7 +1815,7 @@ impl App {
                                         );
                                     });
                                 }
-                                if shown < versions.len() {
+                                if shown < versions.len() && !present_only {
                                     let more_resp = ui.button(craft_i18n::fmt(
                                         tr("更多 · +{n}"),
                                         &[(
@@ -1771,6 +1841,7 @@ impl App {
         EntryCardOutcome {
             rect: frame_resp.response.rect,
             blocked: blocked_rects,
+            strip_pick,
         }
     }
 
@@ -2276,6 +2347,13 @@ impl App {
                             == Some(true),
                         marks,
                         no_version_label: "无版本",
+                        // The wall never carried the
+                        // as-of meta / note lines, and its
+                        // quick strip rides the live
+                        // wiring, not the row's line.
+                        meta: None,
+                        note: None,
+                        line: Vec::new(),
                     },
                     card_inner_width,
                     cover_width,

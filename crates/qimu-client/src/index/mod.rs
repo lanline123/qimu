@@ -375,6 +375,28 @@ pub(super) struct EntryCardRow {
     /// version to tile （无版本 on the wall, 原模块已删除
     /// on the snapshot).
     pub(super) no_version_label: &'static str,
+    /// The as-of meta line (form · lang · the version
+    /// the row presents), composed by the snapshot feed
+    /// from the row's own form / lang / presented
+    /// version — the pre-refactor snapshot card's line,
+    /// restored (diagnosis R1). The wall feeds None: it
+    /// never carried the line.
+    pub(super) meta: Option<String>,
+    /// The as-of disclosure under the meta line: the
+    /// substitution's long form (both version numbers)
+    /// or the deleted entry's placeholder note,
+    /// composed by the snapshot feed (diagnosis R2).
+    /// The wall feeds None.
+    pub(super) note: Option<String>,
+    /// The as-of version line for the read-only quick
+    /// strip (snapshot only, diagnosis R4): the
+    /// presented version's rendition line as it stood
+    /// at the snapshot's moment, assembled by the
+    /// payload twins (`line` on the row) — never the
+    /// current line. The wall's strip rides
+    /// `EntryCardLive` instead and this stays empty.
+    /// Empty = no strip.
+    pub(super) line: Vec<Value>,
 }
 
 /// The wall-only wiring an entry card carries when it
@@ -404,6 +426,11 @@ pub(super) struct EntryCardLive<'a> {
 pub(super) struct EntryCardOutcome {
     pub(super) rect: egui::Rect,
     pub(super) blocked: Vec<egui::Rect>,
+    /// A version picked on the snapshot strip: the
+    /// caller switches this card's presentation to it
+    /// (view only — no record is written). Always None
+    /// on the live wall, whose strip speaks in actions.
+    pub(super) strip_pick: Option<String>,
 }
 
 /// One probed language's coverage counts for the switch

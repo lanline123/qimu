@@ -29,6 +29,18 @@ pub(super) struct SnapshotView {
     /// switched to that language, and clearing the switch
     /// retires it (`ensure_snapshot_lang`).
     pub(super) lang_data: Option<(String, Result<Value, String>)>,
+    /// Per-entry presentation picks from the as-of quick
+    /// strip (diagnosis R4), keyed by the entry's
+    /// merge-style key (`{unit}:{rendition}#{occurrence}`,
+    /// the compare computation's own): the version id
+    /// the reader switched this card's presentation to.
+    /// View state only — a pick re-presents the card
+    /// over that version of the as-of line and writes
+    /// no record (the face's read-only rule, user
+    /// ruling 2026-12-04 01:24). Keyed by entry, not by
+    /// row position, so a pick survives the language
+    /// payload swapping rows underneath it.
+    pub(super) present: std::collections::HashMap<String, String>,
 }
 
 /// One open compare face: two commit ids and their snapshot
@@ -582,6 +594,12 @@ impl App {
             .and_then(|r| r.as_array())
             .cloned()
             .unwrap_or_default();
+        // The standing strip picks, cloned out before
+        // the wall renders (the render reaches the face's
+        // state mutably through entry_card); picks
+        // collected during the render land back on the
+        // view after it.
+        let mut present = snap.present.clone();
         // body_w is read against the reserve-compensated
         // width (the banner above hands the mount's 10pt
         // reserve back), so the card numbers are unchanged
@@ -606,23 +624,65 @@ impl App {
                 let column_gap = 16.0;
                 let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);
                 let thumb_gap = ui.spacing().item_spacing.x;
+                let mut present_dirty = false;
+                let mut key_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
                 for (pos, re) in rows.iter().enumerate() {
                     // The shared entry card (entry_card,
                     // user ruling 2026-12-04 01:42): this
                     // wall feeds its as-of rows — the
                     // entry's excerpt positions against
-                    // the as-of (or language-presented)
-                    // version as the tile span, the
-                    // presented version's number on the
-                    // lock chip, the fallback missing
-                    // mark — and no live wiring: a
-                    // historical record renders no edit
-                    // seats (user ruling 2026-12-04
-                    // 01:24). The face's own banner above
-                    // (历史版本 · 只读 · counts) is the
-                    // face-level header and is untouched.
+                    // the as-of (or language-presented, or
+                    // strip-picked) version as the tile
+                    // span, the presented version's number
+                    // on the lock chip, the fallback
+                    // missing mark, the restored meta /
+                    // note lines and the as-of version
+                    // line for the read-only quick strip
+                    // (diagnosis R1/R2/R4) — and no live
+                    // wiring: a historical record renders
+                    // no edit seats (user ruling
+                    // 2026-12-04 01:24). The face's own
+                    // banner above (历史版本 · 只读 ·
+                    // counts) is the face-level header and
+                    // is untouched.
                     let entry = re.get("entry").cloned().unwrap_or(json!({}));
-                    let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
+                    // The entry's merge-style key (the
+                    // compare computation's own): a strip
+                    // pick is keyed to the entry, so it
+                    // survives the language payload
+                    // swapping rows underneath it.
+                    let base = format!(
+                        "{}:{}",
+                        s(&entry, "unit_id"),
+                        s(&entry, "rendition_id")
+                    );
+                    let n = key_counts.entry(base.clone()).or_default();
+                    let key = format!("{base}#{n}");
+                    *n += 1;
+                    let anchor = re.get("resolved").cloned().unwrap_or(Value::Null);
+                    // The as-of version line the payload
+                    // twins assembled for this row (the
+                    // presented rendition's line at the
+                    // commit's moment — never the
+                    // current line). Rows from an
+                    // answering side that predates the
+                    // field carry none: no strip, as
+                    // before.
+                    let line: Vec<Value> = re
+                        .get("line")
+                        .and_then(|l| l.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    // The version on screen: the strip
+                    // pick when it names a version of
+                    // the as-of line, else the as-of
+                    // anchor.
+                    let picked = present.get(&key).and_then(|id| {
+                        line.iter().find(|v| s(v, "id") == *id).cloned()
+                    });
+                    let strip_picked = picked.is_some();
+                    let ver = picked.unwrap_or_else(|| anchor.clone());
                     let positions = if ver.is_object() {
                         snap_page_positions(&entry, &ver)
                     } else {
@@ -641,12 +701,15 @@ impl App {
                     // block counterpart in the view
                     // language, so the lock chip names
                     // the PRESENTED version, not the
-                    // anchor's number.
+                    // anchor's number. A strip pick is
+                    // the same kind of presentation
+                    // change, one the reader made: the
+                    // chip names the picked version too.
                     let lang_presented = re
                         .get("lang_presented")
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false);
-                    let lock_semver = if lang_presented && ver.is_object() {
+                    let lock_semver = if (lang_presented || strip_picked) && ver.is_object() {
                         s(&ver, "semver")
                     } else {
                         entry
@@ -654,7 +717,7 @@ impl App {
                             .and_then(|x| x.as_str())
                             .filter(|v| !v.is_empty())
                             .map(|v| v.to_string())
-                            .unwrap_or_else(|| s(&ver, "semver"))
+                            .unwrap_or_else(|| s(&anchor, "semver"))
                     };
                     let unit_name = re
                         .get("unit_name")
@@ -670,7 +733,87 @@ impl App {
                     } else {
                         Vec::new()
                     };
-                    self.entry_card(
+                    let substituted = re
+                        .get("substituted")
+                        .and_then(|x| x.as_bool())
+                        .unwrap_or(false);
+                    // The meta line (diagnosis R1), in
+                    // the pre-refactor card's own
+                    // composition: form · lang · the
+                    // presented version — 当时最新 for
+                    // the as-of anchor of a follow
+                    // entry, 呈现版本 whenever the
+                    // version on screen is a
+                    // presentation (the language pick
+                    // or the reader's strip pick).
+                    // Locked entries carry no version
+                    // segment: their number rides the
+                    // lock chip.
+                    let form = re
+                        .get("form")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default();
+                    let lang = re
+                        .get("lang")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default();
+                    let mut meta_parts: Vec<String> = Vec::new();
+                    if !form.is_empty() {
+                        meta_parts.push(form.to_string());
+                    }
+                    if !lang.is_empty() {
+                        meta_parts.push(lang.to_string());
+                    }
+                    if !locked && ver.is_object() {
+                        if lang_presented || strip_picked {
+                            meta_parts.push(format!("呈现版本 v{}", s(&ver, "semver")));
+                        } else {
+                            meta_parts.push(format!("当时最新 v{}", s(&ver, "semver")));
+                        }
+                    }
+                    let meta = if meta_parts.is_empty() {
+                        None
+                    } else {
+                        Some(meta_parts.join(" · "))
+                    };
+                    // The disclosure note (diagnosis
+                    // R2), the pre-refactor card's own
+                    // texts: the substitution's long
+                    // form names BOTH numbers — the
+                    // pinned original and the surviving
+                    // version the as-of resolution
+                    // landed on (the anchor, never a
+                    // strip pick: the note states the
+                    // moment's resolution, and a pick
+                    // retires it, since what is on
+                    // screen is then the reader's own
+                    // choice); the placeholder note
+                    // stands when the entry resolves to
+                    // nothing.
+                    let note = if substituted && !strip_picked {
+                        Some(format!(
+                            "原引用版本 {} 已删除 · 以同一模块同一形态的存续版本 v{} 替代展示，不留空位。",
+                            entry
+                                .get("locked_semver")
+                                .and_then(|x| x.as_str())
+                                .filter(|v| !v.is_empty())
+                                .map(|v| format!("v{v}"))
+                                .unwrap_or_else(|| "（锁定版）".to_string()),
+                            s(&anchor, "semver"),
+                        ))
+                    } else if !ver.is_object() {
+                        Some(
+                            "原模块已删除，或当时的版本已不存续，此条目以占位呈现。"
+                                .to_string(),
+                        )
+                    } else {
+                        None
+                    };
+                    let lang_missing = re
+                        .get("lang_missing")
+                        .and_then(|x| x.as_bool())
+                        == Some(true);
+                    let outcome = self.entry_card(
                         ui,
                         EntryCardRow {
                             pos,
@@ -687,21 +830,17 @@ impl App {
                             // missing-translation chip
                             // (user correction 2026-12-04
                             // 01:09).
-                            missing_chip: if re
-                                .get("lang_missing")
-                                .and_then(|x| x.as_bool())
-                                == Some(true)
-                            {
+                            missing_chip: if lang_missing {
                                 Some(false)
                             } else {
                                 None
                             },
-                            substituted: re
-                                .get("substituted")
-                                .and_then(|x| x.as_bool())
-                                .unwrap_or(false),
+                            substituted,
                             marks,
                             no_version_label: "原模块已删除",
+                            meta,
+                            note,
+                            line,
                         },
                         card_inner_width,
                         cover_width,
@@ -711,7 +850,32 @@ impl App {
                         st,
                         action,
                     );
+                    if let Some(picked_id) = outcome.strip_pick {
+                        present.insert(key, picked_id);
+                        present_dirty = true;
+                    }
+                    // The missing-translation orange
+                    // frame (diagnosis R3): the entry
+                    // wall paints the same 1.5px frame
+                    // around a fallback row (user
+                    // ruling 2026-12-04 01:23, the two
+                    // faces' cards are one card) —
+                    // color only, no geometry change
+                    // (border ruling 2026-11-27).
+                    if lang_missing {
+                        ui.painter().rect_stroke(
+                            outcome.rect,
+                            6.0,
+                            egui::Stroke::new(1.5, palette_color(CHIP_ORANGE_FG)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     ui.add_space(12.0);
+                }
+                if present_dirty {
+                    if let Some(sv) = &mut st.snapshot {
+                        sv.present = present;
+                    }
                 }
                 if rows.is_empty() {
                     ui.label(

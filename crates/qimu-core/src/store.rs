@@ -4305,6 +4305,68 @@ impl Store {
             }
         }
     }
+
+    /// The as-of version line of one rendition (snapshot
+    /// design §1.3): the versions that stood as published
+    /// content at `as_of_ms`, in `list_versions` order
+    /// (number descending — newest first). The candidate
+    /// rule is `resolve_entry_version_at`'s own: the
+    /// version's `published_ms` stamp is set and not
+    /// after the moment, and its status is normal or
+    /// recalled (a version published by then but recalled
+    /// since WAS live at that moment). Drafts / working /
+    /// rejected never count — they were never published
+    /// content — and a version first published after the
+    /// moment never counts either: the line is the
+    /// rendition's past, never its present, so a caller
+    /// filling a historical face from it cannot leak a
+    /// later version into an earlier moment.
+    ///
+    /// `present_id` names the one version the caller is
+    /// presenting from this line (a locked pin — which
+    /// the as-of resolution itself returns regardless of
+    /// the time filter — or a language counterpart picked
+    /// by the standing-number rule, whose line may have
+    /// been added after the moment): it rides the line
+    /// even when its own stamp falls outside the window,
+    /// so the presenting face can always mark what is on
+    /// screen. It only ever admits a row of this very
+    /// rendition (the list it filters), never a stranger.
+    pub fn version_line_at(
+        &self,
+        rendition_id: &str,
+        as_of_ms: i64,
+        present_id: Option<&str>,
+    ) -> SResult<Vec<VersionRec>> {
+        let versions = self.list_versions(rendition_id)?;
+        // The publish stamps ride along in a side map, as
+        // in `resolve_entry_version_at`: the VersionRec
+        // row shape stays untouched.
+        let stamps: std::collections::HashMap<String, i64> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, published_ms FROM versions WHERE rendition_id=?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![rendition_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .map_err(db_err)?;
+            rows.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        Ok(versions
+            .into_iter()
+            .filter(|v| {
+                if present_id == Some(v.id.as_str()) {
+                    return true;
+                }
+                let p = stamps.get(&v.id).copied().unwrap_or(0);
+                p > 0 && p <= as_of_ms && (v.status == "normal" || v.status == "recalled")
+            })
+            .collect())
+    }
 }
 
 #[cfg(test)]

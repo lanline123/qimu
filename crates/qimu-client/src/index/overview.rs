@@ -394,6 +394,7 @@ impl App {
                                     label,
                                     data,
                                     lang_data: None,
+                                    present: Default::default(),
                                 });
                                 st.compare = None;
                             }

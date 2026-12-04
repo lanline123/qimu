@@ -258,6 +258,21 @@ pub(crate) fn resolved_entries_impl_at(
             // presented rendition language — the `lang` local
             // after the snapshot language pick rewrote it.
             let unit_name = presented_unit_name(&store, &unit, lang.as_deref());
+            // The as-of version line of the presented
+            // version's own rendition (the #20.1.6 quick
+            // strip's data): the versions that stood as
+            // published content at the commit's moment,
+            // plus the presented version itself — never
+            // the rendition's current line, so a version
+            // born after the commit cannot leak into a
+            // historical card. Empty when the entry
+            // resolves to nothing.
+            let line = match &resolved {
+                Some(v) => store
+                    .version_line_at(&v.rendition_id, as_of_ms, Some(&v.id))
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
             let mut row = json!({
                 "entry": e,
                 "unit_name": unit_name,
@@ -265,6 +280,7 @@ pub(crate) fn resolved_entries_impl_at(
                 "lang": lang,
                 "resolved": resolved,
                 "substituted": substituted,
+                "line": line,
             });
             if lang_presented {
                 row["lang_presented"] = Value::Bool(true);
