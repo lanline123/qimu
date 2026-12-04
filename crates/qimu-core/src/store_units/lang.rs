@@ -188,6 +188,112 @@ impl Store {
         codes
     }
 
+    /// The stored base-language order, verbatim (codes):
+    /// the `base_languages` setting, a JSON list written
+    /// only by `set_base_lang_order` / `sync_base_languages`.
+    /// None when the setting was never written (a library
+    /// predating the base table) or does not parse.
+    fn stored_base_lang_order(&self) -> Option<Vec<String>> {
+        let raw = self.get_setting("base_languages").ok().flatten()?;
+        let parsed: Vec<String> = serde_json::from_str(&raw).ok()?;
+        let mut out: Vec<String> = Vec::new();
+        for c in &parsed {
+            let code = crate::store::lang_code_of(c);
+            if !code.is_empty() && !out.contains(&code) {
+                out.push(code);
+            }
+        }
+        Some(out)
+    }
+
+    /// The BASE-LANGUAGE order (基准语言独立排序， user
+    /// ruling 2026-12-05 01:37): a ranking SEPARATE from
+    /// the content-language priority (`configured_lang_codes`),
+    /// stored under its own setting, untouched by the Swap
+    /// promotion and by priority reorders. It governs ONE
+    /// thing: which member of an entry's explicit binding
+    /// set is the set's base version — the fallback an
+    /// entry presents (with the missing-translation mark)
+    /// when the set holds no member in the presentation
+    /// language. It never feeds the in-use three-key
+    /// derivation. The read is self-completing: the stored
+    /// order first, then any configured content language
+    /// the stored table does not name yet, in priority
+    /// order — so a language that entered the content list
+    /// through any door reads as the table's last rank even
+    /// before a sync persists it there.
+    pub fn base_lang_order(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(stored) = self.stored_base_lang_order() {
+            for c in stored {
+                if !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        for c in self.configured_lang_codes() {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Store the base-language order (the settings card's
+    /// drag save): codes only, deduplicated, in the given
+    /// order. The list is the ranking and nothing else —
+    /// membership in the content list is neither required
+    /// nor checked here (a language removed from the
+    /// content list keeps its rank harmlessly; the read
+    /// side only ever ranks set members, which are real
+    /// versions' languages).
+    pub fn set_base_lang_order(&self, codes: &[String]) -> SResult<()> {
+        let mut clean: Vec<String> = Vec::new();
+        for c in codes {
+            let code = crate::store::lang_code_of(c);
+            if !code.is_empty() && !clean.contains(&code) {
+                clean.push(code);
+            }
+        }
+        self.set_setting(
+            "base_languages",
+            &serde_json::to_string(&clean).unwrap_or_default(),
+        )
+    }
+
+    /// Bring the stored base table up to date with the
+    /// content-language list (新语言自动入表， user ruling
+    /// 2026-12-05 01:37): every configured language the
+    /// stored table lacks is appended at its END — the
+    /// lowest base rank, never disturbing the order the
+    /// user arranged — and the appended codes are returned
+    /// so the caller can raise the one merged notice. A
+    /// library with no stored table yet gets its initial
+    /// table generated from the current content priority
+    /// (the ruling's initial value) and reports NOTHING
+    /// appended: the initial build is not a round of new
+    /// languages. Idempotent.
+    pub fn sync_base_languages(&self) -> SResult<Vec<String>> {
+        let merged = self.base_lang_order();
+        match self.stored_base_lang_order() {
+            None => {
+                self.set_base_lang_order(&merged)?;
+                Ok(Vec::new())
+            }
+            Some(stored) => {
+                let appended: Vec<String> = merged
+                    .iter()
+                    .filter(|c| !stored.contains(c))
+                    .cloned()
+                    .collect();
+                if merged != stored {
+                    self.set_base_lang_order(&merged)?;
+                }
+                Ok(appended)
+            }
+        }
+    }
+
     /// Language marking, per-version form (user ruling
     /// 2026-12-03, superseding the 2026-12-01 whole-line
     /// form): relabel ONE version's language. The language

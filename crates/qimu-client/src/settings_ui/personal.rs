@@ -64,6 +64,9 @@ impl App {
         self.settings_lang_priority(ui);
 
         ui.add_space(12.0);
+        self.settings_base_languages(ui);
+
+        ui.add_space(12.0);
         settings_card(ui, |ui| {
             section_title(
                 ui,

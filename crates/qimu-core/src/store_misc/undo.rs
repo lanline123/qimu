@@ -1355,34 +1355,33 @@ impl Store {
     }
 
     /// Undo a `merge_unit_dual_route` (the #30 card
-    /// drag's dual-route merge, user ruling 2026-12-03):
-    /// delete EVERY version the gesture created in the
-    /// target — the draft route's unnumbered drafts and
-    /// the absorb route's formal versions alike — drop
-    /// the renditions the absorb route created, and
-    /// resurrect the dissolved source unit from its
-    /// snapshot. Guards mirror `undo_merge_new_draft`'s:
-    /// every created row must still equal its snapshot
-    /// and none may have gained bindings or tags, all
-    /// checked before any row is deleted, inside the one
-    /// transaction — plus the publish-pin re-check the
-    /// composite form needs, since an absorbed version
-    /// is published content that may have been pinned
-    /// live since the merge (deleting a pinned row
-    /// would silently re-resolve the showroom item).
-    /// A created rendition is deleted only once it
-    /// stands empty: one that gained other versions
-    /// since the merge keeps them, and its row — the
-    /// redo finds it again and reuses it.
-    /// The absorb route's reference rebinds roll back
-    /// inside the same transaction (see
-    /// `rebinds_apply_on`): each migrated branch head
-    /// returns to the commit the migration was built on
-    /// (the migration commit itself stays in history,
-    /// unreferenced), each migrated assembly entry and
-    /// showroom pin returns to the source version it
-    /// named — all under the guard that none of them has
-    /// been touched since the merge.
+    /// drag's composite merge, merge model of user
+    /// ruling 2026-12-05): the merge MOVED the source's
+    /// rows — it neither borned nor deleted them — so
+    /// the undo moves them back. Every moved version
+    /// returns to its pre-merge rendition with its
+    /// pre-merge number and status; the source unit's
+    /// row is resurrected (its versions still exist —
+    /// only the unit row, its attachments and its
+    /// trash-overlay rows went with the dissolve and are
+    /// restored from the snapshot); re-homed renditions
+    /// return to the source and dissolve-deleted ones
+    /// are re-inserted; renditions the merge created
+    /// drop once they stand empty; bindings the merge
+    /// created are deleted and bindings it re-filed
+    /// return to the source's filing; use-selections and
+    /// mounts return to their before-images; and the
+    /// entry migration rolls back through
+    /// `rebinds_apply_on`. Guards (the snapshot
+    /// discipline): every moved row must still equal its
+    /// after-image (payload + status) AND still stand in
+    /// the rendition the merge put it in — a row edited
+    /// or moved on since the merge refuses the whole
+    /// undo — and a live showroom pin on any moved row
+    /// refuses likewise. (The old form's bindings/tags
+    /// refusal is gone: a moved row legitimately carries
+    /// the bindings and tags it already had before the
+    /// merge.)
     pub fn undo_merge_dual_route(
         &self,
         source: &UnitSnapshot,
@@ -1393,21 +1392,11 @@ impl Store {
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for row in created {
             let cur = Self::version_snap_on(&tx, &row.id)?
-                .ok_or("并入生成的版本已不存在，无法撤回并入".to_string())?;
-            if !Self::version_snap_same(&cur, row) {
+                .ok_or("并入移动的版本已不存在，无法撤回并入".to_string())?;
+            if !Self::version_snap_same(&cur, row) || cur.rendition_id != row.rendition_id {
                 return Err(
-                    "并入生成的版本在并入后又被修改，无法撤回并入；请先处理其后续修改".into(),
+                    "并入移动的版本在并入后又被修改，无法撤回并入；请先处理其后续修改".into(),
                 );
-            }
-            let refs: i64 = tx
-                .query_row(
-                    "SELECT (SELECT COUNT(*) FROM page_bindings WHERE from_version_id=?1 OR to_version_id=?1) + (SELECT COUNT(*) FROM version_tags WHERE version_id=?1)",
-                    params![row.id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            if refs > 0 {
-                return Err("并入生成的版本已被引用（页面绑定或标签），无法撤回并入".into());
             }
             let pinned_live: i64 = tx
                 .query_row(
@@ -1418,26 +1407,166 @@ impl Store {
                 .map_err(db_err)?;
             if pinned_live > 0 {
                 return Err(
-                    "并入生成的版本正被演示厅条目钉为正式版，无法撤回并入；请先更新该条目的演示推送或将其下架"
+                    "并入移动的版本正被演示厅条目钉为正式版，无法撤回并入；请先更新该条目的演示推送或将其下架"
                         .into(),
                 );
             }
         }
-        // The reference rebinds roll back before the
-        // created rows go: their guards (branch heads
-        // still on the migration commits, migrated
-        // entries and pins untouched since) run inside
-        // this transaction, so a refusal leaves the
-        // whole undo unapplied.
+        // The entry migration rolls back first: its
+        // guards (branch heads still on the migration
+        // commits, migrated entries untouched since) run
+        // inside this transaction, so a refusal leaves
+        // the whole undo unapplied.
         let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, false)?;
-        for row in created {
-            tx.execute("DELETE FROM versions WHERE id=?1", params![row.id])
+        // Bindings the merge created go (guarded: the
+        // pair must still stand as the merge left it).
+        for b in &rebinds.created_bindings {
+            let n = tx
+                .execute(
+                    "DELETE FROM page_bindings WHERE id=?1 AND from_version_id=?2 AND to_version_id=?3",
+                    params![b.id, b.from_version_id, b.to_version_id],
+                )
                 .map_err(db_err)?;
+            if n != 1 {
+                return Err("并入新建的页面绑定已被修改，无法撤回并入".into());
+            }
         }
-        // The absorb route's renditions go only once
-        // they stand empty — the DELETE's own guard
-        // leaves a rendition that gained other versions
-        // standing, with its versions.
+        // Bindings the merge re-filed return to the
+        // source's filing.
+        for m in &rebinds.bindings_moved {
+            let n = tx
+                .execute(
+                    "UPDATE page_bindings SET unit_id=?2 WHERE id=?1 AND unit_id=?3",
+                    params![m.binding_id, m.from_unit_id, m.to_unit_id],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err("并入改归档的页面绑定已被改动，无法撤回并入".into());
+            }
+        }
+        // Use-selections and mounts return to their
+        // before-images.
+        let moved_ids: HashSet<String> = created.iter().map(|v| v.id.clone()).collect();
+        Self::split_restore_small_rows(
+            &tx,
+            &moved_ids,
+            &rebinds.use_sel_before,
+            &rebinds.mounts_before,
+        )?;
+        // Resurrect the source unit's row: every id it
+        // owned must still be free (the versions were
+        // never deleted — the check is the discipline's
+        // own).
+        if Self::object_exists_on(&tx, "unit", &source.unit.id)? {
+            return Err("源内容块已重新存在，无法撤回并入".into());
+        }
+        let u = &source.unit;
+        tx.execute(
+            "INSERT INTO units(id, name, folder_id, group_id, maintainer, lead_lang, description, current_revision, created_ms, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                u.id,
+                u.name,
+                u.folder_id,
+                u.group_id,
+                u.maintainer,
+                u.lead_lang,
+                u.description,
+                u.current_revision,
+                u.created_ms,
+                u.sort
+            ],
+        )
+        .map_err(db_err)?;
+        // Renditions: re-homed ones flip back to the
+        // source; ones the dissolve deleted are
+        // re-inserted from the snapshot.
+        for r in &source.renditions {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM renditions WHERE id=?1)",
+                    params![r.id],
+                    |x| x.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                tx.execute(
+                    "UPDATE renditions SET unit_id=?2 WHERE id=?1",
+                    params![r.id, source.unit.id],
+                )
+                .map_err(db_err)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO renditions(id, unit_id, form, lang) VALUES(?1,?2,?3,?4)",
+                    params![r.id, r.unit_id, r.form, r.lang],
+                )
+                .map_err(db_err)?;
+            }
+        }
+        // Version rows return to their pre-merge homes,
+        // numbers and statuses. The publish stamp follows
+        // the resurrection rule in reverse: a row the
+        // merge published (the direct bind) that was not
+        // published before loses the stamp the merge gave
+        // it.
+        let after_by_id: std::collections::HashMap<&str, &VersionRowSnap> =
+            created.iter().map(|v| (v.id.as_str(), v)).collect();
+        for before in &source.versions {
+            tx.execute(
+                "UPDATE versions SET rendition_id=?2, semver=?3, major=?4, minor=?5, patch=?6, status=?7 WHERE id=?1",
+                params![
+                    before.id,
+                    before.rendition_id,
+                    before.semver,
+                    before.major,
+                    before.minor,
+                    before.patch,
+                    before.status
+                ],
+            )
+            .map_err(db_err)?;
+            if let Some(after) = after_by_id.get(before.id.as_str()) {
+                if after.status == "normal"
+                    && !matches!(before.status.as_str(), "normal" | "recalled")
+                {
+                    tx.execute(
+                        "UPDATE versions SET published_ms=0 WHERE id=?1",
+                        params![before.id],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+        }
+        // Attachments and trash-overlay rows the dissolve
+        // took return from the snapshot.
+        for a in &source.attachments {
+            tx.execute(
+                "INSERT INTO attachments(id, parent_type, parent_id, filename, hash, size, uploader, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    a.id,
+                    a.parent_type,
+                    a.parent_id,
+                    a.filename,
+                    a.hash,
+                    a.size,
+                    a.uploader,
+                    a.created_ms
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        for t in &source.trash_rows {
+            tx.execute(
+                "INSERT OR IGNORE INTO trash_items(id, kind, object_id, title, origin, deleted_by, deleted_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    t.id, t.kind, t.object_id, t.title, t.origin, t.deleted_by, t.deleted_ms
+                ],
+            )
+            .map_err(db_err)?;
+        }
+        // Renditions the merge created drop only once
+        // they stand empty — one that gained other
+        // versions since the merge keeps them, and its
+        // row (the redo finds it again and reuses it).
         for rend in created_renditions {
             tx.execute(
                 "DELETE FROM renditions WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM versions WHERE rendition_id=?1)",
@@ -1445,17 +1574,6 @@ impl Store {
             )
             .map_err(db_err)?;
         }
-        // Resurrect the source: every id it owned must still
-        // be free (undo_merge's rule, verbatim).
-        if Self::object_exists_on(&tx, "unit", &source.unit.id)? {
-            return Err("源内容块已重新存在，无法撤回并入".into());
-        }
-        for v in &source.versions {
-            if Self::object_exists_on(&tx, "version", &v.id)? {
-                return Err("源内容块的版本已重新存在，无法撤回并入".into());
-            }
-        }
-        Self::insert_unit_snapshot(&tx, source)?;
         tx.commit().map_err(db_err)?;
         // The rolled-back heads' sequence fingerprints
         // follow (best-effort bookkeeping, refreshed now
@@ -1469,26 +1587,21 @@ impl Store {
 
     /// Redo a `merge_unit_dual_route` that
     /// `undo_merge_dual_route` reversed (Ctrl+Y):
-    /// re-create the absorb route's renditions (one the
-    /// undo left standing because it was not empty is
-    /// found again and must still be the same row),
-    /// re-insert the created version rows verbatim, and
-    /// dissolve the source unit again. Guards mirror
-    /// `redo_merge_new_draft`'s: every created row's id
-    /// must still be free; the resurrected source must
-    /// still match its snapshot (an edit to it after the
-    /// undo refuses — dissolving would destroy it); and
-    /// the publish-pin guard the forward merge carries
-    /// is re-checked, since a version could have been
-    /// pinned while the source lived again.
-    /// The absorb route's reference rebinds re-apply
-    /// inside the same transaction: the migration
-    /// commits still stand in history, so each migrated
-    /// branch head points forward at its migration
-    /// commit again, and each migrated assembly entry
-    /// and showroom pin names the born version again —
-    /// under the guard that the undo's restored state
-    /// still stands untouched.
+    /// re-apply the move — created renditions return,
+    /// re-homed renditions flip to the target, every
+    /// moved version takes its after-image (home, number,
+    /// status), small rows take their after-images,
+    /// re-filed bindings flip forward, created bindings
+    /// are re-inserted verbatim, the entry migration
+    /// re-applies, and the source dissolves again.
+    /// Guards mirror the undo's: the resurrected source
+    /// must still match its snapshot (an edit after the
+    /// undo refuses — dissolving would destroy it), each
+    /// moved row must still stand at its before-image
+    /// (home, number, status), and the publish-pin guard
+    /// the forward merge carries is re-checked, since a
+    /// version could have been pinned while the source
+    /// lived again.
     pub fn redo_merge_dual_route(
         &self,
         source: &UnitSnapshot,
@@ -1496,11 +1609,6 @@ impl Store {
         created_renditions: &[RenditionRec],
         rebinds: &MergeRebinds,
     ) -> SResult<()> {
-        for row in created {
-            if Self::version_snap_on(&self.conn, &row.id)?.is_some() {
-                return Err("并入生成的版本已重新存在，无法重做并入".into());
-            }
-        }
         for rend in created_renditions {
             if let Ok(existing) = self.get_rendition(&rend.id) {
                 if existing.unit_id != rend.unit_id
@@ -1517,6 +1625,18 @@ impl Store {
         if !self.unit_snapshot_intact(source)? {
             return Err("源内容块在撤回并入后已被修改，无法重做并入；重做会丢失这些修改".into());
         }
+        for before in &source.versions {
+            let cur = Self::version_snap_on(&self.conn, &before.id)?
+                .ok_or("源内容块的版本已不存在，无法重做并入".to_string())?;
+            if cur.rendition_id != before.rendition_id
+                || cur.semver != before.semver
+                || cur.status != before.status
+            {
+                return Err(
+                    "源内容块的版本在撤回并入后已被移动或改号，无法重做并入".into(),
+                );
+            }
+        }
         let pinned_live: i64 = self
             .conn
             .query_row(
@@ -1532,10 +1652,10 @@ impl Store {
             );
         }
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        // The absorb route's renditions return BEFORE the
-        // version rows that live in them (a rendition the
-        // undo left standing is already there and is
-        // skipped by the insert's own guard).
+        // Created renditions return BEFORE the version
+        // rows that live in them (one the undo left
+        // standing is already there and is skipped by the
+        // insert's own guard).
         for rend in created_renditions {
             tx.execute(
                 "INSERT INTO renditions(id, unit_id, form, lang) SELECT ?1,?2,?3,?4 WHERE NOT EXISTS(SELECT 1 FROM renditions WHERE id=?1)",
@@ -1543,13 +1663,27 @@ impl Store {
             )
             .map_err(db_err)?;
         }
-        // The rows return verbatim (redo_merge_new_draft's
-        // re-insert, same column set and the same
-        // published-stamp rule: a draft's stamp is 0, a
-        // formal version's is its birth instant).
+        // Re-homed renditions flip to the target again.
+        for r in &rebinds.moved_renditions {
+            let n = tx
+                .execute(
+                    "UPDATE renditions SET unit_id=?2 WHERE id=?1 AND unit_id=?3",
+                    params![r.id, r.unit_id, source.unit.id],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err("并入移动的形态在撤回并入后已被改动，无法重做并入".into());
+            }
+        }
+        // Version rows take their after-images; the
+        // publish stamp follows the standing redo rule (a
+        // row the merge published that was not published
+        // before is stamped with its birth instant).
+        let before_by_id: std::collections::HashMap<&str, &VersionRowSnap> =
+            source.versions.iter().map(|v| (v.id.as_str(), v)).collect();
         for row in created {
             tx.execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, published_ms, lang) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                "UPDATE versions SET rendition_id=?2, semver=?3, major=?4, minor=?5, patch=?6, status=?7 WHERE id=?1",
                 params![
                     row.id,
                     row.rendition_id,
@@ -1557,31 +1691,67 @@ impl Store {
                     row.major,
                     row.minor,
                     row.patch,
-                    row.basis_revision,
-                    row.author,
-                    row.note,
-                    row.created_ms,
-                    row.fragment_hash,
-                    row.page_count,
-                    row.pages_json,
-                    row.text_all,
-                    row.status,
-                    row.scripts_json,
-                    if row.status == "normal" || row.status == "recalled" {
-                        row.created_ms
-                    } else {
-                        0
-                    },
-                    // The row's own language stamp, restored
-                    // verbatim from the snapshot.
-                    row.lang.clone()
+                    row.status
+                ],
+            )
+            .map_err(db_err)?;
+            if row.status == "normal" {
+                if let Some(before) = before_by_id.get(row.id.as_str()) {
+                    if !matches!(before.status.as_str(), "normal" | "recalled") {
+                        tx.execute(
+                            "UPDATE versions SET published_ms=?2 WHERE id=?1",
+                            params![row.id, row.created_ms],
+                        )
+                        .map_err(db_err)?;
+                    }
+                }
+            }
+        }
+        // Small rows take their after-images.
+        let moved_ids: HashSet<String> = created.iter().map(|v| v.id.clone()).collect();
+        Self::split_restore_small_rows(
+            &tx,
+            &moved_ids,
+            &rebinds.use_sel_after,
+            &rebinds.mounts_after,
+        )?;
+        // Re-filed bindings flip forward; created
+        // bindings are re-inserted verbatim.
+        for m in &rebinds.bindings_moved {
+            let n = tx
+                .execute(
+                    "UPDATE page_bindings SET unit_id=?2 WHERE id=?1 AND unit_id=?3",
+                    params![m.binding_id, m.to_unit_id, m.from_unit_id],
+                )
+                .map_err(db_err)?;
+            if n != 1 {
+                return Err("并入改归档的页面绑定已被改动，无法重做并入".into());
+            }
+        }
+        for b in &rebinds.created_bindings {
+            tx.execute(
+                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                params![
+                    b.id,
+                    b.unit_id,
+                    b.from_version_id,
+                    b.from_slot,
+                    b.to_version_id,
+                    b.to_slot,
+                    b.kind,
+                    b.author,
+                    b.created_ms,
+                    b.from_page_id,
+                    b.to_page_id,
+                    b.lang,
+                    b.sort
                 ],
             )
             .map_err(db_err)?;
         }
-        // The reference rebinds re-apply while the born
+        // The entry migration re-applies while the moved
         // rows stand restored and before the source
-        // dissolves again (their guards run inside this
+        // dissolves again (its guards run inside this
         // transaction: a refusal leaves the whole redo
         // unapplied).
         let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, true)?;

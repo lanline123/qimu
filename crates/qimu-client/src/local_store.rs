@@ -2152,7 +2152,17 @@ impl LocalStore {
                 }
             }
             "kept" => Some((version_id.to_string(), false)),
-            "missing" => Some((version_id.to_string(), true)),
+            "missing" => match &result.home {
+                // Base-version fallback (user ruling
+                // 2026-12-05 01:37): the set holds no
+                // member in the target language, so the
+                // cover presents the set's base version,
+                // still marked fallen-back.
+                Some(home) if home.version_id != version_id => {
+                    Some((home.version_id.clone(), true))
+                }
+                _ => Some((version_id.to_string(), true)),
+            },
             _ => None,
         }
     }

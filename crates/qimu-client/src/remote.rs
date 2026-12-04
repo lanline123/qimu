@@ -303,6 +303,10 @@ pub(super) enum RemoteKind {
     /// Settings: the content-language list GET (lang.rs
     /// `lang_mgmt_reload`'s first-read door).
     SettingsLanguages,
+    /// Settings: the base-language order GET (lang.rs
+    /// base card's first-read door; user ruling
+    /// 2026-12-05 01:37).
+    SettingsBaseLanguages,
     /// Settings: the server object-storage settings GET
     /// (settings_ui/objstore.rs first read).
     SettingsStorage,
@@ -949,10 +953,18 @@ async fn exec_on_worker(
             let mut units = serde_json::Map::new();
             if let Some(results) = resolve.get("entries").and_then(|x| x.as_array()) {
                 for entry in results {
-                    // Only bound entries name a home unit the
+                    // Bound entries name a home unit the
                     // fill-ins fetch (both synchronous seats
-                    // GET exactly those, no others).
-                    if entry.get("state").and_then(|x| x.as_str()) != Some("bound") {
+                    // GET exactly those, no others) — and so
+                    // do base-fallback "missing" entries
+                    // (user ruling 2026-12-05 01:37): their
+                    // home names the binding set's base
+                    // version, which the fill-in presents
+                    // under its 缺译 mark.
+                    let state = entry.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                    let fetch = state == "bound"
+                        || (state == "missing" && !s(&entry["home"], "unit_id").is_empty());
+                    if !fetch {
                         continue;
                     }
                     let uid = s(&entry["home"], "unit_id");
@@ -2148,6 +2160,7 @@ impl App {
             | RemoteKind::SettingsGlossaryLocal
             | RemoteKind::SettingsOrgContacts
             | RemoteKind::SettingsLanguages
+            | RemoteKind::SettingsBaseLanguages
             | RemoteKind::SettingsStorage
             | RemoteKind::SettingsStorageTest
             | RemoteKind::SettingsStorageMigrationStart

@@ -1,18 +1,19 @@
-//! Coverage for the DRAFT-route merge's provisional
-//! reference handling (user ruling 2026-12-03, option A
-//! + the visible-mark refinement): when a merge's
-//! product is a draft in the surviving module, entries
-//! pinned to the dissolved source's versions cannot be
-//! re-pinned to a number that does not exist yet, so
-//! at merge time they switch to FOLLOWING the target
-//! module's newest published version of the same
-//! language line and carry a persistent provisional
-//! mark naming the draft they wait for. When that
-//! draft formalizes, the waiting entries are re-pinned
-//! to the formalized version (Locked, its number) and
-//! the mark comes off; when the draft is deleted, the
-//! mark comes off and the entries keep following. The
-//! migration rides the merge's composite undo.
+//! Coverage for the draft-birth merges' reference
+//! handling under the MERGE MODEL of user ruling
+//! 2026-12-05 01:32 (this file's previous form covered
+//! the retired provisional mechanism — follow-the-
+//! target plus a ProvisionalWait mark, settled at
+//! formalization): when a merge's product is a draft
+//! in the surviving module (`merge_unit_into_new_draft`,
+//! `merge_unit_page_into`), entries standing on the
+//! dissolved source pin THE DRAFT ITSELF from the
+//! start (identity following) — no mark, no settle:
+//! formalizing the draft changes nothing in any entry
+//! (the pin names the row, which simply stands
+//! published now), and deleting the draft leaves the
+//! pin standing, with resolution falling back to the
+//! standing deletion substitution. The migration
+//! rides each merge's composite undo.
 //!
 //! Fixtures follow merge_rebind.rs: real imports of a
 //! minimal synthetic deck, so every page is a genuine
@@ -21,7 +22,7 @@
 //! only run locally.
 
 use qimu_core::import::ImportBlockSpec;
-use qimu_core::model::{EntryPolicy, Id, IndexEntry, ProvisionalWait};
+use qimu_core::model::{EntryPolicy, Id, IndexEntry};
 use qimu_core::semver::SemVer;
 use qimu_core::store::Store;
 use std::path::PathBuf;
@@ -346,15 +347,17 @@ fn head_entries(store: &Store, index_id: &str) -> Vec<IndexEntry> {
     store.get_commit(&head).unwrap().entries
 }
 
-/// Same-language merge into a draft: entries pinned to
-/// the source (Locked and FollowLatest alike, across
-/// two indexes and a saved assembly) switch to
-/// following the TARGET's newest published version of
-/// the line, marked with the born draft; formalizing
-/// the draft re-pins every waiter to the formalized
-/// version and takes the mark off.
+/// Same-language merge into a born draft: entries
+/// pinned to the source (Locked and FollowLatest alike,
+/// across two indexes and a saved assembly) pin the
+/// born draft from the start; formalizing the draft
+/// changes NO entry — the pin names the row, which
+/// simply stands published — where the retired
+/// provisional model re-pinned every waiter at settle
+/// time. (Was: draft_merge_marks_provisional_and_
+/// formalize_repins.)
 #[test]
-fn draft_merge_marks_provisional_and_formalize_repins() {
+fn draft_merge_pins_the_born_draft_and_formalize_keeps_the_pin() {
     let (_root, store) = temp_store("settle");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
@@ -363,9 +366,10 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
     let (tgt_id, tgt_rend_id, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
     let tgt_ver = store.get_version(&tgt_ver_id).unwrap();
-    // A second published version on the target, holding
-    // a third unit's pages: the provisional follow must
-    // land HERE (the newest), not on 1.0.0.
+    // A second published version on the target: under
+    // the retired model the provisional follow landed
+    // here; under identity following the entries never
+    // present it — they present the draft.
     let (_c_id, _cr, c_ver_id) =
         import_one_unit(&store, &group.id, "c.pptx", &["补页一", "补页二"]);
     let c_ver = store.get_version(&c_ver_id).unwrap();
@@ -415,30 +419,23 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
     // whose entries pin the imported versions, and that
     // entry stands on the dissolved source too, so the
     // no-dangling sweep takes it with the rest) and one
-    // assembly record, all provisional on the born
-    // draft, all following the target.
+    // assembly record — every one pinning the born
+    // draft, none carrying a mark.
     assert_eq!(rebinds.index_entries.len(), 4, "{rebinds:?}");
     assert_eq!(rebinds.assembly_entries.len(), 1);
-    let wait = ProvisionalWait {
-        unit_id: Id(tgt_id.clone()),
-        draft_id: Id(draft.id.clone()),
-    };
     for rec in &rebinds.index_entries {
-        assert_eq!(rec.new_entry.provisional.as_ref(), Some(&wait));
-        assert!(matches!(rec.new_entry.policy, EntryPolicy::FollowLatest));
+        assert_eq!(rec.new_entry.provisional, None);
+        assert!(
+            matches!(&rec.new_entry.policy, EntryPolicy::Locked { version_id } if version_id.0 == draft.id),
+            "entries pin the born draft: {rec:?}"
+        );
         assert_eq!(rec.new_entry.unit_id.0, tgt_id);
         assert_eq!(rec.new_entry.rendition_id.0, tgt_rend_id);
-        assert_eq!(rec.new_entry.locked_semver, None);
     }
-    assert_eq!(
-        rebinds.assembly_entries[0].new_entry.provisional.as_ref(),
-        Some(&wait)
+    assert_eq!(rebinds.assembly_entries[0].new_entry.provisional, None);
+    assert!(
+        matches!(&rebinds.assembly_entries[0].new_entry.policy, EntryPolicy::Locked { version_id } if version_id.0 == draft.id)
     );
-    // The fourth record belongs to the index the src
-    // import built for its own deck: its entry pins the
-    // dissolved source's version exactly like the
-    // hand-made ones, so it is swept too — no pinned
-    // entry may be left dangling on the dead module.
     let auto_idx = store
         .list_indexes(None)
         .unwrap()
@@ -453,23 +450,31 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
         "the import-built index's pinned entry is swept too"
     );
 
-    // The head now follows the target's NEWEST (1.1.0);
-    // the control entry never moved; the old commit
-    // still holds the originals.
+    // The head presents the DRAFT (identity), not the
+    // target's newest; the control entry never moved;
+    // the old commit still holds the originals.
     let now1 = head_entries(&store, &index1.id);
     assert_eq!(now1[2], e_control);
     let resolved = store.resolve_entry_version(&now1[0]).unwrap().unwrap();
-    assert_eq!(resolved.id, tgt_v11.id, "provisional follows the newest");
+    assert_eq!(resolved.id, draft.id);
+    assert_eq!(resolved.status, "draft");
     let old_commit = store.get_commit(&old_head1).unwrap();
     assert_eq!(old_commit.entries[0], e_locked);
+    let head_before_publish = store.branch_head(&index1.id, "main").unwrap().unwrap();
 
-    // Formalize the draft: every waiter re-pins to the
-    // formalized version, Locked with its number, mark
-    // off — and resolves to the merged pages again.
+    // Formalize the draft: NO entry changes (no new
+    // commit on any index — there is no settle pass);
+    // the pins simply resolve to the now-published row.
     let published = store
         .publish_draft(&draft.id, None, "tester", Some("minor"), None)
         .unwrap();
     assert_eq!(published.status, "normal");
+    assert_eq!(published.id, draft.id);
+    assert_eq!(
+        store.branch_head(&index1.id, "main").unwrap().unwrap(),
+        head_before_publish,
+        "formalizing moves no entry — no settle commit exists"
+    );
     for (index_id, positions) in [
         (&index1.id, 2usize),
         (&index2.id, 1usize),
@@ -477,17 +482,21 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
     ] {
         let entries = head_entries(&store, index_id);
         for e in &entries[..positions] {
-            assert_eq!(e.provisional, None, "mark off after settle: {e:?}");
+            assert_eq!(e.provisional, None);
             assert!(
                 matches!(&e.policy, EntryPolicy::Locked { version_id } if version_id.0 == published.id),
-                "re-pinned to the formalized version: {e:?}"
+                "still pinned to the same row: {e:?}"
             );
-            assert_eq!(e.locked_semver.as_deref(), Some(published.semver.as_str()));
             let r = store.resolve_entry_version(e).unwrap().unwrap();
             assert_eq!(r.id, published.id);
             assert_eq!(page_ids(&r), page_ids(&src_ver));
         }
     }
+    // The originally-locked entry keeps its own
+    // substitution anchor (the source version's number)
+    // — formalization does not rewrite it to the
+    // published number the way the settle did.
+    assert_eq!(now1[0].locked_semver.as_deref(), Some("1.0.0"));
     let asm_entries = store.assembly_entries(&asm_id).unwrap();
     assert_eq!(asm_entries[0].provisional, None);
     assert!(
@@ -496,9 +505,9 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
 }
 
 /// The merge's composite undo restores the entries
-/// VERBATIM (original policy, original pin, no mark)
-/// together with the source module; the redo
-/// re-applies the provisional migration.
+/// VERBATIM (original policy, original pin) together
+/// with the source module; the redo re-applies the
+/// identity migration.
 #[test]
 fn draft_merge_undo_restores_entries_verbatim() {
     let (_root, store) = temp_store("undo");
@@ -526,12 +535,15 @@ fn draft_merge_undo_restores_entries_verbatim() {
     let (created, rebinds) = store
         .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
         .unwrap();
+    let draft_id = created[0].id.clone();
     let new_head = store.branch_head(&index.id, "main").unwrap().unwrap();
     assert_ne!(new_head, old_head);
     assert!(
-        head_entries(&store, &index.id)
-            .iter()
-            .all(|e| e.provisional.is_some())
+        head_entries(&store, &index.id).iter().all(|e| {
+            e.provisional.is_none()
+                && matches!(&e.policy, EntryPolicy::Locked { version_id } if version_id.0 == draft_id)
+        }),
+        "post-merge entries pin the draft, unmarked"
     );
 
     let created_snaps: Vec<_> = created
@@ -550,7 +562,7 @@ fn draft_merge_undo_restores_entries_verbatim() {
     assert_eq!(
         head_entries(&store, &index.id),
         vec![e_locked.clone(), e_follow.clone()],
-        "entries restored verbatim, mark gone"
+        "entries restored verbatim"
     );
 
     store
@@ -563,27 +575,36 @@ fn draft_merge_undo_restores_entries_verbatim() {
         "redo re-applies the migration commit"
     );
     assert!(
-        head_entries(&store, &index.id)
-            .iter()
-            .all(|e| e.provisional.is_some())
+        head_entries(&store, &index.id).iter().all(|e| {
+            e.provisional.is_none()
+                && matches!(&e.policy, EntryPolicy::Locked { version_id } if version_id.0 == draft_id)
+        })
     );
 }
 
-/// Deleting the waited draft takes the mark off; the
-/// entries stay following the target's newest version.
+/// Deleting the pinned draft leaves the pin standing:
+/// the entry keeps locking the (now gone) draft, and
+/// resolution falls back to the standing deletion
+/// substitution over the target rendition — the
+/// nearest published version at or above the entry's
+/// anchor number. (Was: draft_deleted_unmarks_and_
+/// keeps_following — the mark came off and the entry
+/// kept FOLLOWING; there is no mark and no follow
+/// anymore.)
 #[test]
-fn draft_deleted_unmarks_and_keeps_following() {
+fn draft_deleted_keeps_the_pin_and_substitution_presents_the_line() {
     let (_root, store) = temp_store("del");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
         import_one_unit(&store, &group.id, "src.pptx", &["源稿第一页", "源稿第二页"]);
     let src_ver = store.get_version(&src_ver_id).unwrap();
-    let (tgt_id, tgt_rend_id, _tv) =
+    let (tgt_id, tgt_rend_id, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
     let (_c_id, _cr, c_ver_id) =
         import_one_unit(&store, &group.id, "c.pptx", &["补页一", "补页二"]);
     let c_ver = store.get_version(&c_ver_id).unwrap();
     let tgt_v11 = add_second_version(&store, &tgt_rend_id, &c_ver);
+    assert_eq!(tgt_v11.semver, "1.1.0");
     let index = store
         .create_index(
             "目录",
@@ -599,22 +620,30 @@ fn draft_deleted_unmarks_and_keeps_following() {
         .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
         .unwrap();
     let draft = created[0].clone();
-    assert!(head_entries(&store, &index.id)[0].provisional.is_some());
+    let pinned = head_entries(&store, &index.id)[0].clone();
+    assert!(
+        matches!(&pinned.policy, EntryPolicy::Locked { version_id } if version_id.0 == draft.id)
+    );
 
     store.delete_version(&draft.id).unwrap();
     let entries = head_entries(&store, &index.id);
-    assert_eq!(entries[0].provisional, None, "mark off when the draft dies");
-    assert!(matches!(entries[0].policy, EntryPolicy::FollowLatest));
-    assert_eq!(entries[0].unit_id.0, tgt_id);
+    assert_eq!(entries[0], pinned, "the entry itself never changes");
     let resolved = store.resolve_entry_version(&entries[0]).unwrap().unwrap();
-    assert_eq!(resolved.id, tgt_v11.id, "still following the target's newest");
+    assert_eq!(
+        resolved.id, tgt_ver_id,
+        "deletion substitution: the nearest published version at or above the anchor (1.0.0)"
+    );
+    assert_eq!(resolved.semver, "1.0.0");
 }
 
 /// The single-page merge lands in the target's working
-/// draft: its entries wait on THAT row, and publishing
-/// the working draft settles them the same way.
+/// draft: its entries pin THAT row from the start, and
+/// publishing the working draft simply makes the
+/// pinned row the published one — no settle. (Was:
+/// page_merge_waits_on_working_draft_and_settles_on_
+/// publish.)
 #[test]
-fn page_merge_waits_on_working_draft_and_settles_on_publish() {
+fn page_merge_pins_the_working_draft_from_the_start() {
     let (_root, store) = temp_store("page");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
@@ -644,11 +673,12 @@ fn page_merge_waits_on_working_draft_and_settles_on_publish() {
     // version, so the sweep takes both.
     assert_eq!(rebinds.index_entries.len(), 2);
     let entries = head_entries(&store, &index.id);
-    let mark = entries[0].provisional.as_ref().expect("provisional mark");
-    assert_eq!(mark.draft_id.0, landing.id);
-    assert_eq!(mark.unit_id.0, tgt_id);
-    // The import-built index's entry waits on the same
-    // working draft.
+    assert_eq!(entries[0].provisional, None);
+    assert!(
+        matches!(&entries[0].policy, EntryPolicy::Locked { version_id } if version_id.0 == landing.id),
+        "the entry pins the landing working draft itself"
+    );
+    // The import-built index's entry pins it too.
     let auto_idx = store
         .list_indexes(None)
         .unwrap()
@@ -656,21 +686,22 @@ fn page_merge_waits_on_working_draft_and_settles_on_publish() {
         .find(|i| i.name == "src")
         .expect("the src import built its own index");
     let auto_entries = head_entries(&store, &auto_idx.id);
-    let auto_mark = auto_entries[0]
-        .provisional
-        .as_ref()
-        .expect("the import-built index waits too");
-    assert_eq!(auto_mark.draft_id.0, landing.id);
-    assert_eq!(auto_mark.unit_id.0, tgt_id);
-    // Interim: resolves to the target's published head.
+    assert!(
+        matches!(&auto_entries[0].policy, EntryPolicy::Locked { version_id } if version_id.0 == landing.id)
+    );
+    // Interim: the pinned working draft resolves as
+    // itself (a direct locked hit presents the row as
+    // it stands — the old model presented the target's
+    // published head while waiting).
     let interim = store.resolve_entry_version(&entries[0]).unwrap().unwrap();
-    assert_eq!(interim.semver, "1.0.0");
-    assert_eq!(interim.rendition_id, landing.rendition_id);
+    assert_eq!(interim.id, landing.id);
+    assert_eq!(interim.status, "working");
 
     let published = store
         .publish_working_draft(&landing.id, "", "tester", Some("minor"), None)
         .unwrap();
     assert_eq!(published.status, "normal");
+    assert_eq!(published.id, landing.id);
     let entries = head_entries(&store, &index.id);
     assert_eq!(entries[0].provisional, None);
     assert!(
@@ -680,8 +711,8 @@ fn page_merge_waits_on_working_draft_and_settles_on_publish() {
     assert_eq!(resolved.id, published.id);
     assert_eq!(resolved.pages.len(), 3);
     assert!(resolved.pages.iter().any(|p| p.id == src_ver.pages[0].id));
-    // The import-built index's waiter settled with it:
-    // mark off, re-pinned to the published version.
+    // The import-built index's entry likewise never
+    // moved — it pinned the row all along.
     let auto_entries = head_entries(&store, &auto_idx.id);
     assert_eq!(auto_entries[0].provisional, None);
     assert!(

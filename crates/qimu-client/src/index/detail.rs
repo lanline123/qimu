@@ -884,23 +884,81 @@ impl App {
                     }
                 }
                 "missing" => {
-                    rows.push(orig.clone());
-                    let marked = res
-                        .get("pairs")
-                        .and_then(|p| p.as_array())
-                        .map(|ps| {
-                            ps.iter().any(|p| {
-                                p.get("marked_missing").and_then(|b| b.as_bool()) == Some(true)
+                    // Base-version fallback (user ruling
+                    // 2026-12-05 01:37): when the binding
+                    // set holds no member in the target
+                    // language, core names the set's BASE
+                    // version as the result's home — the row
+                    // then presents the base version's
+                    // content (fetched like a bound home)
+                    // under a 缺译 mark. A missing result
+                    // with no home keeps the standing shape:
+                    // the original row under its mark.
+                    let home = res.get("home").cloned().unwrap_or(Value::Null);
+                    let hu = s(&home, "unit_id");
+                    let hv = s(&home, "version_id");
+                    let mut presented = false;
+                    if !hu.is_empty() {
+                        let payload = units.get(&hu).cloned().unwrap_or(Value::Null);
+                        let mut ver_found: Option<Value> = None;
+                        let mut form = String::new();
+                        if let Some(rends) =
+                            payload.get("renditions").and_then(|r| r.as_array())
+                        {
+                            for r in rends {
+                                if let Some(vs) =
+                                    r.get("versions").and_then(|v| v.as_array())
+                                {
+                                    if let Some(v) = vs.iter().find(|v| s(v, "id") == hv) {
+                                        ver_found = Some(v.clone());
+                                        form = r
+                                            .get("rendition")
+                                            .map(|x| s(x, "form"))
+                                            .unwrap_or_default();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(ver) = ver_found {
+                            let entry_json =
+                                res.get("entry").cloned().unwrap_or(json!({}));
+                            let base_lang = s(&entry_json, "lang");
+                            rows.push(json!({
+                                "entry": entry_json,
+                                "unit_name": self.unit_name(&hu),
+                                "form": form,
+                                "lang": if base_lang.is_empty() { target.as_str() } else { base_lang.as_str() },
+                                "resolved": ver,
+                                "substituted": false,
+                            }));
+                            marks.push(LangSwitchMark::Missing {
+                                scattered: false,
+                                marked: true,
+                            });
+                            presented = true;
+                        }
+                    }
+                    if !presented {
+                        rows.push(orig.clone());
+                        let marked = res
+                            .get("pairs")
+                            .and_then(|p| p.as_array())
+                            .map(|ps| {
+                                ps.iter().any(|p| {
+                                    p.get("marked_missing").and_then(|b| b.as_bool())
+                                        == Some(true)
+                                })
                             })
-                        })
-                        .unwrap_or(false);
-                    marks.push(LangSwitchMark::Missing {
-                        scattered: res
-                            .get("scattered")
-                            .and_then(|b| b.as_bool())
-                            .unwrap_or(false),
-                        marked,
-                    });
+                            .unwrap_or(false);
+                        marks.push(LangSwitchMark::Missing {
+                            scattered: res
+                                .get("scattered")
+                                .and_then(|b| b.as_bool())
+                                .unwrap_or(false),
+                            marked,
+                        });
+                    }
                 }
                 "unavailable" => {
                     // The entry's source version is not in
@@ -1651,8 +1709,8 @@ impl App {
                         // 2026-12-03, see the title row).
                         for mark in &marks {
                             match mark {
-                                EntryCardMark::Provisional => {
-                                    chip(ui, tr("暂代"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
+                                EntryCardMark::Draft => {
+                                    chip(ui, tr("草稿"), palette_color(CHIP_ORANGE_FG), CHIP_ORANGE_BG);
                                 }
                                 EntryCardMark::Scattered => {
                                     chip(ui, tr("对偶散居"), palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
@@ -2330,12 +2388,18 @@ impl App {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| s(&ver, "semver"));
                 let mut marks: Vec<EntryCardMark> = Vec::new();
-                if entry
-                    .get("provisional")
-                    .map(|p| !p.is_null())
-                    .unwrap_or(false)
-                {
-                    marks.push(EntryCardMark::Provisional);
+                // 草稿 badge (merge model, user ruling
+                // 2026-12-05 01:29): the version this card
+                // presents stands as a draft — read from
+                // the resolved version's CURRENT status,
+                // never stored on the entry, so the badge
+                // disappears by itself when the version
+                // formalizes. (The retired provisional
+                // mark's seat: entries pin the draft
+                // itself now, so the draft IS what
+                // resolves here.)
+                if s(&ver, "status") == "draft" {
+                    marks.push(EntryCardMark::Draft);
                 }
                 match switch_mark {
                     Some(LangSwitchMark::Missing {

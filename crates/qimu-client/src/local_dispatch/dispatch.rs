@@ -715,30 +715,18 @@ impl LocalStore {
                     }))
                 }
                 ("POST", ["v1", "units", id, "merge-dual-route"]) => {
-                    // Card drag onto a card, dual-route
-                    // form (user ruling 2026-12-03): each
-                    // source language line is judged
-                    // against this unit's languages — a
-                    // colliding line is born as an
-                    // unnumbered draft exactly as in
-                    // merge-new-draft (an unpublished line
-                    // in a language this unit DOES speak
-                    // likewise), while a line in a language
-                    // this unit does not speak is born
-                    // whole as a formal version — a
-                    // published one keeping its number, an
-                    // unpublished one formalized by the
-                    // drag and numbered through the binding
-                    // same-number channel (user ruling
-                    // 2026-12-03 18:51) — standing as this
-                    // block's counterpart version of that
-                    // language (block-level counterpart;
-                    // no page binding rows are written).
-                    // The source dissolves. The
-                    // response carries the created versions
-                    // plus the renditions the absorb route
-                    // created, for the undo capture.
-                    // Local-dispatch only, like the
+                    // Card drag onto a card (merge model,
+                    // user ruling 2026-12-05): the source's
+                    // version rows MOVE into this unit — a
+                    // direct bind when the whole-merge
+                    // judgment's one case holds (both sides
+                    // a single version, languages differing),
+                    // drafts of this unit in every other
+                    // case — and the source dissolves. The
+                    // response carries the moved versions,
+                    // the renditions created in this unit,
+                    // and the rebind image, for the undo
+                    // capture. Local-dispatch only, like the
                     // merge-new-draft arm.
                     let store = self.store.lock().unwrap();
                     let (vers, rends, rebinds) = store.merge_unit_dual_route(
@@ -749,11 +737,10 @@ impl LocalStore {
                     Ok(json!({
                         "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
                         "renditions": serde_json::to_value(&rends).unwrap_or(Value::Null),
-                        // The absorb route's reference
-                        // rebinds (index / assembly entries
-                        // and showroom pins re-pointed at
-                        // the surviving module), for the
-                        // undo capture.
+                        // The merge's reference rebinds
+                        // (index / assembly entries migrated
+                        // by identity onto the surviving
+                        // module), for the undo capture.
                         "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
                     }))
                 }
@@ -2070,7 +2057,61 @@ impl LocalStore {
                         .unwrap_or_default();
                     let store = self.lock_timed("PUT /v1/settings/languages");
                     store.set_setting("languages", &json!(names).to_string())?;
-                    Ok(json!({ "ok": true }))
+                    // Base-language table (user ruling
+                    // 2026-12-05 01:37): a language that
+                    // just entered the content list is
+                    // appended to the END of the base
+                    // order; the response names the
+                    // appended codes for the one merged
+                    // light notice.
+                    let base_appended = store.sync_base_languages()?;
+                    Ok(json!({ "ok": true, "base_appended": base_appended }))
+                }
+                // ---- settings: base-language order, LOCAL
+                // card (user ruling 2026-12-05 01:37) ----
+                // The base order lives in its own settings
+                // key, separate from the content-language
+                // priority: it governs only binding-set
+                // base versions and fallback presentation.
+                // Same payload shape as the server's
+                // routes_auth::base_languages.
+                ("GET", ["v1", "settings", "base-languages"]) => {
+                    let store = self.lock_timed("GET /v1/settings/base-languages");
+                    // Read-through sync: a language that
+                    // entered the list through a door that
+                    // bypassed the PUT arm (the profile
+                    // sweep's mirror write) is appended to
+                    // the base table's end here, so the
+                    // table the card reads is never behind
+                    // the list.
+                    let _appended = store.sync_base_languages()?;
+                    let names = local_language_names(&store);
+                    let codes = store.base_lang_order()?;
+                    let disp: Vec<String> = codes
+                        .iter()
+                        .map(|c| {
+                            names
+                                .iter()
+                                .find(|n| lang_code_of(n) == c)
+                                .cloned()
+                                .unwrap_or_else(|| c.clone())
+                        })
+                        .collect();
+                    Ok(json!({ "codes": codes, "names": disp }))
+                }
+                ("PUT", ["v1", "settings", "base-languages"]) => {
+                    let codes: Vec<String> = body
+                        .get("codes")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let store = self.lock_timed("PUT /v1/settings/base-languages");
+                    store.set_base_lang_order(&codes)?;
+                    Ok(json!({ "ok": true, "codes": store.base_lang_order()? }))
                 }
                 // ---- settings: AI translation, LOCAL card
                 // (AI-translation localization, user ruling

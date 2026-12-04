@@ -241,7 +241,7 @@ pub struct UnitRec {
     pub sort: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RenditionRec {
     pub id: String,
     pub unit_id: String,
@@ -1415,7 +1415,7 @@ pub struct VerTagRec {
     pub author: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageBindingRec {
     pub id: String,
     pub unit_id: String,
@@ -1633,6 +1633,50 @@ pub struct MergeRebinds {
     pub index_entries: Vec<IndexEntryRebind>,
     pub assembly_entries: Vec<AssemblyEntryRebind>,
     pub showroom_pins: Vec<ShowroomPinRebind>,
+    /// Page-binding rows whose FILING unit the merge
+    /// model rework (user ruling 2026-12-05) moved from
+    /// the dissolved source to the surviving target:
+    /// every binding filed under the source follows its
+    /// versions into the target (the rows themselves and
+    /// their endpoints never change — versions keep their
+    /// ids under the move model), and the composite undo
+    /// files them back. Same record shape the split-out
+    /// uses for the same fact.
+    #[serde(default)]
+    pub bindings_moved: Vec<BindingUnitMove>,
+    /// Renditions the merge re-homed whole from the
+    /// dissolved source into the target (unit_id flipped,
+    /// rendition id unchanged — the reason historical
+    /// entries standing on them keep resolving), in their
+    /// after state. The undo flips exactly these back.
+    #[serde(default)]
+    pub moved_renditions: Vec<RenditionRec>,
+    /// Page-binding rows the merge itself CREATED (the
+    /// simple case's direct bind writes the pair's page
+    /// bindings explicitly, user ruling 2026-12-05
+    /// 01:37 — entry resolution reads explicit binding
+    /// sets only, so a merge-born pair must stand in the
+    /// rows, not in a derivation). The undo deletes
+    /// exactly these rows; the redo re-inserts them
+    /// verbatim.
+    #[serde(default)]
+    pub created_bindings: Vec<PageBindingRec>,
+    /// The use-selection rows naming the moved versions,
+    /// before / after the merge (split-out image shapes):
+    /// a moved version's manual in-use selection travels
+    /// with it, and the undo / redo restore the recorded
+    /// side exactly.
+    #[serde(default)]
+    pub use_sel_before: Vec<UseSelSnap>,
+    #[serde(default)]
+    pub use_sel_after: Vec<UseSelSnap>,
+    /// The language-mount rows naming the moved versions,
+    /// before / after (their filing unit follows the
+    /// versions into the target).
+    #[serde(default)]
+    pub mounts_before: Vec<LangMountSnap>,
+    #[serde(default)]
+    pub mounts_after: Vec<LangMountSnap>,
 }
 
 impl MergeRebinds {
@@ -1640,6 +1684,13 @@ impl MergeRebinds {
         self.index_entries.is_empty()
             && self.assembly_entries.is_empty()
             && self.showroom_pins.is_empty()
+            && self.bindings_moved.is_empty()
+            && self.moved_renditions.is_empty()
+            && self.created_bindings.is_empty()
+            && self.use_sel_before.is_empty()
+            && self.use_sel_after.is_empty()
+            && self.mounts_before.is_empty()
+            && self.mounts_after.is_empty()
     }
 }
 
@@ -2748,16 +2799,30 @@ impl Store {
         if let Err(e) = store.backfill_page_loose_signals() {
             eprintln!("page loose-signal backfill skipped: {e}");
         }
-        // Provisional settle retry (data-consistency audit
-        // F4, 2026-12-04): a settle that failed at formalize
-        // time parked its version id in a settings todo
-        // instead of vanishing into a `let _ =`; opening is
-        // a natural re-scan point and the settle scan is
-        // idempotent. The same best-effort posture — a
-        // library whose parked settle still cannot run must
-        // still open.
-        if let Err(e) = store.retry_pending_provisional_settles("系统") {
-            eprintln!("provisional settle retry skipped: {e}");
+        // Legacy provisional-mark migration (merge model
+        // rework, user ruling 2026-12-05 01:32): entries a
+        // pre-rework draft-route merge left FOLLOWING a
+        // survivor under a ProvisionalWait mark are
+        // converted to identity following — each now pins
+        // the very draft it waited for (or, when that draft
+        // is gone, simply loses the mark) — because the
+        // provisional mechanism itself is retired and
+        // nothing else will ever settle a mark again. The
+        // same best-effort posture as the passes around it:
+        // a library whose migration cannot run must still
+        // open; the migration is idempotent, so a later
+        // open finishes it.
+        if let Err(e) = store.migrate_legacy_provisional_marks("系统") {
+            eprintln!("legacy provisional migration skipped: {e}");
+        }
+        // Base-language table baseline (user ruling
+        // 2026-12-05 01:37): a library with no stored table
+        // yet gets its initial one generated from the
+        // current content priority, silently (the initial
+        // build is not a round of new languages and raises
+        // no notice). Best-effort like its neighbours.
+        if let Err(e) = store.sync_base_languages() {
+            eprintln!("base language sync skipped: {e}");
         }
         // Submission staging orphan sweep (data-consistency
         // audit F10, 2026-12-04): staging directories whose
@@ -4476,6 +4541,32 @@ impl Store {
             crate::model::EntryPolicy::Locked { version_id } => {
                 if let Some(v) = versions.iter().find(|v| v.id == version_id.0) {
                     return Ok(Some(v.clone()));
+                }
+                // Identity fallback (merge model rework,
+                // user ruling 2026-12-05 01:29): a pin names
+                // a version ID, and a merge may have moved
+                // that row out of the entry's rendition —
+                // re-homed into the surviving module under
+                // a twin rendition when its (form, language)
+                // pair collided there. While the row itself
+                // survives ANYWHERE, the historical pin
+                // resolves to it — in particular to the
+                // DRAFT a merged source version became,
+                // never to nothing merely because the row
+                // now stands unpublished in another
+                // rendition (the presenting face badges it
+                // 草稿 from its current status). Only a
+                // truly gone row falls through to the as-of
+                // substitution below. A trashed row reads
+                // as gone here, exactly as it does in the
+                // rendition list above (get_version is
+                // trash-blind, so the overlay is checked
+                // explicitly).
+                if let Ok(v) = self.get_version(&version_id.0) {
+                    let trashed = self.trashed_ids("version")?;
+                    if !trashed.contains(&v.id) {
+                        return Ok(Some(v));
+                    }
                 }
                 let published: Vec<VersionRec> = versions
                     .into_iter()

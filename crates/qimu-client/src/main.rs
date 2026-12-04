@@ -1201,6 +1201,16 @@ struct App {
     /// in the message center.
     toast_nonce: u64,
     toast_seen_nonce: u64,
+    /// Base-language notice (user ruling 2026-12-05
+    /// 01:37): the base-table codes this client has
+    /// already seen (seeded silently by the first base
+    /// read) and the pending merged light notice — the
+    /// DISPLAY NAMES of languages appended to the base
+    /// table's end since, shown once in the shell banner
+    /// with a 去排序 jump. Neither is persisted: a
+    /// restart re-seeds silently.
+    base_known: Vec<String>,
+    base_lang_notice: Option<Vec<String>>,
     /// Last /v1/ai/status payload (provider / configured / model) —
     /// drives the "stub placeholder" hint by the translate button.
     ai_status: Option<Value>,
@@ -1629,6 +1639,8 @@ impl App {
             pw_change_error: String::new(),
             toast_nonce: 0,
             toast_seen_nonce: 0,
+            base_known: Vec::new(),
+            base_lang_notice: None,
             ai_status: None,
             lang_options: Vec::new(),
             workspace_controls: WorkspaceControls::default(),

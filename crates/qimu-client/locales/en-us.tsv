@@ -864,7 +864,7 @@
 	{name} {n} 页	{name} {n} pages
 	导入完成：{n} 页，校验通过	Import complete: {n} pages, verified
 	{msg}（自动标注：{marks}）	{msg} (auto-detected: {marks})
-	已并入《{target}》，并生成新草稿	Merged into “{target}” and created a new draft
+	已并入《{target}》，其版本已转为草稿	Merged into “{target}”; its versions became drafts
 	没有可导出的页面	No pages to export
 	绑定失败：目标版本没有页面可配对（源页未动，待剪切保留）	Binding failed: the target version has no pages to pair with (source pages untouched, cut kept)
 	绑定失败：绑定未能写入（源页未动，待剪切保留）	Binding failed: the binding could not be written (source pages untouched, cut kept)
@@ -1089,3 +1089,10 @@
 	收藏	Favorites
 	我的组装	My assemblies
 	本地演示	Local decks
+	基准语言	Base language
+	第一基准	First base
+	去排序	Sort it
+	知道了	Got it
+	基准语言表新增：{langs}，已排在末尾	New in the base-language table: {langs}, added at the end
+	正在读取…	Loading…
+	条目引用的版本集合按此序取基准版本：第 1 位最优先；呈现语言在集合里没有版本时，回落显示基准版本并标缺译。与内容语言优先级分开，互不影响。拖动行排序，松手即保存。	A binding set's base version is its member earliest in this order; when the shown language has no member in the set, the base version is shown with a missing-translation mark. Separate from the content-language priority — neither affects the other. Drag rows to reorder; releasing saves.

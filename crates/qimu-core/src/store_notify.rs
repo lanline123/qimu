@@ -11,19 +11,6 @@ use crate::text::slide_full_text;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 
-/// One draft-route landing a merge's reference migration
-/// keys on (user ruling 2026-12-03): a source rendition's
-/// language line was born as the draft `draft_id` in the
-/// target, so entries anchored on (`src_rendition_id`,
-/// `lang`) are re-anchored to follow via
-/// `target_rendition_id` while they wait for that draft.
-pub(crate) struct DraftRefMove {
-    pub src_rendition_id: String,
-    pub lang: String,
-    pub target_rendition_id: String,
-    pub draft_id: String,
-}
-
 impl Store {
     // ---------------- notifications (message center, full
     // version — user ruling 2026-11-25) ----------------
@@ -1158,9 +1145,9 @@ impl Store {
         // --- source: one split page, entity-backed ---
         let src_unit = self.get_unit(source_id)?;
         let src_rends = self.list_renditions(&src_unit.id)?;
-        // Every version id the source owns: the provisional
-        // sweep's dead set (a mark naming any of them names
-        // a draft this dissolve kills).
+        // Every version id the source owns: the dead set
+        // (an entry pinning any of them pins a row this
+        // dissolve kills, so it is not re-pointed).
         let mut dead_drafts: HashSet<String> = HashSet::new();
         for rend in &src_rends {
             for ver in self.list_versions(&rend.id)? {
@@ -1319,23 +1306,46 @@ impl Store {
             return Err("目标草稿状态已变化，请重试".into());
         }
         let draft = self.get_version(&landing_id)?;
-        // --- re-anchor references standing on the source's
-        // line onto the surviving module BEFORE the source
-        // dissolves (user ruling 2026-12-03): the landing is
-        // the target's draft row, which no entry may be
-        // pinned to, so each affected entry follows the
-        // target's newest published version of the line for
-        // now, marked with the landing draft it waits for;
-        // that draft's formalization re-pins it.
+        // --- re-point references standing on the source's
+        // line at the landing draft BEFORE the source
+        // dissolves (merge model, user ruling 2026-12-05
+        // 01:32): entries follow identity — an entry that
+        // resolved to the merged page now pins the landing
+        // draft itself (locked, in the target) and simply
+        // resolves to it when the draft formalizes; no
+        // provisional mark, no settle pass (the mechanism
+        // retired with the per-line judgment).
         let lang = self.binding_lang_of(&src_ver.id);
-        let moves = vec![DraftRefMove {
-            src_rendition_id: src_rend.id.clone(),
-            lang: lang.clone(),
-            target_rendition_id: self.follow_anchor_rendition(target_id, &lang)?,
-            draft_id: landing_id.clone(),
-        }];
-        let rebinds =
-            self.migrate_draft_route_refs(&moves, &dead_drafts, target_id, author)?;
+        let landing_rend = draft.rendition_id.clone();
+        let rebinds = self.scan_entries_rewrite(
+            author,
+            "单页并入改绑：条目改钉并入草稿",
+            &|entry| {
+                if entry.rendition_id.0 != src_rend.id {
+                    return None;
+                }
+                if self.entry_anchor_lang(entry) != lang {
+                    return None;
+                }
+                if let crate::model::EntryPolicy::Locked { version_id } = &entry.policy {
+                    if dead_drafts.contains(&version_id.0) {
+                        return None;
+                    }
+                    match self.get_version(&version_id.0) {
+                        Ok(v) if v.rendition_id == src_rend.id => {}
+                        _ => return None,
+                    }
+                }
+                let mut e = entry.clone();
+                e.unit_id = crate::model::Id(target_id.to_string());
+                e.rendition_id = crate::model::Id(landing_rend.clone());
+                e.policy = crate::model::EntryPolicy::Locked {
+                    version_id: crate::model::Id(landing_id.clone()),
+                };
+                e.provisional = None;
+                Some(e)
+            },
+        )?;
         // --- dissolve the source (its page entity stays) ---
         self.delete_unit_permanent(source_id)?;
         Ok((draft, rebinds))
@@ -1392,15 +1402,14 @@ impl Store {
     /// receiving working draft) carries no pages to lose
     /// and is the one thing skipped.
     /// References standing on the merged lines are
-    /// re-anchored before the dissolve (user ruling
-    /// 2026-12-03): an entry anchored on a merged line
-    /// cannot be re-pinned to an unnumbered draft, so it
-    /// follows the surviving module's newest published
-    /// version of its line at once, marked with the draft
-    /// it waits for — and that draft's formalization
-    /// re-pins it (see `migrate_draft_route_refs`). The
-    /// migration rides the return value so the merge's
-    /// composite undo rolls it back with the merge.
+    /// re-pointed before the dissolve (merge model, user
+    /// ruling 2026-12-05 01:32): an entry on a merged line
+    /// pins the draft born for that line — identity
+    /// following — and simply resolves to it when the
+    /// draft formalizes; no provisional mark, no settle
+    /// pass. The migration rides the return value so the
+    /// merge's composite undo rolls it back with the
+    /// merge.
     pub fn merge_unit_into_new_draft(
         &self,
         target_id: &str,
@@ -1418,9 +1427,9 @@ impl Store {
         // assembled here, before any birth.
         let src_unit = self.get_unit(source_id)?;
         let src_rends = self.list_renditions(&src_unit.id)?;
-        // Every version id the source owns: the provisional
-        // sweep's dead set (a mark naming any of them names
-        // a draft this dissolve kills).
+        // Every version id the source owns: the dead set
+        // (an entry pinning any of them pins a row this
+        // dissolve kills, so it is not re-pointed).
         let mut dead_drafts: HashSet<String> = HashSet::new();
         for rend in &src_rends {
             for ver in self.list_versions(&rend.id)? {
@@ -1582,26 +1591,54 @@ impl Store {
             }
             created.push(draft);
         }
-        // --- re-anchor references standing on the merged
-        // lines onto the surviving module BEFORE the source
-        // dissolves (user ruling 2026-12-03): the landing is
-        // an unnumbered draft, which no entry may be pinned
-        // to, so each affected entry follows the target's
-        // newest published version of its line for now and
-        // carries the mark of the draft it waits for; the
-        // draft's formalization re-pins it.
-        let mut moves: Vec<DraftRefMove> = Vec::with_capacity(move_keys.len());
-        for (src_rendition_id, lang, draft_id) in move_keys {
-            let target_rendition_id = self.follow_anchor_rendition(target_id, &lang)?;
-            moves.push(DraftRefMove {
-                src_rendition_id,
-                lang,
-                target_rendition_id,
-                draft_id,
-            });
-        }
-        let rebinds =
-            self.migrate_draft_route_refs(&moves, &dead_drafts, target_id, author)?;
+        // --- re-point references standing on the merged
+        // lines at the drafts born for them BEFORE the
+        // source dissolves (merge model, user ruling
+        // 2026-12-05 01:32): entries follow identity — an
+        // entry on a merged line pins the draft born for
+        // that line and simply resolves to it when the
+        // draft formalizes; no provisional mark, no settle
+        // pass.
+        let src_rend_ids: HashSet<String> =
+            src_rends.iter().map(|r| r.id.clone()).collect();
+        let rebinds = self.scan_entries_rewrite(
+            author,
+            "整块并入改绑：条目改钉并入草稿",
+            &|entry| {
+                let on_src = entry.unit_id.0 == source_id
+                    || src_rend_ids.contains(&entry.rendition_id.0);
+                if !on_src {
+                    return None;
+                }
+                let lang = self.entry_anchor_lang(entry);
+                let Some((_, _, draft_id)) = move_keys
+                    .iter()
+                    .find(|(r, l, _)| r == &entry.rendition_id.0 && l == &lang)
+                else {
+                    return None;
+                };
+                if let crate::model::EntryPolicy::Locked { version_id } = &entry.policy {
+                    if dead_drafts.contains(&version_id.0) {
+                        return None;
+                    }
+                }
+                let mut e = entry.clone();
+                e.unit_id = crate::model::Id(target_id.to_string());
+                e.rendition_id = crate::model::Id(tgt_rend.id.clone());
+                if matches!(e.policy, crate::model::EntryPolicy::FollowLatest) {
+                    if let Ok(Some(head)) = self.latest_version(&entry.rendition_id.0) {
+                        if !head.semver.is_empty() {
+                            e.locked_semver = Some(head.semver.clone());
+                        }
+                    }
+                }
+                e.policy = crate::model::EntryPolicy::Locked {
+                    version_id: crate::model::Id(draft_id.clone()),
+                };
+                e.provisional = None;
+                Some(e)
+            },
+        )?;
         // --- dissolve the source (its page entities stay) ---
         self.delete_unit_permanent(source_id)?;
         Ok((created, rebinds))
@@ -1616,90 +1653,93 @@ impl Store {
         }
     }
 
-    /// Merge a whole unit into another unit by the
-    /// DUAL-ROUTE rule (content-wall card drag onto a
-    /// card, user ruling 2026-12-03): every language line
-    /// of the source is judged against the target's
-    /// language set first, then routed. A line whose
-    /// language the target already speaks lands exactly
-    /// the way `merge_unit_into_new_draft` lands it — a
-    /// fresh UNNUMBERED draft in the target's lead
-    /// rendition, stamped with the source line's own
-    /// language — and so does every unpublished line in
-    /// such a language: unpublished work (a working
-    /// draft, a parked draft heading its line) in a
-    /// language the target already speaks is never
-    /// formalized by being dragged (the 16:26 ruling,
-    /// standing for the colliding side). A line whose
-    /// language the target does NOT speak takes the
-    /// absorb route instead: the line's version is born
-    /// whole in the target as a NORMAL version of the
-    /// target's (form, language) rendition, so the source
-    /// block's language version and the target's stand as
-    /// counterparts at the CONTENT-BLOCK level. A
-    /// PUBLISHED such line keeps the source version's
-    /// number; an UNPUBLISHED such line — a working
-    /// draft, a parked draft heading its line — is
-    /// formalized by the drag (user ruling 2026-12-03
-    /// 18:51, option B, aligning this route with the
-    /// #31 in-page paths, whose involved drafts
-    /// formalize in place): it takes its number through
-    /// the binding same-number channel, the target
-    /// counterpart's published number borrowed first and
-    /// the standing publish numbering rule behind it, so
-    /// the counterpart consumers — which only ever read
-    /// published versions — see the line at once instead
-    /// of reporting it unbound while it lies in the
-    /// target as a draft. The
-    /// counterpart fact is the version's own language
-    /// stamp plus its home block — this route writes NO
-    /// page_bindings rows and never calls the page
-    /// binding entries (user ruling 2026-12-03: the
-    /// pairing of pages is derived from their versions'
-    /// counterpart relation, by position; page-level
-    /// binding rows belong to the #31/#105 hand-binding
-    /// operations alone). The resolution layer reads the
-    /// pairing from the versions themselves (companion
-    /// line qimu-blockpair).
-    /// Both routes run inside the one gesture: source
-    /// resolution, guards and fragment assembly are the
-    /// merge's, verbatim — every candidate is validated
-    /// and assembled before the first birth, the
-    /// publish-pin guard runs up front, and the source
-    /// dissolves last — so the gesture can never
-    /// half-land, and a source speaking only languages
-    /// the target already speaks produces exactly the
-    /// drafts `merge_unit_into_new_draft` produces.
-    /// Returns the created versions (drafts and absorbed
-    /// versions together, in source-line order), the
-    /// renditions the absorb route had to create (the
-    /// undo needs them: a created rendition is the
-    /// absorbed version's home, and it goes only with
-    /// the undo that empties it) and the reference
-    /// rebinds the absorb route performed: references
-    /// pinned to an absorbed version — index entries,
-    /// saved-assembly entries, non-live showroom pins —
-    /// are re-pointed at the born row in the surviving
-    /// module BEFORE the source dissolves (a formalized
-    /// line's references ride the same migration: its
-    /// landing is published at birth, so there is
-    /// nothing to wait for and no provisional mark is
-    /// ever written for it) (user model
-    /// ruling 2026-12-03: a reference releases the
-    /// dissolved module and re-binds to the survivor
-    /// explicitly; it never dangles and never merely
-    /// falls back at resolution time). The draft route's
-    /// landing is an unpublished draft, which no
-    /// reference may be re-pinned to — so its references
-    /// are re-anchored instead, in the same pass: an
-    /// entry on a draft-routed line follows the surviving
-    /// module's newest published version of its line at
-    /// once, marked with the draft it waits for, and the
-    /// draft's formalization re-pins it (user ruling
-    /// 2026-12-03, option A as refined at 18:04; see
-    /// `migrate_draft_route_refs`). Both migrations ride
-    /// the one `MergeRebinds` return, folded by
-    /// `coalesce_rebinds`.
+    /// Merge a whole unit into another unit (content-wall
+    /// card drag onto a card; the merge model of user
+    /// ruling 2026-12-05 01:25/01:29/01:32, superseding
+    /// the 2026-12-03 dual-route per-line judgment): the
+    /// TARGET module does not change; the SOURCE module
+    /// dissolves; every version row of the source MOVES
+    /// into the target — rows are never copied, born or
+    /// deleted, so a version's id, pages and identity
+    /// survive the merge verbatim (the split-out's
+    /// row-move discipline, run in reverse). ONE judgment
+    /// for the whole gesture:
+    ///
+    /// * Direct bind — only when the target holds exactly
+    ///   one language and one version, the source holds
+    ///   exactly one version, and the two versions'
+    ///   languages differ: the source version becomes the
+    ///   target version's counterpart — it moves into the
+    ///   target's (form, source-language) rendition,
+    ///   stands published with the TARGET version's
+    ///   number (binding same-number: the pair shares
+    ///   one number), and the pair's page bindings are
+    ///   written EXPLICITLY, page by page in position
+    ///   order (user ruling 2026-12-05 01:37: entry
+    ///   resolution reads explicit binding sets only, so
+    ///   a merge-born pair stands in the binding rows).
+    ///   "One version" counts LIVE rows — status normal /
+    ///   draft / working and not sitting in the trash;
+    ///   recalled and rejected rows are closed business
+    ///   and count for neither side — and the target's
+    ///   single version must stand published (a draft
+    ///   target version cannot anchor a bind without
+    ///   changing the target, which the model forbids).
+    ///
+    /// * Every other case: ALL source versions become
+    ///   drafts of the target — live rows take status
+    ///   draft and their number is cleared (drafts carry
+    ///   no number); a working draft becomes a parked
+    ///   draft, the working slot being per-rendition and
+    ///   the target's own working draft untouched. Closed
+    ///   rows (recalled / rejected) move with status and
+    ///   number intact: they are history, and a merge does
+    ///   not rewrite history.
+    ///
+    /// A source rendition whose (form, birth-language)
+    /// pair the target does not hold is re-homed whole —
+    /// the rendition row itself changes unit, so entries
+    /// and historical pins standing on it keep resolving
+    /// untouched. On a pair collision the rendition's rows
+    /// move individually into the target's (form,
+    /// effective-language) renditions (created when
+    /// missing). Use-selections and language mounts follow
+    /// the versions they name — a use-selection yields to
+    /// the target's own selection for that rendition (the
+    /// target does not change); every page binding filed
+    /// under the source is re-filed under the target (its
+    /// endpoints are version ids and never move); unit
+    /// attachments die with the source row, as in every
+    /// dissolve. Version notes stay with their rows
+    /// verbatim: the moved rows keep their identity,
+    /// birth notes included.
+    ///
+    /// References follow identity (user ruling
+    /// 2026-12-05 01:32): an entry locked to a source
+    /// version keeps locking THAT version — only its
+    /// unit / rendition pointers follow the row's move —
+    /// and presents the draft it became, badged 草稿 from
+    /// the row's current status at presentation time. A
+    /// follow-latest entry converts to locking the draft
+    /// its line's head became (the head being what
+    /// follow-latest resolves to today: the line's newest
+    /// published row, else its newest live row); after
+    /// that draft formalizes the entry simply resolves to
+    /// it — no settle pass, no re-anchor: binding the
+    /// draft to a published version later changes only
+    /// the binding SET, and presentation walks the set
+    /// (user ruling 2026-12-05 01:37). Showroom pins name
+    /// version ids and follow by construction; a LIVE pin
+    /// on any source version refuses the whole merge up
+    /// front.
+    ///
+    /// Returns the moved versions (after-images, in
+    /// source order), the renditions CREATED in the
+    /// target, and the full rebind image the composite
+    /// undo consumes (entry migrations, binding
+    /// re-filings, re-homed renditions, created bindings,
+    /// use-selection and mount images). The whole gesture
+    /// is one transaction.
     pub fn merge_unit_dual_route(
         &self,
         target_id: &str,
@@ -1709,108 +1749,11 @@ impl Store {
         if target_id == source_id {
             return Err("不能把内容块并入它自己".into());
         }
-        // --- source: EVERY line's candidate — each
-        // rendition's latest version, then its unnumbered
-        // working draft — validated and assembled here,
-        // before any birth, exactly as in
-        // `merge_unit_into_new_draft`. The routing adds
-        // only what it reads: the candidate's own status,
-        // its parsed number and its rendition's form.
-        let src_unit = self.get_unit(source_id)?;
-        let src_rends = self.list_renditions(&src_unit.id)?;
-        // Every version id the source owns: the provisional
-        // sweep's dead set (a mark naming any of them names
-        // a draft this dissolve kills).
-        let mut dead_drafts: HashSet<String> = HashSet::new();
-        for rend in &src_rends {
-            for ver in self.list_versions(&rend.id)? {
-                dead_drafts.insert(ver.id);
-            }
-        }
-        // One routing candidate: a source version plus
-        // everything either route's birth needs.
-        struct DualLine {
-            pages: Vec<PageInfo>,
-            texts: Vec<String>,
-            scripts: Vec<String>,
-            frag_bytes: Vec<u8>,
-            lang: String,
-            status: String,
-            semver: Option<SemVer>,
-            form: String,
-            working: bool,
-            version_id: String,
-            rendition_id: String,
-        }
-        let mut lines: Vec<DualLine> = Vec::new();
-        for rend in &src_rends {
-            for (ver, working) in [
-                self.latest_version(&rend.id)?.map(|v| (v, false)),
-                self.working_version(&rend.id)?.map(|v| (v, true)),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                if ver.pages.is_empty() {
-                    // A page-less version (an empty
-                    // receiving working draft) has no
-                    // pages to lose; it is not a merge
-                    // candidate.
-                    continue;
-                }
-                if ver.fragment_hash.is_empty() {
-                    return Err("源内容块尚未拆分完成，不能并入".into());
-                }
-                for page in &ver.pages {
-                    if page.id.is_empty() || self.get_page(&page.id)?.is_none() {
-                        return Err("源页面尚未实体化，不能并入".into());
-                    }
-                }
-                // Build the fragment from the source
-                // version's own page packages (the
-                // merge's assembly discipline, the
-                // source's packages alone).
-                let pkgs = self.version_page_packages(&ver)?;
-                if pkgs.len() != ver.pages.len() {
-                    return Err("源内容块的页面组包不完整，不能并入".into());
-                }
-                let mut texts: Vec<String> = Vec::with_capacity(pkgs.len());
-                for pkg in &pkgs {
-                    let slide_refs = crate::pptx::slides(pkg)?;
-                    let first = slide_refs.first().ok_or("页面组包缺少幻灯片")?;
-                    let xml = pkg.get_text(&first.part)?;
-                    texts.push(slide_full_text(&xml));
-                }
-                let frag = crate::assemble::assemble(&pkgs)?;
-                let frag_bytes = frag.to_bytes()?;
-                let mut scripts: Vec<String> = ver.scripts.clone();
-                scripts.resize(ver.pages.len(), String::new());
-                // The line's language: the source
-                // version's own resolved language (the
-                // binding_lang_of precedence — the
-                // version's stamp, its rendition's birth
-                // language behind an empty stamp, Chinese
-                // last).
-                let lang = self.binding_lang_of(&ver.id);
-                lines.push(DualLine {
-                    pages: ver.pages.clone(),
-                    texts,
-                    scripts,
-                    frag_bytes,
-                    lang,
-                    status: ver.status.clone(),
-                    semver: SemVer::parse(&ver.semver).ok(),
-                    form: rend.form.clone(),
-                    working,
-                    version_id: ver.id.clone(),
-                    rendition_id: rend.id.clone(),
-                });
-            }
-        }
-        if lines.is_empty() {
-            return Err("源内容块暂无版本".into());
-        }
-        // Publish-pin guard, up front, verbatim.
+        let _src_unit = self.get_unit(source_id)?;
+        // Publish-pin guard, up front, verbatim: a live
+        // showroom entry pinning any source version
+        // refuses the whole merge (the pin names the row,
+        // and the row's published form would not survive).
         let pinned_live: i64 = self
             .conn
             .query_row(
@@ -1825,283 +1768,410 @@ impl Store {
                     .into(),
             );
         }
-        // --- target: the lead rendition (the draft
-        // route's landing, the merge's own resolution) and
-        // the language set the routing judges against —
-        // the effective language of every SURVIVING
-        // target version (normal / draft / working:
-        // recalled and rejected rows are closed business
-        // and do not hold their language against a
-        // newcomer line).
-        let tgt_unit = self.get_unit(target_id)?;
-        let tgt_rends = self.list_renditions(&tgt_unit.id)?;
-        let tgt_rend = tgt_rends.first().ok_or("目标内容块暂无版本")?;
-        let mut tgt_langs: HashSet<String> = HashSet::new();
-        for rend in &tgt_rends {
-            for ver in self.list_versions(&rend.id)? {
-                if matches!(ver.status.as_str(), "normal" | "draft" | "working") {
-                    tgt_langs.insert(self.binding_lang_of(&ver.id));
+        // The source's full pre-image (raw rows, trash
+        // overlay included — the snapshot discipline, NOT
+        // the trash-filtered list_versions view).
+        let snap = self.snapshot_unit(source_id)?;
+        if snap.versions.is_empty() {
+            return Err("源内容块暂无版本".into());
+        }
+        let tgt_snap = self.snapshot_unit(target_id)?;
+        if tgt_snap.renditions.is_empty() {
+            return Err("目标内容块暂无版本".into());
+        }
+        let trashed = self.trashed_ids("version")?;
+        let live = |v: &VersionRowSnap| {
+            matches!(v.status.as_str(), "normal" | "draft" | "working")
+                && !trashed.contains(&v.id)
+        };
+        // Effective language of every source row, read
+        // before anything moves (the binding_lang_of
+        // caliber: the row's own stamp, else its
+        // rendition's birth language).
+        let src_lang: std::collections::HashMap<String, String> = snap
+            .versions
+            .iter()
+            .map(|v| (v.id.clone(), self.binding_lang_of(&v.id)))
+            .collect();
+        let src_live: Vec<&VersionRowSnap> =
+            snap.versions.iter().filter(|v| live(v)).collect();
+        let tgt_live: Vec<&VersionRowSnap> =
+            tgt_snap.versions.iter().filter(|v| live(v)).collect();
+        // --- the ONE judgment ---
+        let simple: Option<(&VersionRowSnap, &VersionRowSnap)> =
+            if src_live.len() == 1 && tgt_live.len() == 1 {
+                let s = src_live[0];
+                let t = tgt_live[0];
+                if t.status == "normal" && src_lang[&s.id] != self.binding_lang_of(&t.id) {
+                    Some((s, t))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        // Per-(rendition, language) line heads for the
+        // follow-latest conversion, resolved BEFORE the
+        // move by the resolution layer's own caliber: the
+        // line's newest published row (number, then
+        // birth), else its newest live row.
+        let mut line_heads: std::collections::HashMap<(String, String), String> =
+            std::collections::HashMap::new();
+        for rend in &snap.renditions {
+            let rows: Vec<&VersionRowSnap> = snap
+                .versions
+                .iter()
+                .filter(|v| v.rendition_id == rend.id)
+                .collect();
+            let mut langs: Vec<String> = Vec::new();
+            for v in &rows {
+                let l = &src_lang[&v.id];
+                if !langs.contains(l) {
+                    langs.push(l.clone());
+                }
+            }
+            for lang in langs {
+                let cands: Vec<&&VersionRowSnap> = rows
+                    .iter()
+                    .filter(|v| src_lang[&v.id] == lang)
+                    .collect();
+                let head = cands
+                    .iter()
+                    .filter(|v| v.status == "normal" && !trashed.contains(&v.id))
+                    .max_by(|a, b| {
+                        let ka = (
+                            SemVer::parse(&a.semver).unwrap_or(SemVer::new(0, 0, 0)),
+                            a.created_ms,
+                        );
+                        let kb = (
+                            SemVer::parse(&b.semver).unwrap_or(SemVer::new(0, 0, 0)),
+                            b.created_ms,
+                        );
+                        ka.cmp(&kb)
+                    })
+                    .or_else(|| {
+                        cands
+                            .iter()
+                            .filter(|v| live(v))
+                            .max_by_key(|v| v.created_ms)
+                    });
+                if let Some(h) = head {
+                    line_heads.insert((rend.id.clone(), lang), h.id.clone());
                 }
             }
         }
-        // The binding same-number anchor for a formalized
-        // foreign draft line (user ruling 2026-12-03
-        // 18:51): the number the target's counterpart
-        // published version carries — the lead rendition's
-        // newest published version first (the lead is this
-        // route's own anchor rendition: the draft route
-        // lands there), else the highest published number
-        // anywhere in the target. None when the target
-        // holds no published version at all: the
-        // formalized birth then numbers by the standing
-        // publish rule in its own rendition (at the birth
-        // below).
-        let counterpart_num: Option<SemVer> = {
-            let lead_num = self
-                .list_versions(&tgt_rend.id)?
-                .iter()
-                .filter(|v| v.status == "normal")
-                .filter_map(|v| SemVer::parse(&v.semver).ok())
-                .next();
-            match lead_num {
-                Some(n) => Some(n),
-                None => {
-                    let mut best: Option<SemVer> = None;
-                    for rend in &tgt_rends {
-                        for ver in self.list_versions(&rend.id)? {
-                            if ver.status == "normal" {
-                                if let Ok(sv) = SemVer::parse(&ver.semver) {
-                                    best = Some(match best {
-                                        Some(b) if b >= sv => b,
-                                        _ => sv,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    best
-                }
-            }
-        };
-        // The renditions the target already owns: the
-        // absorb route reports only the ones IT creates.
-        let mut known_rends: HashSet<String> = tgt_rends.iter().map(|r| r.id.clone()).collect();
+        let moved_ids: HashSet<String> =
+            snap.versions.iter().map(|v| v.id.clone()).collect();
+        let use_sel_before = self.use_sel_rows_for_versions(&moved_ids)?;
+        let mounts_before = self.lang_mount_rows_for_versions(&moved_ids)?;
         // The mutation segment runs under one transaction
-        // guard (the `split_out_language_line` pattern), for
-        // the same reason as in `merge_unit_page_into`: both
-        // routes' births, both reference migrations and the
-        // dissolve commit or roll back as one, so a failure
-        // mid-gesture leaves neither route half-landed and
-        // owes no undo record.
+        // guard (the split-out pattern): the moves, the
+        // entry migration and the dissolve commit or roll
+        // back together, so the caller — which assembles
+        // the undo record only from a successful return —
+        // never owes one for a merge that did not happen.
         let tx = if self.conn.is_autocommit() {
             Some(self.conn.unchecked_transaction().map_err(db_err)?)
         } else {
             None
         };
         let outcome = (|| -> SResult<(Vec<VersionRec>, Vec<RenditionRec>, MergeRebinds)> {
-        // --- births, in source-line order, the routes
-        // side by side inside the one gesture.
-        let draft_note = format!("由《{}》拖入新建的草稿", src_unit.name);
-        let absorb_note = format!("由《{}》拖入并入的正式版本", src_unit.name);
-        let mut created: Vec<VersionRec> = Vec::with_capacity(lines.len());
-        let mut created_rends: Vec<RenditionRec> = Vec::new();
-        // The absorb route's landings, for the reference
-        // migration below: (source rendition, source
-        // version, born version) per absorbed line — and
-        // per formalized line, whose published landing
-        // takes the same migration.
-        let mut absorbed: Vec<(String, String, VersionRec)> = Vec::new();
-        // The draft route's landings, for its reference
-        // re-anchor below: (source rendition, language,
-        // born draft) — the FIRST draft per (rendition,
-        // language) only: a rendition's latest version
-        // precedes its working draft in `lines`, so the
-        // published line's draft is the one entries wait
-        // for when both exist. The follow-anchor rendition
-        // is resolved after every birth, below.
-        let mut draft_landings: Vec<(String, String, String)> = Vec::new();
-        for line in &lines {
-            // The routing judgment: a line whose language
-            // the target does not speak is born whole as a
-            // NORMAL version of the target's (form,
-            // language) rendition — the absorb route,
-            // whether the line arrives published or not. A
-            // PUBLISHED such line keeps its own number; an
-            // UNPUBLISHED such line (a working draft, a
-            // parked draft heading its line) is formalized
-            // by the drag (user ruling 2026-12-03 18:51,
-            // option B — this route aligned with the #31
-            // in-page paths, whose involved drafts
-            // formalize in place) and numbers through the
-            // binding same-number channel at the birth
-            // below. Everything else — a colliding
-            // language, in any state — takes the draft
-            // route: unpublished work in a language the
-            // target already speaks is never formalized by
-            // being dragged (the 16:26 ruling, standing for
-            // the colliding side).
-            let foreign = !tgt_langs.contains(&line.lang);
-            let formalize =
-                foreign && matches!(line.status.as_str(), "draft" | "working");
-            let absorb_num = if foreign && !line.working && line.status == "normal" {
-                line.semver
-            } else {
-                None
-            };
-            if absorb_num.is_none() && !formalize {
-                // --- draft route: the merge's birth,
-                // verbatim (lead rendition, unnumbered,
-                // the source line's language restamped).
-                let basis_revision = match self.latest_version(&tgt_rend.id)? {
-                    Some(head) => head.basis_revision,
-                    None => tgt_unit.current_revision,
-                };
-                let draft = self.insert_draft_from_pages(
-                    &tgt_rend.id,
-                    basis_revision,
-                    author,
-                    &draft_note,
-                    &line.pages,
-                    &line.texts,
-                    &line.scripts,
-                    &line.frag_bytes,
-                )?;
-                let draft = self.stamp_merged_draft_lang(&draft, &line.lang)?;
-                if !draft_landings
+            let mut rebinds = MergeRebinds::default();
+            rebinds.use_sel_before = use_sel_before.clone();
+            rebinds.mounts_before = mounts_before.clone();
+            let mut created_rends: Vec<RenditionRec> = Vec::new();
+            let mut known: HashSet<String> =
+                tgt_snap.renditions.iter().map(|r| r.id.clone()).collect();
+            // Every moved row's destination rendition.
+            let mut row_dst: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            // --- the direct bind (the simple case) ---
+            let mut simple_row: Option<String> = None;
+            if let Some((s, t)) = simple {
+                let t_rend = tgt_snap
+                    .renditions
                     .iter()
-                    .any(|(r, l, _)| r == &line.rendition_id && l == &line.lang)
-                {
-                    draft_landings.push((
-                        line.rendition_id.clone(),
-                        line.lang.clone(),
-                        draft.id.clone(),
-                    ));
+                    .find(|r| r.id == t.rendition_id)
+                    .ok_or("目标内容块暂无版本")?;
+                let twin = self.get_or_create_rendition(
+                    target_id,
+                    &t_rend.form,
+                    &src_lang[&s.id],
+                )?;
+                if known.insert(twin.id.clone()) {
+                    created_rends.push(twin.clone());
                 }
-                created.push(draft);
-                continue;
+                self.conn
+                    .execute(
+                        "UPDATE versions SET rendition_id=?2, status='normal', semver=?3, major=?4, minor=?5, patch=?6, published_ms = CASE WHEN status='normal' THEN published_ms ELSE ?7 END WHERE id=?1",
+                        params![s.id, twin.id, t.semver, t.major, t.minor, t.patch, now_ms()],
+                    )
+                    .map_err(db_err)?;
+                row_dst.insert(s.id.clone(), twin.id.clone());
+                simple_row = Some(s.id.clone());
+                // The pair's explicit page bindings, page
+                // by page in position order (the overlap
+                // when the page counts differ).
+                let s_ver = self.get_version(&s.id)?;
+                let t_ver = self.get_version(&t.id)?;
+                let n = s_ver.pages.len().min(t_ver.pages.len());
+                for i in 0..n {
+                    let b = self.add_page_binding(
+                        target_id,
+                        &s.id,
+                        i as i64,
+                        &t.id,
+                        i as i64,
+                        "manual",
+                        author,
+                    )?;
+                    if !rebinds.created_bindings.iter().any(|x| x.id == b.id) {
+                        rebinds.created_bindings.push(b);
+                    }
+                }
             }
-            // --- absorb route (a published foreign line)
-            // and formalize route (an unpublished foreign
-            // line, formalized by the drag — user ruling
-            // 2026-12-03 18:51): the line's pages are born
-            // whole as a NORMAL version of the target's
-            // (form, language) rendition. The birth stamps
-            // the rendition's birth language; the merge's
-            // restamp then puts the source line's own
-            // language on the row, exactly as the draft
-            // route's rows are restamped.
-            let rend = self.get_or_create_rendition(target_id, &line.form, &line.lang)?;
-            if known_rends.insert(rend.id.clone()) {
-                created_rends.push(rend.clone());
-            }
-            let basis_revision = match self.latest_version(&rend.id)? {
-                Some(head) => head.basis_revision,
-                None => tgt_unit.current_revision,
-            };
-            // The birth's starting number: an absorbed
-            // line's own number, verbatim; a formalized
-            // line's number through the binding
-            // same-number channel — the target
-            // counterpart's published number
-            // (`counterpart_num`, computed before the
-            // births) borrowed first, and behind it the
-            // standing publish numbering rule in the
-            // birth rendition itself (publish_number's
-            // bump mode: the rendition's head normal
-            // number, else its highest numbered
-            // non-working row, else 0.0.0, bumped one
-            // minor). From either start, ONE deviation
-            // (the absorb route's own): a number a row
-            // outside the surviving set already holds in
-            // this rendition (a recalled line's leftover,
-            // say — or the rendition's own absorbed head
-            // when a formalized working draft follows it
-            // into the same rendition) is skipped along
-            // the bump chain until a free number is
-            // found. The version is still born published
-            // with a number of its own, never demoted to
-            // a draft over a numbering collision.
-            let mut num = match (absorb_num, counterpart_num) {
-                (Some(n), _) => n,
-                (None, Some(n)) => n,
-                (None, None) => {
-                    let versions = self.list_versions(&rend.id)?;
-                    let base = versions
+            // --- move every source rendition's rows ---
+            for rend in &snap.renditions {
+                let rows: Vec<&VersionRowSnap> = snap
+                    .versions
+                    .iter()
+                    .filter(|v| v.rendition_id == rend.id)
+                    .collect();
+                let pair_taken = tgt_snap
+                    .renditions
+                    .iter()
+                    .any(|r| r.form == rend.form && r.lang == rend.lang)
+                    || created_rends
                         .iter()
-                        .find(|v| v.status == "normal")
-                        .map(|v| v.semver.clone())
-                        .or_else(|| {
-                            versions
-                                .iter()
-                                .find(|v| v.status != "working" && !v.semver.is_empty())
-                                .map(|v| v.semver.clone())
-                        })
-                        .and_then(|s| SemVer::parse(&s).ok())
-                        .unwrap_or(SemVer::new(0, 0, 0));
-                    base.bumped(crate::semver::Increment::Minor)
-                }
-            };
-            let mut guard = 0;
-            while self.check_semver_free(&rend.id, num, None).is_err() {
-                num = num.bumped(crate::semver::Increment::Minor);
-                guard += 1;
-                if guard > 10000 {
-                    return Err("版本号分配失败".into());
+                        .any(|r| r.form == rend.form && r.lang == rend.lang);
+                if !pair_taken {
+                    // Re-home the rendition whole: the row
+                    // itself changes unit, so everything
+                    // standing on it keeps resolving.
+                    self.conn
+                        .execute(
+                            "UPDATE renditions SET unit_id=?2 WHERE id=?1",
+                            params![rend.id, target_id],
+                        )
+                        .map_err(db_err)?;
+                    let mut after = rend.clone();
+                    after.unit_id = target_id.to_string();
+                    rebinds.moved_renditions.push(after);
+                    for v in &rows {
+                        if simple_row.as_deref() == Some(v.id.as_str()) {
+                            continue;
+                        }
+                        row_dst.insert(v.id.clone(), rend.id.clone());
+                        Self::merge_draften_row(&self.conn, v)?;
+                    }
+                } else {
+                    for v in &rows {
+                        if simple_row.as_deref() == Some(v.id.as_str()) {
+                            continue;
+                        }
+                        let twin = self.get_or_create_rendition(
+                            target_id,
+                            &rend.form,
+                            &src_lang[&v.id],
+                        )?;
+                        if known.insert(twin.id.clone()) {
+                            created_rends.push(twin.clone());
+                        }
+                        row_dst.insert(v.id.clone(), twin.id.clone());
+                        self.conn
+                            .execute(
+                                "UPDATE versions SET rendition_id=?2 WHERE id=?1",
+                                params![v.id, twin.id],
+                            )
+                            .map_err(db_err)?;
+                        Self::merge_draften_row(&self.conn, v)?;
+                    }
                 }
             }
-            let born = self.insert_version_from_pages(
-                &rend.id,
-                num,
-                basis_revision,
+            // --- use-selections follow their versions ---
+            for row in &use_sel_before {
+                let Some(dst) = row_dst.get(&row.version_id) else {
+                    continue;
+                };
+                // The target's own selection for that
+                // rendition stands ("the target does not
+                // change"): the source's row only fills a
+                // vacant seat.
+                let occupied: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM version_use_sel WHERE unit_id=?1 AND rendition_id=?2)",
+                        params![target_id, dst],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                self.conn
+                    .execute(
+                        "DELETE FROM version_use_sel WHERE unit_id=?1 AND rendition_id=?2 AND version_id=?3",
+                        params![row.unit_id, row.rendition_id, row.version_id],
+                    )
+                    .map_err(db_err)?;
+                if !occupied {
+                    self.conn
+                        .execute(
+                            "INSERT INTO version_use_sel(unit_id, rendition_id, version_id) VALUES(?1,?2,?3)",
+                            params![target_id, dst, row.version_id],
+                        )
+                        .map_err(db_err)?;
+                }
+            }
+            rebinds.use_sel_after = self.use_sel_rows_for_versions(&moved_ids)?;
+            // --- language mounts follow their versions ---
+            self.conn
+                .execute(
+                    "UPDATE version_lang_mounts SET unit_id=?2 WHERE unit_id=?1",
+                    params![source_id, target_id],
+                )
+                .map_err(db_err)?;
+            rebinds.mounts_after = self.lang_mount_rows_for_versions(&moved_ids)?;
+            // --- page bindings filed under the source are
+            // re-filed under the target (endpoints are
+            // version ids; they never move) ---
+            let binding_ids: Vec<String> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM page_bindings WHERE unit_id=?1")
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(params![source_id], |r| r.get::<_, String>(0))
+                    .map_err(db_err)?;
+                let mut v = Vec::new();
+                for row in rows {
+                    v.push(row.map_err(db_err)?);
+                }
+                v
+            };
+            self.conn
+                .execute(
+                    "UPDATE page_bindings SET unit_id=?2 WHERE unit_id=?1",
+                    params![source_id, target_id],
+                )
+                .map_err(db_err)?;
+            rebinds.bindings_moved = binding_ids
+                .into_iter()
+                .map(|id| BindingUnitMove {
+                    binding_id: id,
+                    from_unit_id: source_id.to_string(),
+                    to_unit_id: target_id.to_string(),
+                })
+                .collect();
+            // --- entries follow identity ---
+            let src_rend_ids: HashSet<String> =
+                snap.renditions.iter().map(|r| r.id.clone()).collect();
+            let simple_semver = simple.map(|(_, t)| t.semver.clone());
+            let entry_rebinds = self.scan_entries_rewrite(
                 author,
-                &absorb_note,
-                "normal",
-                &line.pages,
-                &line.texts,
-                &line.scripts,
-                Some(&line.frag_bytes),
+                "模块合并改绑：条目按身份改引存活模块",
+                &|entry| {
+                    let mut e = entry.clone();
+                    let mut changed = false;
+                    // A legacy mark naming a version this
+                    // dissolve moves: the entry was waiting
+                    // for that very draft — it pins it now,
+                    // by identity, and is treated below as
+                    // the locked entry it became.
+                    if let Some(w) = &e.provisional {
+                        if moved_ids.contains(&w.draft_id.0) {
+                            e.policy = crate::model::EntryPolicy::Locked {
+                                version_id: crate::model::Id(w.draft_id.0.clone()),
+                            };
+                            e.provisional = None;
+                            changed = true;
+                        }
+                    }
+                    let on_source = e.unit_id.0 == source_id
+                        || src_rend_ids.contains(&e.rendition_id.0);
+                    if !on_source {
+                        return if changed { Some(e) } else { None };
+                    }
+                    match &e.policy {
+                        crate::model::EntryPolicy::Locked { version_id } => {
+                            if let Some(dst) = row_dst.get(&version_id.0) {
+                                e.unit_id = crate::model::Id(target_id.to_string());
+                                e.rendition_id = crate::model::Id(dst.clone());
+                                if simple_row.as_deref() == Some(version_id.0.as_str()) {
+                                    if let Some(sv) = &simple_semver {
+                                        e.locked_semver = Some(sv.clone());
+                                    }
+                                }
+                                Some(e)
+                            } else if rebinds
+                                .moved_renditions
+                                .iter()
+                                .any(|r| r.id == e.rendition_id.0)
+                            {
+                                // Pinned elsewhere, standing
+                                // on a re-homed rendition:
+                                // only the unit pointer
+                                // follows the rendition.
+                                e.unit_id = crate::model::Id(target_id.to_string());
+                                Some(e)
+                            } else if changed {
+                                Some(e)
+                            } else {
+                                None
+                            }
+                        }
+                        crate::model::EntryPolicy::FollowLatest => {
+                            let lang = self.entry_anchor_lang(&e);
+                            if let Some(head) =
+                                line_heads.get(&(e.rendition_id.0.clone(), lang))
+                            {
+                                if let Some(dst) = row_dst.get(head) {
+                                    e.unit_id =
+                                        crate::model::Id(target_id.to_string());
+                                    e.rendition_id = crate::model::Id(dst.clone());
+                                    if let Some(hv) =
+                                        snap.versions.iter().find(|v| &v.id == head)
+                                    {
+                                        if !hv.semver.is_empty() {
+                                            e.locked_semver = Some(hv.semver.clone());
+                                        }
+                                    }
+                                    e.policy = crate::model::EntryPolicy::Locked {
+                                        version_id: crate::model::Id(head.clone()),
+                                    };
+                                    e.provisional = None;
+                                    return Some(e);
+                                }
+                            }
+                            // No live head on its line: the
+                            // entry keeps following, and only
+                            // its unit pointer follows a
+                            // re-homed rendition.
+                            if rebinds
+                                .moved_renditions
+                                .iter()
+                                .any(|r| r.id == e.rendition_id.0)
+                            {
+                                e.unit_id = crate::model::Id(target_id.to_string());
+                                Some(e)
+                            } else if changed {
+                                Some(e)
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                },
             )?;
-            let born = self.stamp_merged_draft_lang(&born, &line.lang)?;
-            absorbed.push((
-                line.rendition_id.clone(),
-                line.version_id.clone(),
-                born.clone(),
-            ));
-            created.push(born);
-        }
-        // --- rebind references pinned to the absorbed
-        // versions onto their born rows in the target,
-        // BEFORE the source dissolves (user model ruling
-        // 2026-12-03): an index entry, a saved-assembly
-        // entry or a non-live showroom pin that named a
-        // source version must release the dissolved
-        // module and re-bind to the survivor explicitly —
-        // after the dissolve there would be nothing left
-        // to migrate, only dangling references resolving
-        // to nothing.
-        let absorb_rebinds = self.migrate_absorbed_refs(&absorbed, target_id, author)?;
-        // --- the draft route's references, in the same
-        // pre-dissolve window: entries on draft-routed
-        // lines follow the surviving module at once,
-        // marked with the draft they wait for (see
-        // `migrate_draft_route_refs`). The two passes'
-        // images fold into the one return image.
-        let mut draft_moves: Vec<DraftRefMove> = Vec::with_capacity(draft_landings.len());
-        for (src_rendition_id, lang, draft_id) in draft_landings {
-            let target_rendition_id = self.follow_anchor_rendition(target_id, &lang)?;
-            draft_moves.push(DraftRefMove {
-                src_rendition_id,
-                lang,
-                target_rendition_id,
-                draft_id,
-            });
-        }
-        let draft_rebinds =
-            self.migrate_draft_route_refs(&draft_moves, &dead_drafts, target_id, author)?;
-        let rebinds = Self::coalesce_rebinds(absorb_rebinds, draft_rebinds);
-        // --- dissolve the source (its page entities stay) ---
-        self.delete_unit_permanent(source_id)?;
-        Ok((created, created_rends, rebinds))
+            rebinds.index_entries = entry_rebinds.index_entries;
+            rebinds.assembly_entries = entry_rebinds.assembly_entries;
+            // --- dissolve the source (its page entities
+            // stay; the moved rows are no longer under it,
+            // so the cascade cannot reach them) ---
+            self.delete_unit_permanent(source_id)?;
+            let moved: Vec<VersionRec> = snap
+                .versions
+                .iter()
+                .map(|v| self.get_version(&v.id))
+                .collect::<SResult<Vec<_>>>()?;
+            Ok((moved, created_rends, rebinds))
         })();
         match (outcome, tx) {
             (Ok(v), Some(tx)) => {
@@ -2113,256 +2183,24 @@ impl Store {
         }
     }
 
-    /// The absorb route's reference migration: re-point
-    /// every reference pinned to an absorbed source
-    /// version at the version born for it in the target.
-    /// Three reference kinds, one mapping rule (see
-    /// `rebind_entry_for_absorb` for the entry form):
-    ///
-    /// - index entries, on EVERY branch head of every
-    ///   index: a branch whose head entries change gets
-    ///   ONE new commit carrying all its migrated entries
-    ///   (the index's own write discipline — history is
-    ///   never rewritten, the head moves forward);
-    /// - saved-assembly entries (one JSON column, rewritten
-    ///   in place);
-    /// - showroom pins naming an absorbed version, except
-    ///   a LIVE item's (a live pin refused the merge up
-    ///   front, so none can exist here; the state check is
-    ///   belt-and-braces).
-    ///
-    /// Entries pinned to a NON-candidate version of an
-    /// absorbed line (an older version of the line — the
-    /// merge carries only the line's head) have no born
-    /// counterpart and are NOT migrated; entries on lines
-    /// that took the draft route are not migrated either
-    /// (the draft route's landing is unpublished). Both
-    /// are standing gaps recorded in this line's audit,
-    /// not silent choices.
-    fn migrate_absorbed_refs(
-        &self,
-        absorbed: &[(String, String, VersionRec)],
-        target_id: &str,
-        author: &str,
-    ) -> SResult<MergeRebinds> {
-        let mut out = MergeRebinds::default();
-        if absorbed.is_empty() {
-            return Ok(out);
+    /// The else-branch row normalization of the merge
+    /// model (user ruling 2026-12-05): a LIVE row moving
+    /// into the target becomes a draft — status draft,
+    /// number cleared (drafts carry no number; a working
+    /// draft becomes a parked draft). Closed rows
+    /// (recalled / rejected) keep status and number:
+    /// history is not rewritten by a merge.
+    /// `published_ms` is left untouched either way: the
+    /// as-of faces read it as the row's own history.
+    fn merge_draften_row(conn: &Connection, v: &VersionRowSnap) -> SResult<()> {
+        if matches!(v.status.as_str(), "normal" | "draft" | "working") {
+            conn.execute(
+                "UPDATE versions SET status='draft', semver='', major=-1, minor=-1, patch=-1 WHERE id=?1",
+                params![v.id],
+            )
+            .map_err(db_err)?;
         }
-        // Index entries: every branch head of every index.
-        let indexes = self.list_indexes(None)?;
-        for index in &indexes {
-            for branch in self.list_branches(&index.id)? {
-                let Some(head_id) = self.branch_head(&index.id, &branch)? else {
-                    continue;
-                };
-                let head = self.get_commit(&head_id)?;
-                let mut entries = head.entries.clone();
-                let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
-                for (pos, entry) in entries.iter().enumerate() {
-                    if let Some(new_entry) =
-                        Self::rebind_entry_for_absorb(
-                            entry,
-                            absorbed,
-                            target_id,
-                            &self.entry_anchor_lang(entry),
-                        )
-                    {
-                        hits.push((pos, entry.clone(), new_entry));
-                    }
-                }
-                if hits.is_empty() {
-                    continue;
-                }
-                for (pos, _, new_entry) in &hits {
-                    entries[*pos] = new_entry.clone();
-                }
-                let commit = self.create_commit(
-                    &index.id,
-                    &branch,
-                    author,
-                    "模块并入改绑：条目改指存活模块",
-                    entries,
-                )?;
-                // Record the entries as COMMITTED (the
-                // commit path may have stamped a language
-                // onto an unstamped entry): the undo
-                // compares against what the head now holds.
-                for (pos, old_entry, _) in hits {
-                    out.index_entries.push(IndexEntryRebind {
-                        index_id: index.id.clone(),
-                        branch: branch.clone(),
-                        old_head: head_id.clone(),
-                        new_commit: commit.id.clone(),
-                        position: pos,
-                        old_entry,
-                        new_entry: commit.entries[pos].clone(),
-                    });
-                }
-            }
-        }
-        // Saved assemblies: the same entry rule over the
-        // one JSON column, rewritten in place when any
-        // entry moves.
-        let asm_rows: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, entries_json FROM assemblies")
-                .map_err(db_err)?;
-            let mapped = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(db_err)?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
-        };
-        for (asm_id, entries_json) in &asm_rows {
-            let mut entries: Vec<IndexEntry> =
-                serde_json::from_str(entries_json).unwrap_or_default();
-            let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
-            for (pos, entry) in entries.iter().enumerate() {
-                if let Some(new_entry) = Self::rebind_entry_for_absorb(
-                    entry,
-                    absorbed,
-                    target_id,
-                    &self.entry_anchor_lang(entry),
-                ) {
-                    hits.push((pos, entry.clone(), new_entry));
-                }
-            }
-            if hits.is_empty() {
-                continue;
-            }
-            for (pos, _, new_entry) in &hits {
-                entries[*pos] = new_entry.clone();
-            }
-            self.conn
-                .execute(
-                    "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
-                    params![asm_id, serde_json::to_string(&entries).unwrap_or_default()],
-                )
-                .map_err(db_err)?;
-            for (pos, old_entry, new_entry) in hits {
-                out.assembly_entries.push(AssemblyEntryRebind {
-                    assembly_id: asm_id.clone(),
-                    position: pos,
-                    old_entry,
-                    new_entry,
-                });
-            }
-        }
-        // Showroom pins naming an absorbed version.
-        for (_, src_ver_id, born) in absorbed {
-            let pin_rows: Vec<(String, i64, String)> = {
-                let mut stmt = self
-                    .conn
-                    .prepare(
-                        "SELECT p.showroom_id, p.pos, s.state FROM showroom_pins p \
-                         JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1",
-                    )
-                    .map_err(db_err)?;
-                let mapped = stmt
-                    .query_map(params![src_ver_id], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    })
-                    .map_err(db_err)?;
-                mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
-            };
-            for (showroom_id, pos, state) in pin_rows {
-                if state == "live" {
-                    // A live pin refuses the merge up
-                    // front; one reaching here is not this
-                    // gesture's to move.
-                    continue;
-                }
-                let n = self
-                    .conn
-                    .execute(
-                        "UPDATE showroom_pins SET version_id=?3 \
-                         WHERE showroom_id=?1 AND pos=?2 AND version_id=?4",
-                        params![showroom_id, pos, born.id, src_ver_id],
-                    )
-                    .map_err(db_err)?;
-                if n == 1 {
-                    out.showroom_pins.push(ShowroomPinRebind {
-                        showroom_id,
-                        pos,
-                        old_version_id: src_ver_id.clone(),
-                        new_version_id: born.id.clone(),
-                    });
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// The entry form of the absorb rebind: an entry
-    /// standing on an absorbed line's rendition moves to
-    /// the born version's home — the surviving module and
-    /// its (form, language) rendition. A Locked entry
-    /// pinned to the absorbed version itself re-pins to
-    /// the born row (same pages, same position: the born
-    /// version's page sequence is the source's verbatim,
-    /// so excerpt slots and page positions carry over
-    /// unchanged) and its substitution anchor follows the
-    /// born row's number (the number the absorb kept, or
-    /// the bumped one when the kept number was taken).
-    /// A follow-latest entry re-points at the born row's
-    /// rendition — it follows the line, and the line's
-    /// home is the target now. Anything else (another
-    /// line's entry, a Locked entry pinned to a
-    /// non-candidate version of the line) does not move.
-    ///
-    /// One source rendition can land TWO lines in one
-    /// gesture (its published head absorbed beside its
-    /// formalized working draft, possibly of different
-    /// languages), so the rendition may name several
-    /// landings here: a Locked entry follows the landing
-    /// born for ITS pinned version exactly, and a
-    /// follow-latest entry prefers the landing of its
-    /// own anchor language, falling back to the
-    /// rendition's first landing.
-    fn rebind_entry_for_absorb(
-        entry: &IndexEntry,
-        absorbed: &[(String, String, VersionRec)],
-        target_id: &str,
-        anchor_lang: &str,
-    ) -> Option<IndexEntry> {
-        let landings: Vec<&(String, String, VersionRec)> = absorbed
-            .iter()
-            .filter(|(rend_id, _, _)| rend_id == &entry.rendition_id.0)
-            .collect();
-        if landings.is_empty() {
-            return None;
-        }
-        let born = match &entry.policy {
-            crate::model::EntryPolicy::FollowLatest => landings
-                .iter()
-                .find(|(_, _, b)| !anchor_lang.is_empty() && b.lang == anchor_lang)
-                .map(|t| t.2.clone())
-                .unwrap_or_else(|| landings[0].2.clone()),
-            crate::model::EntryPolicy::Locked { version_id } => landings
-                .iter()
-                .find(|(_, ver_id, _)| ver_id == &version_id.0)
-                .map(|t| t.2.clone())?,
-        };
-        let mut next = entry.clone();
-        next.unit_id = crate::model::Id(target_id.to_string());
-        next.rendition_id = crate::model::Id(born.rendition_id.clone());
-        match &entry.policy {
-            crate::model::EntryPolicy::FollowLatest => Some(next),
-            crate::model::EntryPolicy::Locked { .. } => {
-                next.policy = crate::model::EntryPolicy::Locked {
-                    version_id: crate::model::Id(born.id.clone()),
-                };
-                next.locked_semver = Some(born.semver.clone());
-                Some(next)
-            }
-        }
+        Ok(())
     }
 
     /// The language line an entry resolves against: its own
@@ -2387,116 +2225,27 @@ impl Store {
         }
     }
 
-    /// The rendition a re-anchored entry follows in the
-    /// surviving module while it waits: the rendition holding
-    /// that module's newest published version OF THE ENTRY'S
-    /// LANGUAGE — the lead rendition first when it speaks the
-    /// language (the common case: the line the draft was born
-    /// into), else the first rendition that does, else the
-    /// lead rendition itself (nothing of the language is
-    /// published yet; follow-latest resolves to nothing until
-    /// the waited draft — or another version of the line —
-    /// is published, exactly as an unpublished line resolves
-    /// today).
-    fn follow_anchor_rendition(&self, target_id: &str, lang: &str) -> SResult<String> {
-        let rends = self.list_renditions(target_id)?;
-        let lead = rends
-            .first()
-            .map(|r| r.id.clone())
-            .ok_or("目标内容块暂无版本")?;
-        let mut first_speaking: Option<String> = None;
-        for rend in &rends {
-            let speaks = self
-                .list_versions(&rend.id)?
-                .iter()
-                .any(|v| v.status == "normal" && self.binding_lang_of(&v.id) == lang);
-            if !speaks {
-                continue;
-            }
-            if rend.id == lead {
-                return Ok(lead);
-            }
-            if first_speaking.is_none() {
-                first_speaking = Some(rend.id.clone());
-            }
-        }
-        Ok(first_speaking.unwrap_or(lead))
-    }
-
-    /// The entry form of the draft-route re-anchor (user
-    /// ruling 2026-12-03, option A as refined at 18:04): an
-    /// entry whose anchor line took the draft route cannot be
-    /// re-pinned — the landing is an unnumbered draft — so it
-    /// is re-anchored to FOLLOW the surviving module's newest
-    /// published version of its language line at once (never
-    /// left dangling on the dissolved module), and marked
-    /// with the draft it waits for; formalizing that draft
-    /// re-pins the entry to the formalized version and
-    /// removes the mark (see `settle_provisional_entry`).
-    /// An entry already carrying a mark for a draft the
-    /// SOURCE is dissolving (a chained merge: the module it
-    /// followed is itself being merged away) has the stale
-    /// mark removed when no move of this merge claims it —
-    /// the draft it waited for is gone, so it simply keeps
-    /// following whatever its anchor now resolves to.
-    fn provisional_entry_for(
+    /// The shared entry-rewrite scan behind every merge's
+    /// reference migration and the legacy provisional
+    /// migration: apply `f` to every entry of every branch
+    /// head of every index and of every saved assembly; a
+    /// branch whose entries change gets ONE new commit
+    /// (the index's own write discipline — history is
+    /// never rewritten), assemblies are rewritten in
+    /// place, and every change is recorded in the returned
+    /// `MergeRebinds` so a composite undo can roll the
+    /// migration back and a redo re-apply it. Index
+    /// records name the entries as COMMITTED (the commit
+    /// path may have stamped a language onto an unstamped
+    /// entry), exactly as the retired absorb migration
+    /// recorded them before this scan was generalized.
+    fn scan_entries_rewrite(
         &self,
-        entry: &IndexEntry,
-        moves: &[DraftRefMove],
-        dead_drafts: &HashSet<String>,
-        target_id: &str,
-    ) -> Option<IndexEntry> {
-        if let Some(mv) = moves.iter().find(|m| {
-            m.src_rendition_id == entry.rendition_id.0
-                && m.lang == self.entry_anchor_lang(entry)
-        }) {
-            let mut next = entry.clone();
-            next.unit_id = crate::model::Id(target_id.to_string());
-            next.rendition_id = crate::model::Id(mv.target_rendition_id.clone());
-            next.policy = crate::model::EntryPolicy::FollowLatest;
-            next.lang = mv.lang.clone();
-            next.locked_semver = None;
-            next.provisional = Some(crate::model::ProvisionalWait {
-                unit_id: crate::model::Id(target_id.to_string()),
-                draft_id: crate::model::Id(mv.draft_id.clone()),
-            });
-            return Some(next);
-        }
-        if let Some(wait) = &entry.provisional {
-            if dead_drafts.contains(&wait.draft_id.0) {
-                let mut next = entry.clone();
-                next.provisional = None;
-                return Some(next);
-            }
-        }
-        None
-    }
-
-    /// The draft route's reference migration: re-anchor
-    /// every entry standing on a draft-routed source line to
-    /// follow the surviving module, marked with the draft it
-    /// waits for — run BEFORE the source dissolves, in the
-    /// same pass discipline as `migrate_absorbed_refs` (one
-    /// new commit per affected branch head, history never
-    /// rewritten; assemblies rewritten in place), and
-    /// returning the same `MergeRebinds` image so the merge's
-    /// composite undo rolls the migration back with the
-    /// merge. `dead_drafts` is every version id the source
-    /// owns: a mark naming any of them names a draft this
-    /// dissolve kills, and the sweep in
-    /// `provisional_entry_for` clears such marks wherever no
-    /// move claims the entry.
-    fn migrate_draft_route_refs(
-        &self,
-        moves: &[DraftRefMove],
-        dead_drafts: &HashSet<String>,
-        target_id: &str,
         author: &str,
+        message: &str,
+        f: &dyn Fn(&IndexEntry) -> Option<IndexEntry>,
     ) -> SResult<MergeRebinds> {
         let mut out = MergeRebinds::default();
-        if moves.is_empty() && dead_drafts.is_empty() {
-            return Ok(out);
-        }
         let indexes = self.list_indexes(None)?;
         for index in &indexes {
             for branch in self.list_branches(&index.id)? {
@@ -2507,10 +2256,10 @@ impl Store {
                 let mut entries = head.entries.clone();
                 let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
                 for (pos, entry) in entries.iter().enumerate() {
-                    if let Some(new_entry) =
-                        self.provisional_entry_for(entry, moves, dead_drafts, target_id)
-                    {
-                        hits.push((pos, entry.clone(), new_entry));
+                    if let Some(new_entry) = f(entry) {
+                        if new_entry != *entry {
+                            hits.push((pos, entry.clone(), new_entry));
+                        }
                     }
                 }
                 if hits.is_empty() {
@@ -2519,13 +2268,8 @@ impl Store {
                 for (pos, _, new_entry) in &hits {
                     entries[*pos] = new_entry.clone();
                 }
-                let commit = self.create_commit(
-                    &index.id,
-                    &branch,
-                    author,
-                    "模块合并改绑：条目暂代跟随存活模块",
-                    entries,
-                )?;
+                let commit =
+                    self.create_commit(&index.id, &branch, author, message, entries)?;
                 for (pos, old_entry, _) in hits {
                     out.index_entries.push(IndexEntryRebind {
                         index_id: index.id.clone(),
@@ -2544,34 +2288,37 @@ impl Store {
                 .conn
                 .prepare("SELECT id, entries_json FROM assemblies")
                 .map_err(db_err)?;
-            let mapped = stmt
+            let rows = stmt
                 .query_map([], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
                 .map_err(db_err)?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row.map_err(db_err)?);
+            }
+            v
         };
         for (asm_id, entries_json) in &asm_rows {
-            let mut entries: Vec<IndexEntry> =
+            let entries: Vec<IndexEntry> =
                 serde_json::from_str(entries_json).unwrap_or_default();
+            let mut next = entries.clone();
             let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
             for (pos, entry) in entries.iter().enumerate() {
-                if let Some(new_entry) =
-                    self.provisional_entry_for(entry, moves, dead_drafts, target_id)
-                {
-                    hits.push((pos, entry.clone(), new_entry));
+                if let Some(new_entry) = f(entry) {
+                    if new_entry != *entry {
+                        hits.push((pos, entry.clone(), new_entry.clone()));
+                        next[pos] = new_entry;
+                    }
                 }
             }
             if hits.is_empty() {
                 continue;
             }
-            for (pos, _, new_entry) in &hits {
-                entries[*pos] = new_entry.clone();
-            }
             self.conn
                 .execute(
                     "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
-                    params![asm_id, serde_json::to_string(&entries).unwrap_or_default()],
+                    params![asm_id, serde_json::to_string(&next).map_err(db_err)?],
                 )
                 .map_err(db_err)?;
             for (pos, old_entry, new_entry) in hits {
@@ -2586,363 +2333,96 @@ impl Store {
         Ok(out)
     }
 
-    /// Fold two rebind images of ONE merge into one (the
-    /// dual-route merge runs the absorb pass and the draft
-    /// pass back to back, and a branch both passes touched
-    /// carries a two-commit chain): index records of one
-    /// branch are normalized to the chain's ends (the undo /
-    /// redo moves a head between exactly those two commits;
-    /// the intermediate commit stays in history, unreferenced
-    /// after an undo, exactly like a single migration commit
-    /// does), and assembly records chained on one position
-    /// (first pass's after-image is the second pass's
-    /// before-image) merge into a single record — dropped
-    /// when the chain nets out to no change.
-    fn coalesce_rebinds(first: MergeRebinds, second: MergeRebinds) -> MergeRebinds {
-        let mut out = first;
-        // Index records: per (index, branch), the chain start
-        // is the old_head no record in the group names as its
-        // new_commit; the chain end is the new_commit no
-        // record names as its old_head.
-        let mut groups: Vec<(String, String)> = Vec::new();
-        for rec in out
-            .index_entries
-            .iter()
-            .chain(second.index_entries.iter())
-        {
-            let key = (rec.index_id.clone(), rec.branch.clone());
-            if !groups.contains(&key) {
-                groups.push(key);
-            }
-        }
-        let mut index_entries: Vec<IndexEntryRebind> = Vec::new();
-        for (index_id, branch) in &groups {
-            let mut recs: Vec<IndexEntryRebind> = out
-                .index_entries
-                .iter()
-                .chain(second.index_entries.iter())
-                .filter(|r| &r.index_id == index_id && &r.branch == branch)
-                .cloned()
-                .collect();
-            let start = recs
-                .iter()
-                .find(|r| !recs.iter().any(|o| o.new_commit == r.old_head))
-                .map(|r| r.old_head.clone());
-            let end = recs
-                .iter()
-                .find(|r| !recs.iter().any(|o| o.old_head == r.new_commit))
-                .map(|r| r.new_commit.clone());
-            if let (Some(start), Some(end)) = (start, end) {
-                for rec in &mut recs {
-                    rec.old_head = start.clone();
-                    rec.new_commit = end.clone();
-                }
-            }
-            index_entries.extend(recs);
-        }
-        out.index_entries = index_entries;
-        // Assembly records: fold chains per (assembly,
-        // position) in pass order.
-        let mut assembly_entries: Vec<AssemblyEntryRebind> = out.assembly_entries;
-        for rec in second.assembly_entries {
-            match assembly_entries.iter_mut().find(|r| {
-                r.assembly_id == rec.assembly_id && r.position == rec.position
-            }) {
-                Some(existing) => {
-                    existing.new_entry = rec.new_entry;
-                }
-                None => assembly_entries.push(rec),
-            }
-        }
-        out.assembly_entries = assembly_entries
-            .into_iter()
-            .filter(|r| r.old_entry != r.new_entry)
-            .collect();
-        out.showroom_pins.extend(second.showroom_pins);
-        out
-    }
-
-    /// The settle half of the provisional caliber: a draft
-    /// the entries were waiting for has FORMALIZED (in place
-    /// — the row itself turned normal and took its number),
-    /// so every entry marked as waiting for it is re-pinned
-    /// to the formalized version (locked, the number it was
-    /// just given) and the mark comes off. Called from every
-    /// formalize path (`publish_draft`,
-    /// `publish_working_draft`, `insert_working_at`, and the
-    /// generic status / restore transitions into normal) —
-    /// an entry whose mark names another draft, or whose
-    /// module no longer matches the draft's module (the entry
-    /// was re-anchored elsewhere while it waited), is not
-    /// this formalization's to settle. Index writes follow
-    /// the standing discipline: one new commit per affected
-    /// branch head; assemblies are rewritten in place.
-    /// Best-effort by design: the formalize itself has
-    /// already landed when this runs, so a failure here is
-    /// reported but never unpublishes the version. Since
-    /// audit F4 (2026-12-04) a failure is also never just
-    /// swallowed: the formalize call sites go through
-    /// `settle_provisional_best_effort`, which parks the
-    /// version id in the settings todo below, and this
-    /// entry first retries whatever the todo still holds —
-    /// the scan is idempotent, so a retry can only finish
-    /// what an earlier failure left half-done.
-    pub(crate) fn settle_provisional_on_formalize(
-        &self,
-        formalized: &VersionRec,
-        author: &str,
-    ) -> SResult<()> {
-        let _ = self.drain_pending_provisional_settles(author, Some(&formalized.id));
-        self.settle_provisional_scan(formalized, author)
-    }
-
-    /// The formalize call sites' settle seat (audit F4):
-    /// run the settle, and on failure leave a trace —
-    /// a log line plus the version id parked in the
-    /// settings todo (`provisional_settle_pending`) for
-    /// the retry drains (the next formalize, Store::open,
-    /// or an explicit `retry_pending_provisional_settles`
-    /// call). Never fails the caller: the formalize has
-    /// landed, and unpublishing over a settle is not on
-    /// the table (user ruling 2026-12-03's best-effort
-    /// posture, now with a memory).
-    pub(crate) fn settle_provisional_best_effort(
-        &self,
-        formalized: &VersionRec,
-        author: &str,
-    ) {
-        if let Err(e) = self.settle_provisional_on_formalize(formalized, author) {
-            eprintln!(
-                "provisional settle failed for version {} (parked for retry): {e}",
-                formalized.id
-            );
-            let _ = self.note_pending_provisional_settle(&formalized.id);
-        }
-    }
-
-    /// The explicit retry entry for parked settles (audit
-    /// F4): settle every todo id whose version now stands
-    /// published; ids that cannot be settled yet stay
-    /// parked (a version read error is indistinguishable
-    /// from a transient failure, so nothing is silently
-    /// forgotten). Returns how many settles completed.
-    /// Store::open calls this best-effort; any caller may
-    /// call it any time (the scan is idempotent).
-    pub fn retry_pending_provisional_settles(&self, author: &str) -> SResult<usize> {
-        self.drain_pending_provisional_settles(author, None)
-    }
-
-    /// One drain pass over the parked settle todo: settle
-    /// each parked version that currently stands normal,
-    /// keep the rest parked (a recalled version may
-    /// formalize again; an unreadable one is retried on a
-    /// later pass). `except` skips one id — the version a
-    /// caller is about to settle itself, so it is not
-    /// scanned twice in one call.
-    fn drain_pending_provisional_settles(
-        &self,
-        author: &str,
-        except: Option<&str>,
-    ) -> SResult<usize> {
-        let ids = self.pending_provisional_settle_ids()?;
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let mut settled = 0usize;
-        let mut remaining: Vec<String> = Vec::new();
-        for id in &ids {
-            if except == Some(id.as_str()) {
-                remaining.push(id.clone());
-                continue;
-            }
-            match self.get_version(id) {
-                Ok(v) if v.status == "normal" => {
-                    match self.settle_provisional_scan(&v, author) {
-                        Ok(()) => settled += 1,
-                        Err(_) => remaining.push(id.clone()),
+    /// Convert the provisional marks stock data still
+    /// carries (merge model rework, user ruling
+    /// 2026-12-05 01:32): the provisional mechanism is
+    /// retired — merges no longer write marks and nothing
+    /// settles them anymore — so every marked entry is
+    /// converted ONCE, here, to the identity-following
+    /// form the new model prescribes: an entry whose
+    /// waited draft still stands pins THAT draft (locked,
+    /// in the module and rendition the draft lives in
+    /// now; its substitution anchor becomes the draft's
+    /// number when the draft has one); an entry whose
+    /// draft is gone simply loses the mark and keeps
+    /// following where it stands. Runs at Store::open,
+    /// best-effort and idempotent: after one clean pass no
+    /// head or assembly entry carries a mark anymore.
+    pub fn migrate_legacy_provisional_marks(&self, author: &str) -> SResult<()> {
+        // First pass (read-only): count the marks and map
+        // every named draft to its current home.
+        let mut marked = 0usize;
+        let mut homes: std::collections::HashMap<String, (String, String, String)> =
+            std::collections::HashMap::new();
+        let mut collect = |entries: &[IndexEntry], marked: &mut usize| {
+            for e in entries {
+                if let Some(w) = &e.provisional {
+                    *marked += 1;
+                    let did = w.draft_id.0.clone();
+                    if !homes.contains_key(&did) {
+                        if let Ok(v) = self.get_version(&did) {
+                            if let Ok(r) = self.get_rendition(&v.rendition_id) {
+                                homes.insert(
+                                    did,
+                                    (r.unit_id, v.rendition_id.clone(), v.semver.clone()),
+                                );
+                            }
+                        }
                     }
                 }
-                _ => remaining.push(id.clone()),
             }
-        }
-        if remaining.len() != ids.len() {
-            self.store_pending_provisional_settle_ids(&remaining)?;
-        }
-        Ok(settled)
-    }
-
-    /// Park one version id in the settle todo (deduped).
-    fn note_pending_provisional_settle(&self, version_id: &str) -> SResult<()> {
-        let mut ids = self.pending_provisional_settle_ids()?;
-        if ids.iter().any(|i| i == version_id) {
-            return Ok(());
-        }
-        ids.push(version_id.to_string());
-        self.store_pending_provisional_settle_ids(&ids)
-    }
-
-    /// The parked settle todo: version ids whose
-    /// formalize-time settle failed and awaits a retry.
-    /// Stored as a JSON list under one settings key; a
-    /// corrupt value reads as an empty todo (the marks it
-    /// named stay visible on the entries themselves, and
-    /// the next failed settle re-parks its id).
-    fn pending_provisional_settle_ids(&self) -> SResult<Vec<String>> {
-        let raw: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM settings WHERE key='provisional_settle_pending'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        Ok(raw
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default())
-    }
-
-    fn store_pending_provisional_settle_ids(&self, ids: &[String]) -> SResult<()> {
-        if ids.is_empty() {
-            self.conn
-                .execute(
-                    "DELETE FROM settings WHERE key='provisional_settle_pending'",
-                    [],
-                )
-                .map_err(db_err)?;
-        } else {
-            self.conn
-                .execute(
-                    "INSERT INTO settings(key, value) VALUES('provisional_settle_pending', ?1) \
-                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    params![serde_json::to_string(ids).unwrap_or_default()],
-                )
-                .map_err(db_err)?;
-        }
-        Ok(())
-    }
-
-    /// The settle scan itself (see
-    /// `settle_provisional_on_formalize` for the caliber):
-    /// re-pin every entry waiting for `formalized` to it.
-    fn settle_provisional_scan(
-        &self,
-        formalized: &VersionRec,
-        author: &str,
-    ) -> SResult<()> {
-        let rend = self.get_rendition(&formalized.rendition_id)?;
-        self.rewrite_provisional_entries(author, "草稿转正改钉：条目改钉转正版本", |entry| {
-            let wait = entry.provisional.as_ref()?;
-            if wait.draft_id.0 != formalized.id
-                || wait.unit_id.0 != rend.unit_id
-                || entry.unit_id.0 != rend.unit_id
-            {
-                return None;
-            }
-            let mut next = entry.clone();
-            next.rendition_id = crate::model::Id(formalized.rendition_id.clone());
-            next.policy = crate::model::EntryPolicy::Locked {
-                version_id: crate::model::Id(formalized.id.clone()),
-            };
-            next.locked_semver = Some(formalized.semver.clone());
-            next.provisional = None;
-            Some(next)
-        })
-    }
-
-    /// The deletion half of the provisional caliber: the
-    /// draft an entry was waiting for is GONE (deleted
-    /// outright, or purged from the trash) without ever
-    /// formalizing — the entry keeps following the surviving
-    /// module's newest published version, and the mark comes
-    /// off: there is nothing left to wait for. Called from
-    /// the version hard-delete funnels (`delete_version`,
-    /// `trash_purge`); a draft merely sitting in the trash
-    /// still exists, so its entries keep waiting until the
-    /// purge. Best-effort like the settle: the deletion has
-    /// already landed when this runs.
-    pub(crate) fn unmark_provisional_on_draft_gone(
-        &self,
-        draft_id: &str,
-        author: &str,
-    ) -> SResult<()> {
-        self.rewrite_provisional_entries(author, "草稿已删：条目暂代标记解除", |entry| {
-            let wait = entry.provisional.as_ref()?;
-            if wait.draft_id.0 != draft_id {
-                return None;
-            }
-            let mut next = entry.clone();
-            next.provisional = None;
-            Some(next)
-        })
-    }
-
-    /// The shared scan behind the settle / unmark passes:
-    /// every branch head of every index plus every saved
-    /// assembly, applying `f` to each entry; a branch whose
-    /// entries change gets one new commit, assemblies are
-    /// rewritten in place.
-    fn rewrite_provisional_entries(
-        &self,
-        author: &str,
-        message: &str,
-        f: impl Fn(&IndexEntry) -> Option<IndexEntry>,
-    ) -> SResult<()> {
-        let indexes = self.list_indexes(None)?;
-        for index in &indexes {
+        };
+        for index in self.list_indexes(None)? {
             for branch in self.list_branches(&index.id)? {
-                let Some(head_id) = self.branch_head(&index.id, &branch)? else {
-                    continue;
-                };
-                let head = self.get_commit(&head_id)?;
-                let mut entries = head.entries.clone();
-                let mut hits: Vec<(usize, IndexEntry)> = Vec::new();
-                for (pos, entry) in entries.iter().enumerate() {
-                    if let Some(new_entry) = f(entry) {
-                        hits.push((pos, new_entry));
+                if let Some(head_id) = self.branch_head(&index.id, &branch)? {
+                    if let Ok(head) = self.get_commit(&head_id) {
+                        collect(&head.entries, &mut marked);
                     }
-                }
-                if !hits.is_empty() {
-                    for (pos, new_entry) in hits {
-                        entries[pos] = new_entry;
-                    }
-                    self.create_commit(&index.id, &branch, author, message, entries)?;
                 }
             }
         }
-        let asm_rows: Vec<(String, String)> = {
+        let asm_rows: Vec<String> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT id, entries_json FROM assemblies")
+                .prepare("SELECT entries_json FROM assemblies")
                 .map_err(db_err)?;
-            let mapped = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
                 .map_err(db_err)?;
-            mapped.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row.map_err(db_err)?);
+            }
+            v
         };
-        for (asm_id, entries_json) in &asm_rows {
-            let mut entries: Vec<IndexEntry> =
+        for entries_json in &asm_rows {
+            let entries: Vec<IndexEntry> =
                 serde_json::from_str(entries_json).unwrap_or_default();
-            let mut hits: Vec<(usize, IndexEntry)> = Vec::new();
-            for (pos, entry) in entries.iter().enumerate() {
-                if let Some(new_entry) = f(entry) {
-                    hits.push((pos, new_entry));
-                }
-            }
-            if !hits.is_empty() {
-                for (pos, new_entry) in hits {
-                    entries[pos] = new_entry;
-                }
-                self.conn
-                    .execute(
-                        "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
-                        params![asm_id, serde_json::to_string(&entries).unwrap_or_default()],
-                    )
-                    .map_err(db_err)?;
-            }
+            collect(&entries, &mut marked);
         }
+        if marked == 0 {
+            return Ok(());
+        }
+        self.scan_entries_rewrite(
+            author,
+            "暂代标记迁移：条目改钉所等草稿",
+            &|entry| {
+                let wait = entry.provisional.as_ref()?;
+                let mut next = entry.clone();
+                next.provisional = None;
+                if let Some((unit_id, rend_id, semver)) = homes.get(&wait.draft_id.0) {
+                    next.unit_id = crate::model::Id(unit_id.clone());
+                    next.rendition_id = crate::model::Id(rend_id.clone());
+                    next.policy = crate::model::EntryPolicy::Locked {
+                        version_id: crate::model::Id(wait.draft_id.0.clone()),
+                    };
+                    if !semver.is_empty() {
+                        next.locked_semver = Some(semver.clone());
+                    }
+                }
+                Some(next)
+            },
+        )?;
         Ok(())
     }
 
@@ -3741,16 +3221,6 @@ impl Store {
         tx.execute("DELETE FROM trash_items WHERE id=?1", params![rec.id])
             .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
-        if rec.kind == "version" {
-            // Provisional unmark (user ruling 2026-12-03):
-            // the purged row is gone for good — if it was a
-            // draft entries were waiting for, their marks
-            // come off (a draft merely sitting in the trash
-            // kept them: it still existed, and a restore
-            // resumes the wait). Best-effort: the purge has
-            // landed.
-            let _ = self.unmark_provisional_on_draft_gone(oid, "系统");
-        }
         Ok(rec)
     }
 }

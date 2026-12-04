@@ -172,6 +172,11 @@ pub(super) enum OrgShape {
     /// server's list while a session token stands, the
     /// local library's otherwise.
     LangMgmtSave { work_route: bool },
+    /// Base-language order save (base card, user ruling
+    /// 2026-12-05 01:37): the same landing shape as
+    /// LangMgmtSave — both outcomes re-read the order,
+    /// a failure additionally speaks.
+    BaseLangSave { work_route: bool },
 }
 
 /// Fill-in context for one TM org/showroom write (async
@@ -376,6 +381,17 @@ impl App {
                     RemoteKind::SettingsLanguages,
                     "settings",
                     "/v1/settings/languages".to_string(),
+                    work_route,
+                );
+            }
+            OrgShape::BaseLangSave { work_route } => {
+                if let Err(e) = &outcome {
+                    self.msg = e.clone().into_string();
+                }
+                let _ = self.remote_submit_read_fresh(
+                    RemoteKind::SettingsBaseLanguages,
+                    "settings",
+                    "/v1/settings/base-languages".to_string(),
                     work_route,
                 );
             }

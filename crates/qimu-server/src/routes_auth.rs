@@ -668,6 +668,65 @@ pub(crate) async fn put_languages(
     store
         .set_setting("languages", &json!(req.languages).to_string())
         .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
+    // Base-language table (user ruling 2026-12-05 01:37):
+    // a language that just entered the content list is
+    // appended to the END of the base order; the response
+    // names the appended codes so the caller can raise
+    // the one merged light notice.
+    let base_appended = store.sync_base_languages().map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "base_appended": base_appended })))
+}
+
+/// The base-language order (user ruling 2026-12-05
+/// 01:37): a settings ordering SEPARATE from the
+/// content-language priority — it governs only which
+/// member of a binding set is the set's base version
+/// (and the fallback presentation when the shown
+/// language has no member). Codes are the wire form;
+/// `names` carries each code's display name from the
+/// content-language list for the settings card.
+pub(crate) async fn base_languages(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let _ = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    // Read-through sync, the local dispatcher's own
+    // rule: appends from any door stand in the table
+    // this read returns.
+    let _appended = store.sync_base_languages().map_err(bad)?;
+    let raw = store.get_setting("languages").map_err(bad)?;
+    let names: Vec<String> = raw
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
+    let codes = store.base_lang_order().map_err(bad)?;
+    let disp: Vec<String> = codes
+        .iter()
+        .map(|c| {
+            names
+                .iter()
+                .find(|n| lang_code_of(n) == *c)
+                .cloned()
+                .unwrap_or_else(|| c.clone())
+        })
+        .collect();
+    Ok(Json(json!({ "codes": codes, "names": disp })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct BaseLanguagesReq {
+    codes: Vec<String>,
+}
+
+pub(crate) async fn put_base_languages(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<BaseLanguagesReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    store.set_base_lang_order(&req.codes).map_err(bad)?;
+    let codes = store.base_lang_order().map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "codes": codes })))
 }
 

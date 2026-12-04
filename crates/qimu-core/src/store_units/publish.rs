@@ -345,13 +345,10 @@ impl Store {
                 .map_err(db_err)?;
             self.get_version(version_id)
         })?;
-        // Provisional settle (user ruling 2026-12-03):
-        // entries a draft-route merge left waiting for this
-        // draft are re-pinned to the version it just became.
-        // Best-effort — the publish has landed; a settle
-        // failure never unpublishes it, but is parked in the
-        // settings todo and retried (audit F4).
-        self.settle_provisional_best_effort(&published, author);
+        // No entry migration on formalize (merge model,
+        // user ruling 2026-12-05 01:32): entries pin the
+        // draft itself and resolve to this row directly —
+        // the retired provisional settle has no successor.
         Ok(published)
     }
 
@@ -414,13 +411,10 @@ impl Store {
                 .map_err(db_err)?;
             self.get_version(version_id)
         })?;
-        // Provisional settle (user ruling 2026-12-03):
-        // entries a draft-route merge left waiting for this
-        // draft are re-pinned to the version it just became.
-        // Best-effort — the publish has landed; a settle
-        // failure never unpublishes it, but is parked in the
-        // settings todo and retried (audit F4).
-        self.settle_provisional_best_effort(&published, _author);
+        // No entry migration on formalize (merge model,
+        // user ruling 2026-12-05 01:32): entries pin the
+        // draft itself and resolve to this row directly —
+        // the retired provisional settle has no successor.
         Ok(published)
     }
 
@@ -603,13 +597,10 @@ impl Store {
                     .collect(),
             ))
         })?;
-        // Provisional settle (user ruling 2026-12-03): entries
-        // a draft-route merge left waiting for this draft are
-        // re-pinned to the version it just became. Best-effort
-        // — the formalization has landed; a settle failure
-        // never unpublishes it, but is parked in the settings
-        // todo and retried (audit F4).
-        self.settle_provisional_best_effort(&converted, author);
+        // No entry migration on formalize (merge model,
+        // user ruling 2026-12-05 01:32): entries pin the
+        // draft itself and resolve to this row directly —
+        // the retired provisional settle has no successor.
         Ok((converted, shifts))
     }
 
@@ -1164,15 +1155,6 @@ impl Store {
                 params![id, now_ms()],
             )
             .map_err(db_err)?;
-        if published_ms == 0 {
-            // Provisional settle (user ruling 2026-12-03),
-            // best-effort like the publish paths': a failure
-            // is parked in the settings todo and retried, not
-            // swallowed (audit F4).
-            if let Ok(published) = self.get_version(id) {
-                self.settle_provisional_best_effort(&published, "系统");
-            }
-        }
         Ok(())
     }
 }

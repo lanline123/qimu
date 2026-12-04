@@ -361,8 +361,12 @@ impl LangSwitchMark {
 /// 2026-12-04 01:42).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum EntryCardMark {
-    /// 暂代 — the draft-merge provisional wait (wall).
-    Provisional,
+    /// 草稿 — the version this card presents stands as a
+    /// draft (wall + snapshot; computed from the presented
+    /// version's CURRENT status at presentation time,
+    /// never stored — merge model, user ruling
+    /// 2026-12-05 01:29).
+    Draft,
     /// 对偶散居 — counterparts scattered over versions (wall).
     Scattered,
     /// 旧版对偶 — counterpart borrowed from an earlier

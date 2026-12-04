@@ -1,35 +1,24 @@
-//! Coverage for the dual-route merge's ABSORB-route
-//! reference rebinds (user model ruling 2026-12-03):
-//! when a module is absorbed into a surviving module,
-//! references pinned to its versions — index entries,
-//! saved-assembly entries, non-live showroom pins —
-//! must RELEASE the dissolved module and re-bind to
-//! the survivor explicitly (a new commit on the index
-//! branch for index entries), never dangle and never
-//! merely fall back at resolution time. The migration
-//! rides the merge's composite undo: one Ctrl+Z rolls
-//! the rebinds back with the merge, the redo re-points
-//! them.
-//!
-//! Scope fences pinned here: an entry locked to a
-//! NON-candidate version of an absorbed line (an
-//! older version the merge does not carry) is not
-//! migrated — it has no born counterpart. The DRAFT
-//! route's reference handling lives in
-//! merge_draft_provisional.rs (user ruling 2026-12-03,
-//! option A as refined at 18:04): its entries are not
-//! re-pinned — the landing is an unnumbered draft —
-//! but re-anchored to follow the survivor at once,
-//! marked with the draft they wait for; the dual-route
-//! entry point performs that same re-anchor, pinned
-//! by the draft-route test below.
+//! Coverage for the merge's reference migration under
+//! the MERGE MODEL of user ruling 2026-12-05
+//! 01:25/01:29/01:32 (this file's previous form covered
+//! the retired absorb route's re-pins): references
+//! follow IDENTITY — the source's version rows MOVE
+//! into the survivor, so an entry locked to a source
+//! version keeps locking THAT version (only its unit /
+//! rendition pointers follow the row's move), a
+//! follow-latest entry converts to locking the draft
+//! its line's head became, and showroom pins — which
+//! name version ids only — are never migrated at all.
+//! The migration rides the merge's composite undo: one
+//! Ctrl+Z rolls it back with the merge, the redo
+//! re-applies it.
 //!
 //! Fixtures follow merge_dual_route.rs: real imports
 //! of a minimal synthetic deck, so every page is a
 //! genuine entity with a stored package.
 
 use qimu_core::import::ImportBlockSpec;
-use qimu_core::model::{EntryPolicy, Id, IndexEntry, ProvisionalWait};
+use qimu_core::model::{EntryPolicy, Id, IndexEntry};
 use qimu_core::semver::SemVer;
 use qimu_core::store::{LangSwitchItem, Store};
 use std::collections::BTreeSet;
@@ -329,7 +318,16 @@ fn locked(unit_id: &str, rend_id: &str, lang: &str, version_id: &str, semver: &s
 /// merge's one undo / redo rolls the migration back
 /// and forth with the merge itself.
 #[test]
-fn absorb_rebinds_references_and_undo_redo_roll_them() {
+fn direct_bind_repoints_entries_by_identity_and_undo_redo_roll_them() {
+    // Was: absorb_rebinds_references_and_undo_redo_roll_
+    // them — the absorb route BORN a new version in the
+    // survivor and re-pinned every reference to the born
+    // row (showroom pins included). The new model's
+    // simple case MOVES the source row: entries keep
+    // locking the same version id, pins are not migrated
+    // at all (they name version ids, which survive), and
+    // the locked entry's substitution anchor takes the
+    // TARGET version's number (binding same-number).
     let (_root, store) = temp_store("rebind");
     let group = store.create_group("G").unwrap();
     // Source B: English, v1.0.0, two pages.
@@ -338,10 +336,15 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
     let src_ver = store.get_version(&src_ver_id).unwrap();
     let src_ver = store.set_version_language(&src_ver.id, "en").unwrap();
     assert_eq!(src_ver.semver, "1.0.0");
-    // Target A: Chinese, two pages.
+    // Target A: Chinese, two pages — renumbered so the
+    // same-number rule is observable.
     let (tgt_id, tgt_rend_id, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
+    store
+        .renumber_version(&tgt_ver_id, SemVer::new(2, 0, 0))
+        .unwrap();
     let tgt_ver = store.get_version(&tgt_ver_id).unwrap();
+    assert_eq!(tgt_ver.semver, "2.0.0");
 
     // References pinned to the source version.
     let e_locked = locked(&src_id, &src_rend_id, "en", &src_ver.id, "1.0.0");
@@ -388,16 +391,19 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
         .merge_unit_dual_route(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1);
-    let born = created[0].clone();
-    assert_eq!(born.status, "normal");
-    assert_eq!(born.semver, "1.0.0");
-    assert_eq!(born.lang, "en");
-    let born_rend = store.get_rendition(&born.rendition_id).unwrap();
-    assert_eq!(born_rend.unit_id, tgt_id);
+    let bound = created[0].clone();
+    // Identity: the "created" row IS the source version.
+    assert_eq!(bound.id, src_ver.id);
+    assert_eq!(bound.status, "normal");
+    assert_eq!(bound.semver, "2.0.0", "the pair shares the target's number");
+    assert_eq!(bound.lang, "en");
+    let bound_rend = store.get_rendition(&bound.rendition_id).unwrap();
+    assert_eq!(bound_rend.unit_id, tgt_id);
 
     // The rebind records: two index entries (positions
     // 0 and 1 — the control entry on the target does not
-    // move), one assembly entry, one showroom pin.
+    // move), one assembly entry, NO showroom pin (pins
+    // name version ids and follow by construction).
     let idx_recs: Vec<_> = rebinds
         .index_entries
         .iter()
@@ -410,17 +416,24 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
     assert_ne!(rec0.new_commit, old_head);
     assert_eq!(rec0.old_entry, e_locked);
     assert_eq!(rec0.new_entry.unit_id.0, tgt_id);
-    assert_eq!(rec0.new_entry.rendition_id.0, born.rendition_id);
+    assert_eq!(rec0.new_entry.rendition_id.0, bound.rendition_id);
     assert!(matches!(
         &rec0.new_entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == born.id
+        EntryPolicy::Locked { version_id } if version_id.0 == src_ver.id
     ));
-    assert_eq!(rec0.new_entry.locked_semver.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        rec0.new_entry.locked_semver.as_deref(),
+        Some("2.0.0"),
+        "the substitution anchor takes the bound pair's shared number"
+    );
     let rec1 = idx_recs.iter().find(|r| r.position == 1).unwrap();
     assert_eq!(rec1.new_commit, rec0.new_commit, "one migration commit per branch head");
     assert_eq!(rec1.new_entry.unit_id.0, tgt_id);
-    assert_eq!(rec1.new_entry.rendition_id.0, born.rendition_id);
-    assert!(matches!(rec1.new_entry.policy, EntryPolicy::FollowLatest));
+    assert_eq!(rec1.new_entry.rendition_id.0, bound.rendition_id);
+    assert!(
+        matches!(rec1.new_entry.policy, EntryPolicy::FollowLatest),
+        "a follow-latest entry on the bound row's rendition keeps following"
+    );
     assert!(
         idx_recs.iter().all(|r| r.position != 2),
         "the control entry on the target never migrates"
@@ -430,13 +443,12 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
     assert_eq!(arec.assembly_id, asm_id);
     assert!(matches!(
         &arec.new_entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == born.id
+        EntryPolicy::Locked { version_id } if version_id.0 == src_ver.id
     ));
-    assert_eq!(rebinds.showroom_pins.len(), 1);
-    let prec = &rebinds.showroom_pins[0];
-    assert_eq!(prec.showroom_id, item.id);
-    assert_eq!(prec.old_version_id, src_ver.id);
-    assert_eq!(prec.new_version_id, born.id);
+    assert!(
+        rebinds.showroom_pins.is_empty(),
+        "pins name version ids only — nothing migrates them"
+    );
 
     // The branch head moved to the migration commit;
     // the old head's commit still holds the old entries
@@ -449,36 +461,36 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
     assert_eq!(new_commit.entries[2], e_control);
     let old_commit = store.get_commit(&old_head).unwrap();
     assert_eq!(old_commit.entries[0], e_locked);
-    // The migrated entries resolve to the born version
-    // in the surviving module (before the merge they
-    // would have resolved to nothing once the source
-    // dissolved).
+    // The migrated entries resolve to the moved version
+    // in the surviving module.
     let resolved = store
         .resolve_entry_version(&new_commit.entries[0])
         .unwrap()
         .unwrap();
-    assert_eq!(resolved.id, born.id);
+    assert_eq!(resolved.id, src_ver.id);
     let resolved_follow = store
         .resolve_entry_version(&new_commit.entries[1])
         .unwrap()
         .unwrap();
-    assert_eq!(resolved_follow.id, born.id);
-    // Assembly and pin now name the born version.
+    assert_eq!(resolved_follow.id, src_ver.id);
+    // Assembly still names the same version id; the pin
+    // never moved either.
     let asm_entries = store.assembly_entries(&asm_id).unwrap();
     assert!(matches!(
         &asm_entries[0].policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == born.id
+        EntryPolicy::Locked { version_id } if version_id.0 == src_ver.id
     ));
-    assert_eq!(store.showroom_pins(&item.id).unwrap(), vec![born.id.clone()]);
+    assert_eq!(store.showroom_pins(&item.id).unwrap(), vec![src_ver.id.clone()]);
 
-    // Language switching runs through the SURVIVOR:
-    // the migrated entry's English pages switch to the
-    // target's Chinese version by position, and the
-    // target's Chinese version switches back to the
-    // absorbed English one.
+    // Language switching runs through the SURVIVOR via
+    // the pair's EXPLICIT page bindings (the old absorb
+    // route switched by block position and wrote no
+    // rows): the moved entry's English pages switch to
+    // the target's Chinese version by position, and the
+    // target's Chinese version switches back.
     let out = store.lang_switch_resolve(
         &[LangSwitchItem {
-            version_id: born.id.clone(),
+            version_id: bound.id.clone(),
             pages: None,
         }],
         "zh",
@@ -486,10 +498,10 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
     let r = &out.entries[0];
     assert_eq!(r.state, "bound", "switch through the survivor: {r:?}");
     assert_eq!(r.home.as_ref().unwrap().version_id, tgt_ver.id);
-    let born_pages = page_ids(&born);
+    let bound_pages = page_ids(&bound);
     let tgt_pages = page_ids(&tgt_ver);
     assert_eq!(r.pairs.len(), 2);
-    assert_eq!(r.pairs[0].from_page_id, born_pages[0]);
+    assert_eq!(r.pairs[0].from_page_id, bound_pages[0]);
     assert_eq!(r.pairs[0].to_page_id, tgt_pages[0]);
     assert_eq!(r.pairs[1].to_page_id, tgt_pages[1]);
     let back = store.lang_switch_resolve(
@@ -500,11 +512,12 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
         "en",
     );
     assert_eq!(back.entries[0].state, "bound");
-    assert_eq!(back.entries[0].home.as_ref().unwrap().version_id, born.id);
+    assert_eq!(back.entries[0].home.as_ref().unwrap().version_id, bound.id);
 
     // One undo rolls the whole gesture back: source
     // resurrected, branch head back on the pre-merge
-    // commit, assembly and pin naming the source again.
+    // commit, assembly naming the source again — the pin
+    // never moved at any point.
     let created_snaps: Vec<_> = created
         .iter()
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
@@ -540,41 +553,34 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
         store.branch_head(&index.id, "main").unwrap().unwrap(),
         rec0.new_commit
     );
-    assert_eq!(store.showroom_pins(&item.id).unwrap(), vec![born.id.clone()]);
+    assert_eq!(store.showroom_pins(&item.id).unwrap(), vec![src_ver.id.clone()]);
     let asm_fwd = store.assembly_entries(&asm_id).unwrap();
     assert!(matches!(
         &asm_fwd[0].policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == born.id
+        EntryPolicy::Locked { version_id } if version_id.0 == src_ver.id
     ));
 }
 
-/// The draft route performs no RE-PINS — its landing
-/// is an unnumbered draft no reference may be pinned
-/// to — but its entries are re-anchored in the same
-/// gesture (user ruling 2026-12-03, option A as
-/// refined at 18:04, the handling
-/// merge_draft_provisional.rs pins for the dedicated
-/// draft entries): a same-language source dissolves
-/// into a draft of the target, and every entry that
-/// stood on it — Locked and FollowLatest alike —
-/// switches to following the target module at once,
-/// marked with the draft it waits for, in one
-/// migration commit the merge's undo / redo rolls
-/// back and forth. (This test previously asserted
-/// the pre-ruling fence — no reference handling at
-/// all on the draft route; that behavior was
-/// superseded by the ruling, and the assertion with
-/// it.)
+/// Entries follow the moved draft by identity (user
+/// ruling 2026-12-05 01:32). Was:
+/// draft_route_reanchors_entries_with_provisional_mark
+/// — entries were re-anchored to follow the target and
+/// marked with the draft they waited for, resolving in
+/// the interim to the target's published version. The
+/// provisional mechanism is retired: a same-language
+/// source's row becomes a draft of the target, and the
+/// entries pin THAT draft (locked entries keep their
+/// pin; a follow-latest entry converts to locking the
+/// head's draft), presenting the draft itself.
 #[test]
-fn draft_route_reanchors_entries_with_provisional_mark() {
+fn entries_follow_the_moved_draft_by_identity() {
     let (_root, store) = temp_store("draftscope");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
         import_one_unit(&store, &group.id, "src.pptx", &["源稿第一页", "源稿第二页"]);
     let src_ver = store.get_version(&src_ver_id).unwrap();
-    let (tgt_id, tgt_rend_id, tgt_ver_id) =
+    let (tgt_id, tgt_rend_id, _tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
-    let tgt_ver = store.get_version(&tgt_ver_id).unwrap();
     let e_locked = locked(&src_id, &src_rend_id, "zh", &src_ver.id, "1.0.0");
     let e_follow = entry(&src_id, &src_rend_id, "zh", EntryPolicy::FollowLatest, None);
     let index = store
@@ -595,15 +601,17 @@ fn draft_route_reanchors_entries_with_provisional_mark() {
         .unwrap();
     assert_eq!(created.len(), 1);
     let draft = created[0].clone();
+    // Identity: the draft IS the source version's row.
+    assert_eq!(draft.id, src_ver.id);
     assert_eq!(draft.status, "draft");
-    assert_eq!(draft.semver, "", "a draft is born unnumbered");
+    assert_eq!(draft.semver, "", "a draft carries no number");
+    assert_eq!(draft.rendition_id, tgt_rend_id);
     assert!(created_rends.is_empty());
     assert!(store.get_unit(&src_id).is_err());
 
-    // Both entries re-anchored in ONE migration
-    // commit: follow-latest on the target's rendition,
-    // the pin released (no number exists to pin to),
-    // marked with the born draft they wait for.
+    // Both entries migrated in ONE commit, by identity:
+    // both end up locking the moved draft, in the
+    // target, with NO provisional mark anywhere.
     let head_now = store.branch_head(&index.id, "main").unwrap().unwrap();
     assert_ne!(head_now, old_head);
     let idx_recs: Vec<_> = rebinds
@@ -611,11 +619,7 @@ fn draft_route_reanchors_entries_with_provisional_mark() {
         .iter()
         .filter(|r| r.index_id == index.id)
         .collect();
-    assert_eq!(idx_recs.len(), 2, "both entries re-anchor: {rebinds:?}");
-    let wait = ProvisionalWait {
-        unit_id: Id(tgt_id.clone()),
-        draft_id: Id(draft.id.clone()),
-    };
+    assert_eq!(idx_recs.len(), 2, "both entries migrate: {rebinds:?}");
     let rec0 = idx_recs.iter().find(|r| r.position == 0).unwrap();
     let rec1 = idx_recs.iter().find(|r| r.position == 1).unwrap();
     for (rec, old) in [(rec0, &e_locked), (rec1, &e_follow)] {
@@ -624,24 +628,33 @@ fn draft_route_reanchors_entries_with_provisional_mark() {
         assert_eq!(rec.old_entry, *old);
         assert_eq!(rec.new_entry.unit_id.0, tgt_id);
         assert_eq!(rec.new_entry.rendition_id.0, tgt_rend_id);
-        assert!(matches!(rec.new_entry.policy, EntryPolicy::FollowLatest));
-        assert_eq!(rec.new_entry.locked_semver, None);
-        assert_eq!(rec.new_entry.provisional.as_ref(), Some(&wait));
+        assert!(matches!(
+            &rec.new_entry.policy,
+            EntryPolicy::Locked { version_id } if version_id.0 == src_ver.id
+        ));
+        assert_eq!(rec.new_entry.provisional, None, "no provisional marks anymore");
     }
+    // The locked entry keeps its substitution anchor;
+    // the follow-latest entry's anchor becomes the head
+    // version's pre-merge number.
+    assert_eq!(rec0.new_entry.locked_semver.as_deref(), Some("1.0.0"));
+    assert_eq!(rec1.new_entry.locked_semver.as_deref(), Some("1.0.0"));
     assert!(rebinds.assembly_entries.is_empty());
     assert!(rebinds.showroom_pins.is_empty());
 
-    // The head carries the re-anchored entries; the old
+    // The head carries the migrated entries; the old
     // commit still holds the originals (history is
-    // never rewritten); interim resolution follows the
-    // target's newest published version.
+    // never rewritten); resolution presents the DRAFT
+    // itself (the old model presented the target's
+    // published version in the interim).
     let now = store.get_commit(&head_now).unwrap().entries;
     assert_eq!(now[0], rec0.new_entry);
     assert_eq!(now[1], rec1.new_entry);
     let old_commit = store.get_commit(&old_head).unwrap();
     assert_eq!(old_commit.entries, vec![e_locked.clone(), e_follow.clone()]);
     let resolved = store.resolve_entry_version(&now[0]).unwrap().unwrap();
-    assert_eq!(resolved.id, tgt_ver.id);
+    assert_eq!(resolved.id, draft.id);
+    assert_eq!(resolved.status, "draft");
 
     // One undo rolls the migration back with the
     // merge: source resurrected, head back on the
@@ -673,12 +686,16 @@ fn draft_route_reanchors_entries_with_provisional_mark() {
     );
 }
 
-/// An entry locked to an OLDER version of an absorbed
-/// line — not the line's head the merge carries — has
-/// no born counterpart and is NOT migrated, while the
-/// entry locked to the head re-pins to the born row.
+/// An entry locked to an OLDER version of the source
+/// line migrates by identity too. Was:
+/// locked_to_older_version_of_absorbed_line_is_not_
+/// migrated — the old absorb route carried only the
+/// line's head, so an older pin had no born counterpart
+/// and was fenced out. The new model moves EVERY
+/// version, so the fence is gone: this test now pins
+/// the opposite outcome on purpose.
 #[test]
-fn locked_to_older_version_of_absorbed_line_is_not_migrated() {
+fn locked_to_older_version_migrates_by_identity_too() {
     let (_root, store) = temp_store("olderpin");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, v1_id) =
@@ -703,17 +720,6 @@ fn locked_to_older_version_of_absorbed_line_is_not_migrated() {
             Some(&frag),
         )
         .unwrap();
-    // The insert primitive stamps a brand-new version
-    // with its rendition's BIRTH language (zh here) —
-    // the per-version language model leaves the line a
-    // version belongs to to its own stamp. The line
-    // this test exercises is the ENGLISH one, so the
-    // successor takes the line's stamp, exactly as v1
-    // did above (and as every real successor birth
-    // does from its seed version). Without the stamp
-    // the row resolves as a Chinese line and the merge
-    // quite correctly draft-routes it; the candidate
-    // selection was never the difference.
     let v2 = store.set_version_language(&v2.id, "en").unwrap();
     assert_eq!(v2.semver, "2.0.0");
     assert_eq!(v2.lang, "en");
@@ -736,19 +742,40 @@ fn locked_to_older_version_of_absorbed_line_is_not_migrated() {
     let (created, _created_rends, rebinds) = store
         .merge_unit_dual_route(&tgt_id, &src_id, "tester")
         .unwrap();
-    assert_eq!(created.len(), 1);
-    let born = &created[0];
-    assert_eq!(born.semver, "2.0.0", "the line's head is the absorb candidate");
+    // Two versions on the source: no direct bind — both
+    // rows became drafts of the target, by identity.
+    assert_eq!(created.len(), 2);
+    assert!(created.iter().all(|v| v.status == "draft"));
     let idx_recs: Vec<_> = rebinds
         .index_entries
         .iter()
         .filter(|r| r.index_id == index.id)
         .collect();
-    assert_eq!(idx_recs.len(), 1, "only the head's entry migrates: {rebinds:?}");
-    assert_eq!(idx_recs[0].position, 1);
+    assert_eq!(idx_recs.len(), 2, "both pins migrate by identity: {rebinds:?}");
+    let rec_old = idx_recs.iter().find(|r| r.position == 0).unwrap();
     assert!(matches!(
-        &idx_recs[0].new_entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == born.id
+        &rec_old.new_entry.policy,
+        EntryPolicy::Locked { version_id } if version_id.0 == v1.id
     ));
-    assert_eq!(idx_recs[0].new_entry.locked_semver.as_deref(), Some("2.0.0"));
+    assert_eq!(rec_old.new_entry.locked_semver.as_deref(), Some("1.0.0"));
+    let rec_head = idx_recs.iter().find(|r| r.position == 1).unwrap();
+    assert!(matches!(
+        &rec_head.new_entry.policy,
+        EntryPolicy::Locked { version_id } if version_id.0 == v2.id
+    ));
+    assert_eq!(rec_head.new_entry.locked_semver.as_deref(), Some("2.0.0"));
+    // Both entries resolve to the drafts they pin.
+    let head = store
+        .branch_head(&index.id, "main")
+        .unwrap()
+        .unwrap();
+    let entries = store.get_commit(&head).unwrap().entries;
+    for (pos, want) in [(0usize, &v1.id), (1usize, &v2.id)] {
+        let resolved = store
+            .resolve_entry_version(&entries[pos])
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.id, *want);
+        assert_eq!(resolved.status, "draft");
+    }
 }

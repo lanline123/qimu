@@ -122,6 +122,141 @@ impl App {
         );
     }
 
+    /// The base card's first-read door: the same TM shape
+    /// as the language manager's read — the work route
+    /// (the local dispatcher answers for a purely local
+    /// library) while no session stands, the server's
+    /// copy while one does, since the base table is the
+    /// organization's presentation rule.
+    fn base_mgmt_reload_async(&mut self) {
+        if matches!(self.settings.base_mgmt_state, CallState::Pending { .. }) {
+            return;
+        }
+        if let Some(after) = self.settings.base_mgmt_retry_after {
+            if std::time::Instant::now() < after {
+                return;
+            }
+        }
+        let submitted = self.remote_submit_read_fresh(
+            RemoteKind::SettingsBaseLanguages,
+            "settings",
+            "/v1/settings/base-languages".to_string(),
+            self.token.is_none(),
+        );
+        match submitted {
+            SubmitResult::Flight(token) => {
+                self.settings.base_mgmt_state = CallState::Pending {
+                    token,
+                    started: std::time::Instant::now(),
+                };
+            }
+            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
+                self.on_settings_read_landed(RemoteEvent {
+                    token: 0,
+                    kind: RemoteKind::SettingsBaseLanguages,
+                    res_key: "settings".to_string(),
+                    session_gen: self.session_gen,
+                    knocked: false,
+                    outcome: Err(fail),
+                });
+            }
+        }
+    }
+
+    /// Write the base order back through the language
+    /// manager's channel choice, then re-read what stands
+    /// (see `OrgShape::BaseLangSave`).
+    fn base_mgmt_save(&mut self, codes: Vec<String>) {
+        let work_route = self.token.is_none();
+        if work_route && self.local.is_none() && self.active.is_none() {
+            self.msg = tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string();
+            return;
+        }
+        let channel = if work_route {
+            OrgChannel::WorkAny
+        } else {
+            OrgChannel::Rest
+        };
+        self.org_write_submit(
+            channel,
+            "PUT",
+            "/v1/settings/base-languages".to_string(),
+            Some(json!({ "codes": codes })),
+            OrgWriteCtx::new("settings:base-languages")
+                .shape(OrgShape::BaseLangSave { work_route })
+                .mergeable(),
+        );
+    }
+
+    /// 设置 → 个人偏好 → 基准语言 (user ruling 2026-12-05
+    /// 01:37): an ordering table SEPARATE from the
+    /// content-language priority — position 1 is the
+    /// first base; a binding set's base version is the
+    /// member earliest in this order, and a presentation
+    /// language with no member in the set falls back to
+    /// the base version under a 缺译 mark. It governs
+    /// nothing else: the in-use three-key derivation and
+    /// the Swap promotion never read it, and it never
+    /// reads them. Rows reorder by the shared graceful
+    /// drag (`widgets::sort_rows` — the dragged row rides
+    /// the pointer with a lift, the others slide to open
+    /// the slot); the order saves on drop.
+    pub(crate) fn settings_base_languages(&mut self, ui: &mut egui::Ui) {
+        if self.settings.base_mgmt.is_none() {
+            self.base_mgmt_reload_async();
+        }
+        let pairs = self.settings.base_mgmt.clone().unwrap_or_default();
+        let mut dropped: Option<Vec<String>> = None;
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "基准语言",
+                "条目引用的版本集合按此序取基准版本：第 1 位最优先；呈现语言在集合里没有版本时，回落显示基准版本并标缺译。与内容语言优先级分开，互不影响。拖动行排序，松手即保存。",
+            );
+            if pairs.is_empty() {
+                ui.label(
+                    egui::RichText::new(tr("正在读取…"))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            } else {
+                let rows: Vec<SortRow> = pairs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (code, name))| SortRow {
+                        key: code.clone(),
+                        label: if name == code {
+                            name.clone()
+                        } else {
+                            format!("{name}（{code}）")
+                        },
+                        badge: if i == 0 {
+                            Some(tr("第一基准").to_string())
+                        } else {
+                            None
+                        },
+                    })
+                    .collect();
+                dropped = sort_rows(ui, &mut self.settings.base_sort, &rows, 34.0);
+            }
+        });
+        if let Some(order) = dropped {
+            // The card's working copy takes the dropped
+            // order at once; the save's re-read confirms
+            // what actually stands.
+            if let Some(cur) = &self.settings.base_mgmt {
+                let mut next: Vec<(String, String)> = Vec::new();
+                for code in &order {
+                    if let Some(p) = cur.iter().find(|(c, _)| c == code) {
+                        next.push(p.clone());
+                    }
+                }
+                self.settings.base_mgmt = Some(next);
+            }
+            self.base_mgmt_save(order);
+        }
+    }
+
     /// 设置 → 外观与语言 → 内容语言管理 (language priority,
     /// user ruling 2026-12-02): the global content-language
     /// list managed as an ORDER — position 1 is the primary

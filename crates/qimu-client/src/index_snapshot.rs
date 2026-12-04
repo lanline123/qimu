@@ -728,11 +728,22 @@ impl App {
                     } else {
                         unit_name.to_string()
                     };
-                    let mut marks = if ver.is_object() && s(&ver, "status") == "recalled" {
-                        vec![EntryCardMark::Recalled]
-                    } else {
-                        Vec::new()
-                    };
+                    let mut marks = Vec::new();
+                    if ver.is_object() && s(&ver, "status") == "recalled" {
+                        marks.push(EntryCardMark::Recalled);
+                    }
+                    // 草稿 badge (merge model, user ruling
+                    // 2026-12-05 01:29): a pre-merge tag or
+                    // snapshot pins a source version the
+                    // merge turned into a draft — the as-of
+                    // resolution now reaches that very row
+                    // (the core's global pinned fallback),
+                    // and the card badges it from the row's
+                    // CURRENT status, so formalizing the
+                    // draft clears the badge on its own.
+                    if ver.is_object() && s(&ver, "status") == "draft" {
+                        marks.push(EntryCardMark::Draft);
+                    }
                     // Review mark (user ruling 2026-12-04
                     // 22:37): the same propagation as the
                     // live wall — the chip follows the

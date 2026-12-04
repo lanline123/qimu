@@ -175,10 +175,13 @@ impl App {
         );
         match merge_resp {
             Ok(v) => {
-                // A created row at formal status means a
-                // foreign line was absorbed as a published
-                // version, not born as a draft — the
-                // confirmation message says which happened.
+                // A moved row at formal status means the
+                // merge took the direct-bind case (the one
+                // whole-merge judgment of the 2026-12-05
+                // model); every other case turned the
+                // source's versions into drafts of the
+                // target — the confirmation message says
+                // which happened.
                 let absorbed = v
                     .get("versions")
                     .and_then(|vs| vs.as_array())
@@ -213,12 +216,12 @@ impl App {
                         .iter()
                         .filter_map(|id| local.undo_snapshot_rendition(id))
                         .collect();
-                    // The absorb route's reference rebinds
-                    // (the store migrated every reference
-                    // pinned to an absorbed version onto
-                    // the surviving module): the undo entry
-                    // carries them so the one Ctrl+Z rolls
-                    // the migration back with the merge.
+                    // The merge's reference rebinds (the
+                    // store migrated every reference by
+                    // identity onto the surviving module):
+                    // the undo entry carries them so the one
+                    // Ctrl+Z rolls the migration back with
+                    // the merge.
                     let rebinds: MergeRebinds = v
                         .get("rebinds")
                         .and_then(|r| serde_json::from_value(r.clone()).ok())
@@ -243,7 +246,7 @@ impl App {
                     craft_i18n::fmt(tr("已并入《{target}》"), &[("target", &target_name)])
                 } else {
                     craft_i18n::fmt(
-                        tr("已并入《{target}》，并生成新草稿"),
+                        tr("已并入《{target}》，其版本已转为草稿"),
                         &[("target", &target_name)],
                     )
                 };

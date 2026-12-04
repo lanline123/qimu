@@ -925,3 +925,268 @@ impl App {
     }
 
 }
+
+// ----------------------------------------------------------------
+// SortRows — the reusable graceful drag-reorder row list
+// (user ruling 2026-12-05 01:44, the base-language
+// table's drag standard): the dragged row follows the
+// pointer with a slight lift (translucent fill, soft
+// shadow, ACCENT stroke — the site-wide drag visual
+// family), the other rows SLIDE to open the target slot
+// instead of jumping, and the drop lands with a short
+// settle glide. Built for the settings base-language
+// table; the content-language priority table can adopt
+// it later without change (this round wires only the
+// base table).
+//
+// egui's frame model shapes the implementation, stated
+// plainly: there is no retained scene graph, so the
+// "animation" is per-frame state — each row carries an
+// animated y offset that lerps toward its displacement
+// goal every frame (exponential approach, ~14/s), with
+// repaints requested while any offset is still
+// travelling. The dragged row is painted LAST, at the
+// pointer, over the list; its slot stays behind as the
+// opening the others slide around. What this cannot do
+// within one frame is true physics (velocity, springs
+// with overshoot) — the motion is a critically-damped
+// glide, which reads as the same gesture.
+
+/// One row of a `sort_rows` list: a stable key (the
+/// caller maps keys back to its records), the label the
+/// row shows, and an optional badge (the base table
+/// badges its first row 第一基准）.
+pub(super) struct SortRow {
+    pub key: String,
+    pub label: String,
+    pub badge: Option<String>,
+}
+
+/// The drag/animation state of one `sort_rows` list.
+/// The CALLER owns it (one per list) so the motion
+/// survives across frames; nothing in it is persisted.
+#[derive(Default)]
+pub(super) struct SortRowsState {
+    drag_key: Option<String>,
+    drag_from: usize,
+    drag_slot: usize,
+    grab_dy: f32,
+    /// Per-key animated y offsets (the sliding rows and
+    /// the dropped row's settle glide share this map).
+    offsets: std::collections::HashMap<String, f32>,
+}
+
+/// Paint one list of rows at fixed pitch and run the
+/// drag. Returns the new key order on the frame the
+/// drag is dropped (and only then) — the caller saves
+/// it and re-reads its own rows in that order.
+pub(super) fn sort_rows(
+    ui: &mut egui::Ui,
+    state: &mut SortRowsState,
+    rows: &[SortRow],
+    row_h: f32,
+) -> Option<Vec<String>> {
+    if rows.is_empty() {
+        return None;
+    }
+    let gap = 4.0;
+    let pitch = row_h + gap;
+    let width = ui.available_width();
+    let total_h = pitch * rows.len() as f32 - gap;
+    let (area, _) =
+        ui.allocate_exact_size(egui::vec2(width, total_h), egui::Sense::hover());
+    let now = ui.input(|i| i.time);
+    let dt = ui.input(|i| i.unstable_dt).min(0.05);
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let slot_rect = |idx: usize| {
+        egui::Rect::from_min_size(
+            egui::pos2(area.left(), area.top() + idx as f32 * pitch),
+            egui::vec2(width, row_h),
+        )
+    };
+
+    // --- interaction: one drag-sense rect per row slot ---
+    let mut dropped: Option<Vec<String>> = None;
+    let mut any_drag_stopped = false;
+    for (idx, row) in rows.iter().enumerate() {
+        let resp = ui.interact(
+            slot_rect(idx),
+            egui::Id::new(("sort_rows_row", row.key.as_str())),
+            egui::Sense::drag(),
+        );
+        if resp.drag_started() && state.drag_key.is_none() {
+            state.drag_key = Some(row.key.clone());
+            state.drag_from = idx;
+            state.drag_slot = idx;
+            state.grab_dy = pointer
+                .map(|p| p.y - slot_rect(idx).top())
+                .unwrap_or(row_h / 2.0);
+            // The row's own slide offset is meaningless
+            // while it rides the pointer.
+            state.offsets.remove(&row.key);
+        }
+        if resp.drag_stopped() {
+            any_drag_stopped = true;
+        }
+    }
+    let dragging = state.drag_key.clone();
+    if let (Some(key), Some(p)) = (&dragging, pointer) {
+        // The target slot: the slot whose centre the
+        // dragged row's centre is nearest to.
+        let centre = p.y - state.grab_dy + row_h / 2.0;
+        let slot = ((centre - area.top() - row_h / 2.0) / pitch).round();
+        state.drag_slot = slot.clamp(0.0, (rows.len() - 1) as f32) as usize;
+        let released = any_drag_stopped || !ui.input(|i| i.pointer.primary_down());
+        if released {
+            let from = state.drag_from;
+            let to = state.drag_slot;
+            let mut order: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+            if from < order.len() {
+                let k = order.remove(from);
+                order.insert(to.min(order.len()), k);
+            }
+            // The settle glide: the dropped row starts
+            // its landing from where the pointer let go,
+            // offset against its new slot, and the shared
+            // offset animation carries it home.
+            let visual_top = p.y - state.grab_dy;
+            let home_top = area.top() + to as f32 * pitch;
+            state
+                .offsets
+                .insert(key.clone(), visual_top - home_top);
+            state.drag_key = None;
+            if order.iter().map(|k| k.as_str()).collect::<Vec<_>>()
+                != rows.iter().map(|r| r.key.as_str()).collect::<Vec<_>>()
+                || from != to
+            {
+                dropped = Some(order);
+            }
+        }
+    }
+
+    // --- animation: offsets glide toward their goals ---
+    let k = 1.0 - (-dt * 14.0).exp();
+    let mut travelling = dragging.is_some();
+    {
+        // Displacement goals while a drag stands.
+        let goals: std::collections::HashMap<String, f32> = match &dragging {
+            Some(key) => {
+                let mut g = std::collections::HashMap::new();
+                for (idx, row) in rows.iter().enumerate() {
+                    if &row.key == key {
+                        continue;
+                    }
+                    let goal = if state.drag_from < state.drag_slot
+                        && idx > state.drag_from
+                        && idx <= state.drag_slot
+                    {
+                        -pitch
+                    } else if state.drag_slot < state.drag_from
+                        && idx >= state.drag_slot
+                        && idx < state.drag_from
+                    {
+                        pitch
+                    } else {
+                        0.0
+                    };
+                    g.insert(row.key.clone(), goal);
+                }
+                g
+            }
+            None => std::collections::HashMap::new(),
+        };
+        let keys: Vec<String> = rows.iter().map(|r| r.key.clone()).collect();
+        for key in &keys {
+            let goal = goals.get(key).copied().unwrap_or(0.0);
+            let cur = state.offsets.get(key).copied().unwrap_or(0.0);
+            if (goal - cur).abs() < 0.3 {
+                if goal == 0.0 {
+                    state.offsets.remove(key);
+                } else {
+                    state.offsets.insert(key.clone(), goal);
+                }
+            } else {
+                state.offsets.insert(key.clone(), cur + (goal - cur) * k);
+                travelling = true;
+            }
+        }
+        // Forget offsets of rows that left the list.
+        state.offsets.retain(|key, _| keys.contains(key));
+    }
+    if travelling {
+        ui.ctx().request_repaint();
+    }
+    let _ = now;
+
+    // --- paint: the resting rows, then the lifted one ---
+    let paint_row = |ui: &mut egui::Ui, rect: egui::Rect, row: &SortRow, lifted: bool| {
+        let painter = ui.painter();
+        if lifted {
+            // The lift: a soft shadow under a translucent
+            // fill with the ACCENT stroke — the site-wide
+            // drag family's own dress.
+            let shadow_rect = rect.translate(egui::vec2(0.0, 3.0));
+            painter.rect_filled(
+                shadow_rect,
+                egui::CornerRadius::same(6),
+                egui::Color32::from_black_alpha(46),
+            );
+            let mut fill = palette_color(PANEL_BG);
+            fill = egui::Color32::from_rgba_unmultiplied(fill.r(), fill.g(), fill.b(), 232);
+            painter.rect_filled(rect, egui::CornerRadius::same(6), fill);
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(6),
+                egui::Stroke::new(1.5, palette_color(ACCENT)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(6),
+                palette_color(HOVER_BG),
+            );
+        }
+        let inner = rect.shrink2(egui::vec2(10.0, 0.0));
+        let mut cui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        cui.label(
+            egui::RichText::new("≡")
+                .size(13.0)
+                .color(palette_color(TEXT_WEAK)),
+        );
+        cui.add_space(6.0);
+        cui.label(
+            egui::RichText::new(&row.label)
+                .strong()
+                .size(13.0)
+                .color(palette_color(TEXT_MAIN)),
+        );
+        if let Some(b) = &row.badge {
+            cui.add_space(6.0);
+            badge(&mut cui, b, BadgeTone::Ok);
+        }
+    };
+    for (idx, row) in rows.iter().enumerate() {
+        if dragging.as_deref() == Some(row.key.as_str()) {
+            continue;
+        }
+        let off = state.offsets.get(&row.key).copied().unwrap_or(0.0);
+        let rect = slot_rect(idx).translate(egui::vec2(0.0, off));
+        paint_row(ui, rect, row, false);
+    }
+    if let (Some(key), Some(p)) = (&dragging, pointer) {
+        if let Some(row) = rows.iter().find(|r| &r.key == key) {
+            let top = p.y - state.grab_dy;
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(area.left(), top),
+                egui::vec2(width, row_h),
+            );
+            paint_row(ui, rect, row, true);
+        }
+    }
+    dropped
+}

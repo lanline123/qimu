@@ -920,6 +920,10 @@ async fn main() {
             get(company_profile).put(put_company_profile),
         )
         .route("/v1/settings/languages", get(languages).put(put_languages))
+        .route(
+            "/v1/settings/base-languages",
+            get(base_languages).put(put_base_languages),
+        )
         .route("/v1/settings/glossary", get(get_glossary).put(put_glossary))
         .route(
             "/v1/settings/cache-policy",

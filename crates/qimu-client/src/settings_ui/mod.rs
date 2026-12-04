@@ -231,7 +231,7 @@ impl App {
         sections_for_context(self.user.is_some(), &self.role())
     }
 
-    fn select_settings_section(&mut self, name: &str) {
+    pub(super) fn select_settings_section(&mut self, name: &str) {
         let sections = self.settings_sections();
         if let Some(pos) = sections.iter().position(|x| *x == name) {
             self.settings.section = pos;
@@ -516,6 +516,86 @@ impl App {
                             retry: None,
                         };
                         self.settings.lang_mgmt_retry_after =
+                            Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                    }
+                }
+                // Base-language notice feed (user ruling
+                // 2026-12-05 01:37): every languages
+                // landing chains a fresh base-order read —
+                // a language that entered the list through
+                // ANY door (this card, #105's add, a
+                // translation target, an import) has been
+                // appended to the base table's end by the
+                // store side, and the base fill-in below
+                // diffs it into the one merged light
+                // notice. A gated or refused chain simply
+                // does not land; the settings card's own
+                // read retries at its own cadence.
+                if matches!(ev.outcome, Ok(_)) {
+                    let _ = self.remote_submit_read_fresh(
+                        RemoteKind::SettingsBaseLanguages,
+                        "settings",
+                        "/v1/settings/base-languages".to_string(),
+                        self.token.is_none(),
+                    );
+                }
+            }
+            RemoteKind::SettingsBaseLanguages => {
+                match ev.outcome {
+                    Ok(v) => {
+                        self.settings.base_mgmt_state = CallState::Idle;
+                        let codes: Vec<String> = v
+                            .get("codes")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let names: Vec<String> = v
+                            .get("names")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let pairs: Vec<(String, String)> = codes
+                            .iter()
+                            .cloned()
+                            .zip(names.iter().cloned())
+                            .collect();
+                        self.settings.base_mgmt = Some(pairs.clone());
+                        // The one merged light notice: codes
+                        // this client has not seen in the
+                        // base table before were appended
+                        // to its end by whichever door
+                        // brought the language in. The
+                        // FIRST read only seeds the known
+                        // set — a library already full of
+                        // languages is not news.
+                        if self.base_known.is_empty() {
+                            self.base_known = codes.clone();
+                        } else {
+                            let fresh: Vec<String> = pairs
+                                .iter()
+                                .filter(|(c, _)| !self.base_known.contains(c))
+                                .map(|(_, n)| n.clone())
+                                .collect();
+                            if !fresh.is_empty() && self.base_lang_notice.is_none() {
+                                self.base_lang_notice = Some(fresh);
+                            }
+                            self.base_known = codes;
+                        }
+                    }
+                    Err(e) => {
+                        self.settings.base_mgmt_state = CallState::Failed {
+                            err: e,
+                            retry: None,
+                        };
+                        self.settings.base_mgmt_retry_after =
                             Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
                     }
                 }
@@ -980,6 +1060,15 @@ pub(super) struct SettingsState {
     /// TM version retries at a human cadence instead).
     pub(super) lang_mgmt_state: CallState<()>,
     pub(super) lang_mgmt_retry_after: Option<std::time::Instant>,
+    // 基准语言排序（用户 2026-12-05 01:37 裁定）：与内容
+    // 语言优先级分开的一张排序表，只管条目对偶集合的
+    // 基准版本与回落呈现。工作副本是 (代码, 显示名) 对，
+    // 顺序即基准序；读槽与失败重试点照 lang_mgmt 的形状；
+    // 排序拖拽的进行态住在可复用的 SortRowsState 里。
+    pub(super) base_mgmt: Option<Vec<(String, String)>>,
+    pub(super) base_mgmt_state: CallState<()>,
+    pub(super) base_mgmt_retry_after: Option<std::time::Instant>,
+    pub(super) base_sort: SortRowsState,
     /// Async P1-B: pre-submit snapshots of the editable
     /// settings cards whose first reads now land
     /// asynchronously — a fill-in applies only while the
