@@ -164,12 +164,21 @@ impl App {
                 ),
                 _ => tr("翻译中…").to_string(),
             };
+            // The in-flight face is the ACTIVE face (accent
+            // fill + white glyph): `enabled` stays true here
+            // on purpose — the shared helper folds it into
+            // `.selected(enabled && selected)`, so passing
+            // false would force the greyed face back. The
+            // seat is still non-responsive while a batch
+            // runs: this branch returns right after drawing
+            // and the response is dropped, so no click can
+            // open the menu.
             icons.tool_with_tip(
                 ui,
                 ChromeIcon::Globe,
                 "AI 翻译",
                 tip.as_str(),
-                false,
+                true,
                 true,
                 true,
             );
@@ -192,7 +201,22 @@ impl App {
         let mut pick: Option<(String, String)> = None;
         egui::Popup::menu(&resp).show(|ui| {
             ui.set_min_width(156.0);
+            // The menu offers targets only: when every
+            // version the selection would translate already
+            // stands in ONE language, that language is not
+            // a target — the old #31 row's own rule (its
+            // list was the language list minus the shown
+            // version's language). A mixed selection keeps
+            // the full list; a version picked into its own
+            // language is still caught by the prep's
+            // same-language count for that version.
+            // Resolved inside the popup so the candidate
+            // walk runs only while the menu is open.
+            let srcs = self.translate_source_codes();
             for (code, name) in self.content_language_pairs() {
+                if srcs.len() == 1 && srcs[0] == code {
+                    continue;
+                }
                 if ui.button(name.clone()).clicked() {
                     pick = Some((code.clone(), name.clone()));
                     ui.close();
@@ -202,6 +226,46 @@ impl App {
         if let Some((code, name)) = pick {
             self.begin_translate_selection(code, name);
         }
+    }
+
+    /// The source languages of the versions the current
+    /// selection would translate, in first-seen order —
+    /// the toolbar menu's filter input, resolved through
+    /// the same candidate collection the prep worker runs
+    /// (direct versions, container entries, product
+    /// materials). A version the library does not hold
+    /// contributes nothing: the prep refuses it in any
+    /// case, so it cannot make the filter hide a target
+    /// some translatable version still needs. Empty when
+    /// the local library is not open or nothing resolves.
+    fn translate_source_codes(&self) -> Vec<String> {
+        let Some(local) = self.local.clone() else {
+            return Vec::new();
+        };
+        let (cands, _) =
+            collect_translate_candidates(&local, self.collect_translate_ask());
+        let store = local.store.lock().unwrap();
+        let mut codes: Vec<String> = Vec::new();
+        for (_, vid, _) in &cands {
+            let Ok(v) = store.get_version(vid) else {
+                continue;
+            };
+            let code = {
+                let own = lang_code_of(&v.lang);
+                if own.is_empty() {
+                    store
+                        .get_rendition(&v.rendition_id)
+                        .map(|r| lang_code_of(&r.lang))
+                        .unwrap_or_default()
+                } else {
+                    own
+                }
+            };
+            if !code.is_empty() && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        codes
     }
 
     /// Why the seat cannot start a run, when it cannot —
@@ -795,25 +859,20 @@ fn push_cand_refs(
     }
 }
 
-/// The prep worker: resolve the ask's containers against
+/// Resolve an ask into its candidate versions — one per
+/// version id, however many containers named it — against
 /// the local library (index details and product materials
 /// through the library's own assemblies; a product's deck
 /// materials through the local showroom list — a deck this
 /// library does not hold resolves to nothing and counts as
-/// refused), dedupe the candidate versions, and classify
-/// each against the target language under one store lock.
-/// A candidate whose version does not stand in this library
-/// is refused (server-held — materialize first, the 甲案
-/// rule); one already standing in the target language
-/// counts as same-language; one whose bound-language digest
-/// names the target counts as existing; the rest are
-/// missing and translate straight away.
-fn run_translate_prep(
+/// refused). The prep worker and the toolbar menu's
+/// source-language filter share this one resolution, so the
+/// two can never disagree about what the selection would
+/// translate. Returns the candidates and the refusal count.
+fn collect_translate_candidates(
     local: &crate::local_store::LocalStore,
     ask: TranslateAsk,
-    target_code: &str,
-    target_name: String,
-) -> TranslatePlan {
+) -> (Vec<(String, String, String)>, usize) {
     let mut cands: Vec<(String, String, String)> = Vec::new();
     let mut refused = 0usize;
     for (uid, vid, name) in &ask.direct {
@@ -873,6 +932,24 @@ fn run_translate_prep(
             true
         }
     });
+    (cands, refused)
+}
+
+/// The prep worker: classify each candidate against the
+/// target language under one store lock. A candidate whose
+/// version does not stand in this library is refused
+/// (server-held — materialize first, the 甲案 rule); one
+/// already standing in the target language counts as
+/// same-language; one whose bound-language digest names
+/// the target counts as existing; the rest are missing
+/// and translate straight away.
+fn run_translate_prep(
+    local: &crate::local_store::LocalStore,
+    ask: TranslateAsk,
+    target_code: &str,
+    target_name: String,
+) -> TranslatePlan {
+    let (cands, refused) = collect_translate_candidates(local, ask);
     let mut plan = TranslatePlan {
         missing: Vec::new(),
         existing: Vec::new(),
