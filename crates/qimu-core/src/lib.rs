@@ -9,6 +9,7 @@ pub mod assemble;
 pub mod auth;
 pub mod blob;
 pub mod blob_s3;
+pub mod control;
 pub mod import;
 pub mod langdetect;
 pub mod manifest;

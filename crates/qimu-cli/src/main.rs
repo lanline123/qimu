@@ -11,6 +11,7 @@ use qimu_core::pptx::{self, Package};
 use serde_json::{json, Value};
 use std::process::ExitCode;
 
+mod connect;
 mod lan;
 mod local;
 
@@ -194,6 +195,11 @@ enum Command {
     Lan {
         #[command(subcommand)]
         cmd: LanCommand,
+    },
+    /// 驱动正在运行的客户端（本地控制口，只读+导航；客户端未运行时明确报错）。
+    Connect {
+        #[command(subcommand)]
+        cmd: ConnectCommand,
     },
     /// Group spaces of my custom teams.
     GroupSpace,
@@ -736,6 +742,21 @@ enum MigrateCommand {
 enum EntitlementsCommand {
     /// 企业订阅状态：subscribed + 各功能开关（migration/products）。
     Show,
+}
+
+#[derive(Subcommand)]
+enum ConnectCommand {
+    /// 客户端状态与当前页。
+    Status,
+    /// 列库内对象概要（kind：index | unit | deck）。
+    List {
+        kind: String,
+    },
+    /// 让客户端打开指定对象的详情（kind：index | unit | deck）。
+    Open {
+        kind: String,
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2054,6 +2075,7 @@ fn run() -> Result<i32, String> {
             Ok(0)
         }
         Command::Lan { cmd } => lan_run(&cli.library, cli.json, cmd),
+        Command::Connect { cmd } => connect::connect_run(cmd),
         Command::GroupSpace => {
             print(&ctx.call("GET", "/v1/group-space", None)?);
             Ok(0)

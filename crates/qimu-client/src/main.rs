@@ -16,6 +16,7 @@ mod content_detail;
 mod content_drawer;
 mod content_history;
 mod content_light;
+mod control;
 mod deck_bar;
 mod direct_show;
 mod drag;
@@ -526,6 +527,13 @@ struct App {
     /// the update-check / LAN-discovery channel shape): carries
     /// the probed URL and whether the server answered at all.
     org_probe_rx: Option<std::sync::mpsc::Receiver<(String, bool)>>,
+    /// Local control port (2026-12-05): parsed, token-verified
+    /// requests from qimu-cli's `connect` group, forwarded by the
+    /// loopback server in control.rs and drained at the top of
+    /// every frame. None when the port could not be opened — the
+    /// failure is logged once at startup and the client simply
+    /// runs without the control channel.
+    control_rx: Option<std::sync::mpsc::Receiver<control::ControlRequest>>,
     /// The async TaskManager's UI-thread hub (async L0, DESIGN
     /// §2): every TM-managed remote call submits through it and
     /// its completions drain from it (remote.rs owns the whole
@@ -1410,6 +1418,10 @@ impl App {
         let (dc_tx, dc_rx) = std::sync::mpsc::channel();
         let (folder_del_tx, folder_del_rx) = std::sync::mpsc::channel();
         let (lan_tx, lan_rx) = std::sync::mpsc::channel();
+        // Local control port: opened before the first frame so a
+        // driver can attach from the moment the window exists;
+        // any failure leaves None (logged) and changes nothing.
+        let control_rx = control::start(cc.egui_ctx.clone());
         let lan_share_on = lan_share::load_lan_share_on();
         let lan_service = lan_share::LanService::new(lan_share_on);
         let lan_pending = lan_share::load_lan_pending();
@@ -1426,6 +1438,7 @@ impl App {
             org_cooldown_until: std::cell::Cell::new(None),
             org_cooldown_strikes: std::cell::Cell::new(0),
             org_probe_rx: None,
+            control_rx,
             remote: RemoteHub::new(cc.egui_ctx.clone()),
             session_gen: 0,
             add_url: String::new(),
@@ -2386,6 +2399,10 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         self.egui_ctx = Some(ctx.clone());
+        // Local control port: serve queued driver requests
+        // before anything draws, so an `open` lands its frame
+        // within this very frame.
+        self.drain_control_requests();
         self.frames += 1;
         // Collect finished thumbnail fetches and upload them as textures.
         // Perf P2 (2026-12-03): workers deliver decoded RGBA —
