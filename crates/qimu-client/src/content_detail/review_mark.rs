@@ -107,6 +107,10 @@ impl App {
                 self.showroom.stack.top(),
                 SrFrame::Deck(d) if d.view_lang.is_some()
             ),
+            Page::Products => matches!(
+                self.products.stack.top(),
+                ProductsFrame::Detail(d) if d.view_lang.is_some()
+            ),
             _ => false,
         };
         if switched {

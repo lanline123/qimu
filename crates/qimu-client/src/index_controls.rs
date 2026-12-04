@@ -337,6 +337,70 @@ impl App {
         } else {
             None
         };
+        // Toolbar Swap seat, product-detail mode (user
+        // ruling 2026-12-04 22:58): the same standing
+        // seat in detail mode, like the deck's — the
+        // open product's switch state read once here.
+        // The product holds no language of its own: the
+        // standing presentation follows the global
+        // preference, so the seat's standing language
+        // IS the preference; while a switch stands, the
+        // language captured at its apply (lang_stand)
+        // joins the menu as the way back.
+        let product_detail = self.page == Page::Products
+            && matches!(self.products.stack.top(), ProductsFrame::Detail(_));
+        let pd_view_lang = if product_detail {
+            match self.products.stack.top() {
+                ProductsFrame::Detail(d) => d.view_lang.clone(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let pd_switched = pd_view_lang.is_some();
+        let pd_stand = if product_detail {
+            match self.products.stack.top() {
+                ProductsFrame::Detail(d) => d.lang_stand.clone(),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let pd_cur_lang = pd_view_lang.clone().unwrap_or_else(|| self.pref_lang());
+        let pd_src_ok = product_detail
+            && matches!(self.products.stack.top(), ProductsFrame::Detail(d) if d.lang_src.is_some());
+        let pd_avail = if product_detail {
+            match self.products.stack.top() {
+                ProductsFrame::Detail(d) => d.lang_avail.clone(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut pd_langs: Vec<String> = pd_avail.clone().unwrap_or_default();
+        {
+            let prio = self.lang_priority_codes();
+            pd_langs.sort_by_key(|c| prio.iter().position(|p| p == c).unwrap_or(usize::MAX));
+        }
+        pd_langs.dedup();
+        if pd_switched && !pd_stand.is_empty() && !pd_langs.contains(&pd_stand) {
+            pd_langs.insert(0, pd_stand.clone());
+        }
+        let pd_foreign = pd_langs.iter().any(|c| *c != pd_cur_lang);
+        // Why the seat cannot open its menu on a product
+        // detail, when it cannot — the deck seat's gates,
+        // in the deck seat's order, in product wording.
+        let pd_tip: Option<&'static str> = if !product_detail {
+            None
+        } else if !pd_src_ok {
+            Some("此产品的材料不可逐条对位，暂不可切换")
+        } else if pd_avail.is_none() {
+            Some("材料不在本地库，暂不可切换")
+        } else if !pd_switched && !pd_foreign {
+            Some("暂无其他语言的绑定页")
+        } else {
+            None
+        };
         let (merge_ready, merge_reason) = if on_index {
             match self.index.stack.top() {
                 IndexFrame::Detail(d) => {
@@ -619,6 +683,7 @@ impl App {
             // re-lands it by the new preference.
             let mut lang_pick: Option<Option<String>> = None;
             let mut deck_pick: Option<Option<String>> = None;
+            let mut pd_pick: Option<Option<String>> = None;
             let mut pref_pick: Option<String> = None;
             let mut global_pick: Option<String> = None;
             if deck_detail {
@@ -722,6 +787,52 @@ impl App {
                         }
                     });
                 }
+            } else if product_detail {
+                let swap = if let Some(tip) = pd_tip {
+                    icons.tool_with_tip(
+                        ui,
+                        ChromeIcon::Swap,
+                        "切换语言",
+                        tip,
+                        false,
+                        pd_switched,
+                        true,
+                    )
+                } else {
+                    icons.tool(ui, ChromeIcon::Swap, "切换语言", true, pd_switched, true)
+                };
+                if pd_tip.is_none() {
+                    egui::Popup::menu(&swap).show(|ui| {
+                        ui.set_min_width(156.0);
+                        for code in &pd_langs {
+                            let name = self.lang_list_name(code);
+                            let label = if *code == pd_cur_lang {
+                                format!("✓ {name}")
+                            } else {
+                                name
+                            };
+                            if ui.add(egui::Button::new(label)).clicked() {
+                                // One pick, two effects
+                                // (user ruling 2026-12-04):
+                                // the product switch below,
+                                // and the pick's promotion
+                                // to the global preference.
+                                // A pick that changes no
+                                // switch state (the standing
+                                // row while unswitched, the
+                                // current row while
+                                // switched) only promotes.
+                                pref_pick = Some(code.clone());
+                                if pd_switched && *code == pd_stand {
+                                    pd_pick = Some(None);
+                                } else if *code != pd_cur_lang {
+                                    pd_pick = Some(Some(code.clone()));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                }
             } else {
                 let pairs = self.content_language_pairs();
                 if pairs.len() < 2 {
@@ -768,6 +879,11 @@ impl App {
             if let Some(pick) = deck_pick {
                 if pick != deck_view_lang {
                     self.deck_lang_switch(pick);
+                }
+            }
+            if let Some(pick) = pd_pick {
+                if pick != pd_view_lang {
+                    self.pd_lang_switch(pick);
                 }
             }
             if let Some(code) = pref_pick {

@@ -249,6 +249,14 @@ pub(super) enum RemoteKind {
     /// Product detail open GET (`open_product_detail`):
     /// res_key = product id.
     ProductsDetail,
+    /// Product detail language probe: the harvest
+    /// lang-resolve over all materials' items
+    /// (`probe_product_lang`); res_key = product id.
+    ProductLangProbe,
+    /// Product detail language apply: one lang-resolve
+    /// per ppt material (`pd_lang_switch`); res_key =
+    /// "{product id}:{material id}".
+    ProductLangApply,
     /// Review records: one leg of `review_records_load`:
     /// res_key = "live" | "rejected" | "sub:rejected" |
     /// "sub:expired".
@@ -1988,6 +1996,14 @@ impl App {
         } else {
             None
         };
+        let pd_lang_ctx = if matches!(
+            ev.kind,
+            RemoteKind::ProductLangProbe | RemoteKind::ProductLangApply
+        ) {
+            self.pd_lang_ctx.remove(&ev.token)
+        } else {
+            None
+        };
         // A superseded write's fabricated landing (write
         // coalescing line) announces itself here, beside
         // the context take-outs: the token leaves the set
@@ -2112,6 +2128,9 @@ impl App {
             | RemoteKind::ProductsDispatched
             | RemoteKind::ProductsFolders
             | RemoteKind::ProductsDetail => self.on_products_read_landed(ev),
+            RemoteKind::ProductLangProbe | RemoteKind::ProductLangApply => {
+                self.on_products_lang_landed(ev, pd_lang_ctx)
+            }
             RemoteKind::ReviewRecords | RemoteKind::ReviewManifest => {
                 self.on_review_read_landed(ev)
             }

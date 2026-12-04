@@ -1080,3 +1080,5 @@
 	已取消 {n} 个版本的复核标记	Review marks cleared on {n} versions
 	另有 {n} 个版本不在本地库中，已跳过	{n} more versions are not in the local library and were skipped
 	未找到可标记的版本	No markable versions found
+	此产品的材料不可逐条对位，暂不可切换	This product's materials cannot be aligned entry by entry; switching is unavailable for now
+	材料不在本地库，暂不可切换	The materials are not in the local library; switching is unavailable for now

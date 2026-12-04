@@ -413,6 +413,12 @@ impl App {
     /// on their own rails, so nothing double-fires.
     pub(super) fn on_content_language_promoted(&mut self) {
         self.index_covers.clear();
+        // Product wall covers follow the same rule:
+        // the per-language cache retires and the wall
+        // re-reads, so its cards present the new
+        // preference in place.
+        self.pd_covers.clear();
+        self.products.stale = true;
         self.refresh_work_lists(false, false, true);
         if let Some(local) = self.local.clone() {
             // Assembled through the assembly line's

@@ -744,6 +744,10 @@ struct App {
     /// Async P3: product-cache two-leg continuations, keyed
     /// by flight token (products_ui.rs).
     pd_cache_ctx: std::collections::HashMap<u64, PdCacheCtx>,
+    /// Async P3: product language probe / apply
+    /// continuations, keyed by flight token
+    /// (products_ui.rs).
+    pd_lang_ctx: std::collections::HashMap<u64, PdLangCtx>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -1001,6 +1005,11 @@ struct App {
     lan_saving: std::collections::HashSet<String>,
     lan_import: Option<(u64, String)>,
     index_covers: std::collections::HashMap<(String, String), IndexCover>,
+    /// Product wall covers resolved per presentation
+    /// language, keyed exactly like `index_covers` —
+    /// (product id, language code) — so a preference
+    /// change re-keys every lookup (products_ui.rs).
+    pd_covers: std::collections::HashMap<(String, String), IndexCover>,
     index_tags: std::collections::HashMap<String, String>,
     index_search_tags: BTreeMap<String, Vec<String>>,
     content: ContentState,
@@ -1461,6 +1470,7 @@ impl App {
             dialog_ctx: std::collections::HashMap::new(),
             ctor_ctx: std::collections::HashMap::new(),
             pd_cache_ctx: std::collections::HashMap::new(),
+            pd_lang_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),
@@ -1536,6 +1546,7 @@ impl App {
             cache_policy: json!({ "allowed": true, "mode": "allow", "max_mb": 500 }),
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
+            pd_covers: std::collections::HashMap::new(),
             index_tags: std::collections::HashMap::new(),
             index_search_tags: BTreeMap::new(),
             content: ContentState::default(),
