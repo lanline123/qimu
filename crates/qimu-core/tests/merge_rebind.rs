@@ -11,18 +11,25 @@
 //! the rebinds back with the merge, the redo re-points
 //! them.
 //!
-//! Scope fences pinned here: the DRAFT route performs
-//! no rebinds (its landing is unpublished), and an
-//! entry locked to a NON-candidate version of an
-//! absorbed line (an older version the merge does not
-//! carry) is not migrated — it has no born counterpart.
+//! Scope fences pinned here: an entry locked to a
+//! NON-candidate version of an absorbed line (an
+//! older version the merge does not carry) is not
+//! migrated — it has no born counterpart. The DRAFT
+//! route's reference handling lives in
+//! merge_draft_provisional.rs (user ruling 2026-12-03,
+//! option A as refined at 18:04): its entries are not
+//! re-pinned — the landing is an unnumbered draft —
+//! but re-anchored to follow the survivor at once,
+//! marked with the draft they wait for; the dual-route
+//! entry point performs that same re-anchor, pinned
+//! by the draft-route test below.
 //!
 //! Fixtures follow merge_dual_route.rs: real imports
 //! of a minimal synthetic deck, so every page is a
 //! genuine entity with a stored package.
 
 use qimu_core::import::ImportBlockSpec;
-use qimu_core::model::{EntryPolicy, Id, IndexEntry};
+use qimu_core::model::{EntryPolicy, Id, IndexEntry, ProvisionalWait};
 use qimu_core::semver::SemVer;
 use qimu_core::store::{LangSwitchItem, Store};
 use std::collections::BTreeSet;
@@ -541,21 +548,35 @@ fn absorb_rebinds_references_and_undo_redo_roll_them() {
     ));
 }
 
-/// The draft route performs NO rebinds: a same-language
-/// source dissolves into drafts of the target, and its
-/// entries are not re-pinned — the draft is unpublished
-/// and no reference may land on it. (The standing gap
-/// this line's audit records; the fence pins the scope
-/// boundary, not an endorsement.)
+/// The draft route performs no RE-PINS — its landing
+/// is an unnumbered draft no reference may be pinned
+/// to — but its entries are re-anchored in the same
+/// gesture (user ruling 2026-12-03, option A as
+/// refined at 18:04, the handling
+/// merge_draft_provisional.rs pins for the dedicated
+/// draft entries): a same-language source dissolves
+/// into a draft of the target, and every entry that
+/// stood on it — Locked and FollowLatest alike —
+/// switches to following the target module at once,
+/// marked with the draft it waits for, in one
+/// migration commit the merge's undo / redo rolls
+/// back and forth. (This test previously asserted
+/// the pre-ruling fence — no reference handling at
+/// all on the draft route; that behavior was
+/// superseded by the ruling, and the assertion with
+/// it.)
 #[test]
-fn draft_route_performs_no_rebinds() {
+fn draft_route_reanchors_entries_with_provisional_mark() {
     let (_root, store) = temp_store("draftscope");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
         import_one_unit(&store, &group.id, "src.pptx", &["源稿第一页", "源稿第二页"]);
     let src_ver = store.get_version(&src_ver_id).unwrap();
-    let (tgt_id, _tr, _tv) =
+    let (tgt_id, tgt_rend_id, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
+    let tgt_ver = store.get_version(&tgt_ver_id).unwrap();
+    let e_locked = locked(&src_id, &src_rend_id, "zh", &src_ver.id, "1.0.0");
+    let e_follow = entry(&src_id, &src_rend_id, "zh", EntryPolicy::FollowLatest, None);
     let index = store
         .create_index(
             "目录",
@@ -563,22 +584,92 @@ fn draft_route_performs_no_rebinds() {
             &group.id,
             "tester",
             "company",
-            vec![
-                locked(&src_id, &src_rend_id, "zh", &src_ver.id, "1.0.0"),
-                entry(&src_id, &src_rend_id, "zh", EntryPolicy::FollowLatest, None),
-            ],
+            vec![e_locked.clone(), e_follow.clone()],
         )
         .unwrap();
-    let _ = index;
+    let old_head = store.branch_head(&index.id, "main").unwrap().unwrap();
+
+    let snap = store.snapshot_unit(&src_id).unwrap();
     let (created, created_rends, rebinds) = store
         .merge_unit_dual_route(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1);
-    assert_eq!(created[0].status, "draft");
+    let draft = created[0].clone();
+    assert_eq!(draft.status, "draft");
+    assert_eq!(draft.semver, "", "a draft is born unnumbered");
     assert!(created_rends.is_empty());
-    assert!(
-        rebinds.is_empty(),
-        "the draft route must not rebind references: {rebinds:?}"
+    assert!(store.get_unit(&src_id).is_err());
+
+    // Both entries re-anchored in ONE migration
+    // commit: follow-latest on the target's rendition,
+    // the pin released (no number exists to pin to),
+    // marked with the born draft they wait for.
+    let head_now = store.branch_head(&index.id, "main").unwrap().unwrap();
+    assert_ne!(head_now, old_head);
+    let idx_recs: Vec<_> = rebinds
+        .index_entries
+        .iter()
+        .filter(|r| r.index_id == index.id)
+        .collect();
+    assert_eq!(idx_recs.len(), 2, "both entries re-anchor: {rebinds:?}");
+    let wait = ProvisionalWait {
+        unit_id: Id(tgt_id.clone()),
+        draft_id: Id(draft.id.clone()),
+    };
+    let rec0 = idx_recs.iter().find(|r| r.position == 0).unwrap();
+    let rec1 = idx_recs.iter().find(|r| r.position == 1).unwrap();
+    for (rec, old) in [(rec0, &e_locked), (rec1, &e_follow)] {
+        assert_eq!(rec.old_head, old_head);
+        assert_eq!(rec.new_commit, head_now, "one migration commit per branch head");
+        assert_eq!(rec.old_entry, *old);
+        assert_eq!(rec.new_entry.unit_id.0, tgt_id);
+        assert_eq!(rec.new_entry.rendition_id.0, tgt_rend_id);
+        assert!(matches!(rec.new_entry.policy, EntryPolicy::FollowLatest));
+        assert_eq!(rec.new_entry.locked_semver, None);
+        assert_eq!(rec.new_entry.provisional.as_ref(), Some(&wait));
+    }
+    assert!(rebinds.assembly_entries.is_empty());
+    assert!(rebinds.showroom_pins.is_empty());
+
+    // The head carries the re-anchored entries; the old
+    // commit still holds the originals (history is
+    // never rewritten); interim resolution follows the
+    // target's newest published version.
+    let now = store.get_commit(&head_now).unwrap().entries;
+    assert_eq!(now[0], rec0.new_entry);
+    assert_eq!(now[1], rec1.new_entry);
+    let old_commit = store.get_commit(&old_head).unwrap();
+    assert_eq!(old_commit.entries, vec![e_locked.clone(), e_follow.clone()]);
+    let resolved = store.resolve_entry_version(&now[0]).unwrap().unwrap();
+    assert_eq!(resolved.id, tgt_ver.id);
+
+    // One undo rolls the migration back with the
+    // merge: source resurrected, head back on the
+    // pre-merge commit, entries verbatim. Redo
+    // re-applies both.
+    let created_snaps: Vec<_> = created
+        .iter()
+        .map(|v| store.snapshot_version_row(&v.id).unwrap())
+        .collect();
+    store
+        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .unwrap();
+    assert!(store.get_unit(&src_id).is_ok());
+    assert_eq!(
+        store.branch_head(&index.id, "main").unwrap().unwrap(),
+        old_head
+    );
+    assert_eq!(
+        store.get_commit(&old_head).unwrap().entries,
+        vec![e_locked.clone(), e_follow.clone()]
+    );
+    store
+        .redo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .unwrap();
+    assert!(store.get_unit(&src_id).is_err());
+    assert_eq!(
+        store.branch_head(&index.id, "main").unwrap().unwrap(),
+        head_now
     );
 }
 
@@ -612,6 +703,20 @@ fn locked_to_older_version_of_absorbed_line_is_not_migrated() {
             Some(&frag),
         )
         .unwrap();
+    // The insert primitive stamps a brand-new version
+    // with its rendition's BIRTH language (zh here) —
+    // the per-version language model leaves the line a
+    // version belongs to to its own stamp. The line
+    // this test exercises is the ENGLISH one, so the
+    // successor takes the line's stamp, exactly as v1
+    // did above (and as every real successor birth
+    // does from its seed version). Without the stamp
+    // the row resolves as a Chinese line and the merge
+    // quite correctly draft-routes it; the candidate
+    // selection was never the difference.
+    let v2 = store.set_version_language(&v2.id, "en").unwrap();
+    assert_eq!(v2.semver, "2.0.0");
+    assert_eq!(v2.lang, "en");
     let (tgt_id, _tr, _tv) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
     let index = store
