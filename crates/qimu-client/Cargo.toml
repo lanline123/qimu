@@ -26,7 +26,7 @@ eframe = { version = "0.37", default-features = false, features = ["accesskit", 
 log = "0.4"
 egui = "0.37"
 # Match the workspace's egui revision so the native font provider uses the same epaint types.
-egui_system_font_provider = { git = "https://github.com/lanline123/egui.git", rev = "334b54caede362f37c5fb8fb3f000a362bd631a0" }
+egui_system_font_provider = { git = "https://github.com/lanline123/egui.git", rev = "9c76ce7bd736ad88e2a28bb492960faab3676c46" }
 fontique = { version = "0.11.1", default-features = false, features = ["system"] }
 egui_extras = { version = "0.37", default-features = false, features = ["svg"] }
 # winit is already in the tree — eframe builds against the
