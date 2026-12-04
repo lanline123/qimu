@@ -390,6 +390,14 @@ fn whole_line_split_rehomes_rendition_and_keeps_ids_numbers() {
     let asm = store
         .save_assembly("tester", "组装", &[locked(&uid, &re, &ve)])
         .unwrap();
+    // The committed rows are the split's baseline:
+    // creation-time language stamping (user ruling
+    // 2026-12-03) filled the fixtures' empty entry
+    // stamps from the versions they were created
+    // against, so the "untouched" comparisons below
+    // run against the committed entries, not the raw
+    // fixtures.
+    let committed = index_entries(&store, &idx.id);
 
     let record = store
         .split_out_language_line(&uid, "en", "全稿·英文")
@@ -444,10 +452,10 @@ fn whole_line_split_rehomes_rendition_and_keeps_ids_numbers() {
     assert_eq!(after.len(), 4);
     assert_eq!(after[0].unit_id.0, new_id);
     assert_eq!(after[0].rendition_id.0, re);
-    assert_eq!(after[1], entries[1], "the staying locked entry is untouched");
+    assert_eq!(after[1], committed[1], "the staying locked entry is untouched");
     assert_eq!(after[2].unit_id.0, new_id);
     assert_eq!(after[2].rendition_id.0, re);
-    assert_eq!(after[3], entries[3], "the staying follow entry is untouched");
+    assert_eq!(after[3], committed[3], "the staying follow entry is untouched");
     // Resolution still lands on the very same versions.
     assert_eq!(
         store.resolve_entry_version(&after[0]).unwrap().map(|v| v.id),
@@ -542,6 +550,9 @@ fn mixed_rendition_split_creates_twin_and_judges_the_working_draft() {
     let idx = store
         .create_index("索引", None, &group.id, "tester", "private", entries.clone())
         .unwrap();
+    // Baseline as in the whole-line test: the committed
+    // entries carry creation-time language stamps.
+    let committed = index_entries(&store, &idx.id);
 
     let record = store
         .split_out_language_line(&uid, "en", "全稿·英文")
@@ -587,10 +598,10 @@ fn mixed_rendition_split_creates_twin_and_judges_the_working_draft() {
     let after = index_entries(&store, &idx.id);
     assert_eq!(after[0].unit_id.0, new_id);
     assert_eq!(after[0].rendition_id.0, twin.id);
-    assert_eq!(after[1], entries[1]);
+    assert_eq!(after[1], committed[1]);
     assert_eq!(after[2].unit_id.0, new_id);
     assert_eq!(after[2].rendition_id.0, twin.id);
-    assert_eq!(after[3], entries[3]);
+    assert_eq!(after[3], committed[3]);
     assert_eq!(
         store.resolve_entry_version(&after[0]).unwrap().map(|v| v.id),
         Some(ve.id.clone())
@@ -665,6 +676,11 @@ fn split_undo_redo_roundtrip_restores_everything() {
         .save_assembly("tester", "组装", &[locked(&uid, &re, &ve)])
         .unwrap();
     let pre = store.snapshot_unit(&uid).unwrap();
+    // Baseline as in the whole-line test: undo/redo must
+    // restore the COMMITTED entries (with their
+    // creation-time language stamps), not the raw
+    // fixtures.
+    let committed = index_entries(&store, &idx.id);
 
     let record = store
         .split_out_language_line(&uid, "en", "全稿·英文")
@@ -689,7 +705,7 @@ fn split_undo_redo_roundtrip_restores_everything() {
         store.get_use_sel(&uid, &re).unwrap(),
         Some(ve.id.clone())
     );
-    assert_eq!(index_entries(&store, &idx.id), entries);
+    assert_eq!(index_entries(&store, &idx.id), committed);
     assert_eq!(
         store.assembly_entries(&asm).unwrap(),
         vec![locked(&uid, &re, &ve)]
@@ -727,12 +743,12 @@ fn split_undo_redo_roundtrip_restores_everything() {
     );
     let re_entries = index_entries(&store, &idx.id);
     assert_eq!(re_entries[0].unit_id.0, new_id);
-    assert_eq!(re_entries[1], entries[1]);
+    assert_eq!(re_entries[1], committed[1]);
 
     // And the redo's own undo works off the same record.
     store.undo_split_out_language_line(&record).unwrap();
     assert!(store.get_unit(&new_id).is_err());
-    assert_eq!(index_entries(&store, &idx.id), entries);
+    assert_eq!(index_entries(&store, &idx.id), committed);
 }
 
 #[test]
