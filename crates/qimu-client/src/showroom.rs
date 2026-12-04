@@ -1123,10 +1123,25 @@ impl App {
         // until `on_deck_read_landed` settles the pages and
         // runs the tail below. A submission-point refusal is
         // the read's failure verdict and lands at once.
+        //
+        // V2 (server-dependence audit 2026-12-04): the read
+        // rides the WORK channel, not the pure-REST seat it
+        // used before — the local dispatcher answers first,
+        // so a local deck's source index is read out of the
+        // local library and never touches the server (the
+        // indexes-never-touch-the-server red line), and a
+        // cold local deck no longer opens onto an empty page
+        // wall just because the server is down. An org deck
+        // whose source index this library does not hold
+        // falls through to REST — the org face's lawful
+        // dependence. This is the same seat the index open
+        // itself rides; holding is decided by the local
+        // dispatcher, so no second origin bookkeeping is
+        // needed here.
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
             d.pages_pending = true;
         }
-        match self.remote_submit_get(
+        match self.remote_submit_work_get(
             RemoteKind::DeckPages,
             &s(item, "id"),
             format!("/v1/indexes/{src}"),

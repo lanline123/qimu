@@ -20,15 +20,22 @@ pub(crate) fn parse_languages_list(raw: &str) -> Vec<String> {
 impl App {
     /// The first-read door of the language manager's read
     /// (async P1-B): the settings page's entry read rides
-    /// the TM — the channel choice is the one-list-per-store
-    /// rule (the organization server's list while a session
-    /// is attached, the local library's own list otherwise),
-    /// with the fill-in applying the payload exactly as the
-    /// synchronous read did (the manager's working copy, the
-    /// in-use code set and the shared loaded options in one
-    /// pass). The save path's verification re-read rides the
-    /// TM too since P2-C (a fresh, unmerged read submitted
-    /// from the write's landing — see `lang_mgmt_save`).
+    /// the TM. The read always takes the WORK route (V3,
+    /// server-dependence audit 2026-12-04): the local
+    /// dispatcher answers first with the local library's
+    /// own list — the same seat `refresh_local` reads — a
+    /// route this library does not hold falls through to
+    /// the server's copy, and the refresh sweep's profile
+    /// tail keeps the two in step. The old token flip (pure
+    /// REST while a session stood, work otherwise) made a
+    /// local setting's readability depend on the org
+    /// transport. The fill-in applies the payload exactly
+    /// as the synchronous read did (the manager's working
+    /// copy, the in-use code set and the shared loaded
+    /// options in one pass). The save path's verification
+    /// re-read rides the TM too since P2-C (a fresh,
+    /// unmerged read submitted from the write's landing —
+    /// see `lang_mgmt_save`).
     /// While a read is in flight — or in the short pause
     /// after a failure — re-entry submits nothing: the
     /// synchronous version retried on every frame of a dead
@@ -43,19 +50,11 @@ impl App {
                 return;
             }
         }
-        let submitted = if self.token.is_some() {
-            self.remote_submit_get(
-                RemoteKind::SettingsLanguages,
-                "settings",
-                "/v1/settings/languages".to_string(),
-            )
-        } else {
-            self.remote_submit_work_get(
-                RemoteKind::SettingsLanguages,
-                "settings",
-                "/v1/settings/languages".to_string(),
-            )
-        };
+        let submitted = self.remote_submit_work_get(
+            RemoteKind::SettingsLanguages,
+            "settings",
+            "/v1/settings/languages".to_string(),
+        );
         match submitted {
             SubmitResult::Flight(token) => {
                 self.settings.lang_mgmt_state = CallState::Pending {
@@ -290,6 +289,14 @@ impl App {
 
     pub(crate) fn settings_languages(&mut self, ui: &mut egui::Ui) {
         let is_super = self.role() == "super";
+        // V3 (server-dependence audit 2026-12-04): with no
+        // session attached, the list on this card is the
+        // local library's own copy and the local user is
+        // its owner — the card is fully editable then, and
+        // its save is answered locally (see the save's tail
+        // below), not held behind the super-admin notice
+        // that speaks for the organization server's copy.
+        let can_edit = is_super || self.token.is_none();
         let mut langs = parse_languages_list(&self.settings.languages_text);
         let mut save_langs = false;
 
@@ -299,7 +306,7 @@ impl App {
                 "内容语言清单",
                 "模块逐页绑定与整页语言切换的可选目标语言均取自这里；移除语言的既有绑定记录保留，恢复后重新可见。",
             );
-            if !is_super {
+            if !can_edit {
                 readonly_admin_notice(ui);
             }
             let mut remove_idx: Option<usize> = None;
@@ -333,7 +340,7 @@ impl App {
                                     if is_zh {
                                         badge(ui, "原文", BadgeTone::Ok);
                                     } else {
-                                        if is_super && ui.button("移除").clicked() {
+                                        if can_edit && ui.button("移除").clicked() {
                                             remove_idx = Some(idx);
                                         }
                                         badge(ui, "已启用", BadgeTone::Info);
@@ -351,7 +358,7 @@ impl App {
                 self.say(craft_i18n::fmt(tr("已从清单移除「{name}」"), &[("name", &removed)]));
             }
 
-            if is_super {
+            if can_edit {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_sized(
@@ -394,14 +401,33 @@ impl App {
             }
         });
 
-        if save_langs && self.require_org_online("保存内容语言") {
-            self.org_write_submit(
-                OrgChannel::Rest,
-                "PUT",
-                "/v1/settings/languages".to_string(),
-                Some(json!({ "languages": langs })),
-                OrgWriteCtx::new("settings:languages").refresh(OrgRefresh::All).mergeable(),
-            );
+        if save_langs {
+            if self.token.is_none() {
+                // No session: the local dispatcher's own
+                // languages route answers the write (V3) —
+                // the same work-any channel the language
+                // manager's save takes on this side of the
+                // door, with no online gate to refuse it.
+                self.org_write_submit(
+                    OrgChannel::WorkAny,
+                    "PUT",
+                    "/v1/settings/languages".to_string(),
+                    Some(json!({ "languages": langs })),
+                    OrgWriteCtx::new("settings:languages")
+                        .refresh(OrgRefresh::All)
+                        .mergeable(),
+                );
+            } else if self.require_org_online("保存内容语言") {
+                self.org_write_submit(
+                    OrgChannel::Rest,
+                    "PUT",
+                    "/v1/settings/languages".to_string(),
+                    Some(json!({ "languages": langs })),
+                    OrgWriteCtx::new("settings:languages")
+                        .refresh(OrgRefresh::All)
+                        .mergeable(),
+                );
+            }
         }
     }
 

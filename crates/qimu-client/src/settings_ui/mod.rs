@@ -118,7 +118,13 @@ fn readonly_admin_notice(ui: &mut egui::Ui) {
 
 pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static str> {
     if !signed_in {
-        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移"];
+        // 内容语言 rides along while signed out (V3,
+        // server-dependence audit 2026-12-04): there the
+        // list is a local setting — the local library holds
+        // its own copy and answers its reads and writes
+        // with no server at all. It stays last so this list
+        // remains a subsequence of SETTINGS_SECTIONS_ALL.
+        return vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言"];
     }
     let mut sections: Vec<&'static str> = vec![
         "个人偏好",
@@ -745,7 +751,7 @@ mod tests {
         let anon = sections_for_context(false, "member");
         assert_eq!(
             anon,
-            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移"]
+            vec!["个人偏好", "演示偏好", "离线缓存", "服务器", "本地迁移", "内容语言"]
         );
 
         let member = sections_for_context(true, "member");
