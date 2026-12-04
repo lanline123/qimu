@@ -101,6 +101,7 @@ fn submission(id: &str, submitter: &str, state: &str, scope: &str) -> Submission
         land_error: String::new(),
         folder_id: None,
         scope: scope.to_string(),
+        folder_name: String::new(),
     }
 }
 
