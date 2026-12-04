@@ -257,6 +257,24 @@ pub(super) fn compose_index_submit_msg(
     }
 }
 
+/// One row of a Swap language menu. The standing
+/// language's row is highlighted instead of carrying a
+/// check mark (user ruling 2026-12-05): light-blue fill
+/// (CHIP_BLUE_BG) + accent bold name. Every other row
+/// is a plain button.
+fn swap_lang_row(label: String, current: bool) -> egui::Button {
+    if current {
+        egui::Button::new(
+            egui::RichText::new(label)
+                .color(palette_color(ACCENT))
+                .strong(),
+        )
+        .fill(palette_color(CHIP_BLUE_BG))
+    } else {
+        egui::Button::new(label)
+    }
+}
+
 impl App {
     pub(super) fn index_toolbar(&mut self, ui: &mut egui::Ui) {
         let on_index = self.page == Page::Index;
@@ -656,8 +674,9 @@ impl App {
             // Swap button + language menu. The button face
             // never names the current language — the known
             // cost of the tool-row placement (user ruling
-            // 2026-12-03) — the menu carries the check, and
-            // each row's hover carries its coverage. While
+            // 2026-12-03) — the menu highlights the standing
+            // language's row, and each row's hover carries
+            // its coverage. While
             // a switched view stands this button stays
             // live (active face): it is the way back, and
             // the write buttons above all grey out.
@@ -677,8 +696,8 @@ impl App {
             // slots as well. Everywhere else the
             // seat is the preference's own entry: the menu
             // lists the content-language list in priority
-            // order with the check on the standing
-            // preference, and a pick only promotes — plus,
+            // order with the standing preference's row
+            // highlighted, and a pick only promotes — plus,
             // when a module detail stands open underneath,
             // re-lands it by the new preference.
             let mut lang_pick: Option<Option<String>> = None;
@@ -705,14 +724,12 @@ impl App {
                         ui.set_min_width(156.0);
                         for code in &deck_langs {
                             let name = self.lang_list_name(code);
-                            let label = if *code == deck_cur_lang {
-                                format!("✓ {name}")
-                            } else if *code == deck_own {
+                            let label = if *code == deck_own && *code != deck_cur_lang {
                                 format!("{name}（原文）")
                             } else {
                                 name
                             };
-                            if ui.add(egui::Button::new(label)).clicked() {
+                            if ui.add(swap_lang_row(label, *code == deck_cur_lang)).clicked() {
                                 // One pick, two effects
                                 // (user ruling 2026-12-04):
                                 // the deck switch below,
@@ -755,12 +772,8 @@ impl App {
                         ui.set_min_width(156.0);
                         for (code, counts) in &switch_langs {
                             let name = self.lang_list_name(code);
-                            let label = if *code == switch_current {
-                                format!("✓ {name}")
-                            } else {
-                                name.clone()
-                            };
-                            let resp = ui.button(label);
+                            let resp =
+                                ui.add(swap_lang_row(name.clone(), *code == switch_current));
                             let resp = match counts {
                                 Some(c) => resp.on_hover_text(lang_switch_hover(
                                     switch_total,
@@ -806,12 +819,7 @@ impl App {
                         ui.set_min_width(156.0);
                         for code in &pd_langs {
                             let name = self.lang_list_name(code);
-                            let label = if *code == pd_cur_lang {
-                                format!("✓ {name}")
-                            } else {
-                                name
-                            };
-                            if ui.add(egui::Button::new(label)).clicked() {
+                            if ui.add(swap_lang_row(name, *code == pd_cur_lang)).clicked() {
                                 // One pick, two effects
                                 // (user ruling 2026-12-04):
                                 // the product switch below,
@@ -857,12 +865,7 @@ impl App {
                     egui::Popup::menu(&swap).show(|ui| {
                         ui.set_min_width(156.0);
                         for (i, (code, name)) in pairs.iter().enumerate() {
-                            let label = if i == 0 {
-                                format!("✓ {name}")
-                            } else {
-                                name.clone()
-                            };
-                            if ui.button(label).clicked() {
+                            if ui.add(swap_lang_row(name.clone(), i == 0)).clicked() {
                                 global_pick = Some(code.clone());
                                 ui.close();
                             }
