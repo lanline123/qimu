@@ -1071,3 +1071,12 @@
 	{n} 个模块翻译失败（{name}：{err}）	{n} modules failed to translate ({name}: {err})
 	另有 {n} 个模块不在本地库中，已跳过	{n} more modules are not in the local library and were skipped
 	语言切换查看中，请先切回原文	Language switch view is active; switch back to the original language first
+	机翻	Machine-translated
+	需复核	Needs review
+	人工复核	Human review
+	本地库未打开	The local library is not open
+	先选择要复核的对象	Select the items to review first
+	已为 {n} 个版本打上需复核标记	Marked {n} versions as needing review
+	已取消 {n} 个版本的复核标记	Review marks cleared on {n} versions
+	另有 {n} 个版本不在本地库中，已跳过	{n} more versions are not in the local library and were skipped
+	未找到可标记的版本	No markable versions found

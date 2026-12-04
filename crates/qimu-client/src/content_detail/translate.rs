@@ -1128,6 +1128,11 @@ fn run_local_translate(
             &author,
         );
     }
+    // Review mark (user ruling 2026-12-04): a version born
+    // from AI translation carries the machine mark from
+    // birth — the pure reminder bit the 人工复核 seat later
+    // clears once a human has reviewed the version.
+    let _ = store.set_review_mark(&version.id, "machine");
     Ok(json!({
         "version": version,
         "rendition_id": rend.id,

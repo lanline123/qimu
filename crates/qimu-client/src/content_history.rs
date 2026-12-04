@@ -103,6 +103,11 @@ struct HistCtx {
     /// translation.
     cross_langs: Vec<(String, Vec<String>)>,
     mounts: Vec<Value>,
+    /// Review marks on this module's versions (user ruling
+    /// 2026-12-04): (version id, source) pairs parsed from
+    /// the detail payload's `review_marks` map — `machine`
+    /// renders 「机翻」, `manual` renders 「需复核」.
+    review_marks: Vec<(String, String)>,
     is_super: bool,
     my_name: String,
     /// Version ids a live edit lock names as its opened
@@ -1049,6 +1054,16 @@ impl App {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default(),
+            review_marks: st
+                .detail
+                .get("review_marks")
+                .and_then(Value::as_object)
+                .map(|m| {
+                    m.iter()
+                        .map(|(vid, mark)| (vid.clone(), s(mark, "source")))
+                        .collect()
+                })
+                .unwrap_or_default(),
             is_super: self.role() == "super",
             my_name: self
                 .user
@@ -1396,6 +1411,22 @@ impl App {
                             // version's editor writes through.
                             vh_badge(ui, tr("编辑中"), palette_color(ACCENT), CHIP_BLUE_BG);
                         }
+                        if let Some((_, source)) = ctx
+                            .review_marks
+                            .iter()
+                            .find(|(id, _)| id == &s(&src, "id"))
+                        {
+                            // Review mark (user ruling
+                            // 2026-12-04): the working draft
+                            // wears the same reminder chip
+                            // as the numbered cards.
+                            let label = if source.as_str() == "machine" {
+                                tr("机翻")
+                            } else {
+                                tr("需复核")
+                            };
+                            vh_badge(ui, label, palette_color(CHIP_VIOLET_FG), CHIP_VIOLET_BG);
+                        }
                         ui.with_layout(
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
@@ -1672,6 +1703,23 @@ impl App {
                             // from amber draft and rose
                             // rejected / recalled.
                             v.push((tr("编辑中"), palette_color(ACCENT), CHIP_BLUE_BG));
+                        }
+                        if let Some((_, source)) =
+                            ctx.review_marks.iter().find(|(id, _)| id == &vid)
+                        {
+                            // Review mark (user ruling
+                            // 2026-12-04): a pure reminder
+                            // chip — a machine-born version
+                            // reads 「机翻」, a human-marked
+                            // one 「需复核」, both on the
+                            // violet pair so the reminder
+                            // never reads as a state.
+                            let label = if source.as_str() == "machine" {
+                                tr("机翻")
+                            } else {
+                                tr("需复核")
+                            };
+                            v.push((label, palette_color(CHIP_VIOLET_FG), CHIP_VIOLET_BG));
                         }
                         if let Some(label) = &multi_label {
                             v.push((label.as_str(), egui::Color32::WHITE, ACCENT));

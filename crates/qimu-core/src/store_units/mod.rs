@@ -25,6 +25,7 @@ mod lang;
 mod lifecycle;
 mod pages;
 mod publish;
+mod review;
 mod search;
 mod units;
 mod versions;

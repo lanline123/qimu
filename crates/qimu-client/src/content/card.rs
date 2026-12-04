@@ -166,6 +166,25 @@ impl App {
                                 CHIP_GRAY_BG,
                             );
                         }
+                        // Review mark (user ruling 2026-12-04):
+                        // when the card face's in-use version —
+                        // the cover version above — carries a
+                        // mark, its reminder chip joins this
+                        // row: 「机翻」 for a machine-born
+                        // version, 「需复核」 for a
+                        // human-marked one, on the violet pair.
+                        if let Some(mark) = item
+                            .get("review_marks")
+                            .and_then(Value::as_object)
+                            .and_then(|m| m.get(cover.as_str()))
+                        {
+                            let label = if s(mark, "source") == "machine" {
+                                tr("机翻")
+                            } else {
+                                tr("需复核")
+                            };
+                            chip(ui, label, palette_color(CHIP_VIOLET_FG), CHIP_VIOLET_BG);
+                        }
                         // Page count only on multi-page cards
                         // (user ruling 2026-12-01): a 1-page
                         // block's card shows no "{n} 页" text.

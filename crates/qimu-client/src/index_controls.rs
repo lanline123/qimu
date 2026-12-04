@@ -818,6 +818,11 @@ impl App {
             // objects, the seat's own language menu decides
             // this run's target language.
             self.translate_toolbar_seat(ui, icons);
+            // 人工复核 seat (user ruling 2026-12-04): the
+            // same selection model as the translation seat —
+            // a click flips every target version's review
+            // mark individually.
+            self.review_toolbar_seat(ui, icons);
             tool_vsep(ui);
             self.index.overview_controls.ui(ui, icons, overview);
         });

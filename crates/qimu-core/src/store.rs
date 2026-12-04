@@ -907,6 +907,19 @@ pub struct LangMountRec {
     pub state: String, // synced | stale | missing
 }
 
+/// One version review mark (`version_review_marks`, user
+/// ruling 2026-12-04): ONE flag per version with two source
+/// wordings — `machine` for a version born from AI
+/// translation (shown as 「机翻」), `manual` for a mark a
+/// human put on it (shown as 「需复核」). A pure reminder
+/// bit: it gates no publish, no export, no action anywhere.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewMarkRec {
+    pub version_id: String,
+    pub source: String, // machine | manual
+    pub marked_ms: i64,
+}
+
 /// Display name of a language for the header status badges.
 /// Language-code normalization for language values that may
 /// have been entered as display names （中文/英语/…） — the same
@@ -2373,6 +2386,7 @@ CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, rendition_id TEXT NOT N
 CREATE TABLE IF NOT EXISTS version_renumbers(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, from_semver TEXT NOT NULL DEFAULT '', to_semver TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', by TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS version_use_sel(unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, version_id TEXT NOT NULL, PRIMARY KEY(unit_id, rendition_id));
 CREATE TABLE IF NOT EXISTS version_lang_mounts(unit_id TEXT NOT NULL, version_id TEXT NOT NULL, lang TEXT NOT NULL, state TEXT NOT NULL, updated_ms INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(unit_id, version_id, lang));
+CREATE TABLE IF NOT EXISTS version_review_marks(version_id TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT 'manual', marked_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS indexes_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lifecycle TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL DEFAULT 'company', created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', seat INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS index_branches(index_id TEXT NOT NULL, name TEXT NOT NULL, head_commit TEXT, seq_fp TEXT NOT NULL DEFAULT '', seq_page_count INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL DEFAULT 0, created_by TEXT NOT NULL DEFAULT '', PRIMARY KEY(index_id, name));
 CREATE TABLE IF NOT EXISTS index_commits(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, parent_id TEXT, merge_parent_id TEXT, author TEXT NOT NULL, message TEXT NOT NULL, created_ms INTEGER NOT NULL, entries_json TEXT NOT NULL);

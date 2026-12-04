@@ -1,5 +1,8 @@
 use super::*;
-use super::deck::{payload_with_names, query_param, trash_cover, trash_origin, unit_detail_extras};
+use super::deck::{
+    payload_with_names, query_param, resolved_entries, resolved_entries_pinned, trash_cover,
+    trash_origin, unit_detail_extras,
+};
 use super::lease::{edit_lock_gate, edit_lock_row_live};
 use super::payload::{
     b64_field, bool_field, import_block_specs, index_entry_from_json, merge_queue_field,
@@ -1452,6 +1455,20 @@ impl LocalStore {
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                     }))
+                }
+                ("POST", ["v1", "versions", "review-mark-toggle"]) => {
+                    // 人工复核 toggle (user ruling 2026-12-04):
+                    // flip the review mark on every target
+                    // version the toolbar seat collected.
+                    // Unlike the sibling version arms this one
+                    // NEVER falls through to REST — a version
+                    // this library does not hold counts as
+                    // refused, because marks are writable only
+                    // on locally held versions (server-held
+                    // versions follow the materialize-first
+                    // discipline, as with local translation).
+                    let store = self.store.lock().unwrap();
+                    review_mark_toggle(&store, body)
                 }
                 ("POST", ["v1", "versions", "move-pages"]) => {
                     // Deferred cut, stage 1 (core
@@ -3158,3 +3175,163 @@ const UNHANDLED: &str = "\u{0}qimu-local-unhandled";
 /// server-owned object and shipped off to REST, where its
 /// failure would surface as a network error.
 const NOROUTE: &str = "\u{0}qimu-local-noroute";
+
+/// POST /v1/versions/review-mark-toggle — the toolbar
+/// 人工复核 seat's one write (user ruling 2026-12-04). The
+/// seat collects targets in the AI-translation seat's
+/// selection shape: module in-use versions ride `direct`,
+/// deck references ride `version_refs` (already resolved by
+/// the caller against the face it stands on), and index /
+/// product references resolve HERE against the local store
+/// — an index contributes the versions its branch head's
+/// commit resolves to (Locked entries their pinned version,
+/// FollowLatest entries the version resolved at this
+/// moment); a product contributes the versions its deck and
+/// index materials resolve to (a deck through its publish
+/// pins, the same rows its own face presents).
+///
+/// Every candidate version flips individually: a marked
+/// version's mark clears, an unmarked version gains a
+/// manual mark. A version this library does not hold counts
+/// as refused — the arm never falls through to REST
+/// (server-held versions follow the materialize-first
+/// discipline). The reply carries the flip counts and the
+/// affected module ids so the caller can refresh the open
+/// faces.
+fn review_mark_toggle(
+    store: &qimu_core::store::Store,
+    body: &Value,
+) -> Result<Value, String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut refused: usize = 0;
+    let push_resolved = |rows: &[Value], candidates: &mut Vec<String>| {
+        for row in rows {
+            let vid = row["resolved"]["id"].as_str().unwrap_or("");
+            if !vid.is_empty() {
+                candidates.push(vid.to_string());
+            }
+        }
+    };
+    let push_index = |store: &qimu_core::store::Store,
+                      index_id: &str,
+                      branch: &str,
+                      candidates: &mut Vec<String>|
+     -> bool {
+        let commit = store
+            .branch_head(index_id, branch)
+            .ok()
+            .flatten()
+            .and_then(|head| store.get_commit(&head).ok());
+        match commit {
+            Some(commit) => {
+                push_resolved(&resolved_entries(store, &commit), candidates);
+                true
+            }
+            None => false,
+        }
+    };
+    for key in ["direct", "version_refs"] {
+        if let Some(arr) = body.get(key).and_then(Value::as_array) {
+            for v in arr {
+                if let Some(id) = v.as_str() {
+                    if !id.is_empty() {
+                        candidates.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(arr) = body.get("indexes").and_then(Value::as_array) {
+        for ix in arr {
+            let id = ix["id"].as_str().unwrap_or("");
+            let branch = ix["branch"].as_str().unwrap_or("main");
+            if id.is_empty() || !push_index(store, id, branch, &mut candidates) {
+                refused += 1;
+            }
+        }
+    }
+    if let Some(arr) = body.get("products").and_then(Value::as_array) {
+        for pv in arr {
+            let pid = pv.as_str().unwrap_or("");
+            let materials = if pid.is_empty() {
+                Err(())
+            } else {
+                store
+                    .get_product(pid)
+                    .map_err(|_| ())
+                    .and_then(|p| store.list_product_materials(&p.id).map_err(|_| ()))
+            };
+            let materials = match materials {
+                Ok(m) => m,
+                Err(()) => {
+                    refused += 1;
+                    continue;
+                }
+            };
+            for m in materials.iter().filter(|m| m.kind == "ppt") {
+                match m.ref_kind.as_str() {
+                    "deck" => {
+                        let commit = store.get_showroom(&m.ref_id).ok().and_then(|item| {
+                            let commit = match &item.commit_id {
+                                Some(cid) => store.get_commit(cid).ok(),
+                                None => item
+                                    .source_index_id
+                                    .as_ref()
+                                    .and_then(|id| store.branch_head(id, "main").ok().flatten())
+                                    .and_then(|head| store.get_commit(&head).ok()),
+                            };
+                            commit.map(|c| {
+                                let pins = store.showroom_pins(&item.id).unwrap_or_default();
+                                (c, pins)
+                            })
+                        });
+                        match commit {
+                            Some((commit, pins)) => push_resolved(
+                                &resolved_entries_pinned(store, &commit, &pins),
+                                &mut candidates,
+                            ),
+                            None => refused += 1,
+                        }
+                    }
+                    "index" => {
+                        if !push_index(store, &m.ref_id, "main", &mut candidates) {
+                            refused += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut marked: usize = 0;
+    let mut cleared: usize = 0;
+    let mut units: Vec<String> = Vec::new();
+    for vid in candidates {
+        if !seen.insert(vid.clone()) {
+            continue;
+        }
+        let version = match store.get_version(&vid) {
+            Ok(v) => v,
+            Err(_) => {
+                refused += 1;
+                continue;
+            }
+        };
+        match store.toggle_review_mark(&vid)? {
+            Some(_) => marked += 1,
+            None => cleared += 1,
+        }
+        if let Ok(rend) = store.get_rendition(&version.rendition_id) {
+            if !units.contains(&rend.unit_id) {
+                units.push(rend.unit_id);
+            }
+        }
+    }
+    Ok(json!({
+        "marked": marked,
+        "cleared": cleared,
+        "refused": refused,
+        "units": units,
+    }))
+}

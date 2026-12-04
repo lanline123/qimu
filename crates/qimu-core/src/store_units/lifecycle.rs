@@ -373,6 +373,15 @@ impl Store {
                 params![id],
             )
             .map_err(db_err)?;
+        // The version's review mark dies with it too (user
+        // ruling 2026-12-04): a mark is working state on the
+        // version, never an audit trail.
+        self.conn
+            .execute(
+                "DELETE FROM version_review_marks WHERE version_id=?1",
+                params![id],
+            )
+            .map_err(db_err)?;
         let n = self
             .conn
             .execute("DELETE FROM versions WHERE id=?1", params![id])

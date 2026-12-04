@@ -126,6 +126,17 @@ pub const CHIP_ORANGE_BG: egui::Color32 =
     egui::Color32::from_rgba_unmultiplied_const(0xE0, 0x91, 0x3A, 36);
 pub const CHIP_BLUE_BG: egui::Color32 =
     egui::Color32::from_rgba_unmultiplied_const(0x5B, 0x8C, 0xFF, 41);
+/// Review-mark chips (user ruling 2026-12-04): the 机翻 /
+/// 需复核 pair — a violet deliberately apart from the
+/// language chips (blue), the missing-translation family
+/// (orange / red) and the governance states (green / gray),
+/// so a review reminder never reads as any of those. Like
+/// CHIP_RED_BG below it is not routed through palette_color
+/// (no arm matches it): the pair passes through in both
+/// themes.
+pub const CHIP_VIOLET_FG: egui::Color32 = egui::Color32::from_rgb(0x8B, 0x7C, 0xE8);
+pub const CHIP_VIOLET_BG: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(0x8B, 0x7C, 0xE8, 41);
 pub const CHIP_GRAY_FG: egui::Color32 = TEXT_WEAK;
 pub const CHIP_GRAY_BG: egui::Color32 = egui::Color32::from_rgb(0x1D, 0x1D, 0x23);
 /// Missing-translation chip fill (user ruling 2026-12-03): a

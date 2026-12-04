@@ -1,0 +1,369 @@
+use super::*;
+
+// ------------------------------------------------------------
+// 人工复核 — the toolbar seat for the version review mark
+// (user ruling 2026-12-04 20:54 / 20:58).
+//
+// The mark itself lives in core (one flag per version, two
+// source wordings): a version born from AI translation
+// carries the machine mark (「机翻」) from birth — set at
+// the translation landing in translate.rs — and this seat
+// is the human side of the same flag. ONE icon button in
+// the top toolbar, standing next to the Swap seat and the
+// AI-translation seat on every page the toolbar renders.
+// No selection → the face shows, greyed, with the reason on
+// hover (the toolbar's standing three-state rule).
+//
+// The selection model is the translation seat's, twinned
+// here (the P3/P4 twin discipline — the two seats must keep
+// collecting the same targets): a selected module marks
+// ITSELF at its in-use version (the very version the #30
+// card's cover shows — the three-key derivation); a
+// selected index / deck / product marks the versions its
+// references resolve to (a locked entry's pinned version, a
+// follow-latest entry's current one).
+//
+// A click flips EVERY target individually: a marked
+// version (either wording) clears its mark — a human has
+// reviewed it; an unmarked version gains the manual mark
+// (「需复核」). The mark is a pure reminder: it gates no
+// publish, no export, no action anywhere. The flip itself
+// runs through the local dispatcher's review-mark-toggle
+// arm, which resolves index / product references against
+// the local store under one lock; versions this library
+// does not hold count as refused — marks are writable only
+// on locally held versions, server-held versions following
+// the standing materialize-first discipline (the same rule
+// the translation seat's 甲案 landing applies).
+// ------------------------------------------------------------
+
+/// The selection, in container terms, as the click collected
+/// it — the twin of translate.rs's `TranslateAsk` minus the
+/// display names (a flip needs no names): direct module
+/// versions are already resolved (the shown / in-use picks
+/// only the UI can see), deck references ride as the version
+/// ids their held payloads already carry, and indexes /
+/// products travel as ids for the dispatch arm to resolve
+/// against the local store.
+#[derive(Default)]
+struct ReviewAsk {
+    direct: Vec<String>,
+    indexes: Vec<(String, String)>,
+    version_refs: Vec<String>,
+    products: Vec<String>,
+}
+
+impl ReviewAsk {
+    fn is_empty(&self) -> bool {
+        self.direct.is_empty()
+            && self.indexes.is_empty()
+            && self.version_refs.is_empty()
+            && self.products.is_empty()
+    }
+}
+
+impl App {
+    /// The toolbar's 人工复核 seat: an eye icon beside the
+    /// translation seat. Enabled, a click flips every
+    /// selected target's review mark at once; the summary
+    /// toast speaks the tallies.
+    pub(crate) fn review_toolbar_seat(&mut self, ui: &mut egui::Ui, icons: ChromeIcons) {
+        let (enabled, tip) = self.review_seat_state();
+        if !enabled {
+            icons.tool_with_tip(
+                ui,
+                ChromeIcon::Eye,
+                "人工复核",
+                tip,
+                false,
+                false,
+                true,
+            );
+            return;
+        }
+        let resp = icons.tool(ui, ChromeIcon::Eye, "人工复核", true, false, true);
+        if resp.clicked() {
+            self.run_review_toggle();
+        }
+    }
+
+    /// Why the seat cannot flip, when it cannot — the gates
+    /// in their reading order: the toggle writes to the
+    /// local library, so a closed library leaves nothing to
+    /// write to; a detail standing in its language-switched
+    /// view is read-only for writes (the standing carve-outs
+    /// do not include marking); and with no selection
+    /// anywhere there is no object.
+    fn review_seat_state(&self) -> (bool, &'static str) {
+        if self.local.is_none() {
+            return (false, "本地库未打开");
+        }
+        let switched = match self.page {
+            Page::Index => matches!(
+                self.index.stack.top(),
+                IndexFrame::Detail(d) if d.view_lang.is_some()
+            ),
+            Page::Showroom => matches!(
+                self.showroom.stack.top(),
+                SrFrame::Deck(d) if d.view_lang.is_some()
+            ),
+            _ => false,
+        };
+        if switched {
+            return (false, "语言切换查看中，请先切回原文");
+        }
+        if !self.review_selection_present() {
+            return (false, "先选择要复核的对象");
+        }
+        (true, "")
+    }
+
+    /// Whether the current page carries a selection the seat
+    /// can act on — the cheap presence half of
+    /// `collect_review_ask`, the twin of the translation
+    /// seat's presence read.
+    fn review_selection_present(&self) -> bool {
+        match self.page {
+            Page::Content => match self.content.stack.top() {
+                ContentFrame::Unit(_) => true,
+                ContentFrame::Wall(_) => !self.wall_bar_targets().is_empty(),
+            },
+            Page::Index => match self.index.stack.top() {
+                IndexFrame::Detail(_) => true,
+                IndexFrame::Overview(ov) => !ov.targets().is_empty(),
+            },
+            Page::Showroom => match self.showroom.stack.top() {
+                SrFrame::Deck(_) => true,
+                SrFrame::Wall => !self.showroom.targets().is_empty(),
+            },
+            Page::Products => match self.products.stack.top() {
+                ProductsFrame::Detail(_) => true,
+                ProductsFrame::Wall => {
+                    !self.products.multi.is_empty() || self.products.selected.is_some()
+                }
+            },
+            _ => false,
+        }
+    }
+
+    /// Collect the current selection as a ReviewAsk — the
+    /// twin of `collect_translate_ask`, minus the names.
+    /// Direct module versions resolve HERE, from the
+    /// payloads on screen — the #31 frame's shown version,
+    /// and for wall cards the cover pair (`wall_cover_row`:
+    /// the same three-key in-use derivation the card face
+    /// itself runs, so the flipped version is the very
+    /// version the card shows; a draft-only block falls back
+    /// to its working draft, the version its detail would
+    /// show). Containers travel as ids or as the version
+    /// references their held payloads already carry; the
+    /// dispatch arm resolves the rest.
+    fn collect_review_ask(&self) -> ReviewAsk {
+        let mut ask = ReviewAsk::default();
+        match self.page {
+            Page::Content => match self.content.stack.top() {
+                ContentFrame::Unit(st) => {
+                    let prio = self.lang_priority_codes();
+                    if let Some(shown) =
+                        crate::content_detail::unit_wall_shown_version(st, &prio)
+                    {
+                        let vid = s(&shown, "id");
+                        if !vid.is_empty() {
+                            ask.direct.push(vid);
+                        }
+                    }
+                }
+                ContentFrame::Wall(_) => {
+                    let prio = self.lang_priority_codes();
+                    for uid in self.wall_bar_targets() {
+                        // Unsplit lazy wrappers take no
+                        // selection (the deck bar's own
+                        // filter, mirrored).
+                        if self.lazy_unit_page.contains_key(&uid) {
+                            continue;
+                        }
+                        let Some(item) = self.units.iter().find(|it| {
+                            it.get("unit")
+                                .map(|u| s(u, "id") == uid)
+                                .unwrap_or(false)
+                        }) else {
+                            continue;
+                        };
+                        let rends = item
+                            .get("renditions")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some((_, v)) = wall_cover_row(&prio, &rends) {
+                            let vid = s(&v, "id");
+                            if !vid.is_empty() {
+                                ask.direct.push(vid);
+                                continue;
+                            }
+                        }
+                        // A draft-only block: its working
+                        // draft is the version on show.
+                        for row in &rends {
+                            if let Some(w) = row.get("working") {
+                                let vid = s(w, "id");
+                                if !vid.is_empty() {
+                                    ask.direct.push(vid);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            Page::Index => match self.index.stack.top() {
+                IndexFrame::Detail(d) => {
+                    ask.indexes.push((
+                        d.index_id.clone(),
+                        if d.branch.is_empty() {
+                            "main".to_string()
+                        } else {
+                            d.branch.clone()
+                        },
+                    ));
+                }
+                IndexFrame::Overview(ov) => {
+                    for id in ov.targets() {
+                        ask.indexes.push((id, "main".to_string()));
+                    }
+                }
+            },
+            Page::Showroom => match self.showroom.stack.top() {
+                SrFrame::Deck(st) => {
+                    review_push_entry_refs(&mut ask.version_refs, &st.item);
+                }
+                SrFrame::Wall => {
+                    for id in self.showroom.targets() {
+                        if let Some(item) = self.review_find_showroom_item(&id) {
+                            review_push_entry_refs(&mut ask.version_refs, &item);
+                        }
+                    }
+                }
+            },
+            Page::Products => match self.products.stack.top() {
+                ProductsFrame::Detail(st) => {
+                    ask.products.push(st.product_id.clone());
+                }
+                ProductsFrame::Wall => {
+                    if !self.products.multi.is_empty() {
+                        ask.products.extend(self.products.multi.iter().cloned());
+                    } else if let Some(sel) = &self.products.selected {
+                        ask.products.push(sel.clone());
+                    }
+                }
+            },
+            _ => {}
+        }
+        ask
+    }
+
+    /// Find one showroom item payload among the lists the
+    /// client already holds — the twin of the translation
+    /// seat's finder: the merged walls' entries first (their
+    /// selection ids are the merged rows' own), then the
+    /// plain local / live lists. An item found nowhere
+    /// contributes nothing.
+    fn review_find_showroom_item(&self, id: &str) -> Option<Value> {
+        let hit = |e: &Value| Self::sr_entry_sel_id(e) == id || s(e, "id") == id;
+        if let Some(e) = self.uni_entries().into_iter().find(|e| hit(e)) {
+            return Some(e);
+        }
+        if let Some(e) = self.all_zone_entries().into_iter().find(|e| hit(e)) {
+            return Some(e);
+        }
+        if let Some(e) = self.local_showroom.iter().find(|e| hit(e)) {
+            return Some(e.clone());
+        }
+        if let Some(e) = self.showroom_live.iter().find(|e| hit(e)) {
+            return Some(e.clone());
+        }
+        None
+    }
+
+    /// Run the flip through the local dispatcher's toggle
+    /// arm (synchronous, local-first — the same call seat
+    /// the #31 rename writes through), speak the tallies,
+    /// and refresh the faces that draw the chips: the units
+    /// channel re-reads the walls, and an open module detail
+    /// whose module was touched reloads in place.
+    fn run_review_toggle(&mut self) {
+        let ask = self.collect_review_ask();
+        if ask.is_empty() {
+            self.say(tr("先选择要复核的对象"));
+            return;
+        }
+        let body = json!({
+            "direct": ask.direct,
+            "version_refs": ask.version_refs,
+            "indexes": ask
+                .indexes
+                .iter()
+                .map(|(id, branch)| json!({ "id": id, "branch": branch }))
+                .collect::<Vec<_>>(),
+            "products": ask.products,
+        });
+        match self.call_work("POST", "/v1/versions/review-mark-toggle", Some(body)) {
+            Ok(v) => {
+                let marked = v["marked"].as_u64().unwrap_or(0);
+                let cleared = v["cleared"].as_u64().unwrap_or(0);
+                let refused = v["refused"].as_u64().unwrap_or(0);
+                let mut parts: Vec<String> = Vec::new();
+                if marked > 0 {
+                    parts.push(craft_i18n::fmt(
+                        tr("已为 {n} 个版本打上需复核标记"),
+                        &[("n", &marked.to_string())],
+                    ));
+                }
+                if cleared > 0 {
+                    parts.push(craft_i18n::fmt(
+                        tr("已取消 {n} 个版本的复核标记"),
+                        &[("n", &cleared.to_string())],
+                    ));
+                }
+                if refused > 0 {
+                    parts.push(craft_i18n::fmt(
+                        tr("另有 {n} 个版本不在本地库中，已跳过"),
+                        &[("n", &refused.to_string())],
+                    ));
+                }
+                if parts.is_empty() {
+                    parts.push(tr("未找到可标记的版本").to_string());
+                }
+                self.say(parts.join("；"));
+                self.changed(Change::Units);
+                let open_unit = match self.content.stack.top() {
+                    ContentFrame::Unit(st) => Some(st.unit_id.clone()),
+                    _ => None,
+                };
+                if let Some(uid) = open_unit {
+                    let touched = v["units"]
+                        .as_array()
+                        .map(|a| a.iter().any(|u| u.as_str() == Some(uid.as_str())))
+                        .unwrap_or(false);
+                    if touched {
+                        self.reload_unit_detail(&uid);
+                    }
+                }
+            }
+            Err(e) => self.say(e),
+        }
+    }
+}
+
+/// Flatten one payload's resolved entries into version ids
+/// — the twin of translate.rs's `push_entry_refs`, minus the
+/// display names.
+fn review_push_entry_refs(refs: &mut Vec<String>, payload: &Value) {
+    if let Some(rows) = payload["resolved_entries"].as_array() {
+        for row in rows {
+            let vid = s(&row["resolved"], "id");
+            if !vid.is_empty() {
+                refs.push(vid);
+            }
+        }
+    }
+}

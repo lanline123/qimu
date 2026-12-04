@@ -624,6 +624,23 @@ pub(crate) fn unit_json(store: &Store, unit: &qimu_core::store::UnitRec) -> Valu
         })
         .collect();
     obj.insert("bound_langs".into(), Value::Object(bound_langs));
+    // Review marks (user ruling 2026-12-04): the #30 wall
+    // card's chip and the #31 history cards read the mark
+    // set from here — keyed by version id, the same shape
+    // as `bound_langs` above. A pure reminder bit; nothing
+    // downstream of this map gates on it.
+    let review_marks: serde_json::Map<String, Value> = store
+        .review_marks_by_version(&unit.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(vid, mark)| {
+            (
+                vid,
+                json!({ "source": mark.source, "marked_ms": mark.marked_ms }),
+            )
+        })
+        .collect();
+    obj.insert("review_marks".into(), Value::Object(review_marks));
     Value::Object(obj)
 }
 

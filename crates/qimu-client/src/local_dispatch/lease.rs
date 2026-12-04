@@ -158,6 +158,7 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "versions", _, "reject"])
             | ("POST", ["v1", "versions", _, "restore"])
             | ("POST", ["v1", "versions", "move-pages"])
+            | ("POST", ["v1", "versions", "review-mark-toggle"])
             | ("POST", ["v1", "versions", "move-pages-split"])
             | ("POST", ["v1", "renditions", _, "seed-working"])
             | ("POST", ["v1", "renditions", _, "insert-version-at"])
