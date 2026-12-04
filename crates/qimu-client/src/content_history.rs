@@ -1203,7 +1203,7 @@ impl App {
     /// (user rulings 2026-12-01 and 2026-12-03) — identical
     /// in form and list to the page menus, 「标记语言」 over
     /// mark_lang_options(), the CARD VERSION's own current
-    /// language ticked and disabled — plus, on the card head
+    /// language highlighted and disabled — plus, on the card head
     /// 改号 button's gate, a direct 「修订版本号」 item
     /// (user ruling 2026-12-02).
     /// The pick names the card's version with its FULL
@@ -1263,7 +1263,7 @@ impl App {
             return;
         }
         let mark_options = self.mark_lang_options();
-        // The tick and the act's from-language read THIS
+        // The highlight and the act's from-language read THIS
         // VERSION's own language (per-version model): its
         // stamped lang, the line's language standing in
         // while the stamp is empty, as a code; an unset
@@ -1286,13 +1286,8 @@ impl App {
             ui.set_min_width(140.0);
             for (code, label) in &mark_options {
                 let current = ver_code == *code;
-                let text = if current {
-                    format!("✓ {label}")
-                } else {
-                    label.clone()
-                };
                 if ui
-                    .add_enabled(!current, egui::Button::new(text))
+                    .add_enabled(!current, swap_lang_row(label.clone(), current))
                     .clicked()
                 {
                     let all_page_ids: Vec<String> = version
@@ -2454,7 +2449,7 @@ impl App {
                         }
                         let mark_options = self.mark_lang_options();
                         let mark_targets = unit_page_targets(st, page_count);
-                        // The tick and the act's from-language
+                        // The highlight and the act's from-language
                         // read the WORKING VERSION's own
                         // language (per-version model, user
                         // ruling 2026-12-03): its stamped
@@ -2485,13 +2480,11 @@ impl App {
                                 ui.set_min_width(140.0);
                                 for (code, label) in &mark_options {
                                     let current = ver_code == *code;
-                                    let text = if current {
-                                        format!("✓ {label}")
-                                    } else {
-                                        label.clone()
-                                    };
                                     if ui
-                                        .add_enabled(!current, egui::Button::new(text))
+                                        .add_enabled(
+                                            !current,
+                                            swap_lang_row(label.clone(), current),
+                                        )
                                         .clicked()
                                     {
                                         let page_ids: Vec<String> = mark_targets

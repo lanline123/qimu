@@ -636,12 +636,13 @@ impl App {
                 } else {
                     None
                 };
-            // The marking group's current-language tick: the
-            // language every version of every selected block
-            // wears, when they all agree (per-version read —
-            // a block whose versions disagree ticks nothing);
-            // a mixed selection ticks nothing (the pick still
-            // applies to all of them).
+            // The marking group's current-language highlight:
+            // the language every version of every selected
+            // block wears, when they all agree (per-version
+            // read — a block whose versions disagree marks
+            // nothing current); a mixed selection marks
+            // nothing current (the pick still applies to all
+            // of them).
             let uniform_lang: Option<String> = {
                 let mut it = effective.iter().filter_map(|id| {
                     self.wall_unit_item(id)
@@ -710,13 +711,8 @@ impl App {
                     }
                     for (code, label) in &lang_options {
                         let current = uniform_lang.as_deref() == Some(code.as_str());
-                        let text = if current {
-                            format!("✓ {label}")
-                        } else {
-                            label.clone()
-                        };
                         if ui
-                            .add_enabled(!current, egui::Button::new(text))
+                            .add_enabled(!current, swap_lang_row(label.clone(), current))
                             .clicked()
                         {
                             self.mark_wall_units_lang(&effective, code);

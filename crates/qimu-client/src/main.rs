@@ -125,7 +125,9 @@ use deck_bar::*;
 use drag::*;
 use ext_open::*;
 use fonts::*;
-use index_controls::{IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx};
+use index_controls::{
+    swap_lang_row, IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx,
+};
 use org_floor::*;
 use org_copy::{
     MatCont, MatCtx, MatGate, MatJob, NotesCont, NotesSurface, ResolveJob, ResolveMode,

@@ -558,8 +558,8 @@ impl App {
                                         ui.menu_button("标记语言", |ui| {
                                             ui.set_min_width(140.0);
                                             for (code, label) in &mark_options {
-                                                // The tick and the
-                                                // act's from-language
+                                                // The highlight and
+                                                // the act's from-language
                                                 // read the SHOWN
                                                 // VERSION's own
                                                 // language (per-version
@@ -580,15 +580,13 @@ impl App {
                                                     }
                                                 };
                                                 let current = shown_code == *code;
-                                                let text = if current {
-                                                    format!("✓ {label}")
-                                                } else {
-                                                    label.clone()
-                                                };
                                                 if ui
                                                     .add_enabled(
                                                         !current,
-                                                        egui::Button::new(text),
+                                                        swap_lang_row(
+                                                            label.clone(),
+                                                            current,
+                                                        ),
                                                     )
                                                     .clicked()
                                                 {

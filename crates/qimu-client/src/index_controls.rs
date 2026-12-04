@@ -257,12 +257,13 @@ pub(super) fn compose_index_submit_msg(
     }
 }
 
-/// One row of a Swap language menu. The standing
-/// language's row is highlighted instead of carrying a
-/// check mark (user ruling 2026-12-05): light-blue fill
+/// One row of a language menu — shared by the Swap
+/// seats and the 标记语言 menus. The standing language's
+/// row is highlighted instead of carrying a check mark
+/// (user ruling 2026-12-05): light-blue fill
 /// (CHIP_BLUE_BG) + accent bold name. Every other row
 /// is a plain button.
-fn swap_lang_row(label: String, current: bool) -> egui::Button<'static> {
+pub(super) fn swap_lang_row(label: String, current: bool) -> egui::Button<'static> {
     if current {
         egui::Button::new(
             egui::RichText::new(label)
