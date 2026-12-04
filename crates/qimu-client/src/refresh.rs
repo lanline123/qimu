@@ -350,6 +350,58 @@ impl App {
         );
     }
 
+    /// Liveness sweep for the cover map (merge-cover fix,
+    /// user ruling 2026-12-05): a module merge (either
+    /// route), a provisional settle, or a draft-gone unmark
+    /// re-anchors index entries, but nothing invalidates
+    /// the covers those entries produced — the cached vid
+    /// stays non-empty, so `cover_fresh` serves a dissolved
+    /// version's thumbnail (or an empty placeholder when it
+    /// was never rendered) for the rest of the session, and
+    /// only a restart heals it. The local units list is
+    /// authoritative for which versions exist: a cover
+    /// belonging to a LOCAL index whose vid is not among
+    /// them is dead and dropped here; the meta pass that
+    /// follows re-resolves it from the live entries.
+    /// Covers of indexes outside the local list (server-held
+    /// showroom sources) are not ours to judge and stay.
+    /// Local mode only, and never on an empty units list —
+    /// a pass running before the units land must not nuke
+    /// the map. Returns how many covers were dropped.
+    pub(super) fn drop_dead_covers(&mut self) -> usize {
+        if self.local.is_none() || self.units.is_empty() {
+            return 0;
+        }
+        let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for u in &self.units {
+            if let Some(rends) = u.get("renditions").and_then(|r| r.as_array()) {
+                for r in rends {
+                    if let Some(vs) = r.get("versions").and_then(|v| v.as_array()) {
+                        for v in vs {
+                            let id = s(v, "id");
+                            if !id.is_empty() {
+                                live.insert(id);
+                            }
+                        }
+                    }
+                    if let Some(w) = r.get("working") {
+                        let id = s(w, "id");
+                        if !id.is_empty() {
+                            live.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        let local_ids: std::collections::HashSet<String> =
+            self.indexes.iter().map(|x| s(x, "id")).collect();
+        let before = self.index_covers.len();
+        self.index_covers.retain(|(xid, _lang), c| {
+            !local_ids.contains(xid) || c.vid.is_empty() || live.contains(&c.vid)
+        });
+        before - self.index_covers.len()
+    }
+
     /// Resolve one index detail payload's wall cover at
     /// the current preference: the FIRST resolved entry,
     /// run through the core counterpart machinery when the
@@ -461,6 +513,11 @@ impl App {
                 }
                 self.indexes = local.list_indexes();
                 self.indexes_gen += 1;
+                // Merge-cover fix (2026-12-05): same
+                // liveness sweep as the meta pass — the
+                // post-delete paths that land here must not
+                // serve covers of dissolved versions either.
+                self.drop_dead_covers();
                 for x in self.indexes.clone() {
                     let xid = s(&x, "id");
                     if xid.is_empty() {
@@ -641,6 +698,10 @@ impl App {
         let Some(local) = self.local.clone() else {
             return;
         };
+        // Merge-cover fix (2026-12-05): covers pointing at
+        // versions a merge dissolved must fall before the
+        // freshness skip below, or they read fresh forever.
+        self.drop_dead_covers();
         for x in self.indexes.clone() {
             let xid = s(&x, "id");
             if xid.is_empty() {
@@ -1806,6 +1867,24 @@ impl App {
                             // the wall selection pointing at
                             // vanished ids.
                             self.prune_wall_selection();
+                        }
+                        if local_bits & D_UNITS != 0 {
+                            // Merge-cover fix (user ruling
+                            // 2026-12-05): every entry
+                            // re-anchor event — a merge on
+                            // either route, a provisional
+                            // settle, a draft-gone unmark —
+                            // funnels through Change::Units,
+                            // and no other bit tells the cover
+                            // map. Run the meta pass in this
+                            // same frame point: its liveness
+                            // sweep drops covers pointing at
+                            // dissolved versions and the pass
+                            // re-resolves them from the live
+                            // entries, instead of the wall
+                            // serving the dead cover until
+                            // the next restart.
+                            self.reread_index_meta_local(None);
                         }
                         slices.push(format!("L:{}ms", t.elapsed().as_millis()));
                         consumed_any = true;
