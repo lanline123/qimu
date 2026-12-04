@@ -105,8 +105,17 @@ impl App {
                         });
                 }
                 egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+                    // Scrollbar hidden, scrolling kept (user
+                    // ruling 2026-12-05): this one ScrollArea
+                    // carries every page's sidebar body, and
+                    // its bar is not wanted in the fixed rail —
+                    // AlwaysHidden drops the bar entirely;
+                    // wheel / drag scrolling is untouched.
                     egui::ScrollArea::vertical()
                         .id_salt(page.label())
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 6.0;
