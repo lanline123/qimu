@@ -666,7 +666,7 @@ impl App {
                         );
                     }
                     ui.horizontal(|ui| {
-                        if review_state_is_pending(state)
+                        if review_state_is_pending(&state)
                             && online
                             && btn_danger(ui, tr("撤回")).clicked()
                         {
@@ -1193,7 +1193,7 @@ impl App {
                             .color(palette_color(TEXT_FAINT)),
                     );
                 }
-                if !review_state_is_pending(state) && i(it, "reviewed_ms") > 0 {
+                if !review_state_is_pending(&state) && i(it, "reviewed_ms") > 0 {
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {} · {}",
@@ -1254,7 +1254,7 @@ impl App {
                 );
             }
             ui.add_space(14.0);
-            if review_state_is_pending(state) {
+            if review_state_is_pending(&state) {
                 ui.horizontal(|ui| {
                     if btn_primary(ui, tr("通过")).clicked() {
                         approve = true;
@@ -1655,7 +1655,7 @@ impl App {
                 });
                 ui.add_space(12.0);
             }
-            if review_state_is_pending(state) {
+            if review_state_is_pending(&state) {
                 ui.horizontal(|ui| {
                     if btn_primary(ui, tr("通过")).clicked() {
                         approve = true;
