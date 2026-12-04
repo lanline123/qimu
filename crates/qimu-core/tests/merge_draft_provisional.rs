@@ -409,10 +409,15 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
     assert_eq!(page_ids(&draft), page_ids(&src_ver));
     assert!(store.get_unit(&src_id).is_err());
 
-    // Three index records (two on index1, one on
-    // index2) and one assembly record, all provisional
-    // on the born draft, all following the target.
-    assert_eq!(rebinds.index_entries.len(), 3, "{rebinds:?}");
+    // Four index records (two on index1, one on
+    // index2, and one on the index the src import built
+    // for its own deck — every import leaves an index
+    // whose entries pin the imported versions, and that
+    // entry stands on the dissolved source too, so the
+    // no-dangling sweep takes it with the rest) and one
+    // assembly record, all provisional on the born
+    // draft, all following the target.
+    assert_eq!(rebinds.index_entries.len(), 4, "{rebinds:?}");
     assert_eq!(rebinds.assembly_entries.len(), 1);
     let wait = ProvisionalWait {
         unit_id: Id(tgt_id.clone()),
@@ -428,6 +433,24 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
     assert_eq!(
         rebinds.assembly_entries[0].new_entry.provisional.as_ref(),
         Some(&wait)
+    );
+    // The fourth record belongs to the index the src
+    // import built for its own deck: its entry pins the
+    // dissolved source's version exactly like the
+    // hand-made ones, so it is swept too — no pinned
+    // entry may be left dangling on the dead module.
+    let auto_idx = store
+        .list_indexes(None)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == "src")
+        .expect("the src import built its own index");
+    assert!(
+        rebinds
+            .index_entries
+            .iter()
+            .any(|r| r.index_id == auto_idx.id),
+        "the import-built index's pinned entry is swept too"
     );
 
     // The head now follows the target's NEWEST (1.1.0);
@@ -447,7 +470,11 @@ fn draft_merge_marks_provisional_and_formalize_repins() {
         .publish_draft(&draft.id, None, "tester", Some("minor"), None)
         .unwrap();
     assert_eq!(published.status, "normal");
-    for (index_id, positions) in [(&index1.id, 2usize), (&index2.id, 1usize)] {
+    for (index_id, positions) in [
+        (&index1.id, 2usize),
+        (&index2.id, 1usize),
+        (&auto_idx.id, 1usize),
+    ] {
         let entries = head_entries(&store, index_id);
         for e in &entries[..positions] {
             assert_eq!(e.provisional, None, "mark off after settle: {e:?}");
@@ -611,11 +638,30 @@ fn page_merge_waits_on_working_draft_and_settles_on_publish() {
         .unwrap();
     assert_eq!(landing.status, "working");
     assert_eq!(landing.pages.len(), 3);
-    assert_eq!(rebinds.index_entries.len(), 1);
+    // Two records: the hand-made index's entry and the
+    // entry of the index the src import built for its
+    // own deck — both pin the dissolved source's only
+    // version, so the sweep takes both.
+    assert_eq!(rebinds.index_entries.len(), 2);
     let entries = head_entries(&store, &index.id);
     let mark = entries[0].provisional.as_ref().expect("provisional mark");
     assert_eq!(mark.draft_id.0, landing.id);
     assert_eq!(mark.unit_id.0, tgt_id);
+    // The import-built index's entry waits on the same
+    // working draft.
+    let auto_idx = store
+        .list_indexes(None)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.name == "src")
+        .expect("the src import built its own index");
+    let auto_entries = head_entries(&store, &auto_idx.id);
+    let auto_mark = auto_entries[0]
+        .provisional
+        .as_ref()
+        .expect("the import-built index waits too");
+    assert_eq!(auto_mark.draft_id.0, landing.id);
+    assert_eq!(auto_mark.unit_id.0, tgt_id);
     // Interim: resolves to the target's published head.
     let interim = store.resolve_entry_version(&entries[0]).unwrap().unwrap();
     assert_eq!(interim.semver, "1.0.0");
@@ -634,4 +680,11 @@ fn page_merge_waits_on_working_draft_and_settles_on_publish() {
     assert_eq!(resolved.id, published.id);
     assert_eq!(resolved.pages.len(), 3);
     assert!(resolved.pages.iter().any(|p| p.id == src_ver.pages[0].id));
+    // The import-built index's waiter settled with it:
+    // mark off, re-pinned to the published version.
+    let auto_entries = head_entries(&store, &auto_idx.id);
+    assert_eq!(auto_entries[0].provisional, None);
+    assert!(
+        matches!(&auto_entries[0].policy, EntryPolicy::Locked { version_id } if version_id.0 == published.id)
+    );
 }
