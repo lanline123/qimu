@@ -881,7 +881,7 @@ mod tests {
 
     #[test]
     fn env_bucket_only_for_cloud_vendors() {
-        let get = |want: &str| {
+        let get = |want: &'static str| {
             move |k: &str| -> Option<String> {
                 match k {
                     "QIMU_STORAGE_TYPE" => Some(want.to_string()),
