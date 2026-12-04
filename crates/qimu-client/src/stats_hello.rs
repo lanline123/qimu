@@ -9,7 +9,7 @@ use super::*;
 
 /// 内置默认授权中心地址（契约 §4.1）：授权中心已上线
 /// （https://qimu-auth.recy.cc，2026-12-03）。空 = 通道一
-/// 完全静默，不发任何请求（设置里的 stats_center_url 可覆盖它）。
+/// 完全静默，不发任何请求（设置里的 stats_center_url_direct 可覆盖它）。
 pub(super) const DEFAULT_CENTER_URL: &str = "https://qimu-auth.recy.cc";
 
 const DAY_MS: i64 = 86_400_000;
@@ -62,9 +62,25 @@ pub(super) fn stats_hello_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// The raw user-entered center URL override (client-settings
-/// key `stats_center_url`), before the built-in default applies.
+/// The raw user-entered center URL override for the DIRECT
+/// channel (client-settings key `stats_center_url_direct`),
+/// before the built-in default applies. The key carries the
+/// `_direct` suffix on purpose (settings-home alignment M1):
+/// the org server's own settings table holds a different
+/// `stats_center_url` for the RELAY channel, and the two
+/// same-named values were too easy to mistake for one
+/// another. The pre-rename key is still read as a fallback
+/// so an address saved before the rename keeps working; new
+/// saves land under the new key only.
 pub(super) fn stats_center_override() -> String {
+    let direct = client_settings()["stats_center_url_direct"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !direct.is_empty() {
+        return direct;
+    }
     client_settings()["stats_center_url"]
         .as_str()
         .unwrap_or_default()
@@ -72,10 +88,10 @@ pub(super) fn stats_center_override() -> String {
         .to_string()
 }
 
-/// Effective center base URL: the settings override wins over
-/// the built-in default; an empty result keeps channel one
-/// completely silent (contract §4.1).
-pub(super) fn stats_center_url() -> String {
+/// Effective DIRECT-center base URL: the settings override
+/// wins over the built-in default; an empty result keeps
+/// channel one completely silent (contract §4.1).
+pub(super) fn stats_direct_center_url() -> String {
     let over = stats_center_override();
     if !over.is_empty() {
         return over;
@@ -139,7 +155,7 @@ fn center_hello_due(now: i64) -> bool {
     if !stats_hello_enabled() {
         return false;
     }
-    if stats_center_url().is_empty() {
+    if stats_direct_center_url().is_empty() {
         return false;
     }
     let (last_ok, last_try, streak) = hello_state();
@@ -160,7 +176,7 @@ pub(super) fn kick_center_hello() {
     if !center_hello_due(now) {
         return;
     }
-    let url = stats_center_url();
+    let url = stats_direct_center_url();
     std::thread::spawn(move || {
         let mut body = identity_json();
         if let Some(sid) = known_server_instance() {

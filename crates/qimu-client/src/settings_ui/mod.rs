@@ -1013,7 +1013,10 @@ pub(super) struct SettingsState {
     pub(super) contact_input: String,
     /// Settings 「安装统计」 card: the staged license-center
     /// URL text (stats line C); saving writes the
-    /// stats_center_url client-settings key.
+    /// stats_center_url_direct client-settings key — the
+    /// DIRECT channel's key, renamed (alignment M1) so it is
+    /// never mistaken for the org server's own settings-table
+    /// stats_center_url, which serves the relay channel.
     pub(super) stats_center_input: String,
     pub(super) contact_picker_open: bool,
     pub(super) org_contacts: Vec<Value>,

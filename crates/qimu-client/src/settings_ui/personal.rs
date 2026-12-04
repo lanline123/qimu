@@ -137,7 +137,13 @@ impl App {
                         self.say(format!("已把「{name}」加入个人通讯录"));
                     }
                 }
-                if self.user.is_some() && self.role() != "member" {
+                // M4 (settings-home alignment): the company
+                // contacts picker reads organization data
+                // (/v1/org/contacts) — an anonymous session has
+                // no source for it (the server's auth gate
+                // refuses guests), so the picker only renders
+                // for a real signed-in account.
+                if self.user.is_some() && !self.anon_active() && self.role() != "member" {
                     let label = if self.settings.contact_picker_open {
                         "收起公司通讯录"
                     } else {
@@ -320,7 +326,7 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(tr("授权中心地址"))
+                    egui::RichText::new(tr("授权中心地址（直连）"))
                         .size(13.0)
                         .color(palette_color(TEXT_WEAK)),
                 );
@@ -331,8 +337,17 @@ impl App {
                 );
                 if ui.button(tr("保存")).clicked() {
                     let url = self.settings.stats_center_input.trim().to_string();
-                    save_client_settings(json!({ "stats_center_url": url }));
-                    self.say(tr("授权中心地址已保存"));
+                    // M1: the direct channel's key is
+                    // `stats_center_url_direct`; the legacy
+                    // same-named key is cleared in the same
+                    // save so the rename migrates in one step
+                    // (the reader's fallback covers profiles
+                    // that never re-save).
+                    save_client_settings(json!({
+                        "stats_center_url_direct": url,
+                        "stats_center_url": Value::Null,
+                    }));
+                    self.say(tr("授权中心地址（直连）已保存"));
                 }
             });
             ui.add_space(4.0);

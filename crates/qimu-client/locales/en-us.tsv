@@ -881,6 +881,8 @@
 	授权中心地址	License center address
 	未设置时握手通道保持静默	When unset, the handshake channel stays silent
 	授权中心地址已保存	License center address saved
+	授权中心地址（直连）	License center address (direct)
+	授权中心地址（直连）已保存	License center address (direct) saved
 	组织服务器的连接统计不受此开关影响；关闭握手或地址为空时，客户端功能没有任何区别。	Connection statistics on organization servers are not affected by this switch; with the handshake off or the address empty, the client behaves exactly the same.
 	折叠多语言栏	Collapse language rail
 	展开多语言栏	Expand language rail
