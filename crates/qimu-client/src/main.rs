@@ -453,6 +453,25 @@ enum ConfirmAction {
     },
 }
 
+/// One wall cover, resolved for one presentation language
+/// (wall language-follow line, user ruling 2026-12-04):
+/// the version whose thumbnail the card shows, and
+/// whether that presentation fell back — the cover stands
+/// in a language other than the one it was resolved for
+/// (the preference has no counterpart, the first language
+/// stands in), so wall cards mark it 缺译. The
+/// `index_covers` key carries the language dimension —
+/// (index id, language code) — so a cover answers only
+/// the preference it was resolved under: a preference
+/// change re-keys every lookup and the fill passes
+/// re-resolve, instead of the old fill-once-sticky map
+/// that never invalidated short of logout.
+#[derive(Clone, Default)]
+struct IndexCover {
+    vid: String,
+    fell_back: bool,
+}
+
 /// Events from the AI-translation worker thread: progress ticks
 /// while the server job runs, then exactly one terminal result (the
 /// same payload the synchronous translate endpoint returns).
@@ -965,7 +984,7 @@ struct App {
     lan_pending: Vec<Value>,
     lan_saving: std::collections::HashSet<String>,
     lan_import: Option<(u64, String)>,
-    index_covers: std::collections::HashMap<String, String>,
+    index_covers: std::collections::HashMap<(String, String), IndexCover>,
     index_tags: std::collections::HashMap<String, String>,
     index_search_tags: BTreeMap<String, Vec<String>>,
     content: ContentState,

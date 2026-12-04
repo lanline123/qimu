@@ -284,6 +284,147 @@ impl App {
         perf_refresh_summary("all", perf_t, perf_before, &[]);
     }
 
+    /// The language wall covers answer to (wall
+    /// language-follow line, user ruling 2026-12-04): the
+    /// first code of the global content-language priority
+    /// — the same first the toolbar Swap promotes to and
+    /// the detail faces present by. Empty when no priority
+    /// is known (covers then resolve on their own line and
+    /// never carry a fallback mark).
+    pub(super) fn pref_lang(&self) -> String {
+        self.lang_priority_codes()
+            .first()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Is this index's cover resolved and fresh under the
+    /// CURRENT preference? The cover map is keyed by
+    /// (index, language), so a cover resolved under an
+    /// older preference simply does not answer here — the
+    /// fill passes re-resolve it instead of serving stale.
+    pub(super) fn cover_fresh(&self, id: &str) -> bool {
+        self.index_covers
+            .get(&(id.to_string(), self.pref_lang()))
+            .map(|c| !c.vid.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// The cover version this index presents under the
+    /// current preference ("" when unresolved).
+    pub(super) fn cover_vid(&self, id: &str) -> String {
+        self.index_covers
+            .get(&(id.to_string(), self.pref_lang()))
+            .map(|c| c.vid.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether this index's current-preference cover is a
+    /// fallback presentation (the preference has no
+    /// counterpart; the first language stands in) — the
+    /// fact wall cards mark 缺译 with.
+    pub(super) fn cover_fell_back(&self, id: &str) -> bool {
+        self.index_covers
+            .get(&(id.to_string(), self.pref_lang()))
+            .map(|c| c.fell_back)
+            .unwrap_or(false)
+    }
+
+    /// Record a resolved cover under the current
+    /// preference.
+    pub(super) fn put_cover(&mut self, id: &str, vid: String, fell_back: bool) {
+        self.index_covers.insert(
+            (id.to_string(), self.pref_lang()),
+            IndexCover { vid, fell_back },
+        );
+    }
+
+    /// Record the in-flight placeholder for a cover being
+    /// fetched under the current preference (an empty vid:
+    /// readers treat it as unresolved, the empty-eviction
+    /// retains drop it if the fetch lands nothing).
+    pub(super) fn put_cover_placeholder(&mut self, id: &str) {
+        self.index_covers.insert(
+            (id.to_string(), self.pref_lang()),
+            IndexCover::default(),
+        );
+    }
+
+    /// Resolve one index detail payload's wall cover at
+    /// the current preference: the FIRST resolved entry,
+    /// run through the core counterpart machinery when the
+    /// local library holds its anchor version (the exact
+    /// resolution the detail face's switch performs), so
+    /// the wall shows the preference language's own
+    /// version. When the machinery cannot answer (the
+    /// anchor is not in this library — a server-held
+    /// index), the payload's own-line version stands, and
+    /// the fallback flag derives from the row's own
+    /// language against the preference. None when the
+    /// payload resolves no entry at all.
+    pub(super) fn cover_from_detail(&self, d: &Value) -> Option<(String, bool)> {
+        let row = d
+            .get("resolved_entries")?
+            .as_array()?
+            .first()?
+            .clone();
+        let own_vid = s(&row["resolved"], "id");
+        if own_vid.is_empty() {
+            return None;
+        }
+        let pref = self.pref_lang();
+        if pref.is_empty() {
+            return Some((own_vid, false));
+        }
+        if let Some(local) = self.local.clone() {
+            let pages = row
+                .get("entry")
+                .and_then(|e| e.get("excerpt_slots"))
+                .and_then(|x| x.as_array())
+                .map(|slots| {
+                    slots
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect::<Vec<String>>()
+                })
+                .filter(|v| !v.is_empty());
+            if let Some(pair) = local.index_cover_at_lang(&own_vid, pages, &pref) {
+                return Some(pair);
+            }
+        }
+        let row_lang = s(&row, "lang");
+        let fell_back = !row_lang.is_empty() && lang_code_of(&row_lang) != pref;
+        Some((own_vid, fell_back))
+    }
+
+    /// The wall-presentation invalidation for a global
+    /// content-language promotion (the toolbar Swap's
+    /// global seat, index_controls.rs): every cover was
+    /// resolved under the old preference, so the whole
+    /// cover map retires, and the wall lists re-read — the
+    /// index list (whose per-index pass re-resolves covers
+    /// at the new preference), the local showroom rows
+    /// (their payloads re-assemble), and the live showroom
+    /// wall (whose landing re-runs cover resolution). The
+    /// walls then present the new preference immediately —
+    /// no page change, no logout (user ruling 2026-12-04).
+    /// The detail faces promote through their own seats
+    /// and never come here: their presentations re-derive
+    /// on their own rails, so nothing double-fires.
+    pub(super) fn on_content_language_promoted(&mut self) {
+        self.index_covers.clear();
+        self.refresh_work_lists(false, false, true);
+        if let Some(local) = self.local.clone() {
+            // Assembled through the assembly line's
+            // presentation layer at the NEW preference,
+            // the same call refresh_local makes.
+            let head = self.pref_lang();
+            self.local_showroom =
+                local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
+        }
+        self.refresh_showroom_live();
+    }
+
     /// Re-read a chosen subset of the working-data lists
     /// (folders / units / indexes) from whichever face serves
     /// them — the local library, or REST in fallback mode —
@@ -291,8 +432,8 @@ impl App {
     /// refresh_all_rest attach: overview-graph invalidation and
     /// the per-index cover/tag pass on an indexes re-read (the
     /// pass only touches indexes whose tags are not remembered
-    /// yet, so its cost is bounded by genuinely new indexes, not
-    /// by the library size), wall-selection pruning on a units
+    /// yet or whose cover is stale under the current language
+    /// preference, so its cost stays bounded), wall-selection pruning on a units
     /// re-read. Groups are never part of the subset: no delete
     /// path touches them. The post-delete refresh paths use this
     /// instead of refresh_all, whose org sweep (14 sequential
@@ -316,28 +457,28 @@ impl App {
                 self.indexes_gen += 1;
                 for x in self.indexes.clone() {
                     let xid = s(&x, "id");
-                    if xid.is_empty() || self.index_search_tags.contains_key(&xid) {
+                    if xid.is_empty() {
+                        continue;
+                    }
+                    // The pass runs for an index whose tags
+                    // are not remembered yet OR whose cover
+                    // is stale under the current preference
+                    // (wall language-follow: a promotion must
+                    // be able to re-resolve covers without
+                    // waiting for a fresh tag memo).
+                    let tags_known = self.index_search_tags.contains_key(&xid);
+                    if tags_known && self.cover_fresh(&xid) {
                         continue;
                     }
                     if let Some(d) = local.index_detail(&xid, "main") {
-                        if self
-                            .index_covers
-                            .get(&xid)
-                            .map(|c| c.is_empty())
-                            .unwrap_or(true)
-                        {
-                            if let Some(vid) = d
-                                .get("resolved_entries")
-                                .and_then(|r| r.as_array())
-                                .and_then(|a| a.first())
-                                .and_then(|e| e.get("resolved"))
-                                .and_then(|r| r.get("id"))
-                                .and_then(|v| v.as_str())
-                            {
-                                self.index_covers.insert(xid.clone(), vid.to_string());
+                        if !self.cover_fresh(&xid) {
+                            if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
+                                self.put_cover(&xid, vid, fell_back);
                             }
                         }
-                        self.remember_index_tags(&xid, &d);
+                        if !tags_known {
+                            self.remember_index_tags(&xid, &d);
+                        }
                     }
                 }
             }
@@ -467,9 +608,12 @@ impl App {
     /// The L5 slice (design §1.1): per-index cover + search-tag
     /// fill from the local store. `only` restricts the pass to
     /// the given index ids (the fine-grained dirty set); `None`
-    /// is the full form — every not-yet-remembered index. The
-    /// remembered-tags memo skips apply in both forms, so an
-    /// already-filled id costs nothing.
+    /// is the full form. An index is skipped only when its
+    /// tags are remembered AND its cover is fresh under the
+    /// current language preference (wall language-follow,
+    /// 2026-12-04): the tags memo alone no longer retires an
+    /// index forever, or a preference promotion could never
+    /// re-resolve its cover.
     pub(super) fn reread_index_meta_local(
         &mut self,
         only: Option<&std::collections::HashSet<String>>,
@@ -479,7 +623,11 @@ impl App {
         };
         for x in self.indexes.clone() {
             let xid = s(&x, "id");
-            if xid.is_empty() || self.index_search_tags.contains_key(&xid) {
+            if xid.is_empty() {
+                continue;
+            }
+            let tags_known = self.index_search_tags.contains_key(&xid);
+            if tags_known && self.cover_fresh(&xid) {
                 continue;
             }
             if let Some(ids) = only {
@@ -488,24 +636,14 @@ impl App {
                 }
             }
             if let Some(d) = local.index_detail(&xid, "main") {
-                if self
-                    .index_covers
-                    .get(&xid)
-                    .map(|c| c.is_empty())
-                    .unwrap_or(true)
-                {
-                    if let Some(vid) = d
-                        .get("resolved_entries")
-                        .and_then(|r| r.as_array())
-                        .and_then(|a| a.first())
-                        .and_then(|e| e.get("resolved"))
-                        .and_then(|r| r.get("id"))
-                        .and_then(|v| v.as_str())
-                    {
-                        self.index_covers.insert(xid.clone(), vid.to_string());
+                if !self.cover_fresh(&xid) {
+                    if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
+                        self.put_cover(&xid, vid, fell_back);
                     }
                 }
-                self.remember_index_tags(&xid, &d);
+                if !tags_known {
+                    self.remember_index_tags(&xid, &d);
+                }
             }
         }
     }
@@ -1012,8 +1150,12 @@ impl App {
     /// fallback's per-index GET loop is the unit the legacy code
     /// already had).
     ///
-    /// Async P1-A: the pass submits one TM GET per
-    /// not-yet-remembered index; each fill-in applies that
+    /// Async P1-A: the pass submits one TM GET per index
+    /// whose tags are not remembered yet or whose cover is
+    /// stale under the current language preference (wall
+    /// language-follow, 2026-12-04 — the tags memo alone no
+    /// longer retires an index, or a promotion could never
+    /// re-resolve its cover); each fill-in applies that
     /// index's cover + tags. The pass is chained off the
     /// indexes landing by its callers (the synchronous body
     /// always ran it over the just-read list), and runs
@@ -1021,7 +1163,10 @@ impl App {
     pub(super) fn reread_index_meta_rest(&mut self) {
         for x in self.indexes.clone() {
             let xid = s(&x, "id");
-            if xid.is_empty() || self.index_search_tags.contains_key(&xid) {
+            if xid.is_empty() {
+                continue;
+            }
+            if self.index_search_tags.contains_key(&xid) && self.cover_fresh(&xid) {
                 continue;
             }
             self.submit_sweep_get(
@@ -1143,10 +1288,10 @@ impl App {
     fn submit_showroom_covers(&mut self) {
         for item in self.showroom_live.clone() {
             let src = s(&item, "source_index_id");
-            if src.is_empty() || self.index_covers.contains_key(&src) {
+            if src.is_empty() || self.cover_fresh(&src) {
                 continue;
             }
-            self.index_covers.insert(src.clone(), String::new());
+            self.put_cover_placeholder(&src);
             self.submit_sweep_get(
                 RemoteKind::SweepIndexCover,
                 &format!("index-cover:{src}"),
@@ -1247,7 +1392,7 @@ impl App {
                     // it could not resolve; a named session
                     // re-resolves instead of inheriting the
                     // blanks.
-                    self.index_covers.retain(|_, v| !v.is_empty());
+                    self.index_covers.retain(|_, c| !c.vid.is_empty());
                     self.submit_showroom_covers();
                 }
                 Err(_) => {
@@ -1387,21 +1532,9 @@ impl App {
                 if let Ok(d) = outcome {
                     if let Some(xid) = res_key.strip_prefix("index-meta:") {
                         let xid = xid.to_string();
-                        if self
-                            .index_covers
-                            .get(&xid)
-                            .map(|c| c.is_empty())
-                            .unwrap_or(true)
-                        {
-                            if let Some(vid) = d
-                                .get("resolved_entries")
-                                .and_then(|r| r.as_array())
-                                .and_then(|a| a.first())
-                                .and_then(|e| e.get("resolved"))
-                                .and_then(|r| r.get("id"))
-                                .and_then(|v| v.as_str())
-                            {
-                                self.index_covers.insert(xid.clone(), vid.to_string());
+                        if !self.cover_fresh(&xid) {
+                            if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
+                                self.put_cover(&xid, vid, fell_back);
                             }
                         }
                         self.remember_index_tags(&xid, &d);
@@ -1411,16 +1544,8 @@ impl App {
             RemoteKind::SweepIndexCover => {
                 if let Ok(d) = outcome {
                     if let Some(src) = res_key.strip_prefix("index-cover:") {
-                        if let Some(vid) = d
-                            .get("resolved_entries")
-                            .and_then(|r| r.as_array())
-                            .and_then(|a| a.first())
-                            .and_then(|e| e.get("resolved"))
-                            .and_then(|r| r.get("id"))
-                            .and_then(|v| v.as_str())
-                        {
-                            self.index_covers
-                                .insert(src.to_string(), vid.to_string());
+                        if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
+                            self.put_cover(src, vid, fell_back);
                         }
                     }
                 }

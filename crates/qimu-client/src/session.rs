@@ -1159,7 +1159,7 @@ impl App {
                 // that failed once is retried on the next refresh
                 // instead of staying blank for the whole guest
                 // session (audit L5).
-                self.index_covers.retain(|_, v| !v.is_empty());
+                self.index_covers.retain(|_, c| !c.vid.is_empty());
                 self.resolve_showroom_covers();
                 self.cache_entries = load_cache_index();
             }
@@ -1177,14 +1177,14 @@ impl App {
     pub(super) fn resolve_showroom_covers(&mut self) {
         for item in self.showroom_live.clone() {
             let src = s(&item, "source_index_id");
-            if src.is_empty() || self.index_covers.contains_key(&src) {
+            if src.is_empty() || self.cover_fresh(&src) {
                 continue;
             }
             // The placeholder lands before the fetch, exactly
             // as the sync seat marked it (async P3: the read
             // itself rides a TM flight; the fill runs in
             // `on_showroom_cover_landed`).
-            self.index_covers.insert(src.clone(), String::new());
+            self.put_cover_placeholder(&src);
             let _ = self.remote_submit_get(
                 RemoteKind::ShowroomCover,
                 &format!("cover:{src}"),
@@ -1194,25 +1194,19 @@ impl App {
     }
 
     /// One cover read's landing (async P3): the sync seat's
-    /// fill, verbatim — the first resolved entry's version
-    /// id becomes the cover; a failed read leaves the empty
-    /// placeholder (the refresh paths' retain pass retries
-    /// it on a later refresh).
+    /// fill, in the language-follow form — the payload's
+    /// first resolved entry, resolved at the current
+    /// preference by `cover_from_detail`; a failed read
+    /// leaves the empty placeholder (the refresh paths'
+    /// retain pass retries it on a later refresh).
     pub(super) fn on_showroom_cover_landed(&mut self, ev: RemoteEvent) {
         let Some(src) = ev.res_key.strip_prefix("cover:") else {
             return;
         };
         let src = src.to_string();
         if let Ok(d) = ev.outcome {
-            if let Some(vid) = d
-                .get("resolved_entries")
-                .and_then(|r| r.as_array())
-                .and_then(|a| a.first())
-                .and_then(|e| e.get("resolved"))
-                .and_then(|r| r.get("id"))
-                .and_then(|x| x.as_str())
-            {
-                self.index_covers.insert(src, vid.to_string());
+            if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
+                self.put_cover(&src, vid, fell_back);
             }
         }
     }

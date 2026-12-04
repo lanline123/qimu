@@ -24,8 +24,9 @@ use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    MergeRebinds, PageBindingRec, RenditionRec, SplitOutRecord, Store, TrashRec,
-    UnitPosition, UnitSnapshot, UserRec, VerTagRec, VersionLineSnap, VersionRowSnap,
+    LangSwitchItem, MergeRebinds, PageBindingRec, RenditionRec, SplitOutRecord, Store,
+    TrashRec, UnitPosition, UnitSnapshot, UserRec, VerTagRec, VersionLineSnap,
+    VersionRowSnap,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -2085,6 +2086,57 @@ impl LocalStore {
             "head": serde_json::to_value(&head).unwrap_or(Value::Null),
             "resolved_entries": entries,
         }))
+    }
+
+    /// Resolve one entry anchor's wall-cover presentation
+    /// at a target language, through the core counterpart
+    /// machinery — the same `lang_switch_resolve` the
+    /// index detail's language switch applies, so a wall
+    /// cover and the detail face can never disagree about
+    /// what a language shows (wall language-follow line,
+    /// user ruling 2026-12-04). Returns the version to
+    /// present and whether the presentation fell back:
+    /// the counterpart version when the entry switches
+    /// ("bound"), the anchor itself when the target IS
+    /// its own language ("kept", no fallback), and the
+    /// anchor itself marked fallen-back when it cannot
+    /// switch ("missing" — the preference has no
+    /// counterpart, the entry's own language stands in).
+    /// None when the anchor version does not stand in
+    /// this library at all (a server-held index whose
+    /// pages are not local) or the machinery declines:
+    /// the caller then falls back to the payload's
+    /// own-line answer.
+    pub fn index_cover_at_lang(
+        &self,
+        version_id: &str,
+        pages: Option<Vec<String>>,
+        target: &str,
+    ) -> Option<(String, bool)> {
+        let store = self.lock_timed("index_cover_at_lang");
+        if store.get_version(version_id).is_err() {
+            return None;
+        }
+        let item = LangSwitchItem {
+            version_id: version_id.to_string(),
+            pages,
+        };
+        let outcome = store.lang_switch_resolve(&[item], target);
+        let result = outcome.entries.into_iter().next()?;
+        match result.state.as_str() {
+            "bound" => {
+                let entry = result.entry.as_ref()?;
+                match &entry.policy {
+                    qimu_core::model::EntryPolicy::Locked { version_id: vid } => {
+                        Some((vid.0.clone(), false))
+                    }
+                    _ => None,
+                }
+            }
+            "kept" => Some((version_id.to_string(), false)),
+            "missing" => Some((version_id.to_string(), true)),
+            _ => None,
+        }
     }
 
     pub fn push_preview(&self, id: &str, branch: &str) -> Option<Result<Value, String>> {

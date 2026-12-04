@@ -47,7 +47,7 @@ impl App {
                         &self.library_refs.clone(),
                         |app, ui, e, width| {
                             let item_id = s(e, "item_id");
-                            let cover = app.library_cover(&item_id);
+                            let (cover, cover_fb) = app.library_cover(&item_id);
                             let selected = if app.showroom.multi.is_empty() {
                                 app.showroom.selected_card.as_deref()
                                     == Some(item_id.as_str())
@@ -69,6 +69,20 @@ impl App {
                                         .map(|it| showroom_pages(it).len() as i64)
                                         .filter(|n| *n > 0);
                                     card_tag_row(ui, pages, |ui| {
+                                        // Fallback
+                                        // presentation:
+                                        // the wall 缺译
+                                        // mark (user
+                                        // ruling
+                                        // 2026-12-04).
+                                        if cover_fb && !cover.is_empty() {
+                                            chip(
+                                                ui,
+                                                tr("缺译"),
+                                                egui::Color32::WHITE,
+                                                CHIP_RED_BG,
+                                            );
+                                        }
                                         if s(&e, "item_kind") == "showroom"
                                             && !app.org_online()
                                             && !app.sr_bundle_cached(&item_id)
@@ -313,18 +327,19 @@ impl App {
         // resolved version; the plaza helper
         // reads showroom_live only, so local
         // rows fall back to the source index's
-        // cover here.
-        let cover = e["resolved_entries"]
-            .as_array()
-            .and_then(|a| a.first())
-            .map(|en| s(&en["resolved"], "id"))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| {
-                self.index_covers
-                    .get(&s(e, "source_index_id"))
-                    .cloned()
-                    .unwrap_or_default()
-            });
+        // cover here. The fallback flag (wall
+        // language-follow) rides along: the
+        // payload row's own presentation first
+        // (`local_row_cover`), the source
+        // cover's resolution when the cover
+        // came from there.
+        let (cover, cover_fb) = match local_row_cover(e, &self.pref_lang()) {
+            Some(pair) => pair,
+            None => {
+                let src = s(e, "source_index_id");
+                (self.cover_vid(&src), self.cover_fell_back(&src))
+            }
+        };
         let lid = s(e, "id");
         let selected = if self.showroom.multi.is_empty() {
             self.showroom.selected_card.as_deref() == Some(lid.as_str())
@@ -342,6 +357,15 @@ impl App {
                 let pages = showroom_pages(e).len() as i64;
                 card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
                     src_zone_chip(ui, e);
+                    // Fallback presentation (the
+                    // preference has no counterpart
+                    // on this deck's pinned line):
+                    // the wall 缺译 mark, the detail
+                    // faces' own chip (user ruling
+                    // 2026-12-04).
+                    if cover_fb && !cover.is_empty() {
+                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                    }
                     match s(e, "state").as_str() {
                         "pending" => chip(
                             ui,

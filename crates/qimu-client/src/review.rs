@@ -854,11 +854,7 @@ impl App {
             }
             for item in &pending {
                 let iid = s(item, "id");
-                let cover_vid = self
-                    .index_covers
-                    .get(&s(item, "source_index_id"))
-                    .cloned()
-                    .unwrap_or_default();
+                let cover_vid = self.cover_vid(&s(item, "source_index_id"));
                 let tex = if cover_vid.is_empty() {
                     None
                 } else {

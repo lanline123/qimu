@@ -130,6 +130,7 @@ impl App {
         let id = s(item, "id");
         let title = self.obj_name(item, "title", None);
         let cover = self.showroom_cover(&id);
+        let cover_fb = self.showroom_cover_fell_back(&id);
         let selected = if self.showroom.multi.is_empty() {
             self.showroom.selected_card.as_deref() == Some(id.as_str())
         } else {
@@ -159,6 +160,12 @@ impl App {
                     // as they are.
                     card_tag_row(ui, Some(pages), |ui| {
                         src_zone_chip(ui, item);
+                        // Fallback presentation: the
+                        // wall 缺译 mark (user ruling
+                        // 2026-12-04).
+                        if cover_fb && !cover.is_empty() {
+                            chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                        }
                         chip(
                             ui,
                             tr("离线不可用"),
@@ -170,6 +177,11 @@ impl App {
                 }
                 card_tag_row(ui, Some(pages), |ui| {
                     src_zone_chip(ui, item);
+                    // Fallback presentation: the wall
+                    // 缺译 mark (user ruling 2026-12-04).
+                    if cover_fb && !cover.is_empty() {
+                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                 if ui.small_button(tr("打开详情")).clicked() {

@@ -371,24 +371,18 @@ impl App {
         items.retain(|it| !self.org_shadowed.contains(&s(it, "id")));
         self.showroom_live = items;
         // Seed covers from the bundles' cached index details —
-        // the same first-resolved-version extraction the live
-        // cover pass performs — so a complete bundle's card
-        // shows its cover offline instead of a blank.
+        // the same preference resolution the live cover pass
+        // performs (`cover_from_detail`) — so a complete
+        // bundle's card shows its cover offline instead of a
+        // blank, in the preference language like everywhere.
         for item in self.showroom_live.clone() {
             let src = s(&item, "source_index_id");
-            if src.is_empty() || self.index_covers.contains_key(&src) {
+            if src.is_empty() || self.cover_fresh(&src) {
                 continue;
             }
             if let Some(d) = self.cached_index_detail(&s(&item, "id")) {
-                if let Some(vid) = d
-                    .get("resolved_entries")
-                    .and_then(|r| r.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|e| e.get("resolved"))
-                    .and_then(|r| r.get("id"))
-                    .and_then(|x| x.as_str())
-                {
-                    self.index_covers.insert(src, vid.to_string());
+                if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
+                    self.put_cover(&src, vid, fell_back);
                 }
             }
         }
@@ -696,11 +690,7 @@ impl App {
         {
             return vid;
         }
-        let cover = self
-            .index_covers
-            .get(&s(e, "source_index_id"))
-            .cloned()
-            .unwrap_or_default();
+        let cover = self.cover_vid(&s(e, "source_index_id"));
         if !cover.is_empty() {
             return cover;
         }

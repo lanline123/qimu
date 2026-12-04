@@ -470,7 +470,8 @@ impl App {
         };
         let scope = IndexScope::of(x);
         let title = self.obj_name(x, "name", None);
-        let cover = self.index_covers.get(&xid).cloned().unwrap_or_default();
+        let cover = self.cover_vid(&xid);
+        let cover_fb = self.cover_fell_back(&xid);
         let is_history = s(x, "lifecycle") == "history";
         let resp = self.std_card(
             ui,
@@ -534,6 +535,15 @@ impl App {
                             ROSE_SOFT_BG,
                         ),
                         _ => {}
+                    }
+                    // Fallback presentation (the
+                    // preference has no counterpart;
+                    // the cover stands in the first
+                    // language): the wall 缺译 mark,
+                    // the detail faces' own chip
+                    // (user ruling 2026-12-04).
+                    if cover_fb && !cover.is_empty() {
+                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
                     }
                     let meta = format!(
                         "{} · {}",

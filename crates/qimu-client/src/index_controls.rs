@@ -656,7 +656,34 @@ impl App {
                 self.promote_content_language(&code);
             }
             if let Some(code) = global_pick {
-                self.promote_content_language(&code);
+                // Wall language-follow (user ruling
+                // 2026-12-04): a global promotion that
+                // actually moves the first preference
+                // invalidates the walls' presentations —
+                // covers retire and the wall lists
+                // re-read, so #10–#14 / #20 present the
+                // new preference in place. The detail
+                // seat above (pref_pick) deliberately
+                // does NOT come through here: a detail
+                // face's own promotion re-derives its
+                // own presentation, and the walls pick
+                // the change up on their next ordinary
+                // re-read rather than double-firing.
+                let pref_before = self
+                    .lang_priority_codes()
+                    .first()
+                    .cloned()
+                    .unwrap_or_default();
+                if self.promote_content_language(&code) {
+                    let pref_after = self
+                        .lang_priority_codes()
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                    if pref_after != pref_before {
+                        self.on_content_language_promoted();
+                    }
+                }
                 // A module detail standing open re-lands
                 // by the new preference: clearing the
                 // frame's language landing keys returns its

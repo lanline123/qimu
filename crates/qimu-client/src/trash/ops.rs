@@ -249,7 +249,7 @@ impl App {
                         .unwrap_or_default(),
                 );
                 self.reconcile_cache_staleness();
-                self.index_covers.retain(|_, v| !v.is_empty());
+                self.index_covers.retain(|_, c| !c.vid.is_empty());
                 self.resolve_showroom_covers();
             } else {
                 self.backfill_showroom_from_cache();

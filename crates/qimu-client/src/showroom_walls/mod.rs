@@ -526,10 +526,20 @@ impl App {
         let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
             return String::new();
         };
-        self.index_covers
-            .get(&s(item, "source_index_id"))
-            .cloned()
-            .unwrap_or_default()
+        self.cover_vid(&s(item, "source_index_id"))
+    }
+
+    /// Whether a live item's wall cover is a fallback
+    /// presentation (wall language-follow, user ruling
+    /// 2026-12-04: the preference has no counterpart, the
+    /// first language stands in) — the fact the wall cards
+    /// mark 缺译 with. Rides the cover resolution itself;
+    /// no extra fetch for the mark.
+    pub(super) fn showroom_cover_fell_back(&self, item_id: &str) -> bool {
+        let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
+            return false;
+        };
+        self.cover_fell_back(&s(item, "source_index_id"))
     }
 
     /// Cover for a library （收藏） row whose item is no longer
@@ -539,11 +549,14 @@ impl App {
     /// thumb machinery, offline included), then a local
     /// showroom row of the same id (locally submitted items
     /// never enter `showroom_live`). Empty only when no source
-    /// exists at all.
-    pub(super) fn library_cover(&self, item_id: &str) -> String {
+    /// exists at all. The second element is the fallback flag
+    /// the card marks 缺译 with, from whichever source
+    /// answered (a cached bundle's own block carries no
+    /// language presentation and never marks).
+    pub(super) fn library_cover(&self, item_id: &str) -> (String, bool) {
         let cover = self.showroom_cover(item_id);
         if !cover.is_empty() {
-            return cover;
+            return (cover, self.showroom_cover_fell_back(item_id));
         }
         let key = format!("sr_{item_id}");
         if let Some(e) = self.cache_entries.iter().find(|e| s(e, "key") == key) {
@@ -554,34 +567,27 @@ impl App {
                 .map(|b| s(b, "version_id"))
                 .filter(|v| !v.is_empty())
             {
-                return vid;
+                return (vid, false);
             }
-            let cover = self
-                .index_covers
-                .get(&s(e, "source_index_id"))
-                .cloned()
-                .unwrap_or_default();
+            let src = s(e, "source_index_id");
+            let cover = self.cover_vid(&src);
             if !cover.is_empty() {
-                return cover;
+                return (cover, self.cover_fell_back(&src));
             }
         }
         if let Some(e) = self.local_showroom.iter().find(|e| s(e, "id") == item_id) {
-            let cover = e["resolved_entries"]
-                .as_array()
-                .and_then(|a| a.first())
-                .map(|en| s(&en["resolved"], "id"))
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| {
-                    self.index_covers
-                        .get(&s(e, "source_index_id"))
-                        .cloned()
-                        .unwrap_or_default()
-                });
+            let (cover, fell_back) = match local_row_cover(e, &self.pref_lang()) {
+                Some(pair) => pair,
+                None => {
+                    let src = s(e, "source_index_id");
+                    (self.cover_vid(&src), self.cover_fell_back(&src))
+                }
+            };
             if !cover.is_empty() {
-                return cover;
+                return (cover, fell_back);
             }
         }
-        String::new()
+        (String::new(), false)
     }
 
     pub(super) fn showroom_cards(
@@ -1538,4 +1544,35 @@ impl App {
             Err(e) => self.msg = format!("新建本地演示失败：{e}"),
         }
     }
+}
+
+/// The cover a local showroom row's own payload presents:
+/// its first resolved entry's version, plus whether that
+/// presentation fell back at `pref` (wall language-follow,
+/// user ruling 2026-12-04). The payload is the deck's
+/// pinned assembly, presented by the assembly line's
+/// language layer: the fallback flag comes first from the
+/// row's explicit `lang_fell_back` boolean (the assembly
+/// line's field — sparse, absent means no fallback; an
+/// item-level namesake is honored too), and otherwise —
+/// an unpresented payload, e.g. from a server that
+/// predates the presentation parameters — derives from
+/// the row's own language against the preference. None
+/// when the payload resolves no entry — the caller then
+/// falls back to the source index's cover.
+pub(super) fn local_row_cover(e: &Value, pref: &str) -> Option<(String, bool)> {
+    let row = e["resolved_entries"].as_array()?.first()?;
+    let vid = s(&row["resolved"], "id");
+    if vid.is_empty() {
+        return None;
+    }
+    let fell_back = row
+        .get("lang_fell_back")
+        .and_then(|v| v.as_bool())
+        .or_else(|| e.get("lang_fell_back").and_then(|v| v.as_bool()))
+        .unwrap_or_else(|| {
+            let lang = s(row, "lang");
+            !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref
+        });
+    Some((vid, fell_back))
 }

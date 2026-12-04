@@ -30,6 +30,7 @@ impl App {
         let title = self.obj_name(item, "title", None);
         let id = s(item, "item_id");
         let cover = self.showroom_cover(&id);
+        let cover_fb = self.showroom_cover_fell_back(&id);
         let saved = self.share_in_library(item);
         let cover_response = self.showroom_card(
             ui,
@@ -66,6 +67,11 @@ impl App {
                 let pages = showroom_pages(item).len() as i64;
                 card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
                     src_zone_chip(ui, item);
+                    // Fallback presentation: the wall
+                    // 缺译 mark (user ruling 2026-12-04).
+                    if cover_fb && !cover.is_empty() {
+                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                    }
                     if offline {
                         // Offline with no complete local bundle
                         // (T3 ruling): a status chip instead of
