@@ -349,7 +349,7 @@ fn base_lang_order_generates_from_priority_and_sync_appends() {
     let (_root, store) = temp_store("basegen");
     // First read: generated from the default content
     // list (中文 / 英语 / 日语), in priority order.
-    assert_eq!(store.base_lang_order().unwrap(), vec!["zh", "en", "ja"]);
+    assert_eq!(store.base_lang_order(), vec!["zh", "en", "ja"]);
     // A language entering the content list is appended
     // to the END by the sync; the stored order itself
     // is never re-sorted by it.
@@ -359,7 +359,7 @@ fn base_lang_order_generates_from_priority_and_sync_appends() {
     let appended = store.sync_base_languages().unwrap();
     assert_eq!(appended, vec!["fr"]);
     assert_eq!(
-        store.base_lang_order().unwrap(),
+        store.base_lang_order(),
         vec!["zh", "en", "ja", "fr"],
         "the stored order stands; the new language rides last"
     );
@@ -370,7 +370,7 @@ fn base_lang_order_generates_from_priority_and_sync_appends() {
     // not name (ja left the content list above, so it
     // no longer rides the read-merge at all).
     store.set_base_lang_order(&["fr".into(), "zh".into()]).unwrap();
-    assert_eq!(store.base_lang_order().unwrap(), vec!["fr", "zh", "en"]);
+    assert_eq!(store.base_lang_order(), vec!["fr", "zh", "en"]);
 }
 
 #[test]
