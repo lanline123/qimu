@@ -131,7 +131,7 @@ pub(super) fn confirm_pop(
                     ui.add_space(10.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if btn_danger(ui, confirm_label).clicked() {
+                        if btn_danger_strong(ui, confirm_label).clicked() {
                             outcome.confirmed = true;
                         }
                         if btn_weak(ui, tr("取消")).clicked() {
@@ -445,6 +445,25 @@ pub(super) fn btn_danger(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(
             egui::RichText::new(label)
+                .size(12.5)
+                .color(egui::Color32::WHITE),
+        )
+        .fill(DANGER_BG)
+        .corner_radius(6)
+        .min_size(egui::vec2(0.0, 28.0)),
+    )
+}
+
+/// The bold form of the danger button, for the prototype
+/// .del-pop .danger (font-weight 800): used ONLY by
+/// confirm_pop. The shared btn_danger stays unbolded —
+/// its other 19 call sites (trash purge, review reject,
+/// product delete, ...) keep the regular weight.
+pub(super) fn btn_danger_strong(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label)
+                .strong()
                 .size(12.5)
                 .color(egui::Color32::WHITE),
         )
