@@ -270,7 +270,7 @@ fn import_one_unit(
 fn toggle_flips_between_manual_mark_and_clear() {
     let (_root, store) = temp_store("toggle");
     let group = store.create_group("G").unwrap();
-    let (unit_id, _rend_id, ver_id) =
+    let (_unit_id, _rend_id, ver_id) =
         import_one_unit(&store, &group.id, "a.pptx", &["第一页", "第二页"]);
 
     // Born unmarked.
