@@ -759,14 +759,151 @@ pub(crate) fn unit_json(st: &St, unit: &UnitRec, with_versions: bool) -> Value {
     })
 }
 
+/// Cut a `unit_json` payload down to one viewer's DERIVED
+/// visible set (relay-model convergence G3, DESIGN §1.3).
+/// The caller runs this only when the viewer holds no
+/// work-face grant on the unit (no group visibility, no
+/// share) — what remains is exactly the versions and pages a
+/// publication source (live deck pin, tagged index entry,
+/// module self-publication) made visible to them. Drafts
+/// never appear, `latest` falls to the newest visible
+/// version, excerpt-limited versions keep only the derived
+/// pages with their per-page scripts pruned in step.
+fn prune_unit_json(vis: &DerivedModuleVis, payload: &mut Value) {
+    fn prune_version_pages(vis: &DerivedModuleVis, v: &mut Value) {
+        let vid = v["id"].as_str().unwrap_or_default().to_string();
+        let Some(Some(set)) = vis.pages.get(&vid) else {
+            return;
+        };
+        let pages = v["pages"].as_array().cloned().unwrap_or_default();
+        let scripts = v["scripts"].as_array().cloned().unwrap_or_default();
+        let mut new_pages: Vec<Value> = Vec::new();
+        let mut new_scripts: Vec<Value> = Vec::new();
+        for (i, p) in pages.iter().enumerate() {
+            let keep = p["id"]
+                .as_str()
+                .map(|id| set.contains(id))
+                .unwrap_or(false);
+            if keep {
+                new_pages.push(p.clone());
+                if let Some(s) = scripts.get(i) {
+                    new_scripts.push(s.clone());
+                }
+            }
+        }
+        let count = new_pages.len();
+        v["pages"] = Value::Array(new_pages);
+        if v["scripts"].is_array() {
+            v["scripts"] = Value::Array(new_scripts);
+        }
+        v["page_count"] = json!(count);
+    }
+
+    let unit_id = payload["unit"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let visible: std::collections::HashSet<String> =
+        vis.versions.get(&unit_id).cloned().unwrap_or_default();
+    if let Some(rends) = payload["renditions"].as_array_mut() {
+        for r in rends.iter_mut() {
+            let mut newest_visible: Option<Value> = None;
+            if let Some(versions) = r["versions"].as_array_mut() {
+                versions.retain(|v| {
+                    v["id"]
+                        .as_str()
+                        .map(|id| visible.contains(id))
+                        .unwrap_or(false)
+                });
+                for v in versions.iter_mut() {
+                    prune_version_pages(vis, v);
+                    if newest_visible.is_none() {
+                        newest_visible = Some(v.clone());
+                    }
+                }
+            }
+            // Drafts are never derived-visible.
+            r["working"] = Value::Null;
+            if let Some(order) = r["line_order"].as_array_mut() {
+                order.retain(|id| {
+                    id.as_str().map(|s| visible.contains(s)).unwrap_or(false)
+                });
+            }
+            let latest_ok = r["latest"]["id"]
+                .as_str()
+                .map(|id| visible.contains(id))
+                .unwrap_or(false);
+            if latest_ok {
+                prune_version_pages(vis, &mut r["latest"]);
+            } else {
+                r["latest"] = newest_visible.unwrap_or(Value::Null);
+            }
+            if let Some(sel) = r["use_sel"].as_str() {
+                if !visible.contains(sel) {
+                    r["use_sel"] = Value::Null;
+                }
+            }
+        }
+    }
+    if let Some(bound) = payload["bound_langs"].as_object_mut() {
+        bound.retain(|vid, _| visible.contains(vid));
+    }
+    if let Some(mounts) = payload["lang_mounts"].as_array_mut() {
+        mounts.retain(|m| {
+            m["version_id"]
+                .as_str()
+                .map(|vid| visible.contains(vid))
+                .unwrap_or(true)
+        });
+    }
+}
+
 pub(crate) async fn list_units(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let visible = visible_set(&st, &user)?;
-    let units = {
+    if user.role == "super" {
+        let units = {
+            let store = st.store.lock().unwrap();
+            store.list_units(None).map_err(bad)?
+        };
+        let out: Vec<Value> = units.iter().map(|u| unit_json(&st, u, false)).collect();
+        return Ok(Json(json!({ "units": out })));
+    }
+    // Members see group-visible units PLUS the units the
+    // publication derivation makes visible to them (G3);
+    // derived-only units ship pruned to the derived set.
+    let (units, vis) = {
         let store = st.store.lock().unwrap();
-        store.list_units(visible.as_ref()).map_err(bad)?
+        let groups = store.visible_groups(&user).map_err(bad)?;
+        let vis = store.derived_module_vis(&user).map_err(bad)?;
+        let all = store.list_units(None).map_err(bad)?;
+        let units: Vec<UnitRec> = all
+            .into_iter()
+            .filter(|u| {
+                groups
+                    .as_ref()
+                    .map(|g| g.contains(&u.group_id))
+                    .unwrap_or(true)
+                    || vis
+                        .versions
+                        .get(&u.id)
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+            })
+            .collect();
+        (units, vis)
     };
-    let out: Vec<Value> = units.iter().map(|u| unit_json(&st, u, false)).collect();
+    let mut out: Vec<Value> = Vec::new();
+    for u in &units {
+        let mut payload = unit_json(&st, u, false);
+        let work = {
+            let store = st.store.lock().unwrap();
+            store.unit_access(&user, u).map_err(bad)?
+        };
+        if !work {
+            prune_unit_json(&vis, &mut payload);
+        }
+        out.push(payload);
+    }
     Ok(Json(json!({ "units": out })))
 }
 
@@ -776,13 +913,25 @@ pub(crate) async fn get_unit(State(st): State<St>, headers: HeaderMap, Path(id):
         let store = st.store.lock().unwrap();
         store.get_unit(&id).map_err(|_| not_found())?
     };
-    if !{
+    let work = {
         let store = st.store.lock().unwrap();
-        store.unit_access(&user, &unit).map_err(bad)?
-    } {
-        return Err(not_found());
-    }
+        // Work-face grant (group/share) OR the derived
+        // publication grant (G3); a derived-only viewer gets
+        // the payload pruned to the derived set below.
+        let work = store.unit_access(&user, &unit).map_err(bad)?;
+        if !work && !store.unit_access_derived(&user, &unit).map_err(bad)? {
+            return Err(not_found());
+        }
+        work
+    };
     let mut payload = unit_json(&st, &unit, true);
+    if !work {
+        let vis = {
+            let store = st.store.lock().unwrap();
+            store.derived_module_vis(&user).map_err(bad)?
+        };
+        prune_unit_json(&vis, &mut payload);
+    }
     Ok(Json(payload))
 }
 
@@ -1640,7 +1789,7 @@ pub(crate) async fn version_fragment(
         let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
         (ver, unit.group_id, unit.id)
     };
-    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id)? {
+    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id, None)? {
         return Err(match auth_res {
             Ok(_) => not_found(),
             Err(e) => e,
@@ -1737,14 +1886,32 @@ pub(crate) async fn version_thumb(
 ) -> Api<Value> {
     let auth_res = auth(&st, &headers);
     let (root, ver) = {
-        let (ver, group_id, unit_id) = {
+        let (ver, group_id, unit_id, page_entity) = {
             let store = st.store.lock().unwrap();
             let ver = store.get_version(&id).map_err(|_| not_found())?;
             let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
             let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-            (ver, unit.group_id, unit.id)
+            // The page entity this thumb names, for the
+            // derived grant's page granularity (G3): an
+            // excerpt-only viewer reaches exactly the derived
+            // pages. Pages without an entity id fall back to
+            // the whole-version question (None), as before.
+            let page_entity = ver
+                .pages
+                .get(page)
+                .map(|p| p.id.clone())
+                .filter(|s| !s.is_empty());
+            (ver, unit.group_id, unit.id, page_entity)
         };
-        if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id)? {
+        if !version_read_allowed(
+            &st,
+            &headers,
+            &auth_res,
+            &id,
+            &group_id,
+            &unit_id,
+            page_entity.as_deref(),
+        )? {
             return Err(match auth_res {
                 Ok(_) => not_found(),
                 Err(e) => e,
@@ -1969,7 +2136,7 @@ pub(crate) async fn get_version(
         let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
         (v, unit.group_id, unit.id)
     };
-    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id)? {
+    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id, None)? {
         return Err(match auth_res {
             Ok(_) => not_found(),
             Err(e) => e,
@@ -2065,9 +2232,33 @@ pub(crate) async fn search(
     Query(qp): Query<SearchQuery>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let visible = visible_set(&st, &user)?;
     let store = st.store.lock().unwrap();
-    let hits = store.search(&qp.q, visible.as_ref()).map_err(bad)?;
+    let hits = if user.role == "super" {
+        store.search(&qp.q, None).map_err(bad)?
+    } else {
+        // Search is its own read funnel (DESIGN §1.3): retain
+        // by work-face grant (group ∪ share) ∪ the derived
+        // version set, so a derived-visible version is
+        // findable and nothing beyond either grant leaks.
+        let groups = store.visible_groups(&user).map_err(bad)?;
+        let vis = store.derived_module_vis(&user).map_err(bad)?;
+        let mut all = store.search(&qp.q, None).map_err(bad)?;
+        all.retain(|(unit, v)| {
+            groups
+                .as_ref()
+                .map(|g| g.contains(&unit.group_id))
+                .unwrap_or(true)
+                || store
+                    .share_reaches_user(&user, "unit", &unit.id)
+                    .unwrap_or(false)
+                || vis
+                    .versions
+                    .get(&unit.id)
+                    .map(|s| s.contains(&v.id))
+                    .unwrap_or(false)
+        });
+        all
+    };
     let out: Vec<Value> = hits
         .iter()
         .map(|(u, v)| {
@@ -2080,3 +2271,68 @@ pub(crate) async fn search(
     Ok(Json(json!({ "hits": out })))
 }
 
+
+#[cfg(test)]
+mod derived_prune_tests {
+    use super::*;
+
+    fn vis_fixture() -> DerivedModuleVis {
+        let mut vis = DerivedModuleVis::default();
+        vis.versions.insert(
+            "u1".to_string(),
+            ["v1".to_string(), "v2".to_string()].into_iter().collect(),
+        );
+        vis.pages.insert("v1".to_string(), None);
+        vis.pages.insert(
+            "v2".to_string(),
+            Some(["pg_b".to_string()].into_iter().collect()),
+        );
+        vis
+    }
+
+    /// G3 payload discipline: a derived-only viewer's unit
+    /// payload keeps exactly the derived versions; an
+    /// excerpt-limited version keeps only its derived pages
+    /// with scripts pruned in step; drafts, the invisible
+    /// `latest`/`use_sel`, and bindings naming invisible
+    /// versions all fall away.
+    #[test]
+    fn prune_keeps_only_derived_versions_and_pages() {
+        let vis = vis_fixture();
+        let mut payload = json!({
+            "unit": {"id": "u1"},
+            "renditions": [{
+                "rendition": {"id": "r1"},
+                "versions": [
+                    {"id": "v1", "pages": [{"id": "pg_a"}, {"id": "pg_b"}], "scripts": ["s1", "s2"], "page_count": 2},
+                    {"id": "v2", "pages": [{"id": "pg_a"}, {"id": "pg_b"}], "scripts": ["s1", "s2"], "page_count": 2},
+                    {"id": "v3", "pages": [{"id": "pg_a"}], "scripts": ["s1"], "page_count": 1}
+                ],
+                "working": {"id": "vdraft"},
+                "latest": {"id": "v3", "pages": [{"id": "pg_a"}], "scripts": ["s1"], "page_count": 1},
+                "use_sel": "v3",
+                "line_order": ["v3", "v2", "v1"]
+            }],
+            "bound_langs": {"v1": "zh", "v3": "en"},
+            "lang_mounts": [{"version_id": "v1"}, {"version_id": "v3"}]
+        });
+        prune_unit_json(&vis, &mut payload);
+        let r = &payload["renditions"][0];
+        let ids: Vec<&str> = r["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["v1", "v2"]);
+        assert_eq!(r["versions"][1]["pages"], json!([{"id": "pg_b"}]));
+        assert_eq!(r["versions"][1]["scripts"], json!(["s2"]));
+        assert_eq!(r["versions"][1]["page_count"], json!(1));
+        assert!(r["working"].is_null());
+        assert_eq!(r["latest"]["id"], json!("v1"));
+        assert!(r["use_sel"].is_null());
+        assert_eq!(r["line_order"], json!(["v2", "v1"]));
+        assert_eq!(payload["bound_langs"], json!({"v1": "zh"}));
+        assert_eq!(payload["lang_mounts"], json!([{"version_id": "v1"}]));
+    }
+}

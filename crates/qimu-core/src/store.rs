@@ -1808,6 +1808,61 @@ pub struct ShowroomRec {
     pub folder_id: Option<String>,
 }
 
+/// One recorded publication decision for a module (relay-model
+/// convergence DESIGN §1.3, gap G1): the source fact that the
+/// module-visibility derivation reads for the "published on its
+/// own" arm. This is a record of a decision, NOT a visibility
+/// mark — the visible set itself is never stored; it is derived
+/// at read time from these rows plus live showroom items and
+/// index tags (decks and indexes do NOT get rows here; their
+/// source facts are the showroom row and the tag themselves).
+///
+/// Granularity: an empty `version_id` publishes the whole module
+/// (every published version); a `page_id` on top of a version
+/// publishes exactly that one page of that version. `state` is
+/// `live` while the decision stands and `withdrawn` after a
+/// retraction — the row stays for the record, the derivation
+/// skips it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnitPublicationRec {
+    pub id: String,
+    pub unit_id: String,
+    /// Empty = the whole module (all published versions).
+    #[serde(default)]
+    pub version_id: String,
+    /// Non-empty = exactly this page (page entity id) of
+    /// `version_id`.
+    #[serde(default)]
+    pub page_id: String,
+    /// Publication tier (§7.8 vocabulary), anchored on
+    /// `owner_id`'s departments exactly like a showroom scope.
+    pub scope: String,
+    /// The user whose departments anchor the scope (the
+    /// publisher / applicant).
+    pub owner_id: String,
+    /// Who made the decision (reviewer or direct publisher).
+    pub decided_by: String,
+    pub decided_ms: i64,
+    /// live | withdrawn
+    pub state: String,
+}
+
+/// The derived visible set of modules for one viewer
+/// (relay-model convergence DESIGN §1.3): computed at read time
+/// from the source facts (unit_publications rows, live showroom
+/// items, index tags), never persisted. `versions` maps a unit
+/// to its visible version ids; `pages` maps a version to its
+/// visible page entity ids, where a `None` page set means the
+/// whole version is visible (only excerpt-derived sources
+/// produce a restricted set; a restricted set unioned with a
+/// whole-version source collapses to whole).
+#[derive(Debug, Clone, Default)]
+pub struct DerivedModuleVis {
+    pub versions: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    pub pages:
+        std::collections::HashMap<String, Option<std::collections::HashSet<String>>>,
+}
+
 /// The tier every connection of the organization — named or
 /// anonymous — may read.
 pub const SCOPE_ORG_PUBLIC: &str = "org_public";
@@ -2316,6 +2371,7 @@ CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT
 CREATE TABLE IF NOT EXISTS version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT);
 CREATE TABLE IF NOT EXISTS showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
+CREATE TABLE IF NOT EXISTS unit_publications(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, version_id TEXT NOT NULL DEFAULT '', page_id TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, owner_id TEXT NOT NULL, decided_by TEXT NOT NULL, decided_ms INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'live');
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL, subject_id TEXT NOT NULL, gate TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', versions_json TEXT NOT NULL DEFAULT '[]', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));

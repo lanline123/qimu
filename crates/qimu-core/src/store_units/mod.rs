@@ -28,6 +28,7 @@ mod publish;
 mod search;
 mod units;
 mod versions;
+mod visibility;
 
 /// The result of `Store::move_pages_to_language`: the target
 /// rendition line and the working draft that now holds the
