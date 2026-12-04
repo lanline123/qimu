@@ -932,6 +932,14 @@ impl App {
                     body["source_index_id"] = json!(id);
                     if let Some(f) = folder_id {
                         body["folder_id"] = json!(f);
+                    } else if let Some(name) = local.index_folder_name(id) {
+                        // Relay-model filing (user ruling
+                        // 2026-12-04): no folder was pointed
+                        // at in the dialog — carry the local
+                        // folder's NAME so the server files
+                        // the landing under its own same-name
+                        // folder (unmatched → 「未分类」).
+                        body["folder_name"] = json!(name);
                     }
                     body["scope"] = json!(scope);
                     if let Some(prev) = self.my_submissions.iter().find(|x| {

@@ -914,6 +914,22 @@ impl Store {
             } else {
                 "company"
             };
+            // Relay-model filing (user ruling 2026-12-04):
+            // the folder name the content lived under on the
+            // submitter's side resolves against this server's
+            // own trees at landing time — the index tree for
+            // the landed index, the showroom tree for a newly
+            // minted entry (an id the submitter pointed at
+            // still wins for the entry). A name no folder here
+            // carries leaves the content unfiled (「未分类」)
+            // for the admin to sort out — never misfiled,
+            // never lost.
+            let landing_index_folder =
+                self.folder_id_by_name("index", &sub.folder_name)?;
+            let landing_item_folder = match sub.folder_id.as_deref() {
+                Some(f) if !f.is_empty() => Some(f.to_string()),
+                _ => self.folder_id_by_name("showroom", &sub.folder_name)?,
+            };
             // Source lineage: if this submitter's local index
             // already landed once, reuse its server index — the
             // package becomes a new commit on its main branch
@@ -946,10 +962,11 @@ impl Store {
                     let index_id = new_id("idx");
                     self.conn
                         .execute(
-                            "INSERT INTO indexes_tbl(id, name, folder_id, group_id, maintainer, lifecycle, scope, created_ms) VALUES(?1,?2,NULL,?3,?4,'active',?5,?6)",
+                            "INSERT INTO indexes_tbl(id, name, folder_id, group_id, maintainer, lifecycle, scope, created_ms) VALUES(?1,?2,?3,?4,?5,'active',?6,?7)",
                             params![
                                 index_id,
                                 manifest.index_name,
+                                landing_index_folder,
                                 group_id,
                                 sub.submitter_name,
                                 scope,
@@ -1048,7 +1065,7 @@ impl Store {
                         Some(&commit.id),
                         &sub.submitter_id,
                         "live",
-                        sub.folder_id.as_deref(),
+                        landing_item_folder.as_deref(),
                         &sub.scope,
                     )?;
                     self.set_showroom_pins(&rec.id, &commit.id, &landed_pins)?;

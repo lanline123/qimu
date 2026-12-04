@@ -849,6 +849,17 @@ pub(super) enum CopyDrive {
 }
 
 impl App {
+    /// Relay-model role split (user ruling 2026-12-04): an
+    /// admin account manages org-layer content IN PLACE —
+    /// the materialization machinery in this file exists
+    /// only for the employee cross-layer channel (收进我的库
+    /// and the modify-a-copy rule). Every admin branch keys
+    /// on this one predicate; employee paths keep their
+    /// exact standing behavior.
+    pub(super) fn org_admin_in_place(&self) -> bool {
+        self.user.is_some() && self.role() == "super"
+    }
+
     /// The sync front door's fast paths as a gate (see the
     /// section head). Mirrors `ensure_org_materialized`
     /// statement for statement up to the build itself.
@@ -1196,6 +1207,12 @@ impl App {
         if self.org_local_version(version_id).is_some() {
             return CopyDrive::Done(Ok(()));
         }
+        // Admin in place (relay model): no copy is minted —
+        // the caller proceeds against the server version
+        // itself (its writes ride the REST fallthrough).
+        if self.org_admin_in_place() {
+            return CopyDrive::Done(Ok(()));
+        }
         match self.org_item_holding("", &[version_id]) {
             Some(item_id) => match self.org_mat_gate(&item_id) {
                 MatGate::Ready(_) => {
@@ -1251,7 +1268,14 @@ impl App {
         if job.mode == ResolveMode::Unit {
             let fast = match self.local.as_ref() {
                 None => true,
-                Some(local) => local.has_local_unit(&job.unit_id),
+                // Admin in place (relay model): the unit
+                // header edit lands on the server unit
+                // itself — the completion's PATCH falls
+                // through to REST.
+                Some(local) => {
+                    local.has_local_unit(&job.unit_id)
+                        || self.org_admin_in_place()
+                }
             };
             if fast {
                 let uid = job.unit_id.clone();
@@ -1492,16 +1516,31 @@ impl App {
                         return NotesDrive::Settled(cont, Err(e))
                     }
                     MatGate::Needed(it) => {
-                        match self.org_mat_submit(
-                            &it,
-                            MatCont::Notes(Box::new(cont)),
-                        ) {
-                            Ok(()) => return NotesDrive::Parked,
-                            Err((back, e)) => {
-                                if let MatCont::Notes(c) = back {
-                                    return NotesDrive::Settled(*c, Err(e));
+                        // Admin in place (relay model): the
+                        // deck gate is not a copy errand — the
+                        // save proceeds against the server
+                        // deck's versions (stage 2's drive
+                        // answers the same way, and stage 3's
+                        // wire id stays the server version).
+                        // Setting deck_done lets the stage-1
+                        // block close and stage 2 run.
+                        if self.org_admin_in_place() {
+                            cont.deck_done = true;
+                        } else {
+                            match self.org_mat_submit(
+                                &it,
+                                MatCont::Notes(Box::new(cont)),
+                            ) {
+                                Ok(()) => return NotesDrive::Parked,
+                                Err((back, e)) => {
+                                    if let MatCont::Notes(c) = back {
+                                        return NotesDrive::Settled(
+                                            *c,
+                                            Err(e),
+                                        );
+                                    }
+                                    return NotesDrive::Parked;
                                 }
-                                return NotesDrive::Parked;
                             }
                         }
                     }

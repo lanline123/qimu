@@ -163,6 +163,12 @@ pub(crate) struct ShowroomReq {
     /// Showroom folder to file the item under (folders of scope
     /// `showroom`), chosen in the publish dialog.
     folder_id: Option<String>,
+    /// The folder NAME the content lived under on the
+    /// submitter's side (relay-model filing, user ruling
+    /// 2026-12-04): with no folder id pointed at, the item
+    /// files under the showroom folder of this name on this
+    /// server; an unmatched name leaves it in 「未分类」.
+    folder_name: Option<String>,
     /// Publication scope (§7.8): `org_public` | `parent_org` |
     /// `dept_sub` | `dept` | `private` | `group:<custom_group_id>`.
     /// Absent (older clients) keeps the historical org_public.
@@ -295,7 +301,12 @@ pub(crate) async fn submit_showroom(
             }
             Some(f)
         }
-        _ => None,
+        _ => match req.folder_name.as_deref() {
+            Some(n) if !n.trim().is_empty() => store
+                .folder_id_by_name("showroom", n)
+                .map_err(bad)?,
+            _ => None,
+        },
     };
     let scope = store
         .validate_showroom_scope(

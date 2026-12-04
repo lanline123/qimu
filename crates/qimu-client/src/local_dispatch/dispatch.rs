@@ -629,8 +629,16 @@ impl LocalStore {
                     // the server's patch_unit — absent fields keep
                     // their values; folder_id keeps the server's
                     // double-option semantics (absent = keep,
-                    // null = clear, string = set).
+                    // null = clear, string = set). A unit this
+                    // library does not hold falls through to
+                    // REST (the GET arm's discipline above): the
+                    // admin in-place path (relay model,
+                    // 2026-12-04) edits server unit headers
+                    // through here.
                     let store = self.store.lock().unwrap();
+                    if store.get_unit(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
                     let folder_id = match body.get("folder_id") {
                         None => None,
                         Some(Value::Null) => Some(None),
@@ -1045,10 +1053,15 @@ impl LocalStore {
                     // number when the body carries
                     // match_version_id (binding same-number,
                     // the formalize-on-involvement path).
+                    // A version this library does not hold
+                    // falls through to REST (the publish-working
+                    // arm's discipline below): the admin
+                    // in-place path (relay model, 2026-12-04)
+                    // publishes server drafts through here.
                     let store = self.store.lock().unwrap();
-                    store
-                        .get_version(id)
-                        .map_err(|_| NOT_FOUND.to_string())?;
+                    if store.get_version(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
                     let note = body
                         .get("note")
                         .and_then(|v| v.as_str())
@@ -1212,7 +1225,12 @@ impl LocalStore {
                 }
                 ("POST", ["v1", "units", id, "use-sel"]) => {
                     let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
+                    // A unit this library does not hold falls
+                    // through to REST (admin in-place path,
+                    // relay model 2026-12-04).
+                    if store.get_unit(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
                     let rendition_id = body
                         .get("rendition_id")
                         .and_then(|v| v.as_str())
@@ -1288,7 +1306,12 @@ impl LocalStore {
                 }
                 ("POST", ["v1", "units", id, "lang-mount"]) => {
                     let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
+                    // A unit this library does not hold falls
+                    // through to REST (admin in-place path,
+                    // relay model 2026-12-04).
+                    if store.get_unit(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
                     let version_id = body
                         .get("version_id")
                         .and_then(|v| v.as_str())
@@ -1306,7 +1329,12 @@ impl LocalStore {
                 }
                 ("POST", ["v1", "units", id, "line-order"]) => {
                     let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
+                    // A unit this library does not hold falls
+                    // through to REST (admin in-place path,
+                    // relay model 2026-12-04).
+                    if store.get_unit(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
                     let rendition_id = body
                         .get("rendition_id")
                         .and_then(|v| v.as_str())
@@ -1521,8 +1549,15 @@ impl LocalStore {
                     // #101 history card 「放弃」 on a draft (server
                     // delete_version): core's delete refuses
                     // versions pinned by live showroom entries.
+                    // A version this library does not hold falls
+                    // through to REST (the scripts arm's
+                    // discipline below): the admin in-place path
+                    // (relay model, 2026-12-04) drops server
+                    // drafts through here.
                     let store = self.store.lock().unwrap();
-                    store.get_version(id).map_err(|_| NOT_FOUND.to_string())?;
+                    if store.get_version(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
                     store.delete_version(id)?;
                     Ok(json!({ "ok": true }))
                 }

@@ -354,6 +354,36 @@ impl App {
     }
 
     pub(crate) fn run_detail_act(&mut self, unit_id: &str, bindings: &[Value], act: DetailAct) {
+        // Admin in place (relay model, user ruling
+        // 2026-12-04): a re-keyable act on a unit this
+        // library does not hold dispatches with the server
+        // ids as-is — no copy is minted, nothing is
+        // re-keyed; the act's writes ride the local
+        // dispatch's REST fallthrough onto the server unit
+        // itself. The condition mirrors localize_plan's
+        // gate (library open, unit foreign, re-keyable
+        // variant) plus the admin role; every other
+        // combination — employees above all — keeps the
+        // standing path below byte for byte.
+        let rekeyable = matches!(
+            act,
+            DetailAct::PublishDraft { .. }
+                | DetailAct::DropVersion(_)
+                | DetailAct::RenumberVersion { .. }
+                | DetailAct::LangMount { .. }
+                | DetailAct::MarkLangPages { .. }
+                | DetailAct::ReorderPages { .. }
+                | DetailAct::ReorderLine { .. }
+                | DetailAct::UseSel { .. }
+        );
+        if rekeyable && self.org_admin_in_place() {
+            if let Some(local) = self.local.as_ref() {
+                if !local.has_local_unit(unit_id) {
+                    self.dispatch_detail_act(unit_id, bindings, act);
+                    return;
+                }
+            }
+        }
         // The locality gate (see localize_detail_act): a
         // server-owned block's re-keyable acts run against
         // its materialized local copy — the unit id and the

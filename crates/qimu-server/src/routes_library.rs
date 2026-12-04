@@ -178,8 +178,13 @@ pub(crate) async fn rename_index(
 
 /// POST /v1/showroom/:id/rename — retitle a showroom row in
 /// place (the std_title's double-click rename on the deck
-/// pages). Mirrors rename_index: any signed-in user; the
-/// row's own title field changes, nothing else follows.
+/// pages). Relay model (user ruling 2026-12-04): in-place
+/// management of org-layer content is the admin's seat —
+/// the org-maintainer gate above (audit G3) narrows this
+/// door to super, which is exactly the role the client's
+/// in-place rename branch keys on; an employee's rename
+/// runs on their materialized local copy, whose rename
+/// addresses the copy's own row through the local face.
 pub(crate) async fn rename_showroom(
     State(st): State<St>,
     headers: HeaderMap,
@@ -1025,6 +1030,14 @@ pub(crate) struct ImportReq {
     /// in (drag-and-drop import, user ruling 2026-12-02);
     /// absent = the standing 未分类 landing.
     index_folder_id: Option<String>,
+    /// Folder NAMES the import lived under on the caller's
+    /// side (relay-model filing, user ruling 2026-12-04):
+    /// with the matching id absent, `folder_name` resolves
+    /// against this server's content tree and
+    /// `index_folder_name` against its index tree; an
+    /// unmatched name leaves the standing 未分类 landing.
+    folder_name: Option<String>,
+    index_folder_name: Option<String>,
     /// The per-page plan (paste / drop gesture on the page
     /// wall, user ruling 2026-12-02): every page becomes its
     /// own one-page block — no section folding, no same-home
@@ -1098,16 +1111,37 @@ pub(crate) async fn import_deck(
             .collect()
     });
     let store = st.store.lock().unwrap();
+    // Relay-model filing (user ruling 2026-12-04): an id the
+    // caller pointed at wins; otherwise a carried folder
+    // name resolves against this server's own trees.
+    let folder_id = match req.folder_id.as_deref() {
+        Some(f) if !f.is_empty() => Some(f.to_string()),
+        _ => match req.folder_name.as_deref() {
+            Some(n) if !n.trim().is_empty() => {
+                store.folder_id_by_name("content", n).map_err(bad)?
+            }
+            _ => None,
+        },
+    };
+    let index_folder_id = match req.index_folder_id.as_deref() {
+        Some(f) if !f.is_empty() => Some(f.to_string()),
+        _ => match req.index_folder_name.as_deref() {
+            Some(n) if !n.trim().is_empty() => {
+                store.folder_id_by_name("index", n).map_err(bad)?
+            }
+            _ => None,
+        },
+    };
     let outcome = store
         .import_blocks(
             &req.filename,
             &bytes,
-            req.folder_id.as_deref(),
+            folder_id.as_deref(),
             &req.group_id,
             &user.display_name,
             blocks,
             req.lang.as_deref(),
-            req.index_folder_id.as_deref(),
+            index_folder_id.as_deref(),
             req.per_page.unwrap_or(false),
         )
         .map_err(bad)?;

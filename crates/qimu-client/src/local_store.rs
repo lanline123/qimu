@@ -1754,6 +1754,24 @@ impl LocalStore {
         Some(page)
     }
 
+    /// The name of the local folder this index lives under
+    /// (relay-model filing, user ruling 2026-12-04): a
+    /// submission carries it so the server can file the
+    /// landed content under its own same-name folder.
+    /// `None` when the index is unfiled locally or unknown.
+    pub fn index_folder_name(&self, index_id: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        let index = store.get_index(index_id).ok()?;
+        let folder_id = index.folder_id?;
+        store
+            .list_folders_in("index")
+            .ok()?
+            .into_iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.name)
+            .filter(|n| !n.trim().is_empty())
+    }
+
     /// Build the P3 submission package for one local index at the
     /// exact published tag shown by the push preview. The preview's
     /// entry/version pins keep follow-latest entries from drifting to

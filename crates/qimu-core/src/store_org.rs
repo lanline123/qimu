@@ -1024,6 +1024,43 @@ impl Store {
         Ok(rows)
     }
 
+    /// Resolve a folder by NAME inside one scope's tree
+    /// (relay-model filing, user ruling 2026-12-04): content
+    /// entering the server carries the folder name it lived
+    /// under on the submitter's side, and files under the
+    /// server folder of the same name in the matching tree;
+    /// no same-name folder means the content stays unfiled
+    /// (「未分类」, folder NULL) for the admin to sort out.
+    /// Matching is on the exact name (surrounding whitespace
+    /// ignored). When several folders in the scope share the
+    /// name, the pick is deterministic: a root-level folder
+    /// first, then tree order (sort, then id) — the same
+    /// folder every retry lands on, never a coin flip.
+    pub fn folder_id_by_name(
+        &self,
+        scope: &str,
+        name: &str,
+    ) -> SResult<Option<String>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let mut hits: Vec<FolderRec> = self
+            .list_folders_in(scope)?
+            .into_iter()
+            .filter(|f| f.name.trim() == name)
+            .collect();
+        hits.sort_by(|a, b| {
+            let a_root = a.parent_id.as_deref().unwrap_or("").is_empty();
+            let b_root = b.parent_id.as_deref().unwrap_or("").is_empty();
+            b_root
+                .cmp(&a_root)
+                .then(a.sort.cmp(&b.sort))
+                .then(a.id.cmp(&b.id))
+        });
+        Ok(hits.into_iter().next().map(|f| f.id))
+    }
+
     /// The folders of one sidebar scope, in tree order. The
     /// folder faces (the server route and the local dispatch)
     /// serve exactly this when a scope is asked for; the plain

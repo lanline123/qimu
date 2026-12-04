@@ -1989,6 +1989,17 @@ pub struct SubmissionRec {
     /// 「未分类」.
     #[serde(default)]
     pub folder_id: Option<String>,
+    /// The folder NAME the content lived under on the
+    /// submitter's side (relay-model filing, user ruling
+    /// 2026-12-04): when no folder id was pointed at, the
+    /// landing resolves this name against the server's own
+    /// trees — the showroom tree for the landed item, the
+    /// index tree for the landed index — and a name no server
+    /// folder carries leaves the content in 「未分类」 for the
+    /// admin to sort out. Empty when the submitter's client
+    /// named nothing.
+    #[serde(default)]
+    pub folder_name: String,
     /// The publication scope (§7.8) chosen at submit time; lands with
     /// the item so approval does not silently downgrade it.
     #[serde(default = "default_org_public_scope")]
@@ -2604,6 +2615,7 @@ impl Store {
             ("showroom", "folder_id", "TEXT"),
             ("folders", "dept_id", "TEXT"),
             ("submissions", "folder_id", "TEXT"),
+            ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),
             ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
             ("pending_imports", "index_id", "TEXT"),
             ("pending_imports", "lease_pid", "INTEGER NOT NULL DEFAULT 0"),

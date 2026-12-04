@@ -27,6 +27,13 @@ pub(crate) struct SubmissionReq {
     source_index_id: Option<String>,
     /// Showroom folder to file the landed item under.
     folder_id: Option<String>,
+    /// The folder NAME the content lived under on the
+    /// submitter's side (relay-model filing, user ruling
+    /// 2026-12-04): when no folder id is pointed at, the
+    /// name rides on the submission record and the landing
+    /// resolves it against this server's folder trees;
+    /// unmatched names land in 「未分类」.
+    folder_name: Option<String>,
     /// Publication scope (§7.8), carried to the landing item.
     scope: Option<String>,
     manifest: SubmissionManifest,
@@ -176,6 +183,12 @@ pub(crate) async fn create_submission(
         }
         _ => None,
     };
+    let folder_name = req
+        .folder_name
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
     let scope = store
         .validate_showroom_scope(
             req.scope
@@ -211,6 +224,7 @@ pub(crate) async fn create_submission(
         page_count,
         land_error: String::new(),
         folder_id,
+        folder_name,
         scope,
     };
     let manifest_json =

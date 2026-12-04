@@ -658,6 +658,39 @@ impl App {
                 // switches to the copy (deck_switch_pending),
                 // so the user keeps working on the deck that
                 // carries the new name.
+                // Admin in place (relay model, user ruling
+                // 2026-12-04): an admin renaming a server
+                // deck retitles the server row itself — no
+                // copy is minted and the view does not
+                // switch. The write rides the TM's REST
+                // channel (the local dispatch's rename arm
+                // never falls through, so a work-channel
+                // call could never reach the server), and
+                // its landing speaks and applies the title.
+                // Employees keep the materialization path
+                // below verbatim.
+                if !self.showroom_is_local(&item_id)
+                    && self.org_admin_in_place()
+                {
+                    let mut body = json!({ "name": name });
+                    if let Some(l) = &edit_lang {
+                        body["lang"] = json!(l);
+                    }
+                    self.org_write_submit(
+                        OrgChannel::Rest,
+                        "POST",
+                        format!("/v1/showroom/{item_id}/rename"),
+                        Some(body),
+                        OrgWriteCtx::new(&format!(
+                            "showroom-item:{item_id}"
+                        ))
+                        .shape(OrgShape::AdminDeckRename {
+                            item_id: item_id.clone(),
+                            name: name.clone(),
+                        }),
+                    );
+                    return None;
+                }
                 // Async P3: the materialization drives
                 // through the TM pipeline — Ready finishes
                 // inline below; Needed parks the rename as a
