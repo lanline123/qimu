@@ -61,7 +61,12 @@
 //! per library (settings `file_gc_last_sweep_ms`),
 //! in the same posture as the other open-time
 //! maintenance — a failed sweep leaves an eprintln and
-//! never refuses the open.
+//! never refuses the open. The organization server
+//! additionally re-triggers the sweep once after its
+//! cloud backend is assembled (its open-time pass
+//! necessarily ran against the local backend), and the
+//! throttle slot is kept per backend kind so the two
+//! passes can never starve each other.
 
 use crate::auth::now_ms;
 use crate::store::*;
@@ -76,6 +81,18 @@ pub const FILE_GC_GRACE_MS: i64 = 7 * 24 * 3600 * 1000;
 pub const FILE_GC_SWEEP_INTERVAL_MS: i64 = 24 * 3600 * 1000;
 
 const FILE_GC_LAST_SWEEP_KEY: &str = "file_gc_last_sweep_ms";
+/// The cloud backend's own throttle slot (object-storage
+/// E line, 2026-12-04): `Store::open`'s tail pass always
+/// runs while the local backend is still installed (the
+/// server swaps its cloud pool in only after open
+/// returns), so a single shared slot would let the local
+/// pass starve the cloud one forever — the pool would
+/// never be swept. The local key keeps its historical
+/// name, so existing libraries' throttle state carries
+/// over untouched; the candidate ledger stays shared (it
+/// is keyed by content hash, which means the same thing
+/// under every backend).
+const FILE_GC_LAST_SWEEP_CLOUD_KEY: &str = "file_gc_last_sweep_cloud_ms";
 const FILE_GC_CANDIDATES_KEY: &str = "file_gc_candidates_v1";
 
 /// Outcome of one sweep pass.
@@ -244,20 +261,28 @@ impl Store {
     }
 
     /// The open-time trigger: sweep at most once per
-    /// `FILE_GC_SWEEP_INTERVAL_MS` per library. The slot
-    /// is claimed before sweeping so concurrent openers
-    /// do not pile into the same pass. Returns whether a
-    /// sweep actually ran.
+    /// `FILE_GC_SWEEP_INTERVAL_MS` per library and
+    /// backend kind (see `FILE_GC_LAST_SWEEP_CLOUD_KEY`).
+    /// The slot is claimed before sweeping so concurrent
+    /// openers do not pile into the same pass — and so a
+    /// failed sweep consumes its slot instead of being
+    /// retried on every open. Returns whether a sweep
+    /// actually ran.
     pub fn maybe_sweep_orphan_files(&self) -> SResult<bool> {
         let now = now_ms();
+        let key = if self.blob_backend_desc() == "local" {
+            FILE_GC_LAST_SWEEP_KEY
+        } else {
+            FILE_GC_LAST_SWEEP_CLOUD_KEY
+        };
         let last: i64 = self
-            .get_setting(FILE_GC_LAST_SWEEP_KEY)?
+            .get_setting(key)?
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         if now - last < FILE_GC_SWEEP_INTERVAL_MS {
             return Ok(false);
         }
-        self.set_setting(FILE_GC_LAST_SWEEP_KEY, &now.to_string())?;
+        self.set_setting(key, &now.to_string())?;
         self.sweep_orphan_files_at(now)?;
         Ok(true)
     }

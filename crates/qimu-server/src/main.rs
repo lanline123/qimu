@@ -827,6 +827,20 @@ async fn main() {
     // is carried into the settings face — a bad cloud
     // config must never stop the server from starting.
     let storage_apply_error = routes_storage::assemble_storage_backend(&store, &data_dir);
+    // Orphan file sweep against the assembled backend
+    // (F9, object-storage E line): Store::open's tail
+    // pass ran while the local backend was still
+    // installed, so without this second trigger a cloud
+    // pool would never be swept at all. The sweep is
+    // throttled per backend kind (24h) inside core and
+    // best-effort in the same posture as the open tail —
+    // a pool that cannot be enumerated logs here and the
+    // server starts regardless; when assembly fell back
+    // to the local backend the open tail has just
+    // consumed that slot, so this is a no-op.
+    if let Err(e) = store.maybe_sweep_orphan_files() {
+        eprintln!("file gc (assembled backend) skipped: {e}");
+    }
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state: St = Arc::new(AppState {
         store: lock_timing::TimedMutex::new(store, "store"),
