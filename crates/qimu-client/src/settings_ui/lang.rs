@@ -340,7 +340,7 @@ impl App {
                                     if is_zh {
                                         badge(ui, "原文", BadgeTone::Ok);
                                     } else {
-                                        if can_edit && ui.button("移除").clicked() {
+                                        if can_edit && ui.button(tr("移除")).clicked() {
                                             remove_idx = Some(idx);
                                         }
                                         badge(ui, "已启用", BadgeTone::Info);
@@ -526,11 +526,11 @@ impl App {
                 badge(
                     ui,
                     if configured {
-                        "本地服务已配置就绪"
+                        tr("本地服务已配置就绪")
                     } else if prov.is_empty() || prov == "stub" {
-                        "当前使用本地占位 (stub)"
+                        tr("当前使用本地占位 (stub)")
                     } else {
-                        "本地配置未完整"
+                        tr("本地配置未完整")
                     },
                     if configured {
                         BadgeTone::Ok
@@ -540,9 +540,22 @@ impl App {
                 );
                 ui.label(
                     egui::RichText::new(if self.settings.loc_ai_model.is_empty() {
-                        format!("提供方：{}", if prov.is_empty() { "stub" } else { prov.as_str() })
+                        craft_i18n::fmt(
+                            tr("提供方：{provider}"),
+                            &[(
+                                "provider",
+                                &if prov.is_empty() {
+                                    "stub".to_string()
+                                } else {
+                                    prov.clone()
+                                },
+                            )],
+                        )
                     } else {
-                        format!("提供方：{prov} · 模型：{}", self.settings.loc_ai_model)
+                        craft_i18n::fmt(
+                            tr("提供方：{provider} · 模型：{model}"),
+                            &[("provider", &prov), ("model", &self.settings.loc_ai_model)],
+                        )
                     })
                     .size(12.0)
                     .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
@@ -554,7 +567,7 @@ impl App {
                 .num_columns(2)
                 .spacing([14.0, 10.0])
                 .show(ui, |ui| {
-                    ui.label("提供方");
+                    ui.label(tr("提供方"));
                     egui::ComboBox::from_id_salt("loc_ai_provider")
                         .selected_text(if self.settings.loc_ai_provider.is_empty() {
                             "stub".to_string()
@@ -565,30 +578,30 @@ impl App {
                             ui.selectable_value(
                                 &mut self.settings.loc_ai_provider,
                                 "stub".into(),
-                                "stub（本地占位）",
+                                tr("stub（本地占位）"),
                             );
                             ui.selectable_value(
                                 &mut self.settings.loc_ai_provider,
                                 "openai-compat".into(),
-                                "OpenAI 兼容接口",
+                                tr("OpenAI 兼容接口"),
                             );
                         });
                     ui.end_row();
-                    ui.label("接口地址");
+                    ui.label(tr("接口地址"));
                     ui.add_sized(
                         [340.0, 26.0],
                         egui::TextEdit::singleline(&mut self.settings.loc_ai_endpoint)
                             .hint_text("https://api.openai.com"),
                     );
                     ui.end_row();
-                    ui.label("模型");
+                    ui.label(tr("模型"));
                     ui.add_sized(
                         [340.0, 26.0],
                         egui::TextEdit::singleline(&mut self.settings.loc_ai_model)
-                            .hint_text("例如：gpt-4o-mini"),
+                            .hint_text(tr("例如：gpt-4o-mini")),
                     );
                     ui.end_row();
-                    ui.label("API 密钥");
+                    ui.label(tr("API 密钥"));
                     ui.add_sized(
                         [340.0, 26.0],
                         egui::TextEdit::singleline(&mut self.settings.loc_ai_key).password(true),
@@ -597,9 +610,9 @@ impl App {
                 });
             ui.label(
                 egui::RichText::new(if self.settings.loc_ai_has_key {
-                    "密钥：已设置（留空保存则不更换）"
+                    tr("密钥：已设置（留空保存则不更换）")
                 } else {
-                    "密钥：未设置"
+                    tr("密钥：未设置")
                 })
                 .small()
                 .color(palette_color(TEXT_WEAK)),
@@ -629,7 +642,7 @@ impl App {
                     let key_sent = !self.settings.loc_ai_key.is_empty();
                     let key_snap = self.settings.loc_ai_key.clone();
                     let mut ai_ctx = OrgWriteCtx::new("settings:ai-local")
-                        .say("本地 AI 设置已保存")
+                        .say(tr("本地 AI 设置已保存"))
                         .shape(OrgShape::AiLocalSave { key_sent });
                     if key_sent {
                         ai_ctx = ai_ctx.clear(OrgField::AiKeyLocal, key_snap);
@@ -658,20 +671,23 @@ impl App {
                 .count();
             section_title(
                 ui,
-                &format!("本地术语库（共 {pair_count} 条）"),
+                &craft_i18n::fmt(
+                    tr("本地术语库（共 {count} 条）"),
+                    &[("count", &pair_count.to_string())],
+                ),
                 "每行一条：源词=译词；若希望专有名词不译，可写成「源词=源词」。本机翻译时强制校验参照。",
             );
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [150.0, 26.0],
                     egui::TextEdit::singleline(&mut self.settings.loc_glossary_src)
-                        .hint_text("源词（如：启幕）"),
+                        .hint_text(tr("源词（如：启幕）")),
                 );
                 ui.label("=");
                 ui.add_sized(
                     [150.0, 26.0],
                     egui::TextEdit::singleline(&mut self.settings.loc_glossary_dst)
-                        .hint_text("译词（如：Qimu）"),
+                        .hint_text(tr("译词（如：Qimu）")),
                 );
                 if btn_default_enabled(
                     ui,
@@ -725,7 +741,7 @@ impl App {
                         "PUT",
                         "/v1/settings/glossary".to_string(),
                         Some(json!({ "pairs": pairs })),
-                        OrgWriteCtx::new("settings:glossary-local").say("本地术语表已保存"),
+                        OrgWriteCtx::new("settings:glossary-local").say(tr("本地术语表已保存")),
                     );
                 }
             }

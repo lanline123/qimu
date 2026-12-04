@@ -2507,7 +2507,7 @@ impl App {
                         if st.note_edit.is_some() {
                             let _ = self.stash_normal_recovery(&st);
                             st.note_edit = None;
-                            self.msg = "上一视图的草稿保存失败，已另存待恢复".into();
+                            self.msg = tr("上一视图的草稿保存失败，已另存待恢复").to_string();
                         }
                     }
                 }

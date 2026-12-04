@@ -49,20 +49,23 @@ impl App {
             .collect();
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("AI 翻译").strong().size(16.0));
+            ui.label(egui::RichText::new(tr("AI 翻译")).strong().size(16.0));
             if let Some((uid, done, total)) = &self.translating {
                 if *uid == st.unit_id {
                     ui.label(
-                        egui::RichText::new(format!("翻译中… {done}/{total}"))
-                            .size(13.0)
-                            .color(palette_color(TEXT_WEAK)),
+                        egui::RichText::new(craft_i18n::fmt(
+                            tr("翻译中… {done}/{total}"),
+                            &[("done", &done.to_string()), ("total", &total.to_string())],
+                        ))
+                        .size(13.0)
+                        .color(palette_color(TEXT_WEAK)),
                     );
                     return;
                 }
             }
             if options.is_empty() {
                 ui.label(
-                    egui::RichText::new("内容语言清单里暂无其他语言（在设置 → 内容语言维护）")
+                    egui::RichText::new(tr("内容语言清单里暂无其他语言（在设置 → 内容语言维护）"))
                         .size(12.5)
                         .color(palette_color(TEXT_WEAK)),
                 );
@@ -86,7 +89,7 @@ impl App {
                 self.start_local_translate(st, shown);
             }
             ui.label(
-                egui::RichText::new("在本机执行，使用设置 → AI 翻译的本地配置")
+                egui::RichText::new(tr("在本机执行，使用设置 → AI 翻译的本地配置"))
                     .size(12.0)
                     .color(palette_color(TEXT_WEAK)),
             );
@@ -150,13 +153,13 @@ fn run_local_translate(
         let store = local.store.lock().unwrap();
         store
             .get_unit(unit_id)
-            .map_err(|_| "该模块不在本地库中：本地翻译只处理本地对象，服务器对象请先保存到本地".to_string())?;
+            .map_err(|_| tr("该模块不在本地库中：本地翻译只处理本地对象，服务器对象请先保存到本地").to_string())?;
         let v = store
             .get_version(version_id)
-            .map_err(|_| "源版本不在本地库中".to_string())?;
+            .map_err(|_| tr("源版本不在本地库中").to_string())?;
         let r = store.get_rendition(&v.rendition_id)?;
         if r.unit_id != unit_id {
-            return Err("版本不属于该内容块".into());
+            return Err(tr("版本不属于该内容块").into());
         }
         let bytes = store.version_fragment_bytes(&v)?;
         let get = |k: &str| store.get_setting(k).ok().flatten().unwrap_or_default();
@@ -199,24 +202,27 @@ fn run_local_translate(
     };
     let target_lang = lang_code_of(target_raw);
     if !codes.contains(&target_lang) {
-        return Err(format!(
-            "目标语言「{}」不在内容语言清单中（当前清单：{}），请先在设置中维护内容语言",
-            target_raw,
-            codes.join("、")
+        return Err(craft_i18n::fmt(
+            tr("目标语言「{target}」不在内容语言清单中（当前清单：{list}），请先在设置中维护内容语言"),
+            &[
+                ("target", &target_raw.to_string()),
+                ("list", &codes.join("、")),
+            ],
         ));
     }
     let (provider_raw, endpoint, model, api_key) = provider_cfg;
     let translator: Box<dyn Translator + Send> = match provider_raw.as_str() {
         "openai-compat" => {
             if endpoint.is_empty() || api_key.is_empty() || model.is_empty() {
-                return Err("本地 AI 翻译未配置完整（endpoint / model / api_key），请先在设置 → AI 翻译的本地卡中配置，或使用 stub 提供方".into());
+                return Err(tr("本地 AI 翻译未配置完整（endpoint / model / api_key），请先在设置 → AI 翻译的本地卡中配置，或使用 stub 提供方").into());
             }
             Box::new(OpenAiCompat::new(endpoint, api_key, model))
         }
         "" | "stub" => Box::new(StubTranslator),
         other => {
-            return Err(format!(
-                "未知的 AI 提供方「{other}」，请在设置中选择 stub 或 openai-compat"
+            return Err(craft_i18n::fmt(
+                tr("未知的 AI 提供方「{provider}」，请在设置中选择 stub 或 openai-compat"),
+                &[("provider", &other.to_string())],
             ))
         }
     };
@@ -285,9 +291,13 @@ fn run_local_translate(
         qimu_core::semver::SemVer::new(1, 0, 0),
         src_version.basis_revision,
         &author,
-        &format!(
-            "AI 翻译草稿（待校对）· 源 {} v{} · {} 个文本run",
-            src_rendition.lang, src_version.semver, run_count
+        &craft_i18n::fmt(
+            tr("AI 翻译草稿（待校对）· 源 {lang} v{ver} · {count} 个文本run"),
+            &[
+                ("lang", &src_rendition.lang),
+                ("ver", &src_version.semver.to_string()),
+                ("count", &run_count.to_string()),
+            ],
         ),
         &new_bytes,
         "draft",

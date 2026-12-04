@@ -858,7 +858,7 @@ impl App {
                 });
                 if vanish {
                     let _ = self.stash_notes_recovery(&st);
-                    self.msg = "上一视图的草稿保存失败，已另存待恢复".into();
+                    self.msg = tr("上一视图的草稿保存失败，已另存待恢复").to_string();
                 }
                 let old_pages = std::mem::replace(&mut st.pages, pages);
                 let old_edits = std::mem::take(&mut st.edits);

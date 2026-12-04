@@ -2030,7 +2030,7 @@ impl LocalStore {
                 }
                 ("PUT", ["v1", "settings", "ai"]) => {
                     let provider = str_field(&body, "provider")
-                        .ok_or_else(|| "缺少 provider".to_string())?;
+                        .ok_or_else(|| tr("缺少 provider").to_string())?;
                     let store = self.lock_timed("PUT /v1/settings/ai");
                     store.set_setting("ai_provider", &provider)?;
                     if let Some(e) = opt_str_field(&body, "endpoint") {
@@ -2066,8 +2066,12 @@ impl LocalStore {
                         .cloned()
                         .unwrap_or_else(|| json!([]));
                     let pairs: Vec<qimu_core::translate::GlossaryPair> =
-                        serde_json::from_value(raw)
-                            .map_err(|e| format!("术语表格式不合法：{e}"))?;
+                        serde_json::from_value(raw).map_err(|e| {
+                            craft_i18n::fmt(
+                                tr("术语表格式不合法：{error}"),
+                                &[("error", &e.to_string())],
+                            )
+                        })?;
                     let store = self.lock_timed("PUT /v1/settings/glossary");
                     store.set_setting(
                         "glossary",

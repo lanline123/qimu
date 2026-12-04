@@ -992,3 +992,38 @@
 	已有翻译正在进行，请稍候	A translation is already in progress, please wait
 	本地库未打开，无法本地翻译	The local library is not open, so local translation is unavailable
 	先选择目标语言	Pick a target language first
+	翻译中… {done}/{total}	Translating… {done}/{total}
+	内容语言清单里暂无其他语言（在设置 → 内容语言维护）	No other languages in the content language list yet (manage them under Settings → Content languages)
+	在本机执行，使用设置 → AI 翻译的本地配置	Runs on this machine, using the local configuration under Settings → AI translation
+	该模块不在本地库中：本地翻译只处理本地对象，服务器对象请先保存到本地	This module is not in the local library: local translation only handles local objects. Save server objects to the local library first.
+	源版本不在本地库中	The source version is not in the local library
+	版本不属于该内容块	The version does not belong to this module
+	目标语言「{target}」不在内容语言清单中（当前清单：{list}），请先在设置中维护内容语言	Target language “{target}” is not in the content language list (current list: {list}). Maintain the content languages in Settings first.
+	本地 AI 翻译未配置完整（endpoint / model / api_key），请先在设置 → AI 翻译的本地卡中配置，或使用 stub 提供方	Local AI translation is not fully configured (endpoint / model / api_key). Configure it on the local card under Settings → AI translation, or use the stub provider.
+	未知的 AI 提供方「{provider}」，请在设置中选择 stub 或 openai-compat	Unknown AI provider “{provider}”. Choose stub or openai-compat in Settings.
+	AI 翻译草稿（待校对）· 源 {lang} v{ver} · {count} 个文本run	AI translation draft (pending review) · Source {lang} v{ver} · {count} text runs
+	缺少 provider	Missing provider
+	术语表格式不合法：{error}	Invalid glossary format: {error}
+	上一视图的草稿保存失败，已另存待恢复	The previous view’s draft failed to save and was stored for recovery
+	本地 AI 翻译	Local AI translation
+	本机翻译用的服务配置：填入你自己的密钥后，客户端直接在本机执行翻译，不经过组织服务器。译文一律先生成草稿待人工校对。	Service configuration for on-device translation: enter your own key and the client translates directly on this machine, without going through the organization server. Translations are always generated as drafts for human review.
+	本地服务已配置就绪	Local service is configured and ready
+	当前使用本地占位 (stub)	Currently using the local placeholder (stub)
+	本地配置未完整	Local configuration is incomplete
+	提供方：{provider}	Provider: {provider}
+	提供方：{provider} · 模型：{model}	Provider: {provider} · Model: {model}
+	提供方	Provider
+	接口地址	Endpoint
+	模型	Model
+	API 密钥	API key
+	例如：gpt-4o-mini	e.g. gpt-4o-mini
+	密钥：已设置（留空保存则不更换）	Key: set (leave blank when saving to keep it)
+	密钥：未设置	Key: not set
+	本地术语库（共 {count} 条）	Local glossary ({count} entries)
+	每行一条：源词=译词；若希望专有名词不译，可写成「源词=源词」。本机翻译时强制校验参照。	One entry per line: source=translation. To keep a proper noun untranslated, write “source=source”. Local translation enforces the glossary.
+	源词（如：启幕）	Source term (e.g. Qimu)
+	译词（如：Qimu）	Translation (e.g. Qimu)
+	组织 AI 翻译服务（服务器）	Organization AI translation service (server)
+	组织服务器代调的配置：服务器持有的对象走这条路翻译。本机对象的翻译用上面的本地配置。译文一律先生成草稿待人工校对，不会自动发布或覆盖现有绑定。	Configuration for server-hosted translation: objects held by the server are translated through this path. Local objects use the local configuration above. Translations are always generated as drafts for human review and never publish or overwrite existing bindings automatically.
+	stub（本地占位）	stub (local placeholder)
+	OpenAI 兼容接口	OpenAI-compatible API
