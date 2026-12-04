@@ -181,6 +181,62 @@ fn foreign_born_unit_keeps_birth_name() {
 }
 
 #[test]
+fn lead_language_rename_syncs_base_when_first_language_differs() {
+    let root = temp_root("lead-rename");
+    let store = Store::open(&root).unwrap();
+    let group = store.create_group("Company").unwrap();
+    // Born in Chinese (its lead language) under the default
+    // zh-first configuration.
+    let unit = store
+        .create_unit("中文原名", None, &group.id, "tester", "zh", "")
+        .unwrap();
+    // The user then promotes English to the global first
+    // language (the toolbar Swap writes this same setting).
+    store
+        .set_setting(
+            "languages",
+            &serde_json::to_string(&["英语", "中文"]).unwrap(),
+        )
+        .unwrap();
+
+    // Renaming in the LEAD language — what #31 does while
+    // the module is shown in Chinese — must move the base
+    // column too: readers resolving head-slot-then-base
+    // (the English head has no slot here) read the base,
+    // the #30 wall card among them. Before the fix the new
+    // name lived only in the zh slot and the card kept
+    // showing 中文原名.
+    let updated = store
+        .update_unit(&unit.id, Some("中文新名"), None, None, None, Some("zh"))
+        .unwrap();
+
+    assert_eq!(updated.name, "中文新名");
+    assert_eq!(store.get_unit(&unit.id).unwrap().name, "中文新名");
+    assert_eq!(
+        store
+            .object_name("unit", &unit.id, None)
+            .unwrap()
+            .as_deref(),
+        Some("中文新名")
+    );
+    assert_eq!(
+        store
+            .object_name("unit", &unit.id, Some("zh"))
+            .unwrap()
+            .as_deref(),
+        Some("中文新名")
+    );
+    // The English head still has no name of its own: the
+    // fallback presents the (renamed) lead name, per the
+    // per-language model — no English slot was minted.
+    assert!(store
+        .object_names_map("unit", &unit.id)
+        .unwrap()
+        .get("en")
+        .is_none());
+}
+
+#[test]
 fn stock_folder_without_slots_falls_back_to_base() {
     let root = temp_root("stock-folder");
     let store = Store::open(&root).unwrap();

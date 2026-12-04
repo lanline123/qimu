@@ -302,16 +302,20 @@ impl App {
         // top arms it). Unsplit and import-locked cards never
         // start one — their clicks are spoken for (boost / a
         // toast) — and neither do cards while a pick is running
-        // or another press is already live.
+        // or another press is already live. A press inside the
+        // open card-rename editor is the editor's (it starts a
+        // text selection), never the drag's.
         if self.card_press.is_none()
             && self.pick.is_none()
             && !unsplit
             && !import_locked
             && ui.input(|i| {
                 i.pointer.primary_pressed()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|p| outer.response.rect.contains(p))
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        outer.response.rect.contains(p)
+                            && !(w.card_rename.is_some()
+                                && w.card_rename_rect.contains(p))
+                    })
             })
         {
             let origin = ui
@@ -619,6 +623,30 @@ impl App {
             });
             let lang_options = self.mark_lang_options();
             click.context_menu(|ui| {
+                // 重命名 / 删除 (user order 2026-12-04): the
+                // card's own two actions, ahead of the marking
+                // group. Rename is a one-card act — offered
+                // only when the effective selection is exactly
+                // this card; it opens the in-place editor over
+                // the card's title strip, seeded with the name
+                // on display. Delete resolves the very targets
+                // the bottom bar's delete resolves for this
+                // selection and runs the same settlement, so
+                // its trash landing and undo are the standing
+                // ones by construction.
+                if effective.len() == 1 {
+                    if ui.button(tr("重命名")).clicked() {
+                        w.card_rename = Some((uid.clone(), title.clone()));
+                        w.card_rename_focus = true;
+                        ui.close();
+                    }
+                }
+                if ui.button(tr("删除")).clicked() {
+                    let targets = self.deckbar_delete_targets();
+                    self.deckbar_delete_selection(targets);
+                    ui.close();
+                }
+                ui.separator();
                 if let Some((pa, pb)) = &merge_pair {
                     if ui.button(tr("将所选两页合并为同一页")).clicked() {
                         self.open_page_merge(pa, pb);
@@ -654,6 +682,141 @@ impl App {
                     }
                 });
             });
+        }
+        // The in-place rename editor rides above everything
+        // the card drew this frame.
+        if w.card_rename
+            .as_ref()
+            .is_some_and(|(id, _)| id == &uid)
+        {
+            self.wall_card_rename_editor(
+                ui,
+                w,
+                &unit,
+                &title,
+                outer.response.rect,
+                card_w,
+            );
+        }
+    }
+
+    /// The #30 card's in-place rename editor (context-menu
+    /// 重命名, user order 2026-12-04): an anchored overlay
+    /// seated exactly on the card's title strip — the std_card
+    /// body's first line, at cover bottom + the body's 11px
+    /// top margin with 12px side margins — so the card itself
+    /// never moves while its name is edited. The commit
+    /// contract is the name editors' house rule
+    /// (flow_edit_field / commit_meta_edit): focus once on
+    /// open, Esc cancels, focus loss commits (Enter
+    /// surrenders the focus), an empty or unchanged name
+    /// writes nothing.
+    fn wall_card_rename_editor(
+        &mut self,
+        ui: &mut egui::Ui,
+        w: &mut WallState,
+        unit: &Value,
+        title: &str,
+        card_rect: egui::Rect,
+        card_w: f32,
+    ) {
+        let Some((uid, text)) = w.card_rename.clone() else {
+            return;
+        };
+        let mut text = text;
+        let pos = egui::pos2(
+            card_rect.left() + 12.0,
+            card_rect.top() + card_w * 9.0 / 16.0 + 11.0,
+        );
+        let mut commit = false;
+        let mut cancel = false;
+        let area = egui::Area::new(egui::Id::new(("wall_card_rename", uid.as_str())))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE.fill(palette_color(CARD_BG)).show(ui, |ui| {
+                    let font = egui::FontId::new(13.0, egui::FontFamily::Proportional);
+                    let resp = ui.add_sized(
+                        [(card_w - 24.0).max(40.0), 20.0],
+                        egui::TextEdit::singleline(&mut text)
+                            .font(font)
+                            .align(egui::Align2::LEFT_CENTER),
+                    );
+                    if w.card_rename_focus {
+                        resp.request_focus();
+                        w.card_rename_focus = false;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel = true;
+                    } else if resp.lost_focus() {
+                        commit = true;
+                    }
+                })
+            });
+        w.card_rename_rect = area.response.rect;
+        if let Some((_, buf)) = &mut w.card_rename {
+            *buf = text;
+        }
+        if cancel {
+            w.card_rename = None;
+        } else if commit {
+            self.wall_card_rename_commit(w, unit, title);
+        }
+    }
+
+    /// Settle the card rename through #31's own write port —
+    /// PATCH /v1/units/{id} carrying the per-language name —
+    /// so both faces rename one fact. The language written is
+    /// the one the card's displayed name was resolved from:
+    /// the priority head's slot when the unit carries one,
+    /// else the unit's lead (birth) language, whose name the
+    /// base column holds. Success marks the units channel
+    /// changed: the wall re-reads, and the card shows its new
+    /// name from the same payload every reader resolves.
+    fn wall_card_rename_commit(&mut self, w: &mut WallState, unit: &Value, title: &str) {
+        let Some((uid, text)) = w.card_rename.take() else {
+            return;
+        };
+        let name = text.trim().to_string();
+        if name.is_empty() {
+            self.msg = "名称不能为空".into();
+            return;
+        }
+        if name == title {
+            return;
+        }
+        let head = self
+            .lang_priority_codes()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "zh".to_string());
+        let head_named = unit
+            .get("names")
+            .and_then(|n| n.get(&head))
+            .and_then(|v| v.as_str())
+            .is_some_and(|n| !n.is_empty());
+        let lang = if head_named {
+            head
+        } else {
+            let lead = s(unit, "lead_lang");
+            if lead.is_empty() {
+                head
+            } else {
+                lead
+            }
+        };
+        match self.call_work(
+            "PATCH",
+            &format!("/v1/units/{uid}"),
+            Some(json!({ "name": name, "lang": lang })),
+        ) {
+            Ok(_) => {
+                self.msg = "已重命名".into();
+                self.changed(Change::Units);
+            }
+            Err(e) => {
+                self.msg = format!("保存失败：{e}");
+            }
         }
     }
 

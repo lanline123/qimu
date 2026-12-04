@@ -143,9 +143,11 @@ impl Store {
     /// Set an object's name in one language (the effective
     /// language is `lang` when given and non-empty, else the
     /// first language). Only that language's slot is written;
-    /// when the effective language IS the first language the
-    /// base column is synced too, so every standing reader of
-    /// the base column sees the first-language name.
+    /// the base column is synced too when the effective
+    /// language IS the first language — and, for units, also
+    /// when it is the unit's lead (birth) language, whose
+    /// standing name the base column holds — so every reader
+    /// that falls back to the base column sees the rename.
     ///
     /// Unit guard: a unit born in a non-first language
     /// (lead_lang) holds its birth name only in the base
@@ -165,29 +167,45 @@ impl Store {
             Some(l) if !l.is_empty() => l,
             _ => first.as_str(),
         };
-        if kind == "unit" && effective == first.as_str() {
-            let lead_lang: Option<String> = self
-                .conn
+        // A unit's lead (birth) language, read once: it
+        // co-owns the base column with the first language
+        // (the snapshot guard and the base-sync rule below).
+        let lead_lang: Option<String> = if kind == "unit" {
+            self.conn
                 .query_row(
                     "SELECT lead_lang FROM units WHERE id=?1",
                     params![object_id],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()
-                .map_err(db_err)?;
-            if let Some(lead) = lead_lang {
+                .map_err(db_err)?
+        } else {
+            None
+        };
+        if effective == first.as_str() {
+            if let Some(lead) = lead_lang.as_deref() {
                 if !lead.is_empty()
                     && lead != effective
-                    && self.object_name_slot(kind, object_id, &lead)?.is_none()
+                    && self.object_name_slot(kind, object_id, lead)?.is_none()
                 {
                     if let Some(base) = self.object_base_name(kind, object_id)? {
-                        self.upsert_object_name_slot(kind, object_id, &lead, &base)?;
+                        self.upsert_object_name_slot(kind, object_id, lead, &base)?;
                     }
                 }
             }
         }
         self.upsert_object_name_slot(kind, object_id, effective, name)?;
-        if effective == first.as_str() {
+        // Base sync: the first language — and, for units,
+        // the lead language too. The base column IS the
+        // birth name's standing home, and every reader that
+        // resolves head-slot-then-base (the #30 wall card
+        // among them) reads it whenever the head language
+        // has no slot of its own. A lead-language rename
+        // that skipped this sync left the new name only in
+        // its slot, and those readers showed the old name
+        // forever (user report 2026-12-04: renamed in #31,
+        // the #30 card never updated).
+        if effective == first.as_str() || lead_lang.as_deref() == Some(effective) {
             self.set_object_base_name(kind, object_id, name)?;
         }
         Ok(())

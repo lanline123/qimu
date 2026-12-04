@@ -116,6 +116,17 @@ pub(crate) struct WallState {
     pub(crate) flow_edit: Option<FlowEdit>,
     /// Focus request for the flow header editor's first frame.
     pub(crate) flow_edit_focus: bool,
+    /// Card rename currently open on a wall card (the #30
+    /// context menu's 重命名): the unit id and the editor's
+    /// text buffer. The editor is an anchored overlay over
+    /// the card's title strip (see flow_unit_card).
+    pub(crate) card_rename: Option<(String, String)>,
+    /// Focus request for the card rename editor's first frame.
+    pub(crate) card_rename_focus: bool,
+    /// The card rename editor's last drawn rect: a card press
+    /// that starts inside it belongs to the editor (text
+    /// selection), never to the card's long-press drag.
+    pub(crate) card_rename_rect: egui::Rect,
     /// Measured layout heights for the folder-flow
     /// virtualization (see FlowMetrics).
     pub(crate) flow_metrics: FlowMetrics,
