@@ -163,6 +163,20 @@ pub struct FolderRec {
     /// The sidebar marks "server" rows with a small globe badge.
     #[serde(default)]
     pub origin: String,
+    /// The department this folder belongs to, in the relay
+    /// model: folder deletion on the server face is scoped by
+    /// this stamp — a dept_admin reaches only folders stamped
+    /// inside their own department subtree (see
+    /// `Store::actor_can_delete_folder`). None is an
+    /// organisation-level folder: only a super may delete it.
+    /// Children inherit their parent's stamp at creation;
+    /// the server face stamps a dept_admin's unstamped
+    /// creations with the creator's department. Local
+    /// libraries never stamp (there are no departments
+    /// there), so the column simply stays NULL. Defaults so
+    /// payloads from before the stamp existed read cleanly.
+    #[serde(default)]
+    pub dept_id: Option<String>,
 }
 
 /// How `Store::delete_folder` treats a folder's contents (user
@@ -2215,7 +2229,7 @@ CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, username TEXT UNIQUE NOT N
 CREATE TABLE IF NOT EXISTS user_depts(user_id TEXT NOT NULL, dept_id TEXT NOT NULL, PRIMARY KEY(user_id, dept_id));
 CREATE TABLE IF NOT EXISTS org_audit(id TEXT PRIMARY KEY, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL DEFAULT '', action TEXT NOT NULL, target_id TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id TEXT, created_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user', client_ip TEXT, last_seen_ms INTEGER NOT NULL DEFAULT 0, install_id TEXT);
-CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS folders(id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT, sort INTEGER NOT NULL DEFAULT 0, main_index_id TEXT, scope TEXT NOT NULL DEFAULT '', color TEXT, note TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', dept_id TEXT);
 CREATE TABLE IF NOT EXISTS groups_tbl(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_grants(id TEXT PRIMARY KEY, group_id TEXT NOT NULL, subject_type TEXT NOT NULL, subject_id TEXT NOT NULL, capability TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS units(id TEXT PRIMARY KEY, name TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL, maintainer TEXT NOT NULL, lead_lang TEXT NOT NULL DEFAULT 'zh', description TEXT NOT NULL DEFAULT '', current_revision INTEGER NOT NULL DEFAULT 1, created_ms INTEGER NOT NULL, sort INTEGER NOT NULL DEFAULT 0);
@@ -2462,6 +2476,7 @@ impl Store {
             ("index_tags", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
             ("index_commits", "merge_parent_id", "TEXT"),
             ("showroom", "folder_id", "TEXT"),
+            ("folders", "dept_id", "TEXT"),
             ("submissions", "folder_id", "TEXT"),
             ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
             ("pending_imports", "index_id", "TEXT"),

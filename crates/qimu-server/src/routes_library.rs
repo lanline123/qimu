@@ -110,7 +110,7 @@ pub(crate) async fn create_folder(
     need_org_maintainer(&user)?;
 
     let store = st.store.lock().unwrap();
-    let f = store
+    let mut f = store
         .create_folder(
             &req.name,
             req.parent_id.as_deref(),
@@ -118,6 +118,17 @@ pub(crate) async fn create_folder(
             req.after_id.as_deref(),
         )
         .map_err(bad)?;
+    // Relay-model folder scoping (audit G2): a dept_admin's
+    // folders are born into their own department — stamp the
+    // creator's department when the new folder carries no
+    // inherited one, so the delete scope has something to
+    // bite on. Super creations stay organisation-level.
+    if user.role == "dept_admin" && f.dept_id.is_none() {
+        if let Some(dept) = user.dept_id.as_deref() {
+            store.set_folder_dept(&f.id, Some(dept)).map_err(bad)?;
+            f.dept_id = Some(dept.to_string());
+        }
+    }
     Ok(Json(payload_with_names(&store, "folder", &f.id, json!(f))))
 }
 
@@ -471,8 +482,16 @@ pub(crate) async fn delete_folder(
         return Err(forbidden());
     }
     let store = st.store.lock().unwrap();
+    // Relay-model folder scoping (audit G2): a dept_admin's
+    // delete reach is their own department subtree — the
+    // same reach as create_dept / rename_dept. The core
+    // permit decides here, and the checked delete re-decides
+    // inside core, so the narrowing holds on both layers.
+    if !store.actor_can_delete_folder(&user, &id).map_err(bad)? {
+        return Err(forbidden());
+    }
     store
-        .delete_folder(&id, FolderDeleteMode::Lift, &user.id)
+        .delete_folder_as(&user, &id, FolderDeleteMode::Lift)
         .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -507,6 +526,16 @@ pub(crate) async fn delete_folder_mode(
         "trash" => FolderDeleteMode::Trash,
         other => return Err(bad(format!("unknown delete mode: {other}"))),
     };
+    // Relay-model folder scoping (audit G2), same as the
+    // DELETE route: a dept_admin reaches only their own
+    // department subtree, in both modes, decided before any
+    // per-object capability work below.
+    {
+        let store = st.store.lock().unwrap();
+        if !store.actor_can_delete_folder(&user, &id).map_err(bad)? {
+            return Err(forbidden());
+        }
+    }
     if mode == FolderDeleteMode::Trash {
         // Whole-subtree trash is not a folder operation, it is a
         // bulk delete (audit round-2 N1): the caller must hold,
@@ -572,7 +601,7 @@ pub(crate) async fn delete_folder_mode(
         }
     }
     let store = st.store.lock().unwrap();
-    store.delete_folder(&id, mode, &user.id).map_err(bad)?;
+    store.delete_folder_as(&user, &id, mode).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 

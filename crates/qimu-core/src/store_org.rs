@@ -652,6 +652,98 @@ impl Store {
         }
     }
 
+    /// May `actor` delete folder `folder_id` on the server
+    /// face? A super anywhere; a dept_admin only a folder
+    /// stamped with a department inside their own subtree
+    /// (`dept_within` — the same reach as create_dept /
+    /// rename_dept); a member never. An unstamped folder is
+    /// organisation-level and super-only, and a missing
+    /// folder reads as not permitted for a dept_admin (the
+    /// delete itself reports 文件夹不存在 for a super), so
+    /// the error shape leaks nothing about other
+    /// departments' trees. This closes audit G2: the folder
+    /// delete routes used to admit any dept_admin anywhere.
+    pub fn actor_can_delete_folder(
+        &self,
+        actor: &UserRec,
+        folder_id: &str,
+    ) -> SResult<bool> {
+        match OrgRole::parse(&actor.role) {
+            OrgRole::Super => Ok(true),
+            OrgRole::DeptAdmin => {
+                let own = match actor.dept_id.as_deref() {
+                    Some(d) => d,
+                    None => return Ok(false),
+                };
+                let folder = self
+                    .list_folders()?
+                    .into_iter()
+                    .find(|f| f.id == folder_id);
+                match folder.and_then(|f| f.dept_id) {
+                    Some(d) => self.dept_within(&d, own),
+                    None => Ok(false),
+                }
+            }
+            OrgRole::Member => Ok(false),
+        }
+    }
+
+    /// Stamp a folder's department ownership (relay-model
+    /// folder scoping). The server face calls this when a
+    /// dept_admin creates a folder that carries no inherited
+    /// department: the folder is born into the creator's
+    /// department. A department id that does not exist, and
+    /// a folder that does not exist, are both errors.
+    pub fn set_folder_dept(
+        &self,
+        folder_id: &str,
+        dept_id: Option<&str>,
+    ) -> SResult<()> {
+        if let Some(d) = dept_id {
+            let exists: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM departments WHERE id=?1",
+                    params![d],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if exists == 0 {
+                return Err("部门不存在".into());
+            }
+        }
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE folders SET dept_id=?2 WHERE id=?1",
+                params![folder_id, dept_id],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err("文件夹不存在".into());
+        }
+        Ok(())
+    }
+
+    /// The server face's folder delete: the core layer
+    /// re-checks the caller's department reach
+    /// (`actor_can_delete_folder`) before deleting, so no
+    /// server caller can reach the raw delete without the
+    /// scope check. The local face keeps calling
+    /// `delete_folder` directly — a local library has no
+    /// departments and its owner is sovereign there.
+    pub fn delete_folder_as(
+        &self,
+        actor: &UserRec,
+        id: &str,
+        mode: FolderDeleteMode,
+    ) -> SResult<()> {
+        if !self.actor_can_delete_folder(actor, id)? {
+            return Err("无权删除该文件夹（超出本部门范围）".into());
+        }
+        self.delete_folder(id, mode, &actor.id)
+    }
+
     /// Record one organisation-management action (the relay
     /// model's audit trail, PLAN §5): who acted, what they
     /// did, on whom/what, when. `detail` is a small human
@@ -823,6 +915,19 @@ impl Store {
             Some(sc) => sc,
             None => validate_folder_scope(scope)?,
         };
+        // Department ownership inherits the same way (relay-
+        // model folder scoping): a child folder belongs to
+        // its parent's department; a root folder starts
+        // unstamped (organisation-level), and the server face
+        // stamps a dept_admin creator's own department onto
+        // unstamped creations (see the create_folder route).
+        let parent_dept = match parent_id {
+            Some(pid) => all
+                .iter()
+                .find(|f| f.id == pid)
+                .and_then(|f| f.dept_id.clone()),
+            None => None,
+        };
         // The anchor resolves, BEFORE the insert, to the
         // sibling the new folder must sit in front of (None =
         // it is the group's last row, which the insert below
@@ -856,8 +961,8 @@ impl Store {
             .map_err(db_err)?;
         self.conn
             .execute(
-                "INSERT INTO folders(id, name, parent_id, sort, scope) VALUES(?1,?2,?3,?4,?5)",
-                params![id, name, parent_id, sort, scope],
+                "INSERT INTO folders(id, name, parent_id, sort, scope, dept_id) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![id, name, parent_id, sort, scope, parent_dept.as_deref()],
             )
             .map_err(db_err)?;
         // Reposition through the move machinery (same sibling
@@ -887,6 +992,7 @@ impl Store {
             color: None,
             note: String::new(),
             origin: String::new(),
+            dept_id: parent_dept,
         })
     }
 
@@ -894,7 +1000,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, name, parent_id, sort, main_index_id, scope, color, note, origin FROM folders ORDER BY sort, name",
+                "SELECT id, name, parent_id, sort, main_index_id, scope, color, note, origin, dept_id FROM folders ORDER BY sort, name",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -909,6 +1015,7 @@ impl Store {
                     color: r.get(6)?,
                     note: r.get(7)?,
                     origin: r.get(8)?,
+                    dept_id: r.get(9)?,
                 })
             })
             .map_err(db_err)?
