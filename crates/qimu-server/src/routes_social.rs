@@ -97,7 +97,7 @@ pub(crate) async fn create_submission(
         .list_submissions_by_submitter(&user.id)
         .map_err(bad)?
         .into_iter()
-        .filter(|s| s.state == "pending")
+        .filter(|s| review_is_pending(&s.state))
         .count();
     if pending >= 20 {
         return Err(bad("待审核的提交已达上限（20），请等审核完成后再提交"));
@@ -129,7 +129,7 @@ pub(crate) async fn create_submission(
             .map_err(bad)?
             .into_iter()
             .any(|s| {
-                s.state == "pending"
+                review_is_pending(&s.state)
                     && s.source_index_id.as_deref() == Some(src)
             });
         if clash {
@@ -184,13 +184,20 @@ pub(crate) async fn create_submission(
             &user.id,
         )
         .map_err(bad)?;
+    // Two-gate chain (relay-model DESIGN §2.3): the scope
+    // and the submitter decide which gate the package
+    // enters at — the department gate, or straight to the
+    // admin queue when no department gate applies.
+    let initial_state = store
+        .review_initial_state(&scope, &user)
+        .map_err(bad)?;
     let rec = SubmissionRec {
         id: id.clone(),
         title: req.title.clone(),
         intro: req.intro.clone().unwrap_or_default(),
         submitter_id: user.id.clone(),
         submitter_name: user.display_name.clone(),
-        state: "pending".into(),
+        state: initial_state.clone(),
         note: req.note.clone().unwrap_or_default(),
         review_note: String::new(),
         reviewed_by: String::new(),
@@ -224,16 +231,32 @@ pub(crate) async fn create_submission(
         store.clear_submission_staging(&id);
         return Err(e);
     }
-    // Message center: every super admin (the reviewer set) gets
-    // a "有新待审批" notification. Best-effort — the submission
-    // itself already committed.
-    store.notify_supers(
-        "pending_review",
-        "新的投稿待审批",
-        &format!("{} 提交了《{}》，等待审批。", user.display_name, req.title),
-        "submission",
-        &id,
-    );
+    // Message center: the gate the package entered at names
+    // its reviewer set — the submitter's department heads
+    // for the department gate, every super admin for the
+    // admin gate. Best-effort — the submission itself
+    // already committed.
+    if initial_state == "pending_dept" {
+        store.notify_dept_reviewers(
+            &user.id,
+            "pending_review",
+            "新的投稿待部门审核",
+            &format!(
+                "{} 提交了《{}》，等待本部门审核。",
+                user.display_name, req.title
+            ),
+            "submission",
+            &id,
+        );
+    } else {
+        store.notify_supers(
+            "pending_review",
+            "新的投稿待审批",
+            &format!("{} 提交了《{}》，等待审批。", user.display_name, req.title),
+            "submission",
+            &id,
+        );
+    }
     Ok(Json(json!(rec)))
 }
 
@@ -295,18 +318,79 @@ pub(crate) async fn list_submissions(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    let items = if q.get("mine").map(|v| v == "1").unwrap_or(false) {
+    let mut items = if q.get("mine").map(|v| v == "1").unwrap_or(false) {
         store
             .list_submissions_by_submitter(&user.id)
             .map_err(bad)?
     } else {
-        // The review queue face: reviewers only, through the
-        // one named gate (require_reviewer).
-        require_reviewer(&user)?;
-        store
-            .list_submissions(q.get("state").map(|s| s.as_str()))
-            .map_err(bad)?
+        // The review queues (relay-model DESIGN §2.3): one
+        // endpoint, two queues, split by the caller's role —
+        // a super admin staffs the admin gate (pending_admin
+        // rows), a department head their department gate
+        // (pending_dept rows whose submitter sits in their
+        // subtree). `state=pending` names "my queue" for
+        // either role; `queue=dept|admin` names a queue
+        // explicitly. A head's decided records (landed /
+        // rejected) are the rows carrying their review
+        // events — the single-slot stamp names only the
+        // LAST decider, so it cannot express this set.
+        let state = q.get("state").map(|s| s.as_str());
+        let queue = q.get("queue").map(|s| s.as_str());
+        match user.role.as_str() {
+            "super" => {
+                let want = if queue == Some("dept") {
+                    Some("pending_dept")
+                } else if queue == Some("admin") || state == Some("pending") {
+                    Some("pending_admin")
+                } else {
+                    state
+                };
+                store.list_submissions(want).map_err(bad)?
+            }
+            "dept_admin" => {
+                if matches!(state, Some("landed") | Some("rejected")) {
+                    let decided = store
+                        .decided_subject_ids(&user.id, "submission")
+                        .map_err(bad)?;
+                    store
+                        .list_submissions(state)
+                        .map_err(bad)?
+                        .into_iter()
+                        .filter(|s| decided.contains(&s.id))
+                        .collect()
+                } else if queue == Some("admin") {
+                    Vec::new()
+                } else {
+                    store
+                        .list_submissions(Some("pending_dept"))
+                        .map_err(bad)?
+                        .into_iter()
+                        .filter(|s| {
+                            store
+                                .can_review_dept_gate(&user, &s.submitter_id)
+                                .unwrap_or(false)
+                        })
+                        .collect()
+                }
+            }
+            _ => return Err(forbidden()),
+        }
     };
+    // Wire presentation of the final reviewer (DESIGN
+    // §2.4): chain-written rows store the reviewer's user
+    // id in reviewed_by; clients keep seeing the display
+    // name. Stock rows stamped with a display name resolve
+    // to no id and pass through unchanged (both forms are
+    // read, only new writes store ids).
+    let names: HashMap<String, String> = store
+        .list_users()
+        .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
+        .unwrap_or_default();
+    for it in items.iter_mut() {
+        if let Some(name) = names.get(&it.reviewed_by) {
+            it.reviewed_by = name.clone();
+        }
+    }
     Ok(Json(json!({ "items": items })))
 }
 
@@ -317,7 +401,6 @@ pub(crate) async fn review_submission(
     Json(req): Json<ReviewReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    require_reviewer(&user)?;
     let note = req.note.as_deref().unwrap_or("");
     let store = st.store.lock().unwrap();
     let sub = store
@@ -329,15 +412,85 @@ pub(crate) async fn review_submission(
             "该提交已过期（待审超过保留天数，暂存已清理），请让提交人重新提交",
         ));
     }
-    if sub.state != "pending" {
+    if !review_is_pending(&sub.state) {
         return Err(bad("该提交已处理"));
     }
+    // Two-gate chain (relay-model DESIGN §2.3): the row's
+    // state names the gate it waits at, and the gate names
+    // who may decide it — the department gate by a head of
+    // the submitter's department subtree, the admin gate by
+    // super only. (A super may also act at the department
+    // gate — the operational fallback for a gate with no
+    // head staffed; the act is recorded under their own
+    // identity in the trail.) Authorization lives here;
+    // the landing transaction re-checks the gate itself, so
+    // an org-tier package can never skip gate one.
+    let at_dept_gate = sub.state == "pending_dept";
+    let gate = if at_dept_gate { "dept" } else { "admin" };
+    let allowed = if at_dept_gate {
+        user.role == "super"
+            || store
+                .can_review_dept_gate(&user, &sub.submitter_id)
+                .map_err(bad)?
+    } else {
+        user.role == "super"
+    };
+    if !allowed {
+        return Err(forbidden());
+    }
+    let tier = scope_review_tier(&sub.scope);
+    // The decision-moment version snapshot for the review
+    // trail (DESIGN §2.4): the manifest's version set —
+    // exactly what the reviewer saw.
+    let manifest_json = store.submission_manifest(&id).map_err(bad)?;
+    let manifest: SubmissionManifest = serde_json::from_str(&manifest_json)
+        .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;
+    let versions_json = serde_json::to_string(
+        &manifest
+            .versions
+            .iter()
+            .map(|v| json!({ "id": v.id, "semver": v.semver }))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_else(|_| "[]".to_string());
+    let make_event = |decision: &str, note: &str| ReviewEvent {
+        id: qimu_core::auth::new_id("rev"),
+        subject_kind: "submission".to_string(),
+        subject_id: id.clone(),
+        gate: gate.to_string(),
+        actor_id: user.id.clone(),
+        actor_name: user.display_name.clone(),
+        decision: decision.to_string(),
+        note: note.to_string(),
+        scope: sub.scope.clone(),
+        versions_json: versions_json.clone(),
+        at_ms: qimu_core::auth::now_ms(),
+    };
     match req.state.as_str() {
         "live" => {
-            let manifest_json = store.submission_manifest(&id).map_err(bad)?;
-            let manifest: SubmissionManifest = serde_json::from_str(&manifest_json)
-                .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;
-            match store.land_submission(&id, &manifest, &user.display_name) {
+            if at_dept_gate && tier == "org" {
+                // Gate one of two: pass the package on to
+                // the admin gate. Nothing lands; the staged
+                // bytes stay exactly where they are, and the
+                // single-slot stamp stays untouched — gate
+                // one is not the row's final decision.
+                store.advance_submission_dept_gate(&id).map_err(bad)?;
+                store
+                    .insert_review_event(&make_event("approved", note))
+                    .map_err(bad)?;
+                store.notify_supers(
+                    "pending_review",
+                    "投稿已过部门审核，待管理员发布",
+                    &format!(
+                        "{} 提交的《{}》已通过部门审核，等待发布。",
+                        sub.submitter_name, sub.title
+                    ),
+                    "submission",
+                    &id,
+                );
+                return Ok(Json(json!({ "ok": true, "stage": "pending_admin" })));
+            }
+            match store.land_submission(&id, &manifest, &user.id) {
                 Ok((index_id, showroom_id)) => {
                     // F5: the package's bytes now live in the
                     // landed CAS and content tables; the staging
@@ -345,6 +498,9 @@ pub(crate) async fn review_submission(
                     // (Before this fix, landed staging was kept
                     // forever.)
                     store.clear_submission_staging(&id);
+                    store
+                        .insert_review_event(&make_event("approved", note))
+                        .map_err(bad)?;
                     // Message center: the submitter is notified
                     // of the approval + landing. Best-effort —
                     // the landing already committed.
@@ -374,8 +530,14 @@ pub(crate) async fn review_submission(
             if note.trim().is_empty() {
                 return Err(bad("驳回必须填写理由（会原样回到提交人）"));
             }
+            // The stamp now stores the reviewer's user id
+            // (DESIGN §2.4); list responses resolve it back
+            // to the display name for the wire.
             store
-                .set_submission_rejected(&id, note, &user.display_name)
+                .set_submission_rejected(&id, note, &user.id)
+                .map_err(bad)?;
+            store
+                .insert_review_event(&make_event("rejected", note))
                 .map_err(bad)?;
             // F5: a rejected package never lands, so its staged
             // bytes have no further reader — remove them. The
@@ -413,15 +575,43 @@ pub(crate) async fn submission_manifest_view(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    let sub = store
+    let mut sub = store
         .get_submission(&id)
         .map_err(bad)?
         .ok_or_else(not_found)?;
-    require_reviewer_or_submitter(&user, &sub.submitter_id)?;
+    // Gate: the submitter, a super admin, or — while the
+    // package waits at the department gate — a department
+    // head entitled to review it (blind review must work at
+    // gate one too).
+    let allowed = user.role == "super"
+        || sub.submitter_id == user.id
+        || (sub.state == "pending_dept"
+            && store
+                .can_review_dept_gate(&user, &sub.submitter_id)
+                .map_err(bad)?);
+    if !allowed {
+        return Err(forbidden());
+    }
+    // Same reviewed_by id→name wire presentation as the
+    // list face (DESIGN §2.4).
+    if let Ok(users) = store.list_users() {
+        if let Some(u) = users.iter().find(|u| u.id == sub.reviewed_by) {
+            sub.reviewed_by = u.display_name.clone();
+        }
+    }
     let manifest_json = store.submission_manifest(&id).map_err(bad)?;
     let manifest: Value = serde_json::from_str(&manifest_json)
         .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;
-    Ok(Json(json!({ "submission": sub, "manifest": manifest })))
+    // The full review trail rides along, so the detail face
+    // renders every gate decision, not only the final stamp.
+    let events = store
+        .list_review_events("submission", &id)
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "submission": sub,
+        "manifest": manifest,
+        "review_events": events,
+    })))
 }
 
 /// F1: one staged package file by hash — the review preview
@@ -443,7 +633,17 @@ pub(crate) async fn submission_staged_file(
         .get_submission(&id)
         .map_err(bad)?
         .ok_or_else(not_found)?;
-    require_reviewer_or_submitter(&user, &sub.submitter_id)?;
+    // Same gate as the manifest view: submitter, super, or
+    // an entitled department head while at gate one.
+    let allowed = user.role == "super"
+        || sub.submitter_id == user.id
+        || (sub.state == "pending_dept"
+            && store
+                .can_review_dept_gate(&user, &sub.submitter_id)
+                .map_err(bad)?);
+    if !allowed {
+        return Err(forbidden());
+    }
     let manifest_json = store.submission_manifest(&id).map_err(bad)?;
     let manifest: SubmissionManifest = serde_json::from_str(&manifest_json)
         .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;

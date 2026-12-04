@@ -1940,6 +1940,75 @@ pub struct SubmissionRec {
     pub scope: String,
 }
 
+/// One append-only review-trail row (relay-model chain,
+/// DESIGN §2.4): every gate decision on a review subject —
+/// a showroom item, a submission package, later a unit
+/// publication — writes exactly one of these and never
+/// rewrites it. The subject row's own `reviewed_by /
+/// reviewed_ms / review_note` slot keeps carrying the LAST
+/// decision for the existing list faces (double-write; this
+/// table is the authoritative trail). `versions_json` is the
+/// decision-moment snapshot of the version set that was
+/// reviewed （演示 = its pins, 提交包 = the manifest's
+/// versions), so a later re-pin never rewrites what a
+/// reviewer actually saw.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewEvent {
+    pub id: String,
+    /// showroom | submission | unit_publication
+    pub subject_kind: String,
+    pub subject_id: String,
+    /// dept | admin | direct
+    pub gate: String,
+    /// The deciding user's id (never a display name).
+    pub actor_id: String,
+    /// The deciding user's display name at decision time.
+    pub actor_name: String,
+    /// approved | rejected | published | withdrawn
+    pub decision: String,
+    #[serde(default)]
+    pub note: String,
+    /// The publication scope in force at decision time.
+    #[serde(default)]
+    pub scope: String,
+    /// JSON array snapshot of the reviewed version set.
+    #[serde(default)]
+    pub versions_json: String,
+    pub at_ms: i64,
+}
+
+/// The two pending states of the two-gate review chain
+/// (relay-model DESIGN §2.3): a subject waiting on its
+/// department gate (`pending_dept`) or on the admin publish
+/// gate (`pending_admin`). Before the chain existed there
+/// was a single `pending`, which always meant "waiting on
+/// super" — `Store::open` migrates those rows to
+/// `pending_admin`, so no live row keeps the old word.
+pub fn review_is_pending(state: &str) -> bool {
+    matches!(state, "pending_dept" | "pending_admin")
+}
+
+/// Which review chain a publication scope (§7.8) travels
+/// (relay-model PLAN §4.2):
+///
+/// - `"dept"` — the department tiers (`dept`, `dept_sub`):
+///   the department head's approval is the only gate and
+///   ends the chain;
+/// - `"org"` — the tiers that reach beyond the submitter's
+///   department (`org_public`, `parent_org`): department
+///   gate first, then the admin publish gate — neither may
+///   be skipped;
+/// - `"legacy"` — `private` and `group:<id>`: not org
+///   publications in the two-tier model; they keep the
+///   historical single super gate.
+pub fn scope_review_tier(scope: &str) -> &'static str {
+    match scope {
+        "dept" | "dept_sub" => "dept",
+        "org_public" | "parent_org" => "org",
+        _ => "legacy",
+    }
+}
+
 /// One message-center row (full version, user ruling 2026-11-25).
 /// The same table shape serves both stores: on the SERVER it is
 /// the notification stream written at workflow transition points
@@ -2248,6 +2317,7 @@ CREATE TABLE IF NOT EXISTS version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT
 CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT);
 CREATE TABLE IF NOT EXISTS showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL, subject_id TEXT NOT NULL, gate TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', versions_json TEXT NOT NULL DEFAULT '[]', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
 CREATE TABLE IF NOT EXISTS assemblies(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, entries_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', author TEXT NOT NULL, created_ms INTEGER NOT NULL, lang TEXT NOT NULL DEFAULT '');
@@ -2501,6 +2571,23 @@ impl Store {
                     .map_err(db_err)?;
             }
         }
+        // Two-gate review chain (relay-model DESIGN §2.3):
+        // the single historical `pending` state word splits
+        // into pending_dept / pending_admin. Every stock row
+        // in `pending` was waiting on a super admin — which
+        // is exactly the admin gate — so the rename is
+        // lossless: no row changes queue, reviewer or
+        // meaning. Idempotent: renamed rows no longer match.
+        conn.execute(
+            "UPDATE submissions SET state='pending_admin' WHERE state='pending'",
+            [],
+        )
+        .map_err(db_err)?;
+        conn.execute(
+            "UPDATE showroom SET state='pending_admin' WHERE state='pending'",
+            [],
+        )
+        .map_err(db_err)?;
         // published_ms backfill (snapshot design §1.5-A, closed
         // by this column): rows that were already published
         // before the column existed carry no stamp; the best

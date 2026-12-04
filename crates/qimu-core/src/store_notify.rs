@@ -94,6 +94,32 @@ impl Store {
         }
     }
 
+    /// Fan one notification out to the department gate's
+    /// reviewer set for a submission by `submitter_id`:
+    /// every enabled department head whose subtree covers
+    /// the submitter (the `can_review_dept_gate` set — the
+    /// submitter themselves never included). The department
+    /// gate's twin of `notify_supers`, with the same
+    /// best-effort contract.
+    pub fn notify_dept_reviewers(
+        &self,
+        submitter_id: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        ref_kind: &str,
+        ref_id: &str,
+    ) {
+        let Ok(users) = self.list_users() else {
+            return;
+        };
+        for u in users.iter().filter(|u| !u.disabled) {
+            if self.can_review_dept_gate(u, submitter_id).unwrap_or(false) {
+                let _ = self.notify_user(&u.id, kind, title, body, ref_kind, ref_id);
+            }
+        }
+    }
+
     /// The server pull face: one user's notifications, newest
     /// first. `since_ms` is an incremental cursor (strictly
     /// greater); clients merge by id, so an overlapping window
@@ -406,7 +432,7 @@ impl Store {
         let mut count = 0usize;
         let mut bytes = 0u64;
         for sub in self.list_submissions_by_submitter(submitter_id)? {
-            if sub.state != "pending" {
+            if !review_is_pending(&sub.state) {
                 continue;
             }
             count += 1;
@@ -550,8 +576,19 @@ impl Store {
                     .into(),
             );
         }
-        if sub.state != "pending" {
+        if !review_is_pending(&sub.state) {
             return Err("该提交已处理，不能重复落地".into());
+        }
+        // Two-gate chain (relay-model DESIGN §2.3): an
+        // org-tier package still sitting at the department
+        // gate must never land — the admin gate does not
+        // publish what the department gate has not passed
+        // (no gate-skipping, enforced here in the landing
+        // itself, not only in the review endpoint). A
+        // dept-tier package at pending_dept lands exactly
+        // here: its department gate IS its approval.
+        if scope_review_tier(&sub.scope) == "org" && sub.state == "pending_dept" {
+            return Err("该提交尚未通过部门审核，不能落地".into());
         }
         // Manifest consistency, checked before the transaction so
         // a malformed package fails fast and stays pending.
@@ -694,8 +731,17 @@ impl Store {
                         .into(),
                 );
             }
-            if fresh.state != "pending" {
+            if !review_is_pending(&fresh.state) {
                 return Err("该提交已处理，不能重复落地".into());
+            }
+            // The gate check repeats under the write lock
+            // (the F4 pattern above): the state read outside
+            // the transaction cannot see a concurrent gate
+            // move, so the committed truth is re-judged here.
+            if scope_review_tier(&fresh.scope) == "org"
+                && fresh.state == "pending_dept"
+            {
+                return Err("该提交尚未通过部门审核，不能落地".into());
             }
             // Landing group: created once with root-department
             // view/use grants, reused afterwards (later grant

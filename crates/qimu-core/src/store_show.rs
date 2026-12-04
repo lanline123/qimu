@@ -578,8 +578,13 @@ impl Store {
         note: &str,
         reviewed_by: &str,
     ) -> SResult<()> {
-        // Showroom state is a closed vocabulary (audit L2).
-        if !matches!(state, "pending" | "live" | "rejected") {
+        // Showroom state is a closed vocabulary (audit L2);
+        // the two-gate chain's pending states belong to it
+        // (relay-model DESIGN §2.3).
+        if !matches!(
+            state,
+            "pending_dept" | "pending_admin" | "live" | "rejected"
+        ) {
             return Err(format!("未知的演示状态：{state}"));
         }
         let n = self
@@ -597,7 +602,10 @@ impl Store {
 
     pub fn set_showroom_state(&self, id: &str, state: &str) -> SResult<()> {
         // Same closed vocabulary as review_showroom (audit L2).
-        if !matches!(state, "pending" | "live" | "rejected") {
+        if !matches!(
+            state,
+            "pending_dept" | "pending_admin" | "live" | "rejected"
+        ) {
             return Err(format!("未知的演示状态：{state}"));
         }
         let n = self
@@ -899,11 +907,13 @@ impl Store {
         // row's decision record. (Merge note: the G5 wording is
         // authoritative for this function per the chain line's
         // junction note; the state guard itself is identical in
-        // both lines.)
+        // both lines.) Two-gate chain: rejection may land from
+        // EITHER pending state — the department gate and the
+        // admin gate both end the chain this way.
         let n = self
             .conn
             .execute(
-                "UPDATE submissions SET state='rejected', review_note=?2, reviewed_by=?3, reviewed_ms=?4, land_error='' WHERE id=?1 AND state='pending'",
+                "UPDATE submissions SET state='rejected', review_note=?2, reviewed_by=?3, reviewed_ms=?4, land_error='' WHERE id=?1 AND state IN ('pending_dept','pending_admin')",
                 params![id, note, by, now_ms()],
             )
             .map_err(db_err)?;
@@ -927,6 +937,191 @@ impl Store {
             return Err("提交不存在".into());
         }
         Ok(())
+    }
+
+    // ---------- two-gate review chain (relay-model DESIGN §2.3/§2.4) ----------
+    //
+    // Both review channels (showroom rows, submission
+    // packages) share one chain shape: a department gate
+    // staffed by the submitter's department heads, then —
+    // for scopes that reach beyond the department — an
+    // admin publish gate staffed by super admins. The chain
+    // position is carried in the row's state word
+    // (pending_dept / pending_admin); the helpers below are
+    // the only places that compute or move it.
+
+    /// The state a fresh application enters with, given its
+    /// scope and its submitter. The department gate is
+    /// skipped — the application goes straight to the admin
+    /// queue — when the scope keeps the historical single
+    /// gate (legacy tier), when the submitter is themselves
+    /// a department head or a super admin (PLAN §5: a head's
+    /// own application is reviewed by an admin, never by a
+    /// peer head), or when the submitter belongs to no
+    /// department (no department exists that could staff
+    /// the gate).
+    pub fn review_initial_state(
+        &self,
+        scope: &str,
+        submitter: &UserRec,
+    ) -> SResult<String> {
+        if scope_review_tier(scope) == "legacy" || submitter.role != "member" {
+            return Ok("pending_admin".to_string());
+        }
+        if self.user_dept_ids(&submitter.id)?.is_empty() {
+            return Ok("pending_admin".to_string());
+        }
+        Ok("pending_dept".to_string())
+    }
+
+    /// May `actor` staff the department gate for an
+    /// application by `submitter_id`? Exactly: a department
+    /// head whose department subtree covers at least one of
+    /// the submitter's departments — the same subtree
+    /// anchoring the personnel faces use. Never the
+    /// submitter themselves; super admins are not staffed
+    /// here (their gate is the admin gate — the review
+    /// endpoints additionally let a super act at the
+    /// department gate as an operational fallback, recorded
+    /// under their own identity).
+    pub fn can_review_dept_gate(
+        &self,
+        actor: &UserRec,
+        submitter_id: &str,
+    ) -> SResult<bool> {
+        if actor.role != "dept_admin" || actor.id == submitter_id {
+            return Ok(false);
+        }
+        let mine = self.user_dept_ids(&actor.id)?;
+        let theirs = self.user_dept_ids(submitter_id)?;
+        for r in &mine {
+            for s in &theirs {
+                if self.dept_within(s, r)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Gate one passed for a submission whose scope travels
+    /// on to the admin gate: pending_dept → pending_admin.
+    /// Guarded like every chain transition — a stale or
+    /// double-fired approval matches no row and errors
+    /// instead of moving a decided submission back into a
+    /// queue.
+    pub fn advance_submission_dept_gate(&self, id: &str) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE submissions SET state='pending_admin' WHERE id=?1 AND state='pending_dept'",
+                params![id],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("该提交不在部门审核环节，不能通过部门审核".into());
+        }
+        Ok(())
+    }
+
+    /// The showroom twin of `advance_submission_dept_gate`.
+    pub fn advance_showroom_dept_gate(&self, id: &str) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE showroom SET state='pending_admin' WHERE id=?1 AND state='pending_dept'",
+                params![id],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("该演示不在部门审核环节，不能通过部门审核".into());
+        }
+        Ok(())
+    }
+
+    /// Append one review-trail row (DESIGN §2.4). Events are
+    /// write-once: no update or delete path exists.
+    pub fn insert_review_event(&self, ev: &ReviewEvent) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO review_events(id, subject_kind, subject_id, gate, actor_id, actor_name, decision, note, scope, versions_json, at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    ev.id,
+                    ev.subject_kind,
+                    ev.subject_id,
+                    ev.gate,
+                    ev.actor_id,
+                    ev.actor_name,
+                    ev.decision,
+                    ev.note,
+                    ev.scope,
+                    ev.versions_json,
+                    ev.at_ms
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// One subject's full review trail, oldest first — the
+    /// order the decisions actually happened in.
+    pub fn list_review_events(
+        &self,
+        subject_kind: &str,
+        subject_id: &str,
+    ) -> SResult<Vec<ReviewEvent>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, subject_kind, subject_id, gate, actor_id, actor_name, decision, note, scope, versions_json, at_ms FROM review_events WHERE subject_kind=?1 AND subject_id=?2 ORDER BY at_ms, rowid",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![subject_kind, subject_id], |r| {
+                Ok(ReviewEvent {
+                    id: r.get(0)?,
+                    subject_kind: r.get(1)?,
+                    subject_id: r.get(2)?,
+                    gate: r.get(3)?,
+                    actor_id: r.get(4)?,
+                    actor_name: r.get(5)?,
+                    decision: r.get(6)?,
+                    note: r.get(7)?,
+                    scope: r.get(8)?,
+                    versions_json: r.get(9)?,
+                    at_ms: r.get(10)?,
+                })
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// The subject ids of one kind that carry at least one
+    /// review event by this actor — the department head's
+    /// "handled by me" record set, which the single-slot
+    /// stamp cannot express once two gates write the same
+    /// row.
+    pub fn decided_subject_ids(
+        &self,
+        actor_id: &str,
+        subject_kind: &str,
+    ) -> SResult<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT subject_id FROM review_events WHERE actor_id=?1 AND subject_kind=?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![actor_id, subject_kind], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows.into_iter().collect())
     }
 
     /// Delete a submission row and its staged package. Landed
@@ -1092,7 +1287,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, submitter_id, title FROM submissions WHERE state='pending' AND created_ms<?1 ORDER BY created_ms",
+                "SELECT id, submitter_id, title FROM submissions WHERE state IN ('pending_dept','pending_admin') AND created_ms<?1 ORDER BY created_ms",
             )
             .map_err(db_err)?;
         let rows: Vec<(String, String, String)> = stmt
@@ -1111,7 +1306,7 @@ impl Store {
             let n = self
                 .conn
                 .execute(
-                    "UPDATE submissions SET state='expired', review_note=?2, reviewed_by='', reviewed_ms=?3, land_error='' WHERE id=?1 AND state='pending'",
+                    "UPDATE submissions SET state='expired', review_note=?2, reviewed_by='', reviewed_ms=?3, land_error='' WHERE id=?1 AND state IN ('pending_dept','pending_admin')",
                     params![id.as_str(), note, now],
                 )
                 .map_err(db_err)?;
@@ -1275,7 +1470,7 @@ impl Store {
             let name = entry.file_name().to_string_lossy().into_owned();
             let reason = match claimed.get(&name) {
                 None => "no submission row",
-                Some(state) if state == "pending" => continue,
+                Some(state) if review_is_pending(state) => continue,
                 Some(state)
                     if state == "landed"
                         || state == "rejected"

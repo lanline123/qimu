@@ -3,6 +3,15 @@
 use super::*;
 
 
+/// Is this review-chain state word a waiting state? The
+/// two-gate chain (relay-model DESIGN §2.3) waits at
+/// `pending_dept` or `pending_admin`; the bare `pending`
+/// is what a pre-chain server still answers, and stays
+/// recognized so a new client keeps working against one.
+pub(super) fn review_state_is_pending(state: &str) -> bool {
+    matches!(state, "pending" | "pending_dept" | "pending_admin")
+}
+
 /// Approval-queue frames (prototype settings 审批 section). The
 /// detail frame owns the rejection draft: the reason text lives and
 /// dies with the frame — popping the frame abandons the draft,
@@ -434,6 +443,14 @@ impl App {
                 "sub:expired",
                 "/v1/submissions?state=expired".to_string(),
             ));
+        } else if self.role() == "dept_admin" {
+            // A department head's handled records include
+            // the submissions carrying their decisions; the
+            // server scopes this leg to exactly those rows.
+            legs.push((
+                "sub:rejected",
+                "/v1/submissions?state=rejected".to_string(),
+            ));
         }
         self.review.records_pending = legs.len();
         self.review.records_state = CallState::Pending {
@@ -570,6 +587,12 @@ impl App {
                                 .color(palette_color(TEXT_MAIN)),
                         );
                         match state.as_str() {
+                            "pending_dept" => {
+                                badge(ui, tr("待部门审核"), BadgeTone::Warn)
+                            }
+                            "pending_admin" => {
+                                badge(ui, tr("待管理员发布"), BadgeTone::Warn)
+                            }
                             "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
                             "landed" => badge(ui, tr("已落地"), BadgeTone::Ok),
                             "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
@@ -643,7 +666,7 @@ impl App {
                         );
                     }
                     ui.horizontal(|ui| {
-                        if state == "pending"
+                        if review_state_is_pending(state)
                             && online
                             && btn_danger(ui, tr("撤回")).clicked()
                         {
@@ -777,7 +800,17 @@ impl App {
                                 egui::RichText::new(&title).size(13.0).color(palette_color(TEXT_MAIN)),
                             );
                             ui.horizontal(|ui| {
-                                badge(ui, tr("待审"), BadgeTone::Warn);
+                                match s(sub, "state").as_str() {
+                                    "pending_dept" => {
+                                        badge(ui, tr("待部门审核"), BadgeTone::Warn)
+                                    }
+                                    "pending_admin" => badge(
+                                        ui,
+                                        tr("待管理员发布"),
+                                        BadgeTone::Warn,
+                                    ),
+                                    _ => badge(ui, tr("待审"), BadgeTone::Warn),
+                                }
                                 badge(ui, tr("提交包"), BadgeTone::Info);
                             });
                         });
@@ -884,7 +917,17 @@ impl App {
                                     .color(palette_color(TEXT_MAIN)),
                             );
                             ui.horizontal(|ui| {
-                                badge(ui, tr("待审"), BadgeTone::Warn);
+                                match s(item, "state").as_str() {
+                                    "pending_dept" => {
+                                        badge(ui, tr("待部门审核"), BadgeTone::Warn)
+                                    }
+                                    "pending_admin" => badge(
+                                        ui,
+                                        tr("待管理员发布"),
+                                        BadgeTone::Warn,
+                                    ),
+                                    _ => badge(ui, tr("待审"), BadgeTone::Warn),
+                                }
                             });
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
@@ -1112,6 +1155,12 @@ impl App {
                             .color(palette_color(TEXT_MAIN)),
                     );
                     match state.as_str() {
+                        "pending_dept" => {
+                            badge(ui, tr("待部门审核"), BadgeTone::Warn)
+                        }
+                        "pending_admin" => {
+                            badge(ui, tr("待管理员发布"), BadgeTone::Warn)
+                        }
                         "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
                         "live" => badge(ui, tr("已通过"), BadgeTone::Ok),
                         "rejected" => badge(ui, tr("已驳回"), BadgeTone::Bad),
@@ -1144,7 +1193,7 @@ impl App {
                             .color(palette_color(TEXT_FAINT)),
                     );
                 }
-                if state != "pending" && i(it, "reviewed_ms") > 0 {
+                if !review_state_is_pending(state) && i(it, "reviewed_ms") > 0 {
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {} · {}",
@@ -1205,7 +1254,7 @@ impl App {
                 );
             }
             ui.add_space(14.0);
-            if state == "pending" {
+            if review_state_is_pending(state) {
                 ui.horizontal(|ui| {
                     if btn_primary(ui, tr("通过")).clicked() {
                         approve = true;
@@ -1395,6 +1444,12 @@ impl App {
                             .color(palette_color(TEXT_MAIN)),
                     );
                     match state.as_str() {
+                        "pending_dept" => {
+                            badge(ui, tr("待部门审核"), BadgeTone::Warn)
+                        }
+                        "pending_admin" => {
+                            badge(ui, tr("待管理员发布"), BadgeTone::Warn)
+                        }
                         "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
                         "landed" => badge(ui, tr("已落地"), BadgeTone::Ok),
                         "rejected" => badge(ui, tr("已驳回"), BadgeTone::Bad),
@@ -1460,6 +1515,53 @@ impl App {
                     );
                 }
             });
+            // The review trail (relay-model DESIGN §2.4):
+            // every gate decision on this package, oldest
+            // first — which gate, who decided, what they
+            // decided, and the note they left. The manifest
+            // payload carries it; a pre-chain server simply
+            // has none to show.
+            if let Some(events) = payload["review_events"].as_array() {
+                if !events.is_empty() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(tr("审核记录"))
+                            .size(12.5)
+                            .strong()
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    for ev in events {
+                        let gate = match s(ev, "gate").as_str() {
+                            "dept" => tr("部门审核"),
+                            "admin" => tr("管理员发布"),
+                            _ => tr("审核"),
+                        };
+                        let decision = match s(ev, "decision").as_str() {
+                            "approved" => tr("通过"),
+                            "rejected" => tr("驳回"),
+                            "published" => tr("已发布"),
+                            "withdrawn" => tr("下线"),
+                            _ => tr("处理"),
+                        };
+                        let mut line = format!(
+                            "{} · {} {} · {}",
+                            gate,
+                            s(ev, "actor_name"),
+                            decision,
+                            fmt_time(i(ev, "at_ms"))
+                        );
+                        let ev_note = s(ev, "note");
+                        if !ev_note.is_empty() {
+                            line.push_str(&format!(" · {ev_note}"));
+                        }
+                        ui.label(
+                            egui::RichText::new(line)
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                }
+            }
             ui.add_space(12.0);
             // The package's entries, in commit order, each with
             // its resolved version's pages and speaker scripts —
@@ -1553,7 +1655,7 @@ impl App {
                 });
                 ui.add_space(12.0);
             }
-            if state == "pending" {
+            if review_state_is_pending(state) {
                 ui.horizontal(|ui| {
                     if btn_primary(ui, tr("通过")).clicked() {
                         approve = true;

@@ -1029,3 +1029,13 @@
 	组织服务器代调的配置：服务器持有的对象走这条路翻译。本机对象的翻译用上面的本地配置。译文一律先生成草稿待人工校对，不会自动发布或覆盖现有绑定。	Configuration for server-hosted translation: objects held by the server are translated through this path. Local objects use the local configuration above. Translations are always generated as drafts for human review and never publish or overwrite existing bindings automatically.
 	stub（本地占位）	stub (local placeholder)
 	OpenAI 兼容接口	OpenAI-compatible API
+	待部门审核	Pending department review
+	待管理员发布	Pending admin publishing
+	审核记录	Review history
+	部门审核	Department review
+	管理员发布	Admin publishing
+	审核	Review
+	驳回	Rejected
+	已发布	Published
+	下线	Taken offline
+	处理	Processed

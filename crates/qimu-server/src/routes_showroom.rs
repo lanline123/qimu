@@ -305,6 +305,13 @@ pub(crate) async fn submit_showroom(
             &user.id,
         )
         .map_err(bad)?;
+    // Two-gate chain (relay-model DESIGN §2.3): the scope
+    // and the submitter decide which gate the item enters
+    // at — the department gate, or straight to the admin
+    // queue when no department gate applies.
+    let initial_state = store
+        .review_initial_state(&scope, &user)
+        .map_err(bad)?;
     let rec = store
         .insert_showroom(
             &req.title,
@@ -312,7 +319,7 @@ pub(crate) async fn submit_showroom(
             req.source_index_id.as_deref(),
             (!commit_id.is_empty()).then_some(commit_id.as_str()),
             &user.id,
-            "pending",
+            &initial_state,
             folder_id,
             &scope,
         )
@@ -320,15 +327,30 @@ pub(crate) async fn submit_showroom(
     if !pins.is_empty() {
         store.set_showroom_pins(&rec.id, &commit_id, &pins).map_err(bad)?;
     }
-    // Message center: a reference-style submission also enters
-    // the approval queue — notify the reviewer set. Best-effort.
-    store.notify_supers(
-        "pending_review",
-        "新的演示待审批",
-        &format!("{} 提交了《{}》，等待审批。", user.display_name, req.title),
-        "showroom",
-        &rec.id,
-    );
+    // Message center: a reference-style submission also
+    // enters the approval queue — notify the gate's
+    // reviewer set. Best-effort.
+    if initial_state == "pending_dept" {
+        store.notify_dept_reviewers(
+            &user.id,
+            "pending_review",
+            "新的演示待部门审核",
+            &format!(
+                "{} 提交了《{}》，等待本部门审核。",
+                user.display_name, req.title
+            ),
+            "showroom",
+            &rec.id,
+        );
+    } else {
+        store.notify_supers(
+            "pending_review",
+            "新的演示待审批",
+            &format!("{} 提交了《{}》，等待审批。", user.display_name, req.title),
+            "showroom",
+            &rec.id,
+        );
+    }
     let mut value = serde_json::to_value(&rec).unwrap_or(Value::Null);
     value = payload_with_names(&store, "showroom", &rec.id, value);
     value["submitted_by"] = json!(user.display_name);
@@ -378,12 +400,51 @@ pub(crate) async fn list_showroom(
     // for non-super users applies to authenticated users only.
     let user = auth_opt(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    let state = q.get("state").map(|s| s.as_str());
+    // Two-gate chain (relay-model DESIGN §2.3): `pending` on
+    // the wire names the CALLER's queue — the admin gate
+    // (pending_admin) for a super admin, the department
+    // gate (pending_dept) for a department head. Members
+    // keep the word unmapped; the access filter below
+    // limits them to their own rows either way.
+    let state_owned: Option<String> =
+        match (q.get("state").map(|s| s.as_str()), user.as_ref()) {
+            (Some("pending"), Some(u)) if u.role == "super" => {
+                Some("pending_admin".to_string())
+            }
+            (Some("pending"), Some(u)) if u.role == "dept_admin" => {
+                Some("pending_dept".to_string())
+            }
+            (s, _) => s.map(|x| x.to_string()),
+        };
+    let state = state_owned.as_deref();
     let mut items = store.list_showroom(state).map_err(bad)?;
     match &user {
         None => items.retain(|item| store.guest_item_visible(item)),
         Some(u) if u.role != "super" => {
-            items.retain(|item| store.showroom_item_access(u, item).unwrap_or(false));
+            // Department-gate queue + handled records for a
+            // head: their gate's pending rows and the rows
+            // carrying their decisions stay visible even
+            // where the scope-derived access would not
+            // reach them — the head reviews FOR the
+            // department; the scope filter guards wall
+            // consumption, not the review queue.
+            let decided: std::collections::HashSet<String> =
+                if u.role == "dept_admin" {
+                    store
+                        .decided_subject_ids(&u.id, "showroom")
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+            items.retain(|item| {
+                store.showroom_item_access(u, item).unwrap_or(false)
+                    || (u.role == "dept_admin"
+                        && ((item.state == "pending_dept"
+                            && store
+                                .can_review_dept_gate(u, &item.submitted_by)
+                                .unwrap_or(false))
+                            || decided.contains(&item.id)))
+            });
         }
         _ => {}
     }
@@ -436,6 +497,11 @@ pub(crate) async fn list_showroom(
             if let Some(name) = submitter_names.get(&item.submitted_by) {
                 value["submitted_by"] = json!(name);
             }
+            // Same id→name presentation for the reviewer
+            // stamp (chain rows store the reviewer's id).
+            if let Some(name) = submitter_names.get(&item.reviewed_by) {
+                value["reviewed_by"] = json!(name);
+            }
             value["resolved_entries"] = json!(entries);
             value
         })
@@ -459,7 +525,6 @@ pub(crate) async fn review_showroom(
     Json(req): Json<ReviewReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    require_reviewer(&user)?;
     let note = req.note.as_deref().unwrap_or("");
     // The review door speaks exactly two states (audit L2).
     if !matches!(req.state.as_str(), "live" | "rejected") {
@@ -469,52 +534,165 @@ pub(crate) async fn review_showroom(
         return Err(bad("驳回必须填写理由（会原样回到提交人）"));
     }
     let store = st.store.lock().unwrap();
-    // The prior state decides what the decision MEANS for the
-    // owner (message center): pending → live is an approval,
-    // pending → rejected a rejection, live → rejected a
-    // takedown （下线）.
-    let prior = store.get_showroom_any(&id).map_err(bad)?;
-    store
-        .review_showroom(&id, &req.state, note, &user.display_name)
-        .map_err(bad)?;
-    if let Some(item) = prior {
-        // Best-effort: the decision already committed. The
-        // row's submitted_by is the owner's user id (the submit
-        // face stores it; only its JSON rendering swaps in the
-        // display name).
-        match (item.state.as_str(), req.state.as_str()) {
-            (_, "live") => {
-                let _ = store.notify_user(
-                    &item.submitted_by,
-                    "approved",
-                    "演示已通过并发布",
-                    &format!("《{}》已通过审批并发布。", item.title),
-                    "showroom",
-                    &id,
-                );
+    // The prior state decides who may decide AND what the
+    // decision means (relay-model DESIGN §2.3): a pending
+    // row waits at one of the two chain gates; a live row
+    // makes this call a takedown （下线）, super only, with
+    // its historical semantics. The row's submitted_by is
+    // the owner's user id (the submit face stores it; only
+    // its JSON rendering swaps in the display name).
+    let prior = store
+        .get_showroom_any(&id)
+        .map_err(bad)?
+        .ok_or_else(not_found)?;
+    // The decision-moment version snapshot for the review
+    // trail: the item's pinned version set, exactly what
+    // the reviewer saw.
+    let versions_json =
+        serde_json::to_string(&store.showroom_pins(&id).map_err(bad)?)
+            .unwrap_or_else(|_| "[]".to_string());
+    let make_event = |gate: &str, decision: &str, note: &str| ReviewEvent {
+        id: qimu_core::auth::new_id("rev"),
+        subject_kind: "showroom".to_string(),
+        subject_id: id.clone(),
+        gate: gate.to_string(),
+        actor_id: user.id.clone(),
+        actor_name: user.display_name.clone(),
+        decision: decision.to_string(),
+        note: note.to_string(),
+        scope: prior.scope.clone(),
+        versions_json: versions_json.clone(),
+        at_ms: qimu_core::auth::now_ms(),
+    };
+    // Notifications are best-effort: the decision they
+    // describe has already committed when they run.
+    match prior.state.as_str() {
+        "pending_dept" => {
+            // Gate one: a head of the submitter's
+            // department subtree (a super may also act —
+            // the same operational fallback as the
+            // submission door).
+            let allowed = user.role == "super"
+                || store
+                    .can_review_dept_gate(&user, &prior.submitted_by)
+                    .map_err(bad)?;
+            if !allowed {
+                return Err(forbidden());
             }
-            ("live", "rejected") => {
+            if req.state == "rejected" {
+                // The stamp stores the reviewer's user id
+                // (DESIGN §2.4); list faces resolve it back.
+                store
+                    .review_showroom(&id, "rejected", note, &user.id)
+                    .map_err(bad)?;
+                store
+                    .insert_review_event(&make_event("dept", "rejected", note))
+                    .map_err(bad)?;
                 let _ = store.notify_user(
-                    &item.submitted_by,
-                    "offline",
-                    "演示已被下线",
-                    &format!("《{}》已被下线。下线理由：{note}", item.title),
-                    "showroom",
-                    &id,
-                );
-            }
-            (_, "rejected") => {
-                let _ = store.notify_user(
-                    &item.submitted_by,
+                    &prior.submitted_by,
                     "rejected",
                     "演示申请被驳回",
-                    &format!("《{}》未通过审批。驳回理由：{note}", item.title),
+                    &format!("《{}》未通过审批。驳回理由：{note}", prior.title),
+                    "showroom",
+                    &id,
+                );
+            } else if scope_review_tier(&prior.scope) == "dept" {
+                // Department scope: gate one is the whole
+                // chain — approval publishes.
+                store
+                    .review_showroom(&id, "live", note, &user.id)
+                    .map_err(bad)?;
+                store
+                    .insert_review_event(&make_event("dept", "approved", note))
+                    .map_err(bad)?;
+                let _ = store.notify_user(
+                    &prior.submitted_by,
+                    "approved",
+                    "演示已通过并发布",
+                    &format!("《{}》已通过审批并发布。", prior.title),
+                    "showroom",
+                    &id,
+                );
+            } else {
+                // Org / legacy scope: gate one passes the
+                // item on to the admin gate. The row's
+                // single-slot stamp stays untouched — gate
+                // one is not its final decision.
+                store.advance_showroom_dept_gate(&id).map_err(bad)?;
+                store
+                    .insert_review_event(&make_event("dept", "approved", note))
+                    .map_err(bad)?;
+                store.notify_supers(
+                    "pending_review",
+                    "演示已过部门审核，待管理员发布",
+                    &format!("《{}》已通过部门审核，等待管理员发布。", prior.title),
+                    "showroom",
+                    &id,
+                );
+                return Ok(Json(json!({ "ok": true, "stage": "pending_admin" })));
+            }
+        }
+        "pending_admin" => {
+            // Gate two — the historical single super gate,
+            // unchanged.
+            if user.role != "super" {
+                return Err(forbidden());
+            }
+            store
+                .review_showroom(&id, &req.state, note, &user.id)
+                .map_err(bad)?;
+            store
+                .insert_review_event(&make_event(
+                    "admin",
+                    if req.state == "live" {
+                        "approved"
+                    } else {
+                        "rejected"
+                    },
+                    note,
+                ))
+                .map_err(bad)?;
+            if req.state == "live" {
+                let _ = store.notify_user(
+                    &prior.submitted_by,
+                    "approved",
+                    "演示已通过并发布",
+                    &format!("《{}》已通过审批并发布。", prior.title),
+                    "showroom",
+                    &id,
+                );
+            } else {
+                let _ = store.notify_user(
+                    &prior.submitted_by,
+                    "rejected",
+                    "演示申请被驳回",
+                    &format!("《{}》未通过审批。驳回理由：{note}", prior.title),
                     "showroom",
                     &id,
                 );
             }
-            _ => {}
         }
+        "live" if req.state == "rejected" => {
+            // Takedown: super only, historical semantics.
+            if user.role != "super" {
+                return Err(forbidden());
+            }
+            store
+                .review_showroom(&id, "rejected", note, &user.id)
+                .map_err(bad)?;
+            store
+                .insert_review_event(&make_event("admin", "withdrawn", note))
+                .map_err(bad)?;
+            let _ = store.notify_user(
+                &prior.submitted_by,
+                "offline",
+                "演示已被下线",
+                &format!("《{}》已被下线。下线理由：{note}", prior.title),
+                "showroom",
+                &id,
+            );
+        }
+        _ => return Err(bad("该演示不在可审核状态")),
     }
     Ok(Json(json!({ "ok": true })))
 }

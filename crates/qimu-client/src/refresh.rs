@@ -856,12 +856,15 @@ impl App {
         }
     }
 
-    /// The O4 slice: the submission approval queue (super only).
+    /// The O4 slice: the submission approval queue.
     pub(super) fn reread_review_queue(&mut self) {
         // P3 submission chain (design §6.3): the approval queue
         // also counts real-byte submissions, and the signed-in
         // user's own submissions feed the 「我的提交」 face.
-        if self.role() == "super" {
+        // Two-gate chain: the queue is role-split server-side
+        // (a department head gets their department gate, a
+        // super the admin gate), so both roles load it.
+        if self.role() != "member" {
             self.submit_sweep_get(
                 RemoteKind::SweepReviewQueue,
                 "sweep:review-queue",
