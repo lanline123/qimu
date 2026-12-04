@@ -41,8 +41,8 @@ pub use crate::library_discovery::{
 };
 use crate::local_dispatch::{
     build_deck_local, entries_deck_spec, entry_set_entries, payload_with_names, resolved_entries,
-    resolved_entries_pinned, spec_pages_for, unit_json, unit_pages_entries, EntrySetPage,
-    UnitPagesSpec,
+    resolved_entries_pinned, resolved_entries_pinned_present, spec_pages_for, unit_json,
+    unit_pages_entries, EntrySetPage, UnitPagesSpec,
 };
 use crate::tr;
 
@@ -406,7 +406,18 @@ impl LocalStore {
     /// owner's own library; the state field drives the card's
     /// status label, and the trash overlay in `list_showroom`
     /// already hides trashed rows).
-    pub fn list_local_showroom(&self) -> Vec<Value> {
+    ///
+    /// `present` names the caller's global content-language
+    /// preference head (wall language-follow fix point 3):
+    /// when it names a language, each item's rows are
+    /// assembled through the language presentation layer
+    /// (`resolved_entries_pinned_present`, the mirror of
+    /// the server list handler's `lang`/`top` parameters —
+    /// on the wall the head is both the presentation
+    /// language and its own fallback pick, the same list
+    /// the detail face reads its priority from). `None`
+    /// keeps the raw pinned rows, byte-identical to before.
+    pub fn list_local_showroom(&self, present: Option<&str>) -> Vec<Value> {
         let store = self.store.lock().unwrap();
         let items = store.list_showroom(None).unwrap_or_default();
         let submitter_names: std::collections::HashMap<String, String> = store
@@ -427,7 +438,16 @@ impl LocalStore {
                 let entries = match &commit {
                     Some(c) => {
                         let pins = store.showroom_pins(&item.id).unwrap_or_default();
-                        resolved_entries_pinned(&store, c, &pins)
+                        match present {
+                            Some(lang) => resolved_entries_pinned_present(
+                                &store,
+                                c,
+                                &pins,
+                                (lang, lang),
+                                item.state == "live",
+                            ),
+                            None => resolved_entries_pinned(&store, c, &pins),
+                        }
                     }
                     None => Vec::new(),
                 };
@@ -602,7 +622,11 @@ impl LocalStore {
                 )?
                 .id
         };
-        self.list_local_showroom()
+        // The created row is read back unpresented: this
+        // wrapper has no view state, and the wall's own
+        // list (assembled with the standing preference)
+        // carries the presented form.
+        self.list_local_showroom(None)
             .into_iter()
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(item_id.as_str()))
             .ok_or_else(|| "副本已保存，但在本地演示列表中未找到".to_string())

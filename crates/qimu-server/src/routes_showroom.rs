@@ -397,11 +397,35 @@ pub(crate) async fn list_showroom(
         .map(|us| us.into_iter().map(|u| (u.id, u.display_name)).collect())
         .unwrap_or_default();
     drop(store);
+    // The list face's language presentation (wall
+    // language-follow fix point 3): `lang` names the caller's
+    // global content-language preference head and `top` its
+    // fallback pick — the same parameter pair the snapshot
+    // door takes. A caller naming neither (an older client)
+    // gets the raw pinned rows, byte-identical to before.
+    let present = q
+        .get("lang")
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|lang| {
+            (
+                lang,
+                q.get("top")
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(lang),
+            )
+        });
     let items = items
         .into_iter()
         .map(|item| {
             let entries = showroom_commit(&st, &item)
-                .map(|commit| resolved_entries_showroom(&st, &item, &commit))
+                .map(|commit| match present {
+                    Some((lang, top)) => {
+                        resolved_entries_showroom_present(&st, &item, &commit, (lang, top))
+                    }
+                    None => resolved_entries_showroom(&st, &item, &commit),
+                })
                 .unwrap_or_default();
             let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
             {

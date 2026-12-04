@@ -874,6 +874,156 @@ pub(crate) fn resolved_entries_pinned(
         .collect()
 }
 
+/// The showroom LIST face's language presentation (wall
+/// language-follow fix point 3; user ruling 2026-12-04
+/// 09:10), the local mirror of the server's
+/// `resolved_entries_showroom_present`:
+/// `resolved_entries_pinned` with a presentation language
+/// laid over the pinned rows, so wall covers follow the
+/// global content-language preference instead of standing
+/// frozen on each entry's own language line. The model
+/// split mirrors the deck detail face exactly — a live
+/// item's rows (`published`) resolve through the published
+/// model (core `lang_switch_resolve_published`: same
+/// number, else nearest, else the priority-first
+/// language), a not-yet-live item's rows through the
+/// working-face resolver (`lang_switch_resolve`).
+/// Presentation only, derived at assembly time like the
+/// detail faces': the publish pins and the stored entries
+/// are never rewritten, and every other caller (the pin
+/// capture in `submit_index_to_local_showroom` above all)
+/// keeps the unpresented assembly — its behavior is
+/// unchanged. A row the presentation moved onto another
+/// version carries that version as `resolved` (with its
+/// rendition's form/lang and the unit name in the
+/// presented language, and `substituted` cleared — the
+/// presented version is no deletion stand-in); a row whose
+/// block holds nothing in the target language keeps its
+/// pinned version and gains `lang_fell_back: true`, and a
+/// bound row that landed on the priority-first language
+/// instead of the target carries the same flag — the wall
+/// face marks both with the standing missing-translation
+/// mark (user rulings 2026-12-04 01:09 and 09:10: wall
+/// fallbacks carry the mark, unified with the detail
+/// faces). The flag is sparse: absent means no fallback.
+pub(crate) fn resolved_entries_pinned_present(
+    store: &Store,
+    commit: &qimu_core::store::CommitRec,
+    pins: &[String],
+    present: (&str, &str),
+    published: bool,
+) -> Vec<Value> {
+    let mut rows = resolved_entries_pinned(store, commit, pins);
+    present_pinned_rows(store, commit, &mut rows, present, published);
+    rows
+}
+
+/// The presentation rewrite behind
+/// `resolved_entries_pinned_present` (the local mirror of
+/// the server's `present_showroom_rows`): one batch
+/// resolution over the commit's entries (the resolvers
+/// are batch-shaped, exactly as the detail faces call
+/// them), then each outcome rewrites its row in place.
+/// Entries whose pinned resolution produced no anchor
+/// version, and excerpts that resolve to no page of their
+/// anchor, keep their rows untouched — there is nothing
+/// to present from.
+fn present_pinned_rows(
+    store: &Store,
+    commit: &qimu_core::store::CommitRec,
+    rows: &mut [Value],
+    present: (&str, &str),
+    published: bool,
+) {
+    let (target, top) = present;
+    if target.is_empty() {
+        return;
+    }
+    let mut items: Vec<qimu_core::store::LangSwitchItem> = Vec::new();
+    let mut item_rows: Vec<usize> = Vec::new();
+    for (pos, e) in commit.entries.iter().enumerate() {
+        let Some(anchor_id) = rows
+            .get(pos)
+            .and_then(|r| r.get("resolved"))
+            .and_then(|v| v.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Ok(Some(anchor)) = store.get_version(anchor_id) else {
+            continue;
+        };
+        // The switch item names the entry's pages the same
+        // way the detail face's switch source does: an
+        // excerpt entry switches by its excerpted pages
+        // (tokens resolved against the anchor), a plain
+        // entry by the version's full page list.
+        let pages = match &e.excerpt_slots {
+            Some(tokens) if !tokens.is_empty() => {
+                let ids: Vec<String> = qimu_core::store::excerpt_positions(&anchor, tokens)
+                    .iter()
+                    .map(|&i| anchor.pages[i].id.clone())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if ids.is_empty() {
+                    continue;
+                }
+                Some(ids)
+            }
+            _ => None,
+        };
+        items.push(qimu_core::store::LangSwitchItem {
+            version_id: anchor_id.to_string(),
+            pages,
+        });
+        item_rows.push(pos);
+    }
+    if items.is_empty() {
+        return;
+    }
+    let outcome = if published {
+        store.lang_switch_resolve_published(&items, target, top)
+    } else {
+        store.lang_switch_resolve(&items, target)
+    };
+    for (k, res) in outcome.entries.iter().enumerate() {
+        let row = &mut rows[item_rows[k]];
+        match res.state.as_str() {
+            "bound" => {
+                let Some(home) = &res.home else { continue };
+                let Ok(v) = store.get_version(&home.version_id) else {
+                    continue;
+                };
+                let rend = store.get_rendition(&v.rendition_id).ok();
+                let unit = store.get_unit(&home.unit_id).ok();
+                let lang = rend.as_ref().map(|r| r.lang.clone());
+                row["unit_name"] = json!(presented_unit_name(store, &unit, lang.as_deref()));
+                row["form"] = json!(rend.as_ref().map(|r| r.form.clone()));
+                row["lang"] = json!(lang);
+                row["resolved"] = json!(v);
+                row["substituted"] = Value::Bool(false);
+                // A bound row wearing a language other
+                // than the target is the published
+                // model's substitute pick — the
+                // priority-first language stood in (the
+                // detail face marks exactly this case,
+                // user ruling 2026-12-04 01:09).
+                let landed = res.entry.as_ref().map(|e| e.lang.as_str()).unwrap_or("");
+                if !landed.is_empty() && landed != target {
+                    row["lang_fell_back"] = Value::Bool(true);
+                }
+            }
+            "missing" => {
+                // Nothing in the target language anywhere:
+                // the pinned version stands in, marked.
+                row["lang_fell_back"] = Value::Bool(true);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Origin label for a move-to-trash (the server's `trash_origin`):
 /// the home folder's name, or the surface fallback.
 pub(super) fn trash_origin(store: &Store, folder_id: Option<&str>, fallback: &str) -> String {

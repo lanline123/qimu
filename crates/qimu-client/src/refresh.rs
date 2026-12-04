@@ -433,7 +433,19 @@ impl App {
         }
         self.indexes = local.list_indexes();
         self.indexes_gen += 1;
-        self.local_showroom = local.list_local_showroom();
+        // The local wall's rows present in the global
+        // content-language preference head (wall
+        // language-follow fix point 3): the same list head
+        // the detail faces read their priority from. An
+        // installation with no language list configured
+        // keeps the raw pinned rows.
+        let head = self
+            .lang_priority_codes()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        self.local_showroom =
+            local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
         // Message center: the local mirror list + real unread
         // badge ride the local refresh, so they are current
         // offline and at first paint.
@@ -662,7 +674,7 @@ impl App {
         self.submit_sweep_get(
             RemoteKind::SweepShowroomLive,
             "sweep:showroom-live",
-            "/v1/showroom?state=live".to_string(),
+            self.showroom_list_url("live"),
             0,
         );
     }
@@ -672,9 +684,36 @@ impl App {
         self.submit_sweep_get(
             RemoteKind::SweepShowroomPending,
             "sweep:showroom-pending",
-            "/v1/showroom?state=pending".to_string(),
+            self.showroom_list_url("pending"),
             0,
         );
+    }
+
+    /// The showroom list doors' language presentation
+    /// parameters (wall language-follow fix point 3): the
+    /// global content-language preference head rides as
+    /// both the presentation language (`lang`) and its
+    /// fallback pick (`top`) — the same parameter pair the
+    /// snapshot door takes, and the same list the detail
+    /// faces read their priority from. No configured
+    /// language list → no parameters → the raw pinned rows,
+    /// exactly as before. A server that predates the
+    /// parameters ignores them and answers raw rows.
+    fn showroom_list_url(&self, state: &str) -> String {
+        let head = self
+            .lang_priority_codes()
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if head.is_empty() {
+            format!("/v1/showroom?state={state}")
+        } else {
+            format!(
+                "/v1/showroom?state={state}&lang={}&top={}",
+                query_component(&head),
+                query_component(&head)
+            )
+        }
     }
 
     /// The O4 slice: the submission approval queue (super only).
