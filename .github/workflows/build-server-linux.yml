@@ -1,0 +1,219 @@
+# 启幕服务端 Linux 包构建 —— 独立的新流水线, 不动任何既有
+# workflow。用户 2026-12-04 21:38 定: 组织服务器改走 Linux、出
+# Linux 包由用户自己装 (Windows 服务端线已撤、历史数据不用管、
+# 全新部署)。
+#
+# 路线与 build-license-center 一致 (2026-12-03 部署实测配方):
+# 宿主 cargo-zigbuild 交叉编译 x86_64-unknown-linux-gnu.2.32
+# (glibc <= 2.32), 不经容器/apt 装包。
+#
+# 产物构成 (代码实查): qimu-server 本体 (staging profile, 与
+# Windows 服务端包同口径) + deckcraft-cli (vendor/deckcraft
+# workspace, --release, 沿用 2026-11-23 原配方)。deckcraft-cli
+# 是运行期伴随: 服务端在 routes_library::deckcraft_cli_bin 按
+# $QIMU_DECKCRAFT_CLI -> 本体同目录 -> PATH 解析它, 供缩略图
+# 渲染 / 编辑预览 / PDF 导出; 缺了它服务器能启动, 但这些渲染
+# 路径会报错, 故 test -f 设为出货门。
+# 字体口径同全站: 全走系统字体 (运行期), 构建期无字体门。
+#
+# 产物形态: tar.gz (两本体 + INSTALL.md + systemd unit 样例 +
+# VERSION.txt), artifact 上传。手动触发 (workflow_dispatch)。
+#
+# 落仓须知: 本文件经 PAT Contents API 写入 (GitHub App 无
+# workflows 写权限)。
+
+name: build-server-linux
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-server:
+    runs-on: ubuntu-latest
+    steps:
+      # submodules: vendor/deckcraft + vendor/craft-libs (服务端
+      # 依赖图与 deckcraft-cli 构建都需要), 与既有构建同。
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # 与既有构建同: 把 vendor 子模块文件时间钉到各自 HEAD 提交
+      # 时间, 让未变的 vendor 路径依赖保持稳定 mtime、命中编译
+      # 缓存 (实验口径 2026-11-30)。
+      - name: Pin vendor mtimes to HEAD commit times
+        run: |
+          for d in $(find vendor -name .git -printf '%h\n' 2>/dev/null | sort -r); do
+            t=$(git -C "$d" log -1 --format=%ct)
+            echo "pin $d -> $t"
+            git -C "$d" ls-files -z | while IFS= read -r -d '' f; do
+              touch -d "@$t" "$d/$f"
+            done
+          done
+
+      # Toolchain pinned to 1.95 (同全仓: DeckCraft 声明
+      # rust-version 1.95 / edition 2024)。
+      - name: Install Rust (gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          targets: x86_64-unknown-linux-gnu
+
+      # zig 路线同 build-license-center: pip ziglang + shim +
+      # cargo-zigbuild, 全程不经 apt 装包。
+      - name: Install zig (pip ziglang) + cargo-zigbuild
+        run: |
+          python3 -m pip install --user ziglang
+          mkdir -p "$HOME/zig-shim"
+          printf '#!/bin/sh\nexec python3 -m ziglang "$@"\n' > "$HOME/zig-shim/zig"
+          chmod +x "$HOME/zig-shim/zig"
+          echo "$HOME/zig-shim" >> "$GITHUB_PATH"
+          export PATH="$HOME/zig-shim:$PATH"
+          zig version
+          cargo install cargo-zigbuild --locked
+          cargo zigbuild --help > /dev/null
+
+      # 编译缓存: 独立 shared-key; 两个 workspace (仓库根 +
+      # vendor/deckcraft) 的 target 都缓存。
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-build-server-linux
+          cache-all-crates: true
+          workspaces: |
+            . -> target
+            vendor/deckcraft -> target
+
+      - name: Build server (staging profile, glibc 2.32 target)
+        run: cargo zigbuild --profile staging -p qimu-server --target x86_64-unknown-linux-gnu.2.32
+
+      # deckcraft-cli: 在 vendor/deckcraft 子模块 workspace 内
+      # 构建 (该 workspace 无 staging profile, 沿用 --release);
+      # test -f 是出货门: 渲染伴随缺席的包不许静默出货。
+      - name: Build deckcraft-cli (release, glibc 2.32 target)
+        working-directory: vendor/deckcraft
+        run: |
+          cargo zigbuild --release -p deckcraft-cli --target x86_64-unknown-linux-gnu.2.32
+          test -f target/x86_64-unknown-linux-gnu/release/deckcraft-cli
+
+      - name: Stage package (binaries + INSTALL + systemd unit)
+        run: |
+          SHORT=${GITHUB_SHA::8}
+          PKG="qimu-server-$SHORT"
+          mkdir -p "dist/$PKG"
+          cp target/x86_64-unknown-linux-gnu/staging/qimu-server "dist/$PKG/"
+          cp vendor/deckcraft/target/x86_64-unknown-linux-gnu/release/deckcraft-cli "dist/$PKG/"
+          chmod +x "dist/$PKG/qimu-server" "dist/$PKG/deckcraft-cli"
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "target: x86_64-unknown-linux-gnu.2.32 (glibc <= 2.32)"
+            echo "server profile: staging; deckcraft-cli profile: release"
+          } > "dist/$PKG/VERSION.txt"
+          cat > "dist/$PKG/qimu-server.service" <<'UNIT_EOF'
+          [Unit]
+          Description=Qimu Server (启幕服务端)
+          After=network.target
+
+          [Service]
+          Type=simple
+          # 按实际环境改: 建议为服务端建一个专用用户
+          User=qimu
+          Group=qimu
+          WorkingDirectory=/opt/qimu-server
+          ExecStart=/opt/qimu-server/qimu-server
+          # 数据目录显式钉住, 不随运行用户的 HOME 漂移
+          Environment=QIMU_SERVER_DATA_DIR=/opt/qimu-server/data
+          Environment=QIMU_PORT=8730
+          # 仅首次启动需要: 初始管理员口令。首次启动完成后建议
+          # 删掉这一行再 systemctl daemon-reload (留在 unit 里
+          # 等于把口令落盘保存)。
+          #Environment=QIMU_ADMIN_PASSWORD=change-me-before-first-start
+          Restart=on-failure
+          RestartSec=5
+
+          [Install]
+          WantedBy=multi-user.target
+          UNIT_EOF
+          cat > "dist/$PKG/INSTALL.md" <<'INSTALL_EOF'
+          # 启幕服务端（Linux）安装说明
+
+          ## 包内容
+
+          - `qimu-server`：服务端本体。
+          - `deckcraft-cli`：渲染伴随，**必须与 `qimu-server` 放在同一目录**。服务端生成缩略图、编辑预览、导出 PDF 时按「环境变量 `QIMU_DECKCRAFT_CLI` → 本体同目录 → `PATH`」的顺序找它；缺了它服务端能启动，但这些渲染路径会报错。
+          - `qimu-server.service`：systemd unit 样例。
+          - `VERSION.txt`：本包对应的提交与构建目标（glibc ≤ 2.32，`x86_64`）。
+
+          ## 快速开始
+
+          ```sh
+          sudo mkdir -p /opt/qimu-server
+          sudo tar -xzf qimu-server-linux-x86_64-*.tar.gz -C /opt/qimu-server --strip-components=1
+          cd /opt/qimu-server
+          ./qimu-server
+          ```
+
+          看到 `qimu-server listening on http://0.0.0.0:8730 (data dir: ...)` 即已启动；另开终端验证：
+
+          ```sh
+          curl http://127.0.0.1:8730/health
+          # 期望返回 {"status":"ok","service":"qimu-server","apiVersion":1,...}
+          ```
+
+          前台运行时 `Ctrl+C` 停止。
+
+          ## 数据目录
+
+          数据库（`qimu.db`）与文件仓都放在数据目录内。解析顺序（代码实查）：
+
+          1. 环境变量 `QIMU_SERVER_DATA_DIR`（旧名 `QIMU_DATA_DIR` 也认）；
+          2. 本体旁边的 `qimu-data/` 文件夹——**仅当里面已经有 `qimu.db` 时**才认作已有数据根，全新部署不会走这条；
+          3. `$HOME/.qimu/server-data`（以运行进程的 `HOME` 为准）。
+
+          同一数据目录同时只能跑一个实例（目录内有 `qimu-server.lock` 锁文件，第二个实例会拒绝启动并说明原因）。用 systemd 运行时建议按样例把 `QIMU_SERVER_DATA_DIR` 显式钉住，不要依赖 `HOME` 回落。
+
+          ## 端口
+
+          默认 `8730`，监听 `0.0.0.0`；改端口设环境变量 `QIMU_PORT`。
+
+          ## 首次启动与管理员账号
+
+          数据库里还没有任何用户时，首次启动自动创建超级管理员 **`admin`**：
+
+          - 启动前设了环境变量 `QIMU_ADMIN_PASSWORD`，就用它作初始口令；
+          - 没设则为内置默认值 `admin12345`——此时账号带「首次登录必须改密」标记：用默认值第一次登录只能修改口令，做不了别的。**建议首次启动就设 `QIMU_ADMIN_PASSWORD`。**
+          - 控制台会打印「首次启动：已创建超级管理员 admin …」的提示（口令本身不打印）。
+
+          之后所有账号都由管理员在启幕客户端里发放和管理；服务端自身没有管理界面——用管理员账号登录的客户端就是控制台。
+
+          注意：不要在数据目录里放 `standalone.on` 文件、也不要设 `QIMU_STANDALONE=1`，除非是单机自用——那会让本机回环请求免登录按所有者处理，局域网部署请保持默认（需要登录）。
+
+          ## systemd 托管
+
+          ```sh
+          sudo useradd -r -s /usr/sbin/nologin qimu   # 或改 unit 里的 User/Group 为现成用户
+          sudo chown -R qimu:qimu /opt/qimu-server
+          sudo cp /opt/qimu-server/qimu-server.service /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl enable --now qimu-server
+          systemctl status qimu-server                # 查看状态
+          sudo systemctl stop qimu-server             # 停止
+          sudo systemctl restart qimu-server          # 重启
+          journalctl -u qimu-server -f                # 看日志
+          ```
+
+          unit 里的安装路径（`/opt/qimu-server`）与数据目录按实际部署改；首次启动若要指定初始口令，取消 `QIMU_ADMIN_PASSWORD` 那行的注释并填好，首次启动完成后建议删掉该行再 `daemon-reload`。
+          INSTALL_EOF
+          # glibc 需求留证 (信息步, 不设门): 两本体的最高 GLIBC_ 符号版本
+          for b in "dist/$PKG/qimu-server" "dist/$PKG/deckcraft-cli"; do
+            echo "== $b"
+            objdump -T "$b" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true
+          done
+          tar -czf "dist/qimu-server-linux-x86_64-$SHORT.tar.gz" -C dist "$PKG"
+          ls -la dist/
+
+      - name: Upload server package
+        uses: actions/upload-artifact@v4
+        with:
+          name: qimu-server-linux
+          path: dist/*.tar.gz
+          if-no-files-found: error
