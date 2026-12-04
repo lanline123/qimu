@@ -7,6 +7,7 @@
 
 pub mod assemble;
 pub mod auth;
+pub mod blob;
 pub mod import;
 pub mod langdetect;
 pub mod manifest;

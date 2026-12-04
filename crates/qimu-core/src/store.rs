@@ -2268,6 +2268,14 @@ CREATE TABLE IF NOT EXISTS object_names(kind TEXT NOT NULL, object_id TEXT NOT N
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) root: PathBuf,
+    /// The content-blob backend behind `file_put`/`file_get`
+    /// (object-storage design, 2026-12-04): per-instance by
+    /// design — `open` always installs the local backend and
+    /// only the organization server swaps its own instance
+    /// for a cloud one (`Store::replace_blob_backend`). The
+    /// lock exists only for that swap; steady state is Arc
+    /// clones under a read lock.
+    pub(crate) blob: std::sync::RwLock<std::sync::Arc<dyn crate::blob::BlobStore>>,
 }
 
 impl Store {
@@ -2512,6 +2520,9 @@ impl Store {
         let store = Store {
             conn,
             root: root.to_path_buf(),
+            blob: std::sync::RwLock::new(std::sync::Arc::new(crate::blob::LocalBlobStore::new(
+                root,
+            ))),
         };
         store.backfill_folder_scopes()?;
         // The page-entity migration is best-effort by design
@@ -2606,6 +2617,9 @@ impl Store {
         Ok(Store {
             conn,
             root: root.to_path_buf(),
+            blob: std::sync::RwLock::new(std::sync::Arc::new(crate::blob::LocalBlobStore::new(
+                root,
+            ))),
         })
     }
 

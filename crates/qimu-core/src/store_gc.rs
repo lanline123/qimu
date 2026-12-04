@@ -81,7 +81,7 @@ const FILE_GC_CANDIDATES_KEY: &str = "file_gc_candidates_v1";
 /// Outcome of one sweep pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FileGcReport {
-    /// Content-addressed files found on disk.
+    /// Content-addressed files found in the blob store.
     pub scanned: usize,
     /// Distinct hashes the mark phase found referenced.
     pub referenced: usize,
@@ -172,43 +172,40 @@ impl Store {
         let loaded = self.file_gc_candidates()?;
         let mut candidates = loaded.clone();
 
-        let files_dir = self.root.join("files");
-        if let Ok(subs) = std::fs::read_dir(&files_dir) {
-            for sub in subs.flatten() {
-                if !sub.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let Ok(entries) = std::fs::read_dir(sub.path()) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let Some(name) = name.to_str() else { continue };
-                    let Some(stem) = name.strip_suffix(".bin") else {
-                        continue;
-                    };
-                    if !is_file_hash(stem) {
-                        continue;
-                    }
-                    report.scanned += 1;
-                    let hash = stem.to_string();
-                    if refs.contains(&hash) {
-                        // Referenced (again): never a
-                        // candidate, and any standing
-                        // candidacy is rescued.
-                        candidates.remove(&hash);
-                        continue;
-                    }
-                    match candidates.get(&hash) {
-                        Some(&first_seen) if now - first_seen >= FILE_GC_GRACE_MS => {
-                            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                            match std::fs::remove_file(entry.path()) {
+        // Enumeration, rescue checks and physical deletion
+        // all go through the instance's blob backend
+        // (object-storage design, 2026-12-04): the mark set
+        // above stays a pure database question, and under
+        // the local backend this pass behaves exactly as
+        // the pre-abstraction disk walk did.
+        let stored = self.blob().list()?;
+        for hash in stored {
+            report.scanned += 1;
+            if refs.contains(&hash) {
+                // Referenced (again): never a
+                // candidate, and any standing
+                // candidacy is rescued.
+                candidates.remove(&hash);
+                continue;
+            }
+            match candidates.get(&hash) {
+                Some(&first_seen) if now - first_seen >= FILE_GC_GRACE_MS => {
+                    // The freed size comes from the object
+                    // itself: the backend interface has no
+                    // stat call, and a post-grace orphan is
+                    // cold by construction, so one read on
+                    // the delete path costs nothing that
+                    // matters. A read failure means the
+                    // object vanished by other means — the
+                    // candidacy simply ends, uncounted,
+                    // exactly as the old NotFound arm did.
+                    match self.blob().get(&hash) {
+                        Ok(bytes) => {
+                            let size = bytes.len() as u64;
+                            match self.blob().delete(&hash) {
                                 Ok(()) => {
                                     report.deleted += 1;
                                     report.freed_bytes += size;
-                                    candidates.remove(&hash);
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                                     candidates.remove(&hash);
                                 }
                                 Err(e) => {
@@ -216,18 +213,21 @@ impl Store {
                                 }
                             }
                         }
-                        Some(_) => {}
-                        None => {
-                            candidates.insert(hash, now);
-                            report.new_candidates += 1;
+                        Err(_) => {
+                            candidates.remove(&hash);
                         }
                     }
+                }
+                Some(_) => {}
+                None => {
+                    candidates.insert(hash, now);
+                    report.new_candidates += 1;
                 }
             }
         }
         // Candidates whose files vanished by other means
         // stop being tracked.
-        candidates.retain(|h, _| self.file_path(h).exists());
+        candidates.retain(|h, _| self.blob().exists(h).unwrap_or(false));
         report.candidates = candidates.len();
         if candidates != loaded {
             let json = serde_json::to_string(&candidates)

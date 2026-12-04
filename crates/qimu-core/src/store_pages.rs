@@ -27,21 +27,20 @@ impl Store {
         let mut h = Sha256::new();
         h.update(bytes);
         let hash = format!("{:x}", h.finalize());
-        let path = self.file_path(&hash);
-        if !path.exists() {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            // Crash-safe write via craft-atomic (storytold/craft-libs,
-            // MIT OR Apache-2.0): content-addressed readers never see a
-            // partially written file.
-            craft_atomic::atomic_write(&path, bytes).map_err(|e| e.to_string())?;
+        // The write itself goes through the instance's blob
+        // backend (object-storage design, 2026-12-04); under
+        // the local backend this is the pre-abstraction
+        // behavior byte-for-byte — exists short-circuit,
+        // then the crash-safe write inside the backend.
+        let blob = self.blob();
+        if !blob.exists(&hash)? {
+            blob.put(&hash, bytes)?;
         }
         Ok(hash)
     }
 
     pub fn file_get(&self, hash: &str) -> SResult<Vec<u8>> {
-        std::fs::read(self.file_path(hash)).map_err(|e| format!("file {hash}: {e}"))
+        self.blob().get(hash)
     }
 
     pub fn file_path(&self, hash: &str) -> PathBuf {
