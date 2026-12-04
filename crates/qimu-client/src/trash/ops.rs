@@ -257,29 +257,7 @@ impl App {
         }
     }
 
-    /// Is this loaded trash row one the server owns (merged in
-    /// by trash_load and marked "org")? Local rows carry no mark
-    /// and never need the network.
-    pub(crate) fn trash_row_is_org(&self, trash_id: &str) -> bool {
-        self.trash
-            .items
-            .iter()
-            .find(|t| s(t, "id") == trash_id)
-            .and_then(|t| t.get("org"))
-            .and_then(|v| v.as_bool())
-            == Some(true)
-    }
-
     pub(crate) fn trash_restore(&mut self, trash_id: &str) {
-        // Org rows live on the server: offline they cannot be
-        // restored, and the answer says so plainly instead of
-        // surfacing a raw transport error (user ruling
-        // 2026-11-30 — the trash is a local feature; server-owned
-        // rows are the declared exception).
-        if self.trash_row_is_org(trash_id) && !self.org_online() {
-            self.msg = "该项属于组织内容，需要连接服务器后才能恢复".into();
-            return;
-        }
         match self.call_work(
             "POST",
             &format!("/v1/trash/{trash_id}/restore"),
@@ -397,11 +375,6 @@ impl App {
     }
 
     pub(crate) fn trash_purge(&mut self, trash_id: &str) {
-        // Same org-row gate as trash_restore.
-        if self.trash_row_is_org(trash_id) && !self.org_online() {
-            self.msg = "该项属于组织内容，需要连接服务器后才能彻底删除".into();
-            return;
-        }
         match self.call_work(
             "POST",
             &format!("/v1/trash/{trash_id}/purge"),

@@ -777,13 +777,6 @@ impl TrashState {
     }
 }
 
-/// Org-trash merge result from the trash page's worker thread
-/// (see App::trash_load): the generation the fetch was started
-/// for, and the server's trash rows — or the call's failure,
-/// whose kind the drain turns into the reachability latch
-/// exactly as App::call would have.
-pub(super) type TrashOrgEvent = (u64, Result<Vec<Value>, CallFail>);
-
 impl App {
     pub(super) fn trash_nav_body(&mut self, ui: &mut egui::Ui) {
         // Sidebar (user rulings 2026-11-24): a 目录 header at the
@@ -852,9 +845,8 @@ impl App {
         // The trash is the local library's first (user ruling
         // 2026-11-24): locally deleted units and indexes land in
         // the in-process store's trash and are managed here with
-        // no server connection at all; organization showroom rows
-        // join through the same call_work path when connected.
-        // This page has no not-connected state.
+        // no server connection at all. This page has no
+        // not-connected state.
         if !self.trash.loaded {
             self.trash_load();
         }
@@ -878,49 +870,11 @@ impl App {
                 self.trash.items = items;
                 self.trash.loaded = true;
                 self.trash.load_error.clear();
-                // F6: with a local library open, the local face
-                // answers GET /v1/trash by itself, so organization
-                // trash rows (showroom items trashed on the
-                // server) never reached this page — even though
-                // their restore/purge calls already route to the
-                // server by row ownership. Merge the server's
-                // rows in while connected (the server filters
-                // them by the caller's rights), marked "org" so
-                // purge-all can route them back individually.
-                // Local-first (user ruling 2026-11-30: the trash
-                // is a local feature, usable with no server at
-                // all): the local rows above are already on
-                // screen, and the merge runs on a worker thread,
-                // landing through the per-frame drain
-                // (drain_trash_org) — a server that has silently
-                // died can no longer park this page on a connect
-                // or read timeout before the local rows show.
-                // Offline, or with no local library (where
-                // call_work already reads the server), nothing
-                // changes.
-                self.trash_org_gen += 1;
-                if self.local.is_some() && self.org_online() && self.trash_org_inflight.is_none() {
-                    let gen = self.trash_org_gen;
-                    self.trash_org_inflight = Some(gen);
-                    let server = self.server.clone();
-                    let token = self.token.clone();
-                    let tx = self.trash_org_tx.clone();
-                    let wake = self.egui_ctx.clone();
-                    std::thread::spawn(move || {
-                        let res =
-                            raw_call_k(&server, token.as_deref(), "GET", "/v1/trash", None, false)
-                                .map(|v| {
-                                    v.get("items")
-                                        .and_then(|x| x.as_array())
-                                        .cloned()
-                                        .unwrap_or_default()
-                                });
-                        let _ = tx.send((gen, res));
-                        if let Some(ctx) = &wake {
-                            ctx.request_repaint();
-                        }
-                    });
-                }
+                // Local rows only (user ruling 2026-12-04): the
+                // bin no longer merges the server's trash rows
+                // in — what the local face answers is the whole
+                // list, whatever the connection state. The
+                // server's own trash stays the server's business.
             }
             Err(e) => {
                 // Stay loaded (no per-frame retry spin); the list
@@ -931,41 +885,6 @@ impl App {
         }
     }
 
-    /// Land a finished org-trash merge (worker thread, see
-    /// trash_load): feed the reachability latch from the call's
-    /// outcome exactly as App::call does, then merge the rows
-    /// into the loaded list — dedupe by row id, server rows
-    /// marked "org". A result whose generation no longer
-    /// matches (a newer load, an account reset) is dropped; a
-    /// list that has since been invalidated is left alone (its
-    /// pending reload starts a fresh merge).
-    pub(super) fn drain_trash_org(&mut self) {
-        while let Ok((gen, res)) = self.trash_org_rx.try_recv() {
-            if self.trash_org_inflight == Some(gen) {
-                self.trash_org_inflight = None;
-            }
-            if gen != self.trash_org_gen {
-                continue;
-            }
-            match res {
-                Ok(rows) => {
-                    self.org_unreachable.set(false);
-                    if !self.trash.loaded {
-                        continue;
-                    }
-                    for row in rows {
-                        if !self.trash.items.iter().any(|x| s(x, "id") == s(&row, "id")) {
-                            let mut row = row;
-                            row["org"] = json!(true);
-                            self.trash.items.push(row);
-                        }
-                    }
-                }
-                Err(CallFail::Http(_)) => self.org_unreachable.set(false),
-                Err(CallFail::Transport(_)) => self.org_unreachable.set(true),
-            }
-        }
-    }
 }
 
 impl App {
@@ -1182,16 +1101,7 @@ impl App {
             Some("restore") => {
                 let ids: Vec<String> = selected.iter().cloned().collect();
                 let mut ok = 0usize;
-                let mut org_blocked = 0usize;
                 for id in &ids {
-                    // Org rows restore through the server; offline
-                    // they are counted and named in the result
-                    // line, not silently failed (user ruling
-                    // 2026-11-30).
-                    if self.trash_row_is_org(id) && !self.org_online() {
-                        org_blocked += 1;
-                        continue;
-                    }
                     if self
                         .call_work("POST", &format!("/v1/trash/{id}/restore"), Some(json!({})))
                         .is_ok()
@@ -1200,9 +1110,6 @@ impl App {
                     }
                 }
                 self.msg = format!("{} {} {}", tr("已恢复"), ok, tr("项"));
-                if org_blocked > 0 {
-                    self.msg += &format!("；{org_blocked} 项组织内容需要连接服务器后才能恢复");
-                }
                 if let TrashFrame::List(ls) = self.trash.stack.top_mut() {
                     ls.selected.clear();
                 }

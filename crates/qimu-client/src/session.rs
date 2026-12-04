@@ -1405,12 +1405,6 @@ impl App {
         // its result must not land here either.
         self.folder_deleting = None;
         self.folder_del_gen += 1;
-        // An in-flight org-trash merge likewise belongs to the
-        // previous context's server: drop its result when it
-        // lands (generation bump), and free the single-flight
-        // slot for the new context.
-        self.trash_org_gen += 1;
-        self.trash_org_inflight = None;
         // The forced-change gate belongs to the identity that
         // raised it.
         self.must_change_pw = false;

@@ -583,20 +583,6 @@ struct App {
     /// reset; a worker result from an older generation is
     /// dropped, never applied.
     folder_del_gen: u64,
-    /// Org-trash merge for the trash page (see trash_load): the
-    /// local rows render the moment the page opens; the server's
-    /// rows are fetched on a worker thread and merged by the
-    /// per-frame drain, so a server that has silently died can
-    /// never park the trash page on a connect/read timeout.
-    /// Generation discipline mirrors folder_del_gen: bumped by
-    /// every trash load and every account reset; a stale result
-    /// is dropped, never applied.
-    trash_org_tx: std::sync::mpsc::Sender<TrashOrgEvent>,
-    trash_org_rx: std::sync::mpsc::Receiver<TrashOrgEvent>,
-    trash_org_gen: u64,
-    /// The generation whose org-trash fetch is on its worker
-    /// thread, if any (single-flight guard for the channel).
-    trash_org_inflight: Option<u64>,
     /// The folder row currently being pressed (long-press drag
     /// gate); see FolderPress.
     folder_press: Option<FolderPress>,
@@ -1357,7 +1343,6 @@ impl App {
         let (import_tx, import_rx) = std::sync::mpsc::channel();
         let (dc_tx, dc_rx) = std::sync::mpsc::channel();
         let (folder_del_tx, folder_del_rx) = std::sync::mpsc::channel();
-        let (trash_org_tx, trash_org_rx) = std::sync::mpsc::channel();
         let (lan_tx, lan_rx) = std::sync::mpsc::channel();
         let lan_share_on = lan_share::load_lan_share_on();
         let lan_service = lan_share::LanService::new(lan_share_on);
@@ -1403,10 +1388,6 @@ impl App {
             folder_del_tx,
             folder_del_rx,
             folder_del_gen: 0,
-            trash_org_tx,
-            trash_org_rx,
-            trash_org_gen: 0,
-            trash_org_inflight: None,
             folder_press: None,
             folder_collapsed: load_folder_collapsed(),
             sidebar_width: load_sidebar_width(),
@@ -2431,9 +2412,6 @@ impl eframe::App for App {
             }
             ctx.request_repaint();
         }
-        // Land a finished org-trash merge (worker thread; see
-        // trash_load / drain_trash_org).
-        self.drain_trash_org();
         // Collect LAN share save results (worker threads;
         // see lan_share::drain_lan_events).
         self.drain_lan_events();
@@ -3325,14 +3303,8 @@ impl App {
                 ConfirmAction::PurgeTrash(id) => self.trash_purge(&id),
                 ConfirmAction::PurgeTrashMany(ids) => {
                     let mut ok = 0usize;
-                    let mut org_blocked = 0usize;
                     let mut failed: Vec<(String, String)> = Vec::new();
                     for id in &ids {
-                        // Same org-row gate as the batch restore.
-                        if self.trash_row_is_org(id) && !self.org_online() {
-                            org_blocked += 1;
-                            continue;
-                        }
                         // Failures are collected, not
                         // swallowed: the report below names
                         // the kept rows and their reason
@@ -3351,10 +3323,6 @@ impl App {
                         }
                     }
                     self.msg = format!("{} {} {}", tr("已彻底删除"), ok, tr("项"));
-                    if org_blocked > 0 {
-                        self.msg +=
-                            &format!("；{org_blocked} 项组织内容需要连接服务器后才能彻底删除");
-                    }
                     if !failed.is_empty() {
                         let names: Vec<String> = failed
                             .iter()
@@ -3393,43 +3361,23 @@ impl App {
                     self.do_shutdown_server(i);
                 }
                 ConfirmAction::EmptyTrash => {
-                    // F6: rows merged from the server (marked
-                    // "org" at load) are not the local face's to
-                    // purge-all — purge them individually through
-                    // REST so the merged list really empties. In
-                    // REST-fallback mode (no local library) the
-                    // purge-all below already hit the server and
-                    // no row carries the mark.
-                    let org_ids: Vec<String> = if self.local.is_some() {
-                        self.trash
-                            .items
-                            .iter()
-                            .filter(|x| {
-                                x.get("org").and_then(|v| v.as_bool()) == Some(true)
-                            })
-                            .map(|x| s(x, "id"))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
                     match self.call_work("POST", "/v1/trash/purge-all", Some(json!({}))) {
                         Ok(v) => {
                             // Read back what purge-all actually
-                            // did: both faces now return the
-                            // rows they kept, by name and reason
-                            // (pin guard locally, permission
-                            // gate on the server). The bin is
-                            // announced empty only when nothing
-                            // stayed (trash-delete diagnosis
-                            // 2026-12-03 — the old code took
-                            // Ok for an empty bin and the kept
-                            // rows silently reappeared on the
-                            // next load).
-                            let mut purged = v
+                            // did: the face returns the rows it
+                            // kept, by name and reason (pin guard
+                            // locally, permission gate on the
+                            // server). The bin is announced empty
+                            // only when nothing stayed
+                            // (trash-delete diagnosis 2026-12-03
+                            // — the old code took Ok for an empty
+                            // bin and the kept rows silently
+                            // reappeared on the next load).
+                            let purged = v
                                 .get("purged")
                                 .and_then(|x| x.as_u64())
                                 .unwrap_or(0) as usize;
-                            let mut failed: Vec<(String, String)> = v
+                            let failed: Vec<(String, String)> = v
                                 .get("failed")
                                 .and_then(|x| x.as_array())
                                 .map(|arr| {
@@ -3438,44 +3386,6 @@ impl App {
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            // Offline, an org row cannot be
-                            // purged at all: count it as kept
-                            // (it needs a connection) instead of
-                            // burning one connect timeout per
-                            // row on REST calls whose errors
-                            // were swallowed while the bin
-                            // claimed to be empty (user ruling
-                            // 2026-11-30). Online, a failed
-                            // REST purge keeps its real error —
-                            // a 403 is reported as permission,
-                            // never folded into the connection
-                            // bucket (trash-delete diagnosis
-                            // 2026-12-03).
-                            // P4 sync-registered: the org-row
-                            // purges stay in this synchronous
-                            // composition — the local and REST
-                            // verdicts merge into the one
-                            // summary below; registered in the
-                            // P4 report.
-                            for id in &org_ids {
-                                if !self.org_online() {
-                                    failed.push((
-                                        self.trash_row_title(id),
-                                        "服务器不可达".to_string(),
-                                    ));
-                                    continue;
-                                }
-                                match self.call(
-                                    "POST",
-                                    &format!("/v1/trash/{id}/purge"),
-                                    Some(json!({})),
-                                ) {
-                                    Ok(_) => purged += 1,
-                                    Err(e) => {
-                                        failed.push((self.trash_row_title(id), e))
-                                    }
-                                }
-                            }
                             self.msg = if failed.is_empty() {
                                 "已清空回收站".into()
                             } else {
@@ -3490,13 +3400,11 @@ impl App {
                                 selected: Default::default(),
                             }));
                             self.trash.loaded = false;
-                            // Phase-1 (design §3.1 point 23): the
-                            // per-row REST purges above are the
-                            // operation itself (phase-3 territory);
-                            // only the trailing refresh is replaced
-                            // (no wall refresh — every purged row
-                            // was already absent from the walls,
-                            // delete-freeze round 2).
+                            // Phase-1 (design §3.1 point 23):
+                            // only the trailing refresh is
+                            // replaced (no wall refresh — every
+                            // purged row was already absent from
+                            // the walls, delete-freeze round 2).
                             self.changed(Change::Trash);
                         }
                         Err(e) => self.msg = format!("清空失败：{e}"),
