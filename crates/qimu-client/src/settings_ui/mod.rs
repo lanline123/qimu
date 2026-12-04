@@ -395,6 +395,43 @@ impl App {
                     }
                 }
             }
+            RemoteKind::SettingsStorageMigrationStart => {
+                self.settings.obj_migration_pending = false;
+                match ev.outcome {
+                    Ok(v) => {
+                        self.apply_obj_migration_payload(&v);
+                        self.say("全量迁移已开始");
+                    }
+                    Err(e) => {
+                        // 开始被拒（如当前生效后端仍是本地
+                        // 存储）：原因原文进分区回显位，
+                        // 形态与任务级失败一致。
+                        self.settings.obj_migration = Some(json!({
+                            "state": "failed",
+                            "error": e.into_string(),
+                        }));
+                        self.settings.obj_migration_poll_after = None;
+                    }
+                }
+            }
+            RemoteKind::SettingsStorageMigration => {
+                self.settings.obj_migration_pending = false;
+                match ev.outcome {
+                    Ok(v) => {
+                        self.apply_obj_migration_payload(&v);
+                    }
+                    Err(_) => {
+                        // 轮询/首读失败不覆盖已知的最近
+                        // 状态；下一次轮询推后 5 秒，
+                        // 避免对着不可达的服务器热重试
+                        // （渲染侧只在状态为运行中时才
+                        // 真的再提交）。
+                        self.settings.obj_migration_poll_after = Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(5),
+                        );
+                    }
+                }
+            }
             RemoteKind::SettingsOrgContacts => {
                 if let Ok(resp) = ev.outcome {
                     self.settings.org_contacts =
@@ -938,4 +975,12 @@ pub(super) struct SettingsState {
     pub(super) obj_test_pending: bool,
     pub(super) obj_save_error: String,
     pub(super) obj_snap: Option<String>,
+    // 全量迁移（F 线）：服务端后台任务的最近一份状态
+    // 载荷（开始回带与轮询共用），计数全部来自服务端、
+    // 客户端不估算；obj_migration_pending 是一班开始/
+    // 轮询在途标记，obj_migration_poll_after 是下一次
+    // 轮询的到期点（运行中才有值）。
+    pub(super) obj_migration: Option<Value>,
+    pub(super) obj_migration_pending: bool,
+    pub(super) obj_migration_poll_after: Option<std::time::Instant>,
 }

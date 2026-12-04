@@ -21,6 +21,9 @@
 //! - 保存启用云存储时服务端先跑连通性探针、不过则拒
 //!   （设计待裁点 7）；拒绝原因在本分区醒目回显，并留
 //!   「仍要强制保存」的显式越过口（force）。
+//! - 全量迁移（F 线）：按钮起服务端后台任务，把本地
+//!   旧仓中云端尚缺的存量对象一次性搬进当前桶池；
+//!   进度轮询服务端真实计数回显，本地原件保留不删。
 
 use crate::*;
 use super::*;
@@ -277,6 +280,66 @@ impl App {
             });
         }
     }
+
+    /// 全量迁移状态载荷的回填（开始回带、首读与轮询
+    /// 共用）：整份存下供分区渲染；运行中则排下一次
+    /// 轮询点。计数全部来自服务端，本分区不估算。
+    pub(crate) fn apply_obj_migration_payload(&mut self, v: &Value) {
+        let running = s(v, "state") == "running";
+        self.settings.obj_migration = Some(v.clone());
+        self.settings.obj_migration_poll_after = if running {
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(2))
+        } else {
+            None
+        };
+    }
+
+    /// 全量迁移开始（F 线 POST /v1/settings/storage/migration）：
+    /// 服务端起后台任务并回带首份状态；被拒（如当前
+    /// 生效后端仍是本地存储）的原因经落地臂进分区回显。
+    fn obj_migration_start(&mut self) {
+        self.settings.obj_migration_pending = true;
+        let submitted = self.remote_submit_rest(
+            RemoteKind::SettingsStorageMigrationStart,
+            "settings",
+            "POST",
+            "/v1/settings/storage/migration".to_string(),
+            None,
+            None,
+        );
+        if let SubmitResult::Gated(f) | SubmitResult::Refused(f) = submitted {
+            self.on_settings_read_landed(RemoteEvent {
+                token: 0,
+                kind: RemoteKind::SettingsStorageMigrationStart,
+                res_key: "settings".to_string(),
+                session_gen: self.session_gen,
+                knocked: false,
+                outcome: Err(f),
+            });
+        }
+    }
+
+    /// 全量迁移状态轮询（GET 同端点）：只由分区渲染在
+    /// 到期时调用一班，结果经 SettingsStorageMigration
+    /// 落地臂回填。
+    fn obj_migration_poll(&mut self) {
+        self.settings.obj_migration_pending = true;
+        let submitted = self.remote_submit_get(
+            RemoteKind::SettingsStorageMigration,
+            "settings",
+            "/v1/settings/storage/migration".to_string(),
+        );
+        if let SubmitResult::Gated(f) | SubmitResult::Refused(f) = submitted {
+            self.on_settings_read_landed(RemoteEvent {
+                token: 0,
+                kind: RemoteKind::SettingsStorageMigration,
+                res_key: "settings".to_string(),
+                session_gen: self.session_gen,
+                knocked: false,
+                outcome: Err(f),
+            });
+        }
+    }
 }
 
 impl App {
@@ -292,6 +355,14 @@ impl App {
                     RemoteKind::SettingsStorage,
                     "settings",
                     "/v1/settings/storage".to_string(),
+                );
+                // 全量迁移的最近状态一并首读：在别处开始
+                // 的任务、或上次会话留下的结果，进分区
+                // 即可见（服务端按实时/存档口径合成）。
+                let _ = self.remote_submit_get(
+                    RemoteKind::SettingsStorageMigration,
+                    "settings",
+                    "/v1/settings/storage/migration".to_string(),
                 );
             }
         }
@@ -533,14 +604,107 @@ impl App {
                 ));
             }
             ui.add_space(12.0);
+            // 全量迁移（F 线）：服务端后台任务把本地旧仓
+            // 里云端尚缺的存量对象一次性搬进当前桶池，
+            // 本地原件保留不删；进度以轮询到的服务端
+            // 真实计数为准，本分区不做任何本地估算。
+            let mig = self.settings.obj_migration.clone();
+            let mig_state = mig.as_ref().map(|v| s(v, "state")).unwrap_or_default();
+            let mig_running = mig_state == "running";
+            if mig_running {
+                // 运行中保持帧推进，轮询才有节奏；到期
+                // 且无在途时提交下一班状态读。
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(1000));
+                let due = !self.settings.obj_migration_pending
+                    && self
+                        .settings
+                        .obj_migration_poll_after
+                        .map_or(true, |t| std::time::Instant::now() >= t);
+                if due && is_super {
+                    self.obj_migration_poll();
+                }
+            }
             ui.horizontal(|ui| {
-                // F 线（迁移工具）端点就绪前按设计口径置灰。
-                let _ = btn_default_enabled(ui, false, tr("全量迁移"));
+                if mig_running {
+                    let _ = btn_default_enabled(ui, false, tr("迁移中…"));
+                } else if read_only {
+                    let _ = btn_default_enabled(ui, false, tr("全量迁移"));
+                } else if btn_default(ui, tr("全量迁移")).clicked()
+                    && self.require_org_online("全量迁移")
+                {
+                    self.obj_migration_start();
+                }
                 ui.label(note_rt(
-                    tr("把本地与旧桶中的存量文件一次性搬进当前桶池；迁移工具就绪后开放，在此之前读到老文件会自动回填。"),
+                    tr("把本地旧仓中云端尚缺的存量文件一次性搬进当前桶池；本地原件保留不删。迁移期间读到老文件仍会自动回填。"),
                     12.0,
                 ));
             });
+            if let Some(mig) = &mig {
+                let num = |k: &str| mig.get(k).and_then(|x| x.as_i64()).unwrap_or(0);
+                let (total, migrated, skipped, failed) =
+                    (num("total"), num("migrated"), num("skipped"), num("failed"));
+                let counts = format!(
+                    "{} {} · {} {} · {} {}",
+                    tr("已迁移"),
+                    migrated,
+                    tr("跳过"),
+                    skipped,
+                    tr("失败"),
+                    failed
+                );
+                match mig_state.as_str() {
+                    "running" => {
+                        ui.label(note_rt(
+                            format!(
+                                "{}：{} / {}（{}）",
+                                tr("迁移进度"),
+                                migrated + skipped + failed,
+                                total,
+                                counts
+                            ),
+                            12.0,
+                        ));
+                    }
+                    "done" => {
+                        ui.horizontal(|ui| {
+                            badge(ui, tr("迁移完成"), BadgeTone::Ok);
+                            ui.label(note_rt(counts.clone(), 12.0));
+                        });
+                    }
+                    "failed" => {
+                        ui.horizontal(|ui| {
+                            badge(ui, tr("迁移失败"), BadgeTone::Bad);
+                            ui.label(note_rt(counts.clone(), 12.0));
+                        });
+                    }
+                    "interrupted" => {
+                        ui.label(note_rt(tr("迁移已中断（服务器重启），可重新开始"), 12.0));
+                    }
+                    _ => {}
+                }
+                let job_err = s(mig, "error");
+                if !job_err.is_empty() {
+                    ui.label(note_rt(job_err, 12.0));
+                }
+                if let Some(failures) = mig.get("failures").and_then(|x| x.as_array()) {
+                    if !failures.is_empty() {
+                        ui.label(note_rt(tr("失败清单"), 12.0));
+                        for f in failures.iter().take(5) {
+                            let h = s(f, "hash");
+                            let short = if h.len() > 12 { &h[..12] } else { &h };
+                            ui.label(note_rt(format!("{short}…：{}", s(f, "error")), 11.5));
+                        }
+                        let unlisted = failed - failures.len().min(5) as i64;
+                        if unlisted > 0 {
+                            ui.label(note_rt(
+                                format!("{} {} {}", tr("另有"), unlisted, tr("条失败未列出")),
+                                11.5,
+                            ));
+                        }
+                    }
+                }
+            }
         });
 
         // ---- 探针报告卡 ----

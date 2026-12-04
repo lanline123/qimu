@@ -65,6 +65,13 @@ struct AppState {
     /// settings face. Memory only; a restart re-derives it
     /// by re-assembling.
     storage_apply_error: Mutex<Option<String>>,
+    /// Object-storage full migration (2026-12-04): the
+    /// live job's progress, driven by routes_storage's
+    /// migration face. None until the first job starts in
+    /// this process; the job persists its own snapshots
+    /// to the settings table, which is what the status
+    /// face falls back to after a restart.
+    storage_migration: Mutex<Option<routes_storage::StorageMigrationProgress>>,
     /// The HTTP port this server bound, filled in once main has
     /// it; the reporter names it in the payload's lanHosts.
     http_port: std::sync::atomic::AtomicU16,
@@ -856,6 +863,7 @@ async fn main() {
         },
         stats_last: Mutex::new(None),
         storage_apply_error: Mutex::new(storage_apply_error),
+        storage_migration: Mutex::new(None),
         http_port: std::sync::atomic::AtomicU16::new(8730),
     });
     let app = Router::new()
@@ -933,6 +941,10 @@ async fn main() {
             get(get_storage_settings).put(put_storage_settings),
         )
         .route("/v1/settings/storage/test", post(post_storage_test))
+        .route(
+            "/v1/settings/storage/migration",
+            get(get_storage_migration).post(post_storage_migration),
+        )
         .route("/v1/units/:id/translate", post(translate_unit))
         .route("/v1/units/:id/translate-jobs", post(start_translate_job))
         .route("/v1/translate-jobs/:job_id", get(get_translate_job))

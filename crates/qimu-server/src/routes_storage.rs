@@ -40,7 +40,7 @@
 //! reports env_managed and refuses saves.
 
 use super::*;
-use qimu_core::blob::{BlobStore, LocalBlobStore};
+use qimu_core::blob::{BlobStore, FallbackReadBlobStore, LocalBlobStore};
 use qimu_core::blob_s3::{
     BucketConfig, CachedBlobStore, PoolBlobStore, S3BlobStore, StorageVendor,
 };
@@ -430,14 +430,27 @@ fn build_pool(cfg: &StorageConfig) -> Result<PoolBlobStore, String> {
 }
 
 /// The serving backend for a built pool: the §2.4 disk
-/// read cache in front of it. A zero cap is the cache's
-/// own pass-through, so the wrap is unconditional.
+/// read cache in front of it, and the read-through
+/// fallback behind that (migration tool, DESIGN §5.2
+/// case A) — a pool miss on read falls back to the
+/// pre-switch local store under `data_dir` and lazily
+/// backfills the hit into the pool, so legacy objects
+/// keep reading after a switch to cloud without a bulk
+/// move. The fallback is read-only in the composition:
+/// writes, listings and deletions remain the pool's
+/// alone (see FallbackReadBlobStore). A zero cache cap
+/// is the cache's own pass-through, so both wraps are
+/// unconditional.
 fn wrap_pool(pool: PoolBlobStore, cfg: &StorageConfig, data_dir: &Path) -> Arc<dyn BlobStore> {
     let max_bytes = cfg.cache_max_mb.saturating_mul(1024 * 1024);
-    Arc::new(CachedBlobStore::new(
+    let cached = Arc::new(CachedBlobStore::new(
         Arc::new(pool),
         data_dir.join("files-cache"),
         max_bytes,
+    ));
+    Arc::new(FallbackReadBlobStore::new(
+        cached,
+        Arc::new(LocalBlobStore::new(data_dir)),
     ))
 }
 
@@ -763,6 +776,312 @@ pub(crate) async fn post_storage_test(
     })))
 }
 
+// ---------------- full migration (DESIGN §5.2) ----------------
+//
+// The manual companion to the read-through fallback:
+// the fallback moves legacy objects one read at a time;
+// this job moves the whole referenced set in one pass —
+// every object the live cloud backend lacks is uploaded
+// from the pre-switch local store, through the backend's
+// own write path (pool routing applies). Already-present
+// objects are skipped, so a re-run resumes where the
+// last one stopped; a per-object failure is recorded and
+// never aborts the batch. The local store is only ever
+// read here — migration does not delete legacy files
+// (reclamation is the F9 sweep's and the admin's call).
+//
+// The job runs on a background thread: it snapshots the
+// reference set under a brief store lock, then works
+// through the live backend handle with the lock
+// released, so a long migration never freezes the
+// server behind its own store mutex. Progress lives in
+// AppState while the job runs and is persisted to the
+// settings table at start, periodically and at finish;
+// the settings face polls the GET face for the real
+// counters.
+
+const STORAGE_MIGRATION_KEY: &str = "storage_migration";
+/// How many failure entries the status carries. The
+/// failed COUNT is never capped — only the summary the
+/// face can show.
+const MIGRATION_FAILURE_CAP: usize = 50;
+/// Persist the progress snapshot every this many
+/// processed objects (plus at start and finish).
+const MIGRATION_PERSIST_EVERY: usize = 50;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct MigrationFailure {
+    pub hash: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct StorageMigrationProgress {
+    /// "running" / "done" / "failed". A persisted
+    /// "running" with no live job reads back as
+    /// "interrupted" (see migration_status_value).
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub started_ms: i64,
+    #[serde(default)]
+    pub finished_ms: i64,
+    /// Referenced objects the job set out to place.
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub migrated: usize,
+    /// Already held by the cloud backend — nothing moved.
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub failures: Vec<MigrationFailure>,
+    /// describe() of the backend the job uploads into,
+    /// captured at start: a later settings save swaps the
+    /// serving backend but never retargets a running job.
+    #[serde(default)]
+    pub backend: String,
+    /// Job-level failure (reference set unreadable, the
+    /// cloud listing failed) — the job ended outside the
+    /// per-object loop.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+fn migration_progress_json(p: &StorageMigrationProgress) -> Value {
+    json!({
+        "state": p.state,
+        "started_ms": p.started_ms,
+        "finished_ms": p.finished_ms,
+        "total": p.total,
+        "migrated": p.migrated,
+        "skipped": p.skipped,
+        "failed": p.failed,
+        "failures": p.failures.iter()
+            .map(|f| json!({ "hash": f.hash, "error": f.error }))
+            .collect::<Vec<_>>(),
+        "backend": p.backend,
+        "error": p.error,
+    })
+}
+
+/// The status the GET face answers, composed from the
+/// live job (authoritative while it exists) and the
+/// persisted snapshot (all that survives a restart).
+fn migration_status_value(
+    live: Option<&StorageMigrationProgress>,
+    persisted: Option<StorageMigrationProgress>,
+) -> Value {
+    if let Some(p) = live {
+        return migration_progress_json(p);
+    }
+    match persisted {
+        Some(mut p) => {
+            if p.state == "running" {
+                // The process restarted mid-job: no job
+                // is running now, and the snapshot must
+                // not claim one is.
+                p.state = "interrupted".to_string();
+            }
+            migration_progress_json(&p)
+        }
+        None => json!({
+            "state": "idle",
+            "started_ms": 0,
+            "finished_ms": 0,
+            "total": 0,
+            "migrated": 0,
+            "skipped": 0,
+            "failed": 0,
+            "failures": [],
+            "backend": "",
+            "error": null,
+        }),
+    }
+}
+
+fn save_migration_progress(store: &Store, p: &StorageMigrationProgress) {
+    match serde_json::to_string(p) {
+        Ok(raw) => {
+            let _ = store.set_setting(STORAGE_MIGRATION_KEY, &raw);
+        }
+        Err(e) => eprintln!("[qimu-server] storage migration progress unserializable: {e}"),
+    }
+}
+
+fn load_migration_progress(store: &Store) -> Option<StorageMigrationProgress> {
+    let raw = store.get_setting(STORAGE_MIGRATION_KEY).ok()??;
+    serde_json::from_str(&raw).ok()
+}
+
+fn record_migration_failure(p: &mut StorageMigrationProgress, hash: &str, error: String) {
+    p.failed += 1;
+    if p.failures.len() < MIGRATION_FAILURE_CAP {
+        p.failures.push(MigrationFailure {
+            hash: hash.to_string(),
+            error,
+        });
+    }
+}
+
+/// Apply one mutation to the live job; persist the
+/// snapshot too when asked (start, every
+/// MIGRATION_PERSIST_EVERY processed objects, finish) —
+/// a long migration must not become a settings write
+/// per object.
+fn bump_migration(st: &St, persist: bool, f: impl FnOnce(&mut StorageMigrationProgress)) {
+    let snapshot = {
+        let mut slot = st.storage_migration.lock().unwrap();
+        match slot.as_mut() {
+            Some(p) => {
+                f(p);
+                p.clone()
+            }
+            None => return,
+        }
+    };
+    if persist {
+        let store = st.store.lock().unwrap();
+        save_migration_progress(&store, &snapshot);
+    }
+}
+
+fn finish_migration(st: &St, state: &str, error: Option<String>) {
+    bump_migration(st, true, |p| {
+        p.state = state.to_string();
+        p.finished_ms = qimu_core::auth::now_ms();
+        p.error = error;
+    });
+    let slot = st.storage_migration.lock().unwrap();
+    if let Some(p) = slot.as_ref() {
+        eprintln!(
+            "[qimu-server] storage migration {}: total={} migrated={} skipped={} failed={}",
+            p.state, p.total, p.migrated, p.skipped, p.failed
+        );
+    }
+}
+
+fn run_storage_migration(st: St) {
+    // Snapshot phase (brief store lock): the reference
+    // set — the F9 sweep's own mark set, so "what must
+    // exist in the cloud" means exactly what the sweep
+    // would refuse to reclaim — and a handle on the
+    // backend that is live right now.
+    let (refs, backend) = {
+        let store = st.store.lock().unwrap();
+        match store.referenced_file_hashes() {
+            Ok(refs) => (refs, store.blob_backend()),
+            Err(e) => {
+                finish_migration(&st, "failed", Some(format!("读取引用集失败：{e}")));
+                return;
+            }
+        }
+    };
+    bump_migration(&st, true, |p| {
+        p.total = refs.len();
+    });
+    // What the cloud already holds — the pool's own
+    // listing, retired buckets included: an object in a
+    // retired bucket is reachable and counts as present.
+    let cloud: std::collections::HashSet<String> = match backend.list() {
+        Ok(list) => list.into_iter().collect(),
+        Err(e) => {
+            finish_migration(&st, "failed", Some(format!("枚举云端对象失败：{e}")));
+            return;
+        }
+    };
+    let local = LocalBlobStore::new(&st.data_dir);
+    let mut hashes: Vec<&String> = refs.iter().collect();
+    hashes.sort();
+    let mut processed = 0usize;
+    for hash in hashes {
+        if cloud.contains(hash) {
+            bump_migration(&st, false, |p| p.skipped += 1);
+        } else {
+            match local.get(hash) {
+                Ok(bytes) => match backend.put(hash, &bytes) {
+                    Ok(()) => bump_migration(&st, false, |p| p.migrated += 1),
+                    Err(e) => bump_migration(&st, false, |p| {
+                        record_migration_failure(p, hash, format!("上传失败：{e}"))
+                    }),
+                },
+                // Referenced but in neither store: the
+                // admin hears about it as a failure, the
+                // batch carries on.
+                Err(_) => bump_migration(&st, false, |p| {
+                    record_migration_failure(p, hash, "本地旧仓读不到此对象".to_string())
+                }),
+            }
+        }
+        processed += 1;
+        if processed % MIGRATION_PERSIST_EVERY == 0 {
+            bump_migration(&st, true, |_| {});
+        }
+    }
+    finish_migration(&st, "done", None);
+}
+
+pub(crate) async fn post_storage_migration(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    if let Some(p) = st.storage_migration.lock().unwrap().as_ref() {
+        if p.state == "running" {
+            // One job at a time: a second start answers
+            // with the running job's own status.
+            return Ok(Json(migration_progress_json(p)));
+        }
+    }
+    let backend_desc = {
+        let store = st.store.lock().unwrap();
+        store.blob_backend_desc()
+    };
+    if backend_desc == "local" {
+        return Err(bad(
+            "当前生效后端是本地存储，没有可迁移的云端目标；请先启用云存储并确认已生效",
+        ));
+    }
+    let progress = StorageMigrationProgress {
+        state: "running".to_string(),
+        started_ms: qimu_core::auth::now_ms(),
+        backend: backend_desc,
+        ..Default::default()
+    };
+    *st.storage_migration.lock().unwrap() = Some(progress.clone());
+    {
+        let store = st.store.lock().unwrap();
+        save_migration_progress(&store, &progress);
+    }
+    let job_st = st.clone();
+    std::thread::spawn(move || run_storage_migration(job_st));
+    Ok(Json(migration_progress_json(&progress)))
+}
+
+pub(crate) async fn get_storage_migration(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if user.role != "super" {
+        return Err(forbidden());
+    }
+    let live = st.storage_migration.lock().unwrap().clone();
+    if live.is_some() {
+        return Ok(Json(migration_status_value(live.as_ref(), None)));
+    }
+    let persisted = {
+        let store = st.store.lock().unwrap();
+        load_migration_progress(&store)
+    };
+    Ok(Json(migration_status_value(None, persisted)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,5 +1217,51 @@ mod tests {
         let b = bucket_from_env(get("OSS")).expect("cloud vendor takes over");
         assert_eq!(b.vendor, "oss");
         assert!(b.in_pool);
+    }
+
+    #[test]
+    fn migration_status_composition() {
+        // Nothing live, nothing persisted: idle.
+        let v = migration_status_value(None, None);
+        assert_eq!(v["state"].as_str(), Some("idle"));
+        // A persisted finished job reads back as itself.
+        let done = StorageMigrationProgress {
+            state: "done".to_string(),
+            total: 10,
+            migrated: 7,
+            skipped: 3,
+            ..Default::default()
+        };
+        let v = migration_status_value(None, Some(done));
+        assert_eq!(v["state"].as_str(), Some("done"));
+        assert_eq!(v["migrated"].as_i64(), Some(7));
+        // A persisted "running" with no live job is a
+        // restart's leavings, not a running job.
+        let stale = StorageMigrationProgress {
+            state: "running".to_string(),
+            ..Default::default()
+        };
+        let v = migration_status_value(None, Some(stale));
+        assert_eq!(v["state"].as_str(), Some("interrupted"));
+        // The live job wins over any snapshot.
+        let live = StorageMigrationProgress {
+            state: "running".to_string(),
+            total: 4,
+            ..Default::default()
+        };
+        let v = migration_status_value(Some(&live), None);
+        assert_eq!(v["state"].as_str(), Some("running"));
+        assert_eq!(v["total"].as_i64(), Some(4));
+    }
+
+    #[test]
+    fn migration_failures_count_all_but_list_is_capped() {
+        let mut p = StorageMigrationProgress::default();
+        for i in 0..(MIGRATION_FAILURE_CAP + 5) {
+            record_migration_failure(&mut p, &format!("h{i}"), "boom".to_string());
+        }
+        assert_eq!(p.failed, MIGRATION_FAILURE_CAP + 5);
+        assert_eq!(p.failures.len(), MIGRATION_FAILURE_CAP);
+        assert_eq!(p.failures[0].hash, "h0");
     }
 }

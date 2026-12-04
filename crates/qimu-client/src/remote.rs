@@ -287,6 +287,17 @@ pub(super) enum RemoteKind {
     /// value lands in the settings fill-in beside the
     /// storage GET's.
     SettingsStorageTest,
+    /// Settings: the object-storage full-migration start
+    /// POST (objstore.rs): kicks the server-side job; the
+    /// status payload it returns lands beside the storage
+    /// GET's fill-in.
+    SettingsStorageMigrationStart,
+    /// Settings: the object-storage full-migration status
+    /// GET (objstore.rs): the section's first read and,
+    /// while a job runs, its poll — the payload is the
+    /// job's own counters from the server, never a
+    /// client-side estimate.
+    SettingsStorageMigration,
     // ---- Refresh sweep slices (async P1-A, DESIGN §5-P1):
     // one kind per `reread_*` / table slice of refresh.rs;
     // their fill-ins all live in `App::on_sweep_event`. The
@@ -2048,7 +2059,9 @@ impl App {
             | RemoteKind::SettingsOrgContacts
             | RemoteKind::SettingsLanguages
             | RemoteKind::SettingsStorage
-            | RemoteKind::SettingsStorageTest => self.on_settings_read_landed(ev),
+            | RemoteKind::SettingsStorageTest
+            | RemoteKind::SettingsStorageMigrationStart
+            | RemoteKind::SettingsStorageMigration => self.on_settings_read_landed(ev),
             // The refresh sweep's kinds share one fill-in
             // dispatcher in refresh.rs (async P1-A).
             RemoteKind::SweepFolders

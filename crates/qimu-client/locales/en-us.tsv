@@ -971,3 +971,15 @@
 	腾讯云 COS 的 Bucket 名必须带 -APPID 后缀（如 qimu-1250000000）。	Tencent Cloud COS bucket names must carry the -APPID suffix (e.g. qimu-1250000000).
 	保存到列表	Save to list
 	Bucket 与 Region 必填	Bucket and Region are required
+	迁移中…	Migrating…
+	已迁移	Migrated
+	跳过	Skipped
+	迁移进度	Migration progress
+	迁移完成	Migration complete
+	迁移失败	Migration failed
+	迁移已中断（服务器重启），可重新开始	Migration was interrupted (server restart); it can be started again
+	失败清单	Failures
+	另有	Another
+	条失败未列出	failures not listed
+	全量迁移已开始	Full migration started
+	把本地旧仓中云端尚缺的存量文件一次性搬进当前桶池；本地原件保留不删。迁移期间读到老文件仍会自动回填。	Move every legacy local file the cloud pool still lacks into the current pool in one pass; the local originals are kept, never deleted. Until then, legacy files read through and backfill automatically.
