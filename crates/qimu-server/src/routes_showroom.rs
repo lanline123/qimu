@@ -294,6 +294,15 @@ pub(crate) async fn submit_showroom(
     // choices; both are validated here rather than trusted, because
     // either one silently mis-set publishes to the wrong place or the
     // wrong audience.
+    // Relay-model filing (user ruling 2026-12-04): a
+    // pointed id wins; otherwise the carried folder name
+    // resolves against this server's showroom tree.
+    let resolved_folder = match req.folder_name.as_deref() {
+        Some(n) if !n.trim().is_empty() => {
+            store.folder_id_by_name("showroom", n).map_err(bad)?
+        }
+        _ => None,
+    };
     let folder_id = match req.folder_id.as_deref() {
         Some(f) if !f.is_empty() => {
             if !store.showroom_folder_ok(f).map_err(bad)? {
@@ -301,12 +310,7 @@ pub(crate) async fn submit_showroom(
             }
             Some(f)
         }
-        _ => match req.folder_name.as_deref() {
-            Some(n) if !n.trim().is_empty() => store
-                .folder_id_by_name("showroom", n)
-                .map_err(bad)?,
-            _ => None,
-        },
+        _ => resolved_folder.as_deref(),
     };
     let scope = store
         .validate_showroom_scope(
