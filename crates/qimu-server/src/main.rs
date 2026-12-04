@@ -58,6 +58,13 @@ struct AppState {
     /// recent report outcome, read by the settings face. Memory
     /// only — a restart simply shows "no report yet".
     stats_last: Mutex<Option<LastReport>>,
+    /// Object-storage application state (2026-12-04): why
+    /// the configured cloud backend is not in effect, when
+    /// it isn't — derived at startup assembly, updated on
+    /// every storage-settings save, read by the storage
+    /// settings face. Memory only; a restart re-derives it
+    /// by re-assembling.
+    storage_apply_error: Mutex<Option<String>>,
     /// The HTTP port this server bound, filled in once main has
     /// it; the reporter names it in the payload's lanHosts.
     http_port: std::sync::atomic::AtomicU16,
@@ -118,6 +125,7 @@ pub(crate) fn server_caps() -> Value {
         "enterprise": true,
         "migration": true,
         "products": true,
+        "storage": true,
     })
 }
 
@@ -519,6 +527,7 @@ mod routes_products;
 mod routes_showroom;
 mod routes_social;
 mod routes_stats;
+mod routes_storage;
 
 pub(crate) use routes_ai::*;
 pub(crate) use routes_auth::*;
@@ -529,6 +538,7 @@ pub(crate) use routes_products::*;
 pub(crate) use routes_showroom::*;
 pub(crate) use routes_social::*;
 pub(crate) use routes_stats::*;
+pub(crate) use routes_storage::*;
 
 // ---------------- main ----------------
 
@@ -810,6 +820,13 @@ async fn main() {
     if standalone {
         println!("单机模式：回环来源的免登录请求按本机所有者处理（设 QIMU_STANDALONE=0 可禁用）");
     }
+    // Object-storage assembly (DESIGN §2.3): the store
+    // opened with the local backend; if the saved storage
+    // settings name a cloud pool, build it, probe it, and
+    // swap it in. Any failure keeps the local backend and
+    // is carried into the settings face — a bad cloud
+    // config must never stop the server from starting.
+    let storage_apply_error = routes_storage::assemble_storage_backend(&store, &data_dir);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state: St = Arc::new(AppState {
         store: lock_timing::TimedMutex::new(store, "store"),
@@ -824,6 +841,7 @@ async fn main() {
             notify: tokio::sync::Notify::new(),
         },
         stats_last: Mutex::new(None),
+        storage_apply_error: Mutex::new(storage_apply_error),
         http_port: std::sync::atomic::AtomicU16::new(8730),
     });
     let app = Router::new()
@@ -896,6 +914,11 @@ async fn main() {
             "/v1/settings/stats/clients/:install_id/ips",
             get(stats_client_ips),
         )
+        .route(
+            "/v1/settings/storage",
+            get(get_storage_settings).put(put_storage_settings),
+        )
+        .route("/v1/settings/storage/test", post(post_storage_test))
         .route("/v1/units/:id/translate", post(translate_unit))
         .route("/v1/units/:id/translate-jobs", post(start_translate_job))
         .route("/v1/translate-jobs/:job_id", get(get_translate_job))

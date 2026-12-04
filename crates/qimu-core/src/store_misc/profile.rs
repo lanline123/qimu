@@ -105,8 +105,18 @@ impl Store {
     }
 
     /// Create a consistent snapshot backup of `qimu.db` (via `VACUUM INTO`)
-    /// plus all files in `files/` under `dest_dir`. Returns the number of
-    /// copied files from `files/`.
+    /// plus the library's content files under `dest_dir/files/`. Returns the
+    /// number of content files written.
+    ///
+    /// Under the local blob backend this is the historical behavior: a
+    /// recursive copy of `files/`. Under a cloud backend (object-storage
+    /// design §7) `files/` no longer holds the content, so every object in
+    /// the referenced set is pulled back through the instance backend and
+    /// laid out in the local shape instead — the backup opens as a plain
+    /// local library. An object the backend does not hold (written before
+    /// the switch, not yet lazily backfilled) is taken from the local file
+    /// when one is still there; an object missing from both is counted and
+    /// logged, never silently treated as backed up.
     pub fn backup_to(&self, dest_dir: &Path) -> SResult<usize> {
         std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
         let dest_db = dest_dir.join("qimu.db");
@@ -140,9 +150,53 @@ impl Store {
             Ok(count)
         }
 
-        let files_src = self.root.join("files");
         let files_dst = dest_dir.join("files");
-        copy_dir_recursive(&files_src, &files_dst).map_err(|e| format!("复制内容文件失败：{e}"))
+        if self.blob_backend_desc() == "local" {
+            let files_src = self.root.join("files");
+            copy_dir_recursive(&files_src, &files_dst)
+                .map_err(|e| format!("复制内容文件失败：{e}"))
+        } else {
+            let backend = self.blob();
+            let refs = self.referenced_file_hashes()?;
+            std::fs::create_dir_all(&files_dst)
+                .map_err(|e| format!("创建备份目录失败：{e}"))?;
+            let mut count = 0usize;
+            let mut missing = 0usize;
+            for hash in &refs {
+                // Referenced hashes are validated 64-char
+                // lowercase hex by the reference set itself.
+                let dst = files_dst.join(&hash[..2]).join(format!("{hash}.bin"));
+                if backend.exists(hash)? {
+                    let bytes = backend.get(hash)?;
+                    if let Some(parent) = dst.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("创建备份目录失败：{e}"))?;
+                    }
+                    std::fs::write(&dst, &bytes)
+                        .map_err(|e| format!("写入备份文件失败：{e}"))?;
+                } else {
+                    let src = self.file_path(hash);
+                    if src.exists() {
+                        if let Some(parent) = dst.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("创建备份目录失败：{e}"))?;
+                        }
+                        std::fs::copy(&src, &dst)
+                            .map_err(|e| format!("复制内容文件失败：{e}"))?;
+                    } else {
+                        missing += 1;
+                        continue;
+                    }
+                }
+                count += 1;
+            }
+            if missing > 0 {
+                eprintln!(
+                    "[qimu-core] backup: {missing} referenced object(s) absent from                      the backend and the local files, skipped"
+                );
+            }
+            Ok(count)
+        }
     }
 
     /// First-run seed: super admin + one default content group + top folders.
