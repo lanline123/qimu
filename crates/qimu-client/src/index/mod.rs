@@ -330,7 +330,8 @@ impl LangSwitchMark {
 /// the row's data: the entry wall derives them from
 /// the row's provisional wait and language-switch
 /// disposition; the snapshot wall from the as-of
-/// version's recalled state. The card renderer
+/// version's recalled state; both walls feed the
+/// review mark of the version the card presents. The card renderer
 /// (index::detail's `entry_card`) knows the marks'
 /// shapes only, never their sources — one card
 /// implementation, two feeds (user ruling
@@ -349,6 +350,14 @@ pub(super) enum EntryCardMark {
     Unavailable,
     /// 已撤回 — the as-of version stands recalled (snapshot).
     Recalled,
+    /// 机翻 — the presented version carries its
+    /// machine-born review mark (wall + snapshot; the
+    /// display propagation of the version-level mark,
+    /// user ruling 2026-12-04 22:37).
+    ReviewMachine,
+    /// 需复核 — the presented version carries a
+    /// human-set review mark (wall + snapshot).
+    ReviewManual,
 }
 
 /// Everything one entry card shows, resolved by the

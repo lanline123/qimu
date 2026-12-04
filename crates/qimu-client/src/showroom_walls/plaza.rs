@@ -233,6 +233,10 @@ impl App {
                         if cover_fb && !cover.is_empty() {
                             chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
                         }
+                        // Review mark on the cover
+                        // version (user ruling
+                        // 2026-12-04 22:38).
+                        app.paint_review_chip_for(ui, &cover);
                         chip(
                             ui,
                             tr("离线不可用"),
@@ -249,6 +253,9 @@ impl App {
                     if cover_fb && !cover.is_empty() {
                         chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
                     }
+                    // Review mark on the cover version
+                    // (user ruling 2026-12-04 22:38).
+                    app.paint_review_chip_for(ui, &cover);
                 });
                 ui.horizontal_wrapped(|ui| {
                 if ui.small_button(tr("打开详情")).clicked() {

@@ -74,6 +74,13 @@ impl App {
                     if cover_fb && !cover.is_empty() {
                         chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
                     }
+                    // Review mark on the version the
+                    // card face presents (its cover
+                    // version): the version-level
+                    // reminder propagated up to the
+                    // deck card (user ruling
+                    // 2026-12-04 22:38).
+                    app.paint_review_chip_for(ui, &cover);
                     if offline {
                         // Offline with no complete local bundle
                         // (T3 ruling): a status chip instead of

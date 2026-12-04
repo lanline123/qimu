@@ -92,6 +92,13 @@ impl App {
                                                 CHIP_RED_BG,
                                             );
                                         }
+                                        // Review mark on
+                                        // the cover
+                                        // version (user
+                                        // ruling
+                                        // 2026-12-04
+                                        // 22:38).
+                                        app.paint_review_chip_for(ui, &cover);
                                         if s(&e, "item_kind") == "showroom"
                                             && !app.org_online()
                                             && !app.sr_bundle_cached(&item_id)
@@ -258,6 +265,13 @@ impl App {
                                             palette_color(CHIP_GRAY_FG),
                                             CHIP_GRAY_BG,
                                         );
+                                        // Review mark on
+                                        // the cover
+                                        // version (user
+                                        // ruling
+                                        // 2026-12-04
+                                        // 22:38).
+                                        app.paint_review_chip_for(ui, &cover);
                                         ui.label(
                                             egui::RichText::new(fmt_time(i(
                                                 &a, "created_ms",
@@ -375,6 +389,13 @@ impl App {
                     if cover_fb && !cover.is_empty() {
                         chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
                     }
+                    // Review mark on the version the
+                    // card face presents (its cover
+                    // version): the version-level
+                    // reminder propagated up to the
+                    // deck card (user ruling
+                    // 2026-12-04 22:38).
+                    app.paint_review_chip_for(ui, &cover);
                     match s(e, "state").as_str() {
                         "pending" => chip(
                             ui,

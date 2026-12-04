@@ -728,11 +728,29 @@ impl App {
                     } else {
                         unit_name.to_string()
                     };
-                    let marks = if ver.is_object() && s(&ver, "status") == "recalled" {
+                    let mut marks = if ver.is_object() && s(&ver, "status") == "recalled" {
                         vec![EntryCardMark::Recalled]
                     } else {
                         Vec::new()
                     };
+                    // Review mark (user ruling 2026-12-04
+                    // 22:37): the same propagation as the
+                    // live wall — the chip follows the
+                    // version this card presents (`ver`
+                    // here is the as-of anchor, a strip
+                    // pick, or the language presentation's
+                    // counterpart). The mark read is the
+                    // version's CURRENT mark: marks carry
+                    // no history of their own, so a
+                    // historical face shows the reminder
+                    // as it stands now, or none when the
+                    // version no longer stands in this
+                    // library.
+                    match self.review_mark_source(&s(&ver, "id")).as_deref() {
+                        Some("machine") => marks.push(EntryCardMark::ReviewMachine),
+                        Some(_) => marks.push(EntryCardMark::ReviewManual),
+                        None => {}
+                    }
                     let substituted = re
                         .get("substituted")
                         .and_then(|x| x.as_bool())

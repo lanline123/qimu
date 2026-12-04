@@ -1631,7 +1631,9 @@ impl App {
                         // version is not in the local
                         // library （不在本地库）; the
                         // snapshot feeds its recalled
-                        // as-of version. The 缺译 family
+                        // as-of version; both feed the
+                        // presented version's review
+                        // mark. The 缺译 family
                         // never renders here: it rides
                         // behind the page number in solid
                         // bright red (user ruling
@@ -1652,6 +1654,21 @@ impl App {
                                 }
                                 EntryCardMark::Recalled => {
                                     chip(ui, "已撤回", palette_color(ROSE), ROSE_SOFT_BG);
+                                }
+                                // The review mark rides
+                                // here too (user ruling
+                                // 2026-12-04 22:37): the
+                                // version-level reminder,
+                                // propagated up to the
+                                // entry that references
+                                // it — the shared violet
+                                // painting, never a state
+                                // color.
+                                EntryCardMark::ReviewMachine => {
+                                    Self::paint_review_chip(ui, "machine");
+                                }
+                                EntryCardMark::ReviewManual => {
+                                    Self::paint_review_chip(ui, "manual");
                                 }
                             }
                         }
@@ -2322,6 +2339,22 @@ impl App {
                         marks.push(EntryCardMark::Unavailable)
                     }
                     _ => {}
+                }
+                // Review mark (user ruling 2026-12-04
+                // 22:37): the chip follows the version
+                // the card actually presents — `ver` at
+                // this point IS that version (the
+                // payload's resolution on the plain wall,
+                // the switched row's counterpart while a
+                // switched view stands), so its mark is
+                // read by that id, the 缺译 marks'
+                // own rule. A version this library does
+                // not hold reads no mark and the card
+                // simply carries no chip.
+                match self.review_mark_source(&s(&ver, "id")).as_deref() {
+                    Some("machine") => marks.push(EntryCardMark::ReviewMachine),
+                    Some(_) => marks.push(EntryCardMark::ReviewManual),
+                    None => {}
                 }
                 let outcome = self.entry_card(
                     ui,

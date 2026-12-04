@@ -354,6 +354,70 @@ impl App {
     }
 }
 
+impl App {
+    /// The review mark standing on one version, as its
+    /// source wording ("machine" / "manual"), read from
+    /// the units payload the client already holds — every
+    /// row is the local dispatcher's `unit_json`, whose
+    /// `review_marks` map is keyed by version id (the same
+    /// map the #30 wall card reads its own chip from).
+    /// None when the version carries no mark, and None
+    /// alike when this library does not hold the version
+    /// at all: marks are only ever written on locally held
+    /// versions (the toggle's materialize-first rule), so
+    /// a version with no local unit row has no mark to
+    /// show. This is the one read every display face below
+    /// shares — entry cards, deck cards, product faces —
+    /// so a mark put on a version surfaces on every card
+    /// that presents it (user ruling 2026-12-04 22:37/22:38:
+    /// the display propagates up every level).
+    pub(crate) fn review_mark_source(&self, vid: &str) -> Option<String> {
+        if vid.is_empty() {
+            return None;
+        }
+        for item in &self.units {
+            if let Some(mark) = item
+                .get("review_marks")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(vid))
+            {
+                return Some(s(mark, "source"));
+            }
+        }
+        None
+    }
+
+    /// Paint the review reminder chip for one mark source
+    /// — the violet pair, 「机翻」 for a machine-born
+    /// version, 「需复核」 for a human-marked one. The one
+    /// painting every propagated face shares, identical to
+    /// the #30 / #31 chips the review line landed.
+    pub(crate) fn paint_review_chip(ui: &mut egui::Ui, source: &str) {
+        let label = if source == "machine" {
+            tr("机翻")
+        } else {
+            tr("需复核")
+        };
+        chip(ui, label, palette_color(CHIP_VIOLET_FG), CHIP_VIOLET_BG);
+    }
+
+    /// Lookup + paint in one call, for the card faces that
+    /// present a version by id (deck wall cards, deck
+    /// detail segments, product faces): paints the chip
+    /// when the presented version carries a mark, nothing
+    /// when it does not. Returns whether a chip was
+    /// painted.
+    pub(crate) fn paint_review_chip_for(&self, ui: &mut egui::Ui, vid: &str) -> bool {
+        match self.review_mark_source(vid) {
+            Some(source) => {
+                Self::paint_review_chip(ui, &source);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Flatten one payload's resolved entries into version ids
 /// — the twin of translate.rs's `push_entry_refs`, minus the
 /// display names.

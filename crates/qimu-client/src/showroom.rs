@@ -3347,6 +3347,24 @@ impl App {
                                 if deck_page_unavailable(st, index) {
                                     chip(ui, "不在本地库", CHIP_GRAY_FG, CHIP_GRAY_BG);
                                 }
+                                // Review mark (user ruling
+                                // 2026-12-04 22:38): the
+                                // mark is the VERSION's, not
+                                // the page's, so it rides
+                                // once per version — under
+                                // the first tile of the
+                                // version's segment of the
+                                // wall. The pages here are
+                                // the presented ones (a
+                                // switched view's pages ARE
+                                // the counterparts), so the
+                                // chip follows the version
+                                // actually on screen.
+                                let seg_head = index == 0
+                                    || pages[index - 1].version_id != page.version_id;
+                                if seg_head {
+                                    self.paint_review_chip_for(ui, &page.version_id);
+                                }
                             });
                         }
                     });

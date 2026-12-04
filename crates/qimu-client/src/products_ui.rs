@@ -873,6 +873,13 @@ impl App {
                     if !folder_name.is_empty() {
                         chip(ui, &folder_name, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
                     }
+                    // Review mark on the version the
+                    // card face presents (its cover
+                    // version, `cover_ref`): the
+                    // version-level reminder propagated
+                    // up to the product card (user
+                    // ruling 2026-12-04 22:38).
+                    app.paint_review_chip_for(ui, &cover);
                 });
                 if origin == "admin" {
                     // The cache row, in the showroom plaza
@@ -1266,6 +1273,30 @@ impl App {
         };
         let pid = st.product_id.clone();
         let mid = s(m, "id");
+        // Review mark (user ruling 2026-12-04 22:38): a
+        // ppt material presents its target's cover version
+        // in this row — a deck's first-page version, an
+        // index's cover version — and the row wears that
+        // version's reminder chip when it carries one.
+        // PDF / link materials present no version and
+        // never carry the chip.
+        let mat_mark = if kind == "ppt" {
+            let vid = match s(m, "ref_kind").as_str() {
+                "deck" => self.pd_deck_cover_version(&s(m, "ref_id")),
+                "index" => {
+                    let v = self.cover_vid(&s(m, "ref_id"));
+                    if v.is_empty() {
+                        None
+                    } else {
+                        Some(v)
+                    }
+                }
+                _ => None,
+            };
+            vid.and_then(|v| self.review_mark_source(&v))
+        } else {
+            None
+        };
         egui::Frame::new()
             .fill(palette_color(CARD_BG))
             .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
@@ -1292,6 +1323,10 @@ impl App {
                             );
                         }
                     });
+                    if let Some(src) = &mat_mark {
+                        Self::paint_review_chip(ui, src);
+                        ui.add_space(6.0);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if editable {
                             if st.confirm_delete_material.as_deref() == Some(mid.as_str()) {
