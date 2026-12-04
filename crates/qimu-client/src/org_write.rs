@@ -114,6 +114,14 @@ pub(super) enum OrgShape {
     /// success, and the save chains the silent status
     /// re-read the synchronous seat folded in.
     AiSave { key_sent: bool },
+    /// Object-storage settings save (settings_ui/
+    /// objstore.rs): the response carries the standing
+    /// config, which rebuilds the section's working copy
+    /// wholesale (key buffers clear with it, has_* and the
+    /// effective-backend status refresh); a refusal parks
+    /// its line in the section, where the force-save
+    /// affordance reads it.
+    StorageSave,
     /// Password change: failures land in `pw_status`, not
     /// the status line; success sets both.
     Password,
@@ -353,6 +361,23 @@ impl App {
                     work_route,
                 );
             }
+            OrgShape::StorageSave => match outcome {
+                Ok(v) => {
+                    self.storage_save_landed(&v);
+                    if let Some(text) = &ctx.ok_text {
+                        if ctx.ok_say {
+                            self.say(text.clone());
+                        } else {
+                            self.msg = text.clone();
+                        }
+                    }
+                }
+                Err(e) => {
+                    let text = e.into_string();
+                    self.storage_save_failed(&text);
+                    self.msg = text;
+                }
+            },
             OrgShape::Password => match outcome {
                 Ok(_) => {
                     self.org_write_apply_clears(&ctx);

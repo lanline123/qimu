@@ -8,6 +8,8 @@
 //! - `company` — 公司公共资料分区与公司资料编解码。
 //! - `enterprise` — 企业订阅、产品分发管理与本地迁移分区。
 //! - `lang` — 内容语言、语言优先级与 AI 翻译分区。
+//! - `objstore` — 对象存储分区（服务端内容存储后端：
+//!   本地 / 云桶池，super 专属）。
 //! 新功能落点规矩：新分区页面方法按其分区归入对应子模块；跨分区共用的小件（卡片 / 标题 / 分区注册表 / `SettingsState`）留在 mod.rs，不新开文件。
 
 use super::*;
@@ -18,12 +20,14 @@ mod org;
 mod company;
 mod enterprise;
 mod lang;
+mod objstore;
 pub(crate) use personal::*;
 pub(crate) use storage::*;
 pub(crate) use org::*;
 pub(crate) use company::*;
 pub(crate) use enterprise::*;
 pub(crate) use lang::*;
+pub(crate) use objstore::*;
 
 fn role_label(role: &str) -> &'static str {
     match role {
@@ -133,6 +137,7 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
     if role == "super" {
         sections.push("高级功能与备份");
         sections.push("企业订阅");
+        sections.push("对象存储");
     }
     if role != "member" {
         sections.extend(["公司公共资料", "内容语言", "AI 翻译", "离线缓存策略"]);
@@ -163,6 +168,7 @@ pub(super) const SETTINGS_SECTIONS_ALL: &[&str] = &[
     "审批队列",
     "高级功能与备份",
     "企业订阅",
+    "对象存储",
     "公司公共资料",
     "内容语言",
     "AI 翻译",
@@ -196,6 +202,7 @@ pub(super) fn settings_section_no(name: &str) -> Option<String> {
         "离线缓存策略" => "92.14",
         "企业订阅" => "92.15",
         "本地迁移" => "92.16",
+        "对象存储" => "92.17",
         _ => return None,
     };
     Some(no.to_string())
@@ -352,6 +359,42 @@ impl App {
                     self.say("AI 服务状态已刷新");
                 }
             }
+            RemoteKind::SettingsStorage => {
+                if let Ok(v) = ev.outcome {
+                    // 与 AI 卡同理：回填只在卡还保持着提交
+                    // 时的原样时才套用（快照比对），迟到的
+                    // 读永不覆盖在途的编辑。
+                    let untouched = self
+                        .settings
+                        .obj_snap
+                        .as_ref()
+                        .is_some_and(|snap| *snap == self.obj_state_digest());
+                    if untouched {
+                        self.apply_obj_storage_payload(&v);
+                    }
+                }
+            }
+            RemoteKind::SettingsStorageTest => {
+                self.settings.obj_test_pending = false;
+                match ev.outcome {
+                    Ok(v) => {
+                        let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(false);
+                        self.settings.obj_test_report = Some(v);
+                        if ok {
+                            self.say("连通性测试通过");
+                        } else {
+                            self.say("连通性测试未通过");
+                        }
+                    }
+                    Err(e) => {
+                        self.settings.obj_test_report = Some(json!({
+                            "ok": false,
+                            "steps": [],
+                            "error": e.into_string(),
+                        }));
+                    }
+                }
+            }
             RemoteKind::SettingsOrgContacts => {
                 if let Ok(resp) = ev.outcome {
                     self.settings.org_contacts =
@@ -440,6 +483,7 @@ impl App {
                     ("内容语言", ChromeIcon::All),
                     ("AI 翻译", ChromeIcon::Split),
                     ("离线缓存策略", ChromeIcon::Download),
+                    ("对象存储", ChromeIcon::Globe),
                 ],
             ),
             (
@@ -616,6 +660,7 @@ impl App {
                         "AI 翻译" => self.settings_ai(ui),
                         "离线缓存策略" => self.settings_cache_policy(ui),
                         "企业订阅" => self.settings_enterprise(ui),
+                        "对象存储" => self.settings_objstore(ui),
                         "本地迁移" => self.settings_local_migration(ui),
                         _ => {}
                     }
@@ -870,4 +915,27 @@ pub(super) struct SettingsState {
     pub(super) local_backup_note: String,
     pub(super) server_backup_info: Option<Value>,
     pub(super) server_backup_loaded: bool,
+    // 对象存储分区（objstore.rs）：服务端存储设置的工作
+    // 副本与回填状态。obj_type 为总开关（local / cloud），
+    // obj_read_mode 为读取路径（proxy / direct）；桶列表
+    // 是 ObjBucketForm 工作副本（密钥只存输入缓冲，见
+    // objstore.rs 文件头纪律）；obj_snap 是首读回填的
+    // 提交前快照（工作态规范串）。
+    pub(super) obj_loaded: bool,
+    pub(super) obj_type: String,
+    pub(super) obj_read_mode: String,
+    pub(super) obj_cache_max_mb: i64,
+    pub(super) obj_active_backend: String,
+    pub(super) obj_cloud_effective: bool,
+    pub(super) obj_ineffective_reason: String,
+    pub(super) obj_env_managed: bool,
+    pub(super) obj_buckets: Vec<ObjBucketForm>,
+    pub(super) obj_draft: Option<ObjBucketForm>,
+    pub(super) obj_draft_index: Option<usize>,
+    pub(super) obj_confirm_delete: Option<usize>,
+    pub(super) obj_test_report: Option<Value>,
+    pub(super) obj_test_label: String,
+    pub(super) obj_test_pending: bool,
+    pub(super) obj_save_error: String,
+    pub(super) obj_snap: Option<String>,
 }

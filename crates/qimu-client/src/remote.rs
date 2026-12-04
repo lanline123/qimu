@@ -279,6 +279,14 @@ pub(super) enum RemoteKind {
     /// Settings: the content-language list GET (lang.rs
     /// `lang_mgmt_reload`'s first-read door).
     SettingsLanguages,
+    /// Settings: the server object-storage settings GET
+    /// (settings_ui/objstore.rs first read).
+    SettingsStorage,
+    /// Settings: the object-storage connectivity probe
+    /// POST (objstore.rs): a write-lane POST whose report
+    /// value lands in the settings fill-in beside the
+    /// storage GET's.
+    SettingsStorageTest,
     // ---- Refresh sweep slices (async P1-A, DESIGN §5-P1):
     // one kind per `reread_*` / table slice of refresh.rs;
     // their fill-ins all live in `App::on_sweep_event`. The
@@ -2038,7 +2046,9 @@ impl App {
             | RemoteKind::SettingsGlossary
             | RemoteKind::SettingsAiStatus
             | RemoteKind::SettingsOrgContacts
-            | RemoteKind::SettingsLanguages => self.on_settings_read_landed(ev),
+            | RemoteKind::SettingsLanguages
+            | RemoteKind::SettingsStorage
+            | RemoteKind::SettingsStorageTest => self.on_settings_read_landed(ev),
             // The refresh sweep's kinds share one fill-in
             // dispatcher in refresh.rs (async P1-A).
             RemoteKind::SweepFolders
