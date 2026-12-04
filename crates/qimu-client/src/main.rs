@@ -160,7 +160,7 @@ use widgets::*;
 use workspace_controls::{
     palette_color, query_component, WorkspaceControls, ENGLISH_UI, LIGHT_THEME,
 };
-use products_ui::{PdCacheCtx, ProductDetailState, ProductsFrame, ProductsState};
+use products_ui::{PdCacheCtx, PdLangCtx, ProductDetailState, ProductsFrame, ProductsState};
 use media_ui::MediaState;
 use settings_ui::SettingsState;
 
