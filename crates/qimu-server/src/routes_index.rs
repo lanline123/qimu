@@ -384,7 +384,7 @@ fn present_showroom_rows(
         else {
             continue;
         };
-        let Ok(Some(anchor)) = store.get_version(anchor_id) else {
+        let Ok(anchor) = store.get_version(anchor_id) else {
             continue;
         };
         // The switch item names the entry's pages the same
