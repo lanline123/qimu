@@ -364,7 +364,7 @@ impl App {
                 }
                 SrFrame::Wall => {
                     for id in self.showroom.targets() {
-                        if let Some(item) = self.find_showroom_item(&id) {
+                        if let Some(item) = self.translate_find_showroom_item(&id) {
                             push_entry_refs(&mut ask.version_refs, &item);
                         }
                     }
@@ -394,7 +394,7 @@ impl App {
     /// resolved entries are what a deck selection translates
     /// by; an item found nowhere contributes nothing (the
     /// prep plan then reports what it could not resolve).
-    fn find_showroom_item(&self, id: &str) -> Option<Value> {
+    fn translate_find_showroom_item(&self, id: &str) -> Option<Value> {
         let hit = |e: &Value| Self::sr_entry_sel_id(e) == id || s(e, "id") == id;
         if let Some(e) = self.uni_entries().into_iter().find(|e| hit(e)) {
             return Some(e);
