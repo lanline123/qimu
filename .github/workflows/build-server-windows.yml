@@ -1,0 +1,148 @@
+# 启幕服务端 Windows 安装包构建 —— 独立于 build-windows (客户端) 的
+# 服务端专用流水线。用户 2026-12-04 点头: 给构建流水线加 server
+# 构建 (在 2026-11-24「只建客户端」口径上为服务端开口子);
+# build-windows 的客户端 job 一字不动, 本文件只新增、不改既有。
+#
+# 路径与 build-windows 同环境: ubuntu + mingw 交叉编译
+# x86_64-pc-windows-gnu -> makensis 出服务端 NSIS 包 -> artifact 上传。
+# 服务端本体走 staging profile (与客户端包同口径); deckcraft-cli 在
+# vendor/deckcraft 自有 workspace 内构建 (该 workspace 无 staging
+# profile, 沿用 2026-11-23 原配方: --release, 其产物进服务器包,
+# 服务器 exe 同目录解析渲染器)。
+# 字体口径同全站: 全走系统字体, 不设 CRAFT_FONTS_* (2026-11-25 改定)。
+# 手动触发 (workflow_dispatch)。
+#
+# 落仓须知: 本文件经 PAT Contents API 写入 (GitHub App 无 workflows
+# 写权限)。
+
+name: build-server-windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-server:
+    runs-on: ubuntu-latest
+    steps:
+      # submodules: vendor/deckcraft + vendor/craft-libs (服务端渲染
+      # 链与 deckcraft-cli 构建都需要), 与 build-windows 同。
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      # 与 build-windows 同: 把 vendor 子模块文件时间钉到各自 HEAD
+      # 提交时间, 让未变的 vendor 路径依赖保持稳定 mtime、命中编译
+      # 缓存 (实验口径 2026-11-30)。
+      - name: Pin vendor mtimes to HEAD commit times
+        run: |
+          for d in $(find vendor -name .git -printf '%h\n' 2>/dev/null | sort -r); do
+            t=$(git -C "$d" log -1 --format=%ct)
+            echo "pin $d -> $t"
+            git -C "$d" ls-files -z | while IFS= read -r -d '' f; do
+              touch -d "@$t" "$d/$f"
+            done
+          done
+
+      # apt deb 下载缓存: 与 build-windows 同 key 前缀 (deb 集合相同:
+      # mingw + nsis; apt 按清单哈希校验, 缓存只省下载)。
+      - name: Cache apt debs (mingw + nsis)
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-debs
+          key: qimu-apt-build-v1-${{ github.run_id }}
+          restore-keys: |
+            qimu-apt-build-v1-
+
+      - name: Install mingw + NSIS
+        run: |
+          mkdir -p "$HOME/apt-debs/partial"
+          sudo chown -R _apt "$HOME/apt-debs" 2>/dev/null || true
+          # The security pocket's default host (security.ubuntu.com)
+          # is unreachable from some runner placements (AWS EC2,
+          # 2026-12-01: two build failures at this step); point it at
+          # the same regional archive mirror the main pockets use.
+          MAIN_MIRROR=$(grep -rhoE 'https?://[a-z0-9.-]*archive\.ubuntu\.com' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null | head -n 1)
+          if [ -n "$MAIN_MIRROR" ]; then
+            sudo sed -i "s|https\?://security\.ubuntu\.com|$MAIN_MIRROR|g" /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true
+          fi
+          sudo apt-get update
+          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-debs" g++-mingw-w64-x86-64 nsis
+          sudo rm -f "$HOME/apt-debs/lock"
+          sudo rm -rf "$HOME/apt-debs/partial"
+
+      # Toolchain pinned to 1.95 (同 build-windows: DeckCraft 声明
+      # rust-version 1.95 / edition 2024)。
+      - name: Install Rust (gnu target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          targets: x86_64-pc-windows-gnu
+
+      # 编译缓存: 独立 shared-key 不与客户端构建互相顶替; 两个
+      # workspace (仓库根 + vendor/deckcraft) 的 target 都缓存。
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-build-server-windows
+          cache-all-crates: true
+          workspaces: |
+            . -> target
+            vendor/deckcraft -> target
+
+      - name: Build server (staging profile, windows-gnu)
+        run: cargo build --profile staging --target x86_64-pc-windows-gnu -p qimu-server
+
+      # deckcraft-cli: 服务器的缩略图渲染器 (服务器按 exe 同目录
+      # 解析)。在 vendor/deckcraft 子模块 workspace 内构建 —— 沿用
+      # 2026-11-23 原配方; test -f 是该步的出货门: 渲染器缺席的服务
+      # 器包不许静默出货。
+      - name: Build deckcraft-cli (release, windows-gnu)
+        working-directory: vendor/deckcraft
+        run: |
+          cargo build --release --target x86_64-pc-windows-gnu -p deckcraft-cli
+          test -f target/x86_64-pc-windows-gnu/release/deckcraft-cli.exe
+
+      - name: Stage binaries for NSIS
+        run: |
+          mkdir -p packaging/win
+          cp target/x86_64-pc-windows-gnu/staging/qimu-server.exe packaging/win/
+          cp vendor/deckcraft/target/x86_64-pc-windows-gnu/release/deckcraft-cli.exe packaging/win/
+
+      - name: Generate installer icon (brand logo)
+        shell: pwsh
+        run: |
+          # Single source of truth: crates/qimu-client/assets/logo.png.b64
+          # (the same asset the GUI renders and build.rs embeds in the
+          # exe). Wrap the PNG in a single-image .ico for NSIS: the
+          # installer header icon (packaging/qimu.ico) and the payload
+          # icon both .nsi scripts install as win/qimu.ico.
+          $b64 = (Get-Content -Raw crates/qimu-client/assets/logo.png.b64) -replace '\s', ''
+          $png = [Convert]::FromBase64String($b64)
+          $w = [BitConverter]::ToUInt32(@($png[19], $png[18], $png[17], $png[16]), 0)
+          $h = [BitConverter]::ToUInt32(@($png[23], $png[22], $png[21], $png[20]), 0)
+          if ($w -lt 1 -or $w -gt 256 -or $h -lt 1 -or $h -gt 256) { throw "logo PNG size ${w}x${h} not wrappable" }
+          $ms = New-Object System.IO.MemoryStream
+          $bw = New-Object System.IO.BinaryWriter($ms)
+          $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]1)
+          $bw.Write([byte]($(if ($w -eq 256) { 0 } else { $w })))
+          $bw.Write([byte]($(if ($h -eq 256) { 0 } else { $h })))
+          $bw.Write([byte]0); $bw.Write([byte]0)
+          $bw.Write([uint16]1); $bw.Write([uint16]32)
+          $bw.Write([uint32]$png.Length); $bw.Write([uint32]22)
+          $bw.Write($png); $bw.Flush()
+          [System.IO.File]::WriteAllBytes("packaging/qimu.ico", $ms.ToArray())
+          Copy-Item packaging/qimu.ico packaging/win/qimu.ico
+          Write-Host "qimu.ico generated: $((Get-Item packaging/qimu.ico).Length) bytes"
+
+      - name: Build server installer
+        working-directory: packaging
+        run: |
+          cp 启幕-服务器.nsi qimu-server-setup.nsi
+          LC_ALL=C.UTF-8 makensis qimu-server-setup.nsi
+
+      - name: Upload server installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: qimu-windows-server-setup
+          path: |
+            packaging/启幕服务端-Setup.exe
