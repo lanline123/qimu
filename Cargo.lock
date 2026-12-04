@@ -5248,9 +5248,9 @@ dependencies = [
  "craft-ai-core",
  "craft-ai-openai",
  "qimu-core",
+ "qimu-render",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "ureq 2.12.1",
 ]

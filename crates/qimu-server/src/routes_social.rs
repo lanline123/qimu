@@ -1354,24 +1354,10 @@ pub(crate) async fn replace_version_content(
 }
 
 pub(crate) fn render_page_edit_preview(pkg: &Package, page: usize) -> Result<Vec<u8>, String> {
-    let work = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let input = work.path().join("edit.pptx");
-    let image = work.path().join("stage.png");
-    std::fs::write(&input, pkg.to_bytes()?).map_err(|error| error.to_string())?;
-    let output = std::process::Command::new(deckcraft_cli_bin())
-        .arg("render")
-        .arg(&input)
-        .args(["--slide", &page.to_string(), "--scale", "1", "--edit"])
-        .arg(&image)
-        .output()
-        .map_err(|error| format!("启动 DeckCraft 预览失败：{error}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "DeckCraft 预览失败：{}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    std::fs::read(image).map_err(|error| error.to_string())
+    // In-process (qimu-render): the very call the deckcraft-cli
+    // `render --slide N --scale 1 --edit` subprocess wrapped —
+    // render_png_with(doc, page, 1.0, edit=true, transparent=false).
+    qimu_render::render_edit_preview(&pkg.to_bytes()?, page)
 }
 
 // ---------------- custom groups / shares / library (§3.17, §7.7) ----------------
@@ -2203,69 +2189,29 @@ pub(crate) async fn export_showroom(
     })))
 }
 
-/// Convert an assembled deck PPTX to PDF with the DeckCraft CLI
-/// (file.export via `run --export`): the same subprocess pattern as
-/// the thumbnail renderer. `form` picks the file.export layout —
-/// "slides" (one slide per page), "handout" (6 slides per sheet),
-/// "notes" (slide + speaker notes per page); `page` restricts the
-/// export to one 0-based deck page. textLayer is pinned on: the PDF
-/// carries a real (invisible) text layer over the rasterised slide
-/// artwork, so text stays selectable/searchable — the artwork itself
-/// is raster at file.export's default 200 dpi, not vector paths
-/// (deckcraft-pdf's own model; tools/verify_pdf_export.py is the
-/// CI-side evidence gate for exactly this distinction).
-pub(crate) fn deck_to_pdf(
-    root: &std::path::Path,
-    tag: &str,
-    deck: &[u8],
-    form: &str,
-    page: Option<usize>,
-) -> Result<Vec<u8>, String> {
-    let bin = deckcraft_cli_bin();
-    let work = root
-        .join("pdf")
-        .join(format!(".work-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let cleanup = |work: &std::path::Path| {
-        let _ = std::fs::remove_dir_all(work);
-    };
-    let pptx = work.join("deck.pptx");
-    std::fs::write(&pptx, deck).map_err(|e| e.to_string())?;
-    let out_pdf = work.join("out.pdf");
-    let mut params = json!({ "textLayer": true });
-    match form {
-        "handout" => {
-            params["layout"] = json!("handouts");
-            params["perPage"] = json!(6);
+/// Convert an assembled deck PPTX to PDF in-process (qimu-render's
+/// `export_pdf`: the same `pdf_options` + `deckcraft_pdf::export`
+/// the deckcraft-cli `run --export` subprocess wrapped, with the
+/// params JSON built identically). `form` picks the file.export
+/// layout — "slides" (one slide per page), "handout" (6 slides per
+/// sheet), "notes" (slide + speaker notes per page); `page`
+/// restricts the export to one 0-based deck page. textLayer is
+/// pinned on: the PDF carries a real (invisible) text layer over
+/// the rasterised slide artwork, so text stays selectable/
+/// searchable — the artwork itself is raster at file.export's
+/// default 200 dpi, not vector paths (deckcraft-pdf's own model;
+/// tools/verify_pdf_export.py is the CI-side evidence gate for
+/// exactly this distinction). The exporter's TextLoss now arrives
+/// as structured data instead of a subprocess stderr line; the net
+/// effect is unchanged — the export fails and says what would be
+/// lost.
+pub(crate) fn deck_to_pdf(deck: &[u8], form: &str, page: Option<usize>) -> Result<Vec<u8>, String> {
+    let bytes = qimu_render::export_pdf(deck, form, page, true).map_err(|e| match e {
+        qimu_render::PdfFail::TextLoss { count, sample } => {
+            format!("PDF 导出失败：{count} 处文字无法写入文本层（示例：{sample}）")
         }
-        "notes" => {
-            params["layout"] = json!("notes");
-        }
-        _ => {
-            params["layout"] = json!("slides");
-        }
-    }
-    if let Some(p) = page {
-        params["slides"] = json!([p]);
-    }
-    let out = std::process::Command::new(&bin)
-        .arg("run")
-        .arg("--in")
-        .arg(&pptx)
-        .arg("--export")
-        .arg(&out_pdf)
-        .arg("--export-params")
-        .arg(params.to_string())
-        .output()
-        .map_err(|e| format!("启动 deckcraft-cli 失败（{bin}）: {e}"))?;
-    if !out.status.success() || !out_pdf.exists() {
-        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-        cleanup(&work);
-        return Err(format!("deckcraft-cli 导出 PDF 失败: {stderr}"));
-    }
-    let bytes = std::fs::read(&out_pdf).map_err(|e| e.to_string())?;
-    cleanup(&work);
+        qimu_render::PdfFail::Other(msg) => format!("PDF 导出失败：{msg}"),
+    })?;
     if bytes.is_empty() {
         return Err("DeckCraft 导出未产出 PDF".into());
     }
@@ -2369,7 +2315,13 @@ pub(crate) async fn export_showroom_pdf(
             return Err(bad("页码超出演示稿页数"));
         }
     }
-    let pdf = deck_to_pdf(&st.data_dir, &id, &deck, &form, req.page).map_err(bad)?;
+    // The in-process export is CPU-heavy: keep it off the async
+    // runtime's threads (the subprocess era paid an exec instead).
+    let pdf_form = form.clone();
+    let pdf = tokio::task::spawn_blocking(move || deck_to_pdf(&deck, &pdf_form, req.page))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
     Ok(Json(json!({
         "page_count": if req.page.is_some() { 1 } else { page_count },
         "form": form,

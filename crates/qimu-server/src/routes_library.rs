@@ -1927,81 +1927,14 @@ pub(crate) async fn version_fragment(
     Ok(Json(json!({ "version": ver, "data_base64": b64e(&bytes) })))
 }
 
-/// Resolve the deckcraft-cli binary: $QIMU_DECKCRAFT_CLI, then a
-/// deckcraft-cli sitting next to this server executable, then PATH.
-/// Shared by the thumbnail renderer and the PDF exporter (Q21).
-pub(crate) fn deckcraft_cli_bin() -> String {
-    std::env::var("QIMU_DECKCRAFT_CLI")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let name = format!("deckcraft-cli{}", std::env::consts::EXE_SUFFIX);
-            std::env::current_exe()
-                .ok()
-                .map(|exe| exe.with_file_name(name))
-                .filter(|p| p.exists())
-                .map(|p| p.display().to_string())
-        })
-        .unwrap_or_else(|| "deckcraft-cli".to_string())
-}
-
-/// Render a fragment PPTX with DeckCraft. Each request gets its own work
-/// directory on the cache filesystem, and only complete PNGs are published.
-pub(crate) fn render_thumbs_deckcraft(cache_dir: &std::path::Path, frag: &[u8]) -> Result<(), String> {
-    let bin = deckcraft_cli_bin();
-    std::fs::create_dir_all(cache_dir).map_err(|e| e.to_string())?;
-    let work = tempfile::tempdir_in(cache_dir).map_err(|e| e.to_string())?;
-    let pptx = work.path().join("frag.pptx");
-    std::fs::write(&pptx, frag).map_err(|e| e.to_string())?;
-    let outdir = work.path().join("rendered");
-    let out = std::process::Command::new(&bin)
-        .arg("render")
-        .arg(&pptx)
-        .arg("--all")
-        .arg(&outdir)
-        .args(["--scale", "0.75"])
-        .output()
-        .map_err(|e| format!("启动 deckcraft-cli 失败（{bin}）: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "deckcraft-cli 渲染失败: {}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-
-    let mut pages = Vec::new();
-    for entry in
-        std::fs::read_dir(&outdir).map_err(|e| format!("读取 DeckCraft 渲染结果失败: {e}"))?
-    {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        if let Some(number) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("slide-"))
-            .and_then(|s| s.strip_suffix(".png"))
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            pages.push((number, entry.path()));
-        }
-    }
-    if pages.is_empty() {
-        return Err("DeckCraft 渲染未产出任何页面".into());
-    }
-
-    pages.sort_by_key(|(number, _)| *number);
-    for (page, (_, rendered)) in pages.into_iter().enumerate() {
-        let cached = cache_dir.join(format!("{page}.png"));
-        if !cached.exists() {
-            if let Err(error) = std::fs::rename(rendered, &cached) {
-                // Another render may have published this page already.
-                if !cached.exists() {
-                    return Err(error.to_string());
-                }
-            }
-        }
-    }
-    Ok(())
-}
+/// DeckCraft rendering is in-process now (qimu-render, the same
+/// library functions the client calls): thumbnails via
+/// `qimu_render::render_frag_thumbs`, the edit preview and PDF
+/// export via the routes_social wrappers over the same crate. The
+/// deckcraft-cli subprocess this server used to spawn — and the
+/// same-directory deployment requirement that came with it — are
+/// gone (user ruling 2026-12-05, following the client's earlier
+/// in-process transplant).
 
 /// GET /v1/versions/:id/thumb/:page — DeckCraft PNG, returned as base64.
 /// Use a fresh cache namespace because older DeckCraft caches can contain
@@ -2051,7 +1984,8 @@ pub(crate) async fn version_thumb(
     // local_render): the PAGE ENTITY id, not the version id — one
     // render per page per library, shared by every version that
     // references the page. A page entity is a single-page package,
-    // so its cache holds exactly one image (`0.png`) and a miss
+    // so its cache holds exactly one image (`0.png`, under
+    // qimu-render's epoch subdirectory) and a miss
     // renders just that page's package. Versions whose pages
     // carry no entity id keep the version-keyed whole-fragment
     // render below.
@@ -2063,7 +1997,7 @@ pub(crate) async fn version_thumb(
     let (cache_dir, cache_file, render_bytes) = match page_id {
         Some(pid) => {
             let cache_dir = root.join("thumbs").join("deckcraft-v2").join(&pid);
-            let cache_file = cache_dir.join("0.png");
+            let cache_file = qimu_render::epoch_dir(&cache_dir).join("0.png");
             let render_bytes = if cache_file.exists() {
                 Vec::new()
             } else {
@@ -2077,7 +2011,7 @@ pub(crate) async fn version_thumb(
         }
         None => {
             let cache_dir = root.join("thumbs").join("deckcraft-v2").join(&id);
-            let cache_file = cache_dir.join(format!("{page}.png"));
+            let cache_file = qimu_render::epoch_dir(&cache_dir).join(format!("{page}.png"));
             let render_bytes = if cache_file.exists() {
                 Vec::new()
             } else {
@@ -2088,7 +2022,9 @@ pub(crate) async fn version_thumb(
         }
     };
     if !cache_file.exists() {
-        tokio::task::spawn_blocking(move || render_thumbs_deckcraft(&cache_dir, &render_bytes))
+        tokio::task::spawn_blocking(move || {
+            qimu_render::render_frag_thumbs(&render_bytes, &cache_dir)
+        })
             .await
             .map_err(|e| bad(e.to_string()))?
             .map_err(bad)?;

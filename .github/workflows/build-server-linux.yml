@@ -7,16 +7,14 @@
 # 宿主 cargo-zigbuild 交叉编译 x86_64-unknown-linux-gnu.2.32
 # (glibc <= 2.32), 不经容器/apt 装包。
 #
-# 产物构成 (代码实查): qimu-server 本体 (staging profile, 与
-# Windows 服务端包同口径) + deckcraft-cli (vendor/deckcraft
-# workspace, --release, 沿用 2026-11-23 原配方)。deckcraft-cli
-# 是运行期伴随: 服务端在 routes_library::deckcraft_cli_bin 按
-# $QIMU_DECKCRAFT_CLI -> 本体同目录 -> PATH 解析它, 供缩略图
-# 渲染 / 编辑预览 / PDF 导出; 缺了它服务器能启动, 但这些渲染
-# 路径会报错, 故 test -f 设为出货门。
+# 产物构成 (代码实查): qimu-server 本体一个 (staging profile,
+# 与 Windows 服务端包同口径)。渲染 (缩略图 / 编辑预览 / PDF
+# 导出) 自 2026-12-05 起走进程内 qimu-render 直调 (与客户端
+# 同一批库函数), 不再随包 deckcraft-cli —— 此前它作为运行期
+# 伴随须与本体同目录、缺席即渲染报错的口径就此作废。
 # 字体口径同全站: 全走系统字体 (运行期), 构建期无字体门。
 #
-# 产物形态: tar.gz (两本体 + INSTALL.md + systemd unit 样例 +
+# 产物形态: tar.gz (本体 + INSTALL.md + systemd unit 样例 +
 # VERSION.txt), artifact 上传。手动触发 (workflow_dispatch)。
 #
 # 落仓须知: 本文件经 PAT Contents API 写入 (GitHub App 无
@@ -32,7 +30,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # submodules: vendor/deckcraft + vendor/craft-libs (服务端
-      # 依赖图与 deckcraft-cli 构建都需要), 与既有构建同。
+      # 依赖图需要: qimu-render 的路径依赖指向 vendor/deckcraft),
+      # 与既有构建同。
       - uses: actions/checkout@v4
         with:
           submodules: true
@@ -72,8 +71,8 @@ jobs:
           cargo install cargo-zigbuild --locked
           cargo zigbuild --help > /dev/null
 
-      # 编译缓存: 独立 shared-key; 两个 workspace (仓库根 +
-      # vendor/deckcraft) 的 target 都缓存。
+      # 编译缓存: 独立 shared-key; 仓库根 workspace 的 target
+      # (deckcraft 各 crate 作为路径依赖也在此编译)。
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
@@ -81,19 +80,9 @@ jobs:
           cache-all-crates: true
           workspaces: |
             . -> target
-            vendor/deckcraft -> target
 
       - name: Build server (staging profile, glibc 2.32 target)
         run: cargo zigbuild --profile staging -p qimu-server --target x86_64-unknown-linux-gnu.2.32
-
-      # deckcraft-cli: 在 vendor/deckcraft 子模块 workspace 内
-      # 构建 (该 workspace 无 staging profile, 沿用 --release);
-      # test -f 是出货门: 渲染伴随缺席的包不许静默出货。
-      - name: Build deckcraft-cli (release, glibc 2.32 target)
-        working-directory: vendor/deckcraft
-        run: |
-          cargo zigbuild --release -p deckcraft-cli --target x86_64-unknown-linux-gnu.2.32
-          test -f target/x86_64-unknown-linux-gnu/release/deckcraft-cli
 
       - name: Stage package (binaries + INSTALL + systemd unit)
         run: |
@@ -101,12 +90,11 @@ jobs:
           PKG="qimu-server-$SHORT"
           mkdir -p "dist/$PKG"
           cp target/x86_64-unknown-linux-gnu/staging/qimu-server "dist/$PKG/"
-          cp vendor/deckcraft/target/x86_64-unknown-linux-gnu/release/deckcraft-cli "dist/$PKG/"
-          chmod +x "dist/$PKG/qimu-server" "dist/$PKG/deckcraft-cli"
+          chmod +x "dist/$PKG/qimu-server"
           {
             echo "commit: $GITHUB_SHA"
             echo "target: x86_64-unknown-linux-gnu.2.32 (glibc <= 2.32)"
-            echo "server profile: staging; deckcraft-cli profile: release"
+            echo "server profile: staging"
           } > "dist/$PKG/VERSION.txt"
           cat > "dist/$PKG/qimu-server.service" <<'UNIT_EOF'
           [Unit]
@@ -138,8 +126,7 @@ jobs:
 
           ## 包内容
 
-          - `qimu-server`：服务端本体。
-          - `deckcraft-cli`：渲染伴随，**必须与 `qimu-server` 放在同一目录**。服务端生成缩略图、编辑预览、导出 PDF 时按「环境变量 `QIMU_DECKCRAFT_CLI` → 本体同目录 → `PATH`」的顺序找它；缺了它服务端能启动，但这些渲染路径会报错。
+          - `qimu-server`：服务端本体（单文件即可运行；缩略图、编辑预览、PDF 导出等渲染都在进程内完成，无伴随程序）。
           - `qimu-server.service`：systemd unit 样例。
           - `VERSION.txt`：本包对应的提交与构建目标（glibc ≤ 2.32，`x86_64`）。
 
@@ -203,8 +190,8 @@ jobs:
 
           unit 里的安装路径（`/opt/qimu-server`）与数据目录按实际部署改；首次启动若要指定初始口令，取消 `QIMU_ADMIN_PASSWORD` 那行的注释并填好，首次启动完成后建议删掉该行再 `daemon-reload`。
           INSTALL_EOF
-          # glibc 需求留证 (信息步, 不设门): 两本体的最高 GLIBC_ 符号版本
-          for b in "dist/$PKG/qimu-server" "dist/$PKG/deckcraft-cli"; do
+          # glibc 需求留证 (信息步, 不设门): 本体的最高 GLIBC_ 符号版本
+          for b in "dist/$PKG/qimu-server"; do
             echo "== $b"
             objdump -T "$b" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 1 || true
           done

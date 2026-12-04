@@ -10,12 +10,15 @@ path = "src/main.rs"
 
 [dependencies]
 qimu-core = { path = "../qimu-core" }
+# In-process DeckCraft rendering (thumbnails / edit preview /
+# PDF export): the server calls the same library functions the
+# client uses instead of spawning deckcraft-cli (2026-12-05).
+qimu-render = { path = "../qimu-render" }
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-tempfile = "3"
 # Install-statistics reporter (contract §4.3): the daily
 # report to the license center is this server's one outbound
 # HTTP call. ureq 2 is already in the workspace tree via
