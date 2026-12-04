@@ -126,7 +126,7 @@ pub(crate) struct WallState {
     /// The card rename editor's last drawn rect: a card press
     /// that starts inside it belongs to the editor (text
     /// selection), never to the card's long-press drag.
-    pub(crate) card_rename_rect: egui::Rect,
+    pub(crate) card_rename_rect: Option<egui::Rect>,
     /// Measured layout heights for the folder-flow
     /// virtualization (see FlowMetrics).
     pub(crate) flow_metrics: FlowMetrics,

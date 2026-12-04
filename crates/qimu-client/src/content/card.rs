@@ -314,7 +314,8 @@ impl App {
                     && i.pointer.interact_pos().is_some_and(|p| {
                         outer.response.rect.contains(p)
                             && !(w.card_rename.is_some()
-                                && w.card_rename_rect.contains(p))
+                                && w.card_rename_rect
+                                    .is_some_and(|r| r.contains(p)))
                     })
             })
         {
@@ -753,7 +754,7 @@ impl App {
                     }
                 })
             });
-        w.card_rename_rect = area.response.rect;
+        w.card_rename_rect = Some(area.response.rect);
         if let Some((_, buf)) = &mut w.card_rename {
             *buf = text;
         }
