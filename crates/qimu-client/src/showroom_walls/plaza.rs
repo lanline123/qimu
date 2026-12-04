@@ -61,10 +61,11 @@ impl App {
         self.inbox_drag_housekeep(ui);
         self.all_order_housekeep(ui);
         // Zone normalisation (org slice convergence,
-        // 2026-12-04): the retired zone values (all / plaza
-        // / groups — an old QIMU_ZONE, a stale writer) land
-        // on the org zone, their successor.
-        if !matches!(self.showroom.zone.as_str(), "org" | "library" | "inbox") {
+        // 2026-12-04): the retired zone values (plaza /
+        // groups — an old QIMU_ZONE, a stale writer) land
+        // on the org zone, their successor. "all" is a
+        // live zone again (restored the same day).
+        if !matches!(self.showroom.zone.as_str(), "all" | "org" | "library" | "inbox") {
             self.showroom.zone = "org".into();
         }
         // One-shot landing correction: a client with no
@@ -97,6 +98,10 @@ impl App {
                     .color(palette_color(TEXT_WEAK)),
             );
             ui.add_space(4.0);
+        }
+        if self.showroom.zone == "all" {
+            self.uni_wall(ui);
+            return;
         }
         if self.showroom.zone == "org" {
             self.org_view(ui);
@@ -296,7 +301,7 @@ impl App {
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
         if matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
-            || (self.org_order_mode()
+            || (self.wall_order_mode()
                 && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
         {
             ui.painter().rect_filled(
@@ -413,7 +418,7 @@ impl App {
         // this card belongs to it, this card alone otherwise
         // (the content wall's CardDrag rule, read in the
         // merged wall's selection space).
-        if self.org_order_mode()
+        if self.wall_order_mode()
             && self.showroom.order_press.is_none()
             && ui.input(|i| {
                 i.pointer.primary_pressed()
@@ -446,7 +451,7 @@ impl App {
         // An armed order drag owns this card's gesture the
         // same way the home zone's drag does: no open, no
         // select — all_wall's resolve performs the drop.
-        let order_armed = self.org_order_mode()
+        let order_armed = self.wall_order_mode()
             && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let deck_armed = matches!(&self.showroom.deck_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())

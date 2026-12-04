@@ -401,6 +401,16 @@ pub(super) enum UndoAction {
     DeckOrderMoved {
         seats: Vec<String>,
     },
+    /// The restored 全部 wall's seat reorder (user
+    /// ruling 2026-12-04): restore the seat list the
+    /// drop replaced — the whole list, as with
+    /// DeckOrderMoved, but through set_uni_seats, the
+    /// 全部 wall's own setter. The two merged walls'
+    /// orders live on separate lists; a restore must
+    /// never write one wall's order into the other's.
+    UniOrderMoved {
+        seats: Vec<String>,
+    },
 }
 
 /// One undo stack entry: the user-readable label the undo
@@ -624,6 +634,12 @@ pub(super) enum RedoAction {
     /// The #10 merged wall's seat reorder: re-apply the
     /// seat list (the whole list, as the undo records it).
     DeckOrderMoved {
+        seats: Vec<String>,
+    },
+    /// The restored 全部 wall's seat reorder: re-apply
+    /// the seat list (the whole list, as the undo
+    /// records it) through set_uni_seats.
+    UniOrderMoved {
         seats: Vec<String>,
     },
 }

@@ -47,6 +47,20 @@ impl App {
             && matches!(self.showroom.all_filter, 0 | 2)
     }
 
+    /// Whether the in-wall order drag is the live deck
+    /// drag on the wall being rendered: the org wall's
+    /// merged mode, or the restored 全部 wall (user
+    /// ruling 2026-12-04 restoring the zone) — the two
+    /// merged walls whose cards reorder in place instead
+    /// of feeding a folder tree. The cards of all four
+    /// sources and the order press's housekeeping read
+    /// this one predicate; each wall's drop still lands
+    /// on its own seat list (all_order_resolve branches
+    /// on the zone).
+    pub(crate) fn wall_order_mode(&self) -> bool {
+        self.org_order_mode() || self.showroom.zone == "all"
+    }
+
     /// The org wall body (showroom_wall's org arm): the
     /// four presentations of the one derived visible set,
     /// picked by the sidebar state. See the module doc.

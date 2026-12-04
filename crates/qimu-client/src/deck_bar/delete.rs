@@ -214,8 +214,16 @@ impl App {
                     // wall-level remove for a share.
                     let mut out = Vec::new();
                     let zone = self.showroom.zone.clone();
+                    // The merged walls' entries carry each
+                    // card's provenance in `_zone`: the org
+                    // wall reads its visible set, the
+                    // restored 全部 wall its four-source
+                    // merge — the resolution below is the
+                    // one arm for both.
                     let all_entries = if zone == "org" {
                         self.all_zone_entries()
+                    } else if zone == "all" {
+                        self.uni_entries()
                     } else {
                         Vec::new()
                     };
@@ -245,7 +253,7 @@ impl App {
                                     });
                                 }
                             }
-                            "org" => {
+                            "org" | "all" => {
                                 let src = all_entries
                                     .iter()
                                     .find(|e| Self::sr_entry_sel_id(e) == id)

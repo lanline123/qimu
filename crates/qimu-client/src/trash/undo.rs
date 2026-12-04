@@ -1271,6 +1271,23 @@ impl App {
                 self.set_all_wall_seats(seats);
                 Ok((vec![], Some(redo)))
             }
+            UndoAction::UniOrderMoved { seats } => {
+                // The DeckOrderMoved arm one wall over:
+                // redo capture is the CURRENT uni seat
+                // list, the restore runs through the 全部
+                // wall's own setter (set_uni_seats), and no
+                // Change slice rides along (the seat list
+                // is part of the 全部 merge's cache
+                // fingerprint).
+                let redo = RedoEntry {
+                    label: label.clone(),
+                    action: RedoAction::UniOrderMoved {
+                        seats: self.uni_seats.clone(),
+                    },
+                };
+                self.set_uni_seats(seats);
+                Ok((vec![], Some(redo)))
+            }
             UndoAction::Ungroup { created, original } => {
                 // Async P3: the split blocks' trash POSTs
                 // ride one chain; the original's local
@@ -2236,6 +2253,17 @@ impl App {
                     seats: self.all_wall_seats.clone(),
                 };
                 self.set_all_wall_seats(seats);
+                Ok((vec![], Some(counter)))
+            }
+            RedoAction::UniOrderMoved { seats } => {
+                // Counter-capture: the CURRENT uni seat
+                // list — the state this redo replaces,
+                // which is what an undo of the redo
+                // restores.
+                let counter = UndoAction::UniOrderMoved {
+                    seats: self.uni_seats.clone(),
+                };
+                self.set_uni_seats(seats);
                 Ok((vec![], Some(counter)))
             }
             RedoAction::Ungroup {

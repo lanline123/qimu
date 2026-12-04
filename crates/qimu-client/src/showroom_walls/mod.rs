@@ -3,6 +3,7 @@
 //! 子模块划分（2026-12-03 拆分；2026-12-04 中转模型收敛改组）：
 //! - `org` — 组织墙：可见集的四种摆法分发（文件夹 / 全组织分组 / 群组 / 合并）。
 //! - `all` — 组织墙的合并集机器：可见集推导、计数与组织卡片（命名沿革见文件头）。
+//! - `allwall` — 全部墙（2026-12-04 恢复）：四源合并集、计数与聚合卡片（uni_* 一族）。
 //! - `plaza` — 服务器列表墙面形态（文件夹平铺/分组）与广场卡片。
 //! - `library` — 我的墙：`library_view` 与本地卡片（本地层，不收敛）。
 //! - `inbox` — 收件墙：收件视图与分享卡片（分享通道，不收敛）。
@@ -14,6 +15,7 @@ use super::*;
 
 mod org;
 mod all;
+mod allwall;
 mod plaza;
 mod library;
 mod inbox;
@@ -21,6 +23,7 @@ mod groups;
 mod review;
 pub(crate) use org::*;
 pub(crate) use all::*;
+pub(crate) use allwall::*;
 pub(crate) use plaza::*;
 pub(crate) use library::*;
 pub(crate) use inbox::*;
@@ -101,12 +104,18 @@ impl App {
     }
 
     pub(super) fn sr_nav_body(&mut self, ui: &mut egui::Ui) {
-        let zones = ["org", "library", "inbox"];
+        // Zone order (restored 2026-12-04): 全部 heads
+        // the row again, as it did before the convergence
+        // retired it. An unknown (legacy) zone value
+        // highlights 组织 — the seat showroom_wall
+        // normalises it to — for the one frame before the
+        // stored value is rewritten.
+        let zones = ["all", "org", "library", "inbox"];
         let active = zones
             .iter()
             .position(|id| *id == self.showroom.zone)
-            .unwrap_or(0);
-        let labels = [tr("组织"), tr("我的"), tr("分享")];
+            .unwrap_or(1);
+        let labels = [tr("全部"), tr("组织"), tr("我的"), tr("分享")];
         ui.horizontal(|ui| {
             if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
                 self.showroom.zone = zones[next].to_string();
@@ -117,6 +126,12 @@ impl App {
                 // Entering a zone lands on its 全部 selection
                 // (user ruling 2026-11-24).
                 match zones[next] {
+                    // Entering 全部 lands on its unfiltered
+                    // merged wall over the four sources'
+                    // lists as they stand — no re-read on
+                    // entry (the 2026-11-30 fix's discipline,
+                    // kept with the wall's restoration).
+                    "all" => self.showroom.uni_filter = 0,
                     // Entering 组织 lands on its unfiltered
                     // merged wall over the visible set's lists
                     // as they stand — no re-read on entry (fix
@@ -139,9 +154,65 @@ impl App {
         ui.add_space(8.0);
         match self.showroom.zone.as_str() {
             // The org arm is the match's default: a legacy
-            // zone value (all / plaza / groups) reads as org
-            // here for the one frame before showroom_wall
+            // zone value (plaza / groups) reads as org here
+            // for the one frame before showroom_wall
             // normalises the stored value.
+            "all" => {
+                // The 全部 sidebar (user ruling 2026-11-30,
+                // restored with the zone 2026-12-04): a
+                // create header, a search box, and the
+                // source filter rows — NO folder tree (the
+                // zone owns no folders; a folder created
+                // here is created with the library scope
+                // and lands in the library tree). The
+                // filter rows are a pure presentation
+                // filter over the merged wall; the zone
+                // itself stays "all".
+                if self.sr_header_row(ui, "全部", ChromeIcon::FolderPlus, tr("新建文件夹")) {
+                    self.sr_new_folder("library");
+                }
+                if matches!(&self.folder_edit, Some(e) if e.target.is_none() && e.parent.is_none())
+                {
+                    self.folder_edit_row(
+                        ui,
+                        0.0,
+                        ChromeIcon::Folder,
+                        palette_color(ICON_TINT),
+                    );
+                    ui.add_space(2.0);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.showroom.uni_search)
+                        .hint_text(tr("搜索"))
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                let counts = self.uni_counts();
+                for (idx, (label, icon)) in [
+                    (tr("全部"), ChromeIcon::Settings),
+                    (tr("公共"), ChromeIcon::Showroom),
+                    (tr("我的"), ChromeIcon::Folder),
+                    (tr("分享"), ChromeIcon::Share),
+                    (tr("群组"), ChromeIcon::Directory),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if tree_row(
+                        ui,
+                        self.showroom.uni_filter == idx,
+                        0.0,
+                        Some(icon),
+                        &format!("{label} · {}", counts[idx]),
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        self.showroom.uni_filter = idx;
+                        self.showroom.stack.pop_to(0);
+                    }
+                }
+            }
             "library" => {
                 if self.sr_header_row(ui, "目录", ChromeIcon::FolderPlus, tr("新建文件夹")) {
                     self.sr_new_folder("library");
@@ -472,6 +543,11 @@ impl App {
                 .inbox_wall_items()
                 .iter()
                 .map(|x| s(x, "item_id"))
+                .collect(),
+            "all" => self
+                .uni_wall_items()
+                .iter()
+                .map(Self::sr_entry_sel_id)
                 .collect(),
             "org" => {
                 if self.showroom.folder_anchor.is_some() {
@@ -1005,6 +1081,85 @@ impl App {
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
     }
 
+    /// Replace the restored 全部 wall's manual seat
+    /// order, persisted under `uni_wall_seats`:
+    /// set_all_wall_seats' discipline on the 全部 wall's
+    /// own list (the setter uni_order_move and its undo /
+    /// redo arms all run through, so a restore can never
+    /// disagree with a drop about where the order lives).
+    pub(super) fn set_uni_seats(&mut self, seats: Vec<String>) {
+        if seats == self.uni_seats {
+            return;
+        }
+        self.uni_seats = seats;
+        save_client_settings(json!({
+            "uni_wall_seats": self.uni_seats.clone(),
+        }));
+    }
+
+    /// Perform the restored 全部 wall's order-drag drop:
+    /// deck_order_move's body over the 全部 merge
+    /// (uni_entries / uni_wall_items) and its own seat
+    /// list — seat the dragged cards in front of
+    /// `before`, or at the visible wall's end when it is
+    /// None; a drop that changes nothing stays silent.
+    /// No deck record is touched: the list is this
+    /// client's view state (see load_uni_wall_seats).
+    pub(super) fn uni_order_move(&mut self, ids: Vec<String>, before: Option<String>) {
+        if let Some(b) = &before {
+            if ids.contains(b) {
+                return;
+            }
+        }
+        let order: Vec<String> = self
+            .uni_entries()
+            .iter()
+            .map(Self::sr_entry_sel_id)
+            .collect();
+        let visible: Vec<String> = self
+            .uni_wall_items()
+            .iter()
+            .map(Self::sr_entry_sel_id)
+            .collect();
+        let mut next: Vec<String> = order
+            .iter()
+            .filter(|id| !ids.contains(id))
+            .cloned()
+            .collect();
+        let at = match &before {
+            Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
+            None => {
+                // The visible wall's end in the full order:
+                // just past its last remaining member.
+                let mut end = next.len();
+                for (idx, id) in next.iter().enumerate() {
+                    if visible.contains(id) {
+                        end = idx + 1;
+                    }
+                }
+                end
+            }
+        };
+        for (k, id) in ids.iter().enumerate() {
+            next.insert(at + k, id.clone());
+        }
+        if next == order {
+            return;
+        }
+        let prev = self.uni_seats.clone();
+        let moved = ids.len();
+        self.set_uni_seats(next);
+        self.push_undo(
+            if moved == 1 {
+                tr("移动演示").to_string()
+            } else {
+                craft_i18n::fmt(tr("移动 {n} 份演示"), &[("n", &moved.to_string())])
+            },
+            UndoAction::UniOrderMoved { seats: prev },
+        );
+        self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
+    }
+
     /// The #10 order drag's per-frame housekeeping (user
     /// ruling 2026-12-02): run the long-press gate of a live
     /// order press — the content wall's gate block, one wall
@@ -1016,7 +1171,7 @@ impl App {
     /// Escape aborts an armed drag. No payload is set:
     /// nothing outside the wall consumes this drag.
     pub(super) fn all_order_housekeep(&mut self, ui: &mut egui::Ui) {
-        if !self.org_order_mode() {
+        if !self.wall_order_mode() {
             self.showroom.order_press = None;
             return;
         }
@@ -1120,9 +1275,15 @@ impl App {
             .clamp(clip.top(), (clip.bottom() - press.size.y).max(clip.top()));
         let ghost = egui::Rect::from_min_size(top_left, press.size);
         paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
-        // Perform the drop on release.
+        // Perform the drop on release — on the restored
+        // 全部 wall the drop lands on that wall's own
+        // seat list, through its own move.
         if target_known && ui.input(|i| i.pointer.any_released()) {
-            self.deck_order_move(press.ids.clone(), before);
+            if self.showroom.zone == "all" {
+                self.uni_order_move(press.ids.clone(), before);
+            } else {
+                self.deck_order_move(press.ids.clone(), before);
+            }
         }
     }
 

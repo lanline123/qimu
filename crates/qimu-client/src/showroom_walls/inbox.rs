@@ -124,7 +124,7 @@ impl App {
         // move now, not a click (move-to-folder, user ruling
         // 2026-12-02).
         if matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
-            || (self.org_order_mode()
+            || (self.wall_order_mode()
                 && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id)))
         {
             ui.painter().rect_filled(
@@ -187,7 +187,7 @@ impl App {
         // this card belongs to it, this card alone otherwise
         // (the content wall's CardDrag rule, read in the
         // merged wall's selection space).
-        if self.org_order_mode()
+        if self.wall_order_mode()
             && self.showroom.order_press.is_none()
             && ui.input(|i| {
                 i.pointer.primary_pressed()
@@ -220,7 +220,7 @@ impl App {
         // An armed order drag owns this card's gesture the
         // same way the home zone's drag does: no open, no
         // select — all_wall's resolve performs the drop.
-        let order_armed = self.org_order_mode()
+        let order_armed = self.wall_order_mode()
             && matches!(&self.showroom.order_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id));
         let inbox_armed = matches!(&self.showroom.inbox_press, Some(p) if p.gate.armed && p.ids.iter().any(|t| t == &id))
             || egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx())

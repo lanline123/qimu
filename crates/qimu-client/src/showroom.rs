@@ -75,6 +75,19 @@ pub(super) struct ShowroomState {
     pub(super) all_filter: usize,
     /// The org zone's sidebar search text (title match).
     pub(super) all_search: String,
+    /// The restored 全部 zone's sidebar source filter
+    /// (user ruling 2026-12-04 restoring the zone the
+    /// same day's convergence retired): 0 = the whole
+    /// four-source merged set, 1 = 公共 only, 2 = 我的
+    /// only, 3 = 分享 only, 4 = 群组 only. The org zone
+    /// took over all_filter / all_search at the
+    /// convergence, so the 全部 zone carries its own
+    /// pair rather than fight over the org seats. A pure
+    /// presentation filter over the merged wall — the
+    /// zone itself stays "all".
+    pub(super) uni_filter: usize,
+    /// The 全部 zone's sidebar search text (title match).
+    pub(super) uni_search: String,
     /// The 分享 (inbox) zone's 待保存 filter (user ruling
     /// 2026-11-30): when on, the inbox wall shows only the
     /// shares not yet saved into my library — the list the
@@ -142,6 +155,8 @@ impl Default for ShowroomState {
             share_source: 0,
             all_filter: 0,
             all_search: String::new(),
+            uni_filter: 0,
+            uni_search: String::new(),
             inbox_unsaved_only: false,
             inbox_press: None,
             group_id: None,

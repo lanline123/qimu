@@ -1053,6 +1053,27 @@ pub(super) fn load_all_wall_seats() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The restored 全部 showroom wall's manual seat order
+/// (user ruling 2026-12-04 restoring the zone): the
+/// load_all_wall_seats shape on its own key
+/// (`uni_wall_seats`). The list starts empty — the org
+/// wall inherited the old `all_wall_seats` list at the
+/// convergence and its drags have rewritten it since,
+/// so the restored wall's order is its own from its
+/// first drop on.
+pub(super) fn load_uni_wall_seats() -> Vec<String> {
+    client_settings()["uni_wall_seats"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Persist the cache index. Returns false when the write failed
 /// (audit2 E-M4: callers used to report "已缓存" unconditionally —
 /// the entry then vanished on restart and its encrypted file

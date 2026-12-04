@@ -611,8 +611,12 @@ impl App {
                         // The org wall follows 我的 (plan
                         // §3): same creation, the product
                         // homed in 我的 and the completion
-                        // line names the destination.
-                        "org" => Some(PasteLanding::LocalWall { from_all: true }),
+                        // line names the destination. The
+                        // restored 全部 wall keeps its own
+                        // pre-convergence ruling (2026-11-30):
+                        // the same landing, from_all naming
+                        // the destination the same way.
+                        "org" | "all" => Some(PasteLanding::LocalWall { from_all: true }),
                         // The other zones are read walls of
                         // other people's decks: no landing.
                         _ => None,

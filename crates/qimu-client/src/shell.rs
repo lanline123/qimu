@@ -556,7 +556,8 @@ impl App {
                 }
                 SrFrame::Wall => {
                     // Zones take the 10 segment (renumber
-                    // 2026-12-01; org convergence 2026-12-04):
+                    // 2026-12-01; org convergence 2026-12-04;
+                    // 全部 restored the same day): 全部 10 /
                     // 组织 10 / 我的 12 / 分享 13. The 我的
                     // and 分享 zones' sidebar sub-views dot
                     // under their zone (12.1–12.4, 13.1–
@@ -612,6 +613,22 @@ impl App {
                                     vec!["演示厅".into(), "分享".into()],
                                 ),
                             },
+                            // The restored 全部 zone (user
+                            // ruling 2026-12-04): the wall
+                            // family's root page — the bare
+                            // 10 it carried before the
+                            // convergence retired it. Its
+                            // sidebar rows are filters, not
+                            // pages, so nothing dots under
+                            // it; the org zone's unfiltered
+                            // seat reads the same family
+                            // number, told apart by the name
+                            // and path beside the number.
+                            "all" => (
+                                "10",
+                                format!("{} · {}", hall, tr("全部")),
+                                vec![hall.into(), tr("全部").into()],
+                            ),
                             // The org zone takes the 10
                             // segment (org slice convergence,
                             // 2026-12-04): the zone page is

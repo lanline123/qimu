@@ -812,6 +812,17 @@ struct App {
     /// client only: no deck record, local or server, is
     /// ever written for it.
     all_wall_seats: Vec<String>,
+    /// The restored 全部 showroom wall's manual seat
+    /// order (user ruling 2026-12-04 restoring the zone):
+    /// the same view-state discipline as all_wall_seats,
+    /// on its own list and its own persisted key
+    /// (`uni_wall_seats`, see load_uni_wall_seats) — the
+    /// org wall inherited all_wall_seats at the
+    /// convergence and its drags have rewritten it since,
+    /// so the two walls can no longer share one list
+    /// without each wall's drops silently reordering the
+    /// other.
+    uni_seats: Vec<String>,
     /// P3 submission chain (design §6.3): pending real-byte
     /// submissions feeding the super approval queue, and the
     /// signed-in user's own submissions for 「我的提交」.
@@ -859,6 +870,12 @@ struct App {
     /// edit changes the fingerprint and the next read
     /// recomputes.
     all_zone_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<Value>>)>>,
+    /// Cache for the restored 全部 zone merge (see
+    /// `uni_entries_cached`): the org merge's cache one
+    /// wall over, on its own slot — the two merges read
+    /// different source sets, so neither may serve the
+    /// other's readers.
+    uni_cache: std::cell::RefCell<Option<(u64, std::rc::Rc<Vec<Value>>)>>,
     my_teams: Vec<Value>,
     library_refs: Vec<Value>,
     my_id: String,
@@ -1467,6 +1484,7 @@ impl App {
             inbox: vec![],
             group_spaces: vec![],
             all_zone_cache: std::cell::RefCell::new(None),
+            uni_cache: std::cell::RefCell::new(None),
             my_teams: vec![],
             library_refs: vec![],
             my_id: String::new(),
@@ -1601,6 +1619,7 @@ impl App {
             show_models: direct_show::ShowModelStore::new(),
             inbox_item_folders: load_inbox_item_folders(),
             all_wall_seats: load_all_wall_seats(),
+            uni_seats: load_uni_wall_seats(),
             winit_window: cc.winit_window().cloned(),
             view_slots: view_slots::ViewSlots::new(),
             index_maintenance_return: None,
