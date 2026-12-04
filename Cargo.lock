@@ -5202,12 +5202,14 @@ dependencies = [
  "craft-xml",
  "deckcraft-model",
  "deckcraft-pptx",
+ "hmac",
  "image",
  "rand 0.8.8",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "ureq 2.12.1",
  "zip 2.6.1",
 ]
 

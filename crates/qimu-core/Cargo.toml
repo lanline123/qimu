@@ -15,6 +15,15 @@ deckcraft-sections = []
 
 [dependencies]
 sha2 = "0.10"
+# Object storage B line (server object storage, design
+# ~/workspace/qimu-objstorage/DESIGN.md §3): the cloud blob
+# backends sign S3 requests with HMAC-SHA256 (hmac over the
+# existing sha2) and speak HTTP through ureq 2 — the same
+# synchronous client the server already uses, so the graph
+# gains no new crate, only these two edges into core. TLS
+# only: the blob layer needs no JSON/charset conveniences.
+hmac = "0.12"
+ureq = { version = "2", default-features = false, features = ["tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -55,6 +64,11 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 # The merge rollback tests inject faults through a second
 # connection to the same database file (schema triggers).
 rusqlite = { version = "0.32", features = ["bundled"] }
+# The stub S3 server in tests/blob_s3.rs verifies client
+# signatures with the same primitives (both already in
+# the tree as core dependencies).
+hmac = "0.12"
+sha2 = "0.10"
 deckcraft-model = { path = "../../vendor/deckcraft/crates/model" }
 deckcraft-pptx = { path = "../../vendor/deckcraft/crates/pptx" }
 # Tests only since Phase 3: the section probe reads parts with it, and
