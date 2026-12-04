@@ -64,6 +64,14 @@ pub(super) struct RouteSnap {
     pub(super) server: String,
     pub(super) token: Option<String>,
     pub(super) session_gen: u64,
+    /// The org-transport cooldown state, read by the UI thread
+    /// at submission (`org_cooldown_active()`): the backoff
+    /// gate is consulted at the worker seat's knock point
+    /// (exec_work_once), never at submission — see the gate
+    /// comment there (gate relocation, 2026-12-04, audit
+    /// violation V1). Chain submissions clear the flag on
+    /// their snapshot (chains are gateless, P3 discipline).
+    pub(super) cooldown_active: bool,
 }
 
 /// What a TM task executes on the worker.
@@ -599,6 +607,19 @@ pub(super) enum SubmitResult {
     Refused(CallFail),
 }
 
+/// The both-absent refusal (no local library AND no active
+/// connection): a purely local state — nothing was ever going
+/// to be knocked — so the verdict is an Http-kind business
+/// string in local terms, never the Transport wording
+/// ("server unreachable, check your network") that blames the
+/// network for a library that simply is not open (copy split,
+/// 2026-12-04 audit). The connection-only refusals keep their
+/// Transport kind: those callers DO hold a local library, and
+/// the missing piece there really is the connection.
+fn both_absent_refused() -> SubmitResult {
+    SubmitResult::Refused(CallFail::Http(tr("当前没有打开的本地库").to_string()))
+}
+
 // ----------------------------------------------------------------
 // The reqwest engine (DESIGN §4, engine 甲)
 // ----------------------------------------------------------------
@@ -799,6 +820,33 @@ pub(super) async fn exec_work_once(
             Err(CallFail::Http(
                 tr("本地库未打开，本次操作已拦下，不会写入服务器").to_string(),
             )),
+        );
+    }
+    // The backoff gate, at the knock point (gate relocation
+    // 2026-12-04, audit violation V1): the order invariant is
+    // the synchronous `call_work`'s, verbatim — local
+    // dispatch first (above), the claimed-write wall next,
+    // and the gate guards ONLY this REST knock, never the
+    // call itself. P1-B had copied the gate into
+    // `remote_submit_work_get`'s submission point, where it
+    // refused locally held indexes and modules wholesale
+    // during every cooldown. The cooldown state arrives in
+    // the submission snapshot (the worker never reads App
+    // state); chain submissions clear the flag (chains are
+    // gateless, P3). GET-only, mirroring `call_k`: write
+    // knocks are never gated here (the write roads carry
+    // their own guards). Returning knocked=false keeps the
+    // drain's ladder bookkeeping identical to a
+    // submission-point Gated — nothing fed, nothing cleared
+    // — and the wording is byte-identical to the submission
+    // gates', so surfaces see no difference for the reads
+    // that really are the server's.
+    if method == "GET" && snap.cooldown_active {
+        return (
+            false,
+            Err(CallFail::Transport(format!(
+                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
+            ))),
         );
     }
     let r = client
@@ -1088,6 +1136,7 @@ impl App {
             server: self.server.clone(),
             token: self.token.clone(),
             session_gen: self.session_gen,
+            cooldown_active: self.org_cooldown_active(),
         }
     }
 
@@ -1394,9 +1443,7 @@ impl App {
         merge_key: Option<&str>,
     ) -> SubmitResult {
         if self.local.is_none() && self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no local library and no active connection".into(),
-            ));
+            return both_absent_refused();
         }
         let snap = self.route_snap();
         let gen = snap.session_gen;
@@ -1431,11 +1478,16 @@ impl App {
     /// own verification re-read must observe the world after
     /// its write, never share a flight that was opened before
     /// it — the language save's re-read is the rider (its
-    /// synchronous seat re-read unconditionally). Guards and
-    /// the backoff gate mirror `remote_submit_get` (with the
-    /// work route's both-absent refusal when `work` is set);
-    /// staleness stays the surface's business, as with the
-    /// query channel.
+    /// synchronous seat re-read unconditionally). Guards
+    /// mirror `remote_submit_get` (with the work route's
+    /// both-absent refusal when `work` is set); the backoff
+    /// gate mirrors it only for the pure-Rest variant — the
+    /// work variant's gate sits at the worker seat's knock
+    /// point (exec_work_once), so a locally held verification
+    /// re-read is answered locally even mid-cooldown (gate
+    /// relocation 2026-12-04, violations V1/V4). Staleness
+    /// stays the surface's business, as with the query
+    /// channel.
     pub(super) fn remote_submit_read_fresh(
         &mut self,
         kind: RemoteKind,
@@ -1445,16 +1497,21 @@ impl App {
     ) -> SubmitResult {
         if work {
             if self.local.is_none() && self.active.is_none() {
-                return SubmitResult::Refused(CallFail::Transport(
-                    "remote: no local library and no active connection".into(),
-                ));
+                return both_absent_refused();
             }
         } else if self.active.is_none() {
             return SubmitResult::Refused(CallFail::Transport(
                 "remote: no active connection".into(),
             ));
         }
-        if self.org_cooldown_active() {
+        // The submission gate guards only the pure-Rest
+        // variant: it has no local dispatch to try first,
+        // exactly like `remote_submit_get`. The work variant
+        // is NOT gated here — its gate sits at the worker
+        // seat's knock point (exec_work_once), after local
+        // dispatch, so a locally held re-read lands locally
+        // even mid-cooldown (gate relocation 2026-12-04).
+        if !work && self.org_cooldown_active() {
             return SubmitResult::Gated(CallFail::Transport(format!(
                 "backoff gate: GET {path} not attempted while the org transport cooldown is running"
             )));
@@ -1506,13 +1563,17 @@ impl App {
     /// requires BOTH stores absent — no local library AND no
     /// active connection, the one state in which the
     /// synchronous call could only knock at an unconfigured
-    /// seed address. The GET backoff gate applies exactly as
-    /// on the Rest path (DESIGN §2.5.2): the worker seat's
-    /// dispatch answers locally-held reads without knocking,
-    /// but a read this library does not hold would fall
-    /// through to REST — the gate is what keeps that knock
-    /// from being paid against a dead server, exactly as
-    /// `call_k` gates the synchronous fallthrough.
+    /// seed address. The GET backoff gate is NOT applied at
+    /// this submission point: it sits at the worker seat's
+    /// knock point (exec_work_once), after local dispatch
+    /// has had its say — exactly as `call_k`'s gate guards
+    /// only the synchronous fallthrough knock, never the
+    /// call itself. (P1-B had copied the gate to this
+    /// submission point, where it refused locally held reads
+    /// wholesale during every cooldown, before dispatch was
+    /// ever asked — gate relocation 2026-12-04, audit
+    /// violation V1. The snapshot carries the cooldown state
+    /// to the worker; see RouteSnap::cooldown_active.)
     pub(super) fn remote_submit_work_get(
         &mut self,
         kind: RemoteKind,
@@ -1520,15 +1581,11 @@ impl App {
         path: String,
     ) -> SubmitResult {
         if self.local.is_none() && self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no local library and no active connection".into(),
-            ));
+            return both_absent_refused();
         }
-        if self.org_cooldown_active() {
-            return SubmitResult::Gated(CallFail::Transport(format!(
-                "backoff gate: GET {path} not attempted while the org transport cooldown is running"
-            )));
-        }
+        // No submission-point backoff gate on this door: the
+        // gate lives at the worker's knock point (see the doc
+        // above and exec_work_once).
         let snap = self.route_snap();
         let key = (format!("work:{path}"), snap.session_gen);
         if let Some(&token) = self.remote.get_flights.get(&key) {
@@ -1591,9 +1648,7 @@ impl App {
         body: Value,
     ) -> SubmitResult {
         if self.local.is_none() && self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no local library and no active connection".into(),
-            ));
+            return both_absent_refused();
         }
         let snap = self.route_snap();
         let token = self.remote.alloc_token();
@@ -1643,11 +1698,19 @@ impl App {
         req: CallReq,
     ) -> SubmitResult {
         if self.local.is_none() && self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no local library and no active connection".into(),
-            ));
+            return both_absent_refused();
         }
-        let snap = self.route_snap();
+        let mut snap = self.route_snap();
+        // Chains never carry the backoff gate (P3 discipline):
+        // the knock-point gate in exec_work_once reads the
+        // snapshot flag, so it is cleared here — the
+        // language-switch application road (LangApply), the
+        // produce pipelines and the cache pull must not be
+        // stopped by a cooldown their legs were never gated
+        // by (gate relocation 2026-12-04: the gate's move to
+        // the knock point must not turn into a new gate on
+        // this door).
+        snap.cooldown_active = false;
         let token = self.remote.alloc_token();
         perf_log(&format!(
             "remote submit token={} kind={:?} gen={}",
@@ -1683,9 +1746,7 @@ impl App {
         job: crate::produce::ProduceJob,
     ) -> SubmitResult {
         if self.local.is_none() && self.active.is_none() {
-            return SubmitResult::Refused(CallFail::Transport(
-                "remote: no local library and no active connection".into(),
-            ));
+            return both_absent_refused();
         }
         self.remote_submit_chain(kind, res_key, CallReq::Produce(Box::new(job)))
     }
@@ -2199,6 +2260,7 @@ mod tests {
             server: String::new(),
             token: None,
             session_gen: gen,
+            cooldown_active: false,
         };
         let req = if rest {
             CallReq::Rest {
@@ -2249,5 +2311,223 @@ mod tests {
         assert!(!writes_coalesce(&old, &queued_write(8, key, true)));
         // The other road (Work vs Rest) never merges.
         assert!(!writes_coalesce(&old, &queued_write(7, key, false)));
+    }
+
+    // --------------------------------------------------------
+    // The backoff gate at the knock point (gate relocation
+    // 2026-12-04, audit violation V1): with the cooldown
+    // armed in the submission snapshot, a Work GET the local
+    // library holds must be answered by local dispatch; a
+    // Work GET it does not hold must stop at the gate with
+    // ZERO server knocks — proven against a counting stub
+    // server, with a disarmed control case proving the
+    // counter really counts.
+    // --------------------------------------------------------
+
+    fn gate_temp_root(tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "qimu-gate-{tag}-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    /// Seed a library holding one unit and one index whose
+    /// head commit pins it (the local_dispatch test module's
+    /// seeding, mirrored). Returns (root, store, unit id,
+    /// index id).
+    fn gate_seed_library(
+        tag: &str,
+    ) -> (
+        std::path::PathBuf,
+        local_store::LocalStore,
+        String,
+        String,
+    ) {
+        use qimu_core::model::{EntryPolicy, IndexEntry};
+        let root = gate_temp_root(tag);
+        let local = local_store::LocalStore::open(&root).unwrap();
+        let (unit_id, index_id) = {
+            let store = local.store.lock().unwrap();
+            let unit = store
+                .create_unit(
+                    "封面",
+                    None,
+                    &local.default_group_id,
+                    &local.owner.display_name,
+                    "zh-CN",
+                    "",
+                )
+                .unwrap();
+            let rend = store
+                .get_or_create_rendition(&unit.id, "standard", "zh-CN")
+                .unwrap();
+            let index = store
+                .create_index(
+                    "演示",
+                    None,
+                    &local.default_group_id,
+                    &local.owner.display_name,
+                    "company",
+                    Vec::new(),
+                )
+                .unwrap();
+            store
+                .create_branch(&index.id, "b1", "main", &local.owner.display_name)
+                .unwrap();
+            store
+                .create_commit(
+                    &index.id,
+                    "b1",
+                    &local.owner.display_name,
+                    "加封面",
+                    vec![IndexEntry {
+                        unit_id: qimu_core::model::Id(unit.id.clone()),
+                        rendition_id: qimu_core::model::Id(rend.id.clone()),
+                        lang: String::new(),
+                        policy: EntryPolicy::FollowLatest,
+                        locked_semver: None,
+                        excerpt_slots: None,
+                        provisional: None,
+                    }],
+                )
+                .unwrap();
+            (unit.id.clone(), index.id.clone())
+        };
+        (root, local, unit_id, index_id)
+    }
+
+    #[test]
+    fn backoff_gate_sits_at_the_knock_point() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // Counting stub server: every accepted connection is
+        // one knock; it answers a bare 200 {} and closes.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (hits2, stop2) = (hits.clone(), stop.clone());
+        let server_thread = std::thread::spawn(move || {
+            while !stop2.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        hits2.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.set_nonblocking(false);
+                        let _ =
+                            stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                        );
+                        let _ = stream.flush();
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        let server = format!("http://127.0.0.1:{port}");
+
+        let (root, local, unit_id, index_id) = gate_seed_library("knock");
+        let local = std::sync::Arc::new(local);
+        let snap = |cooldown_active: bool| RouteSnap {
+            local: Some(local.clone()),
+            server: server.clone(),
+            token: None,
+            session_gen: 0,
+            cooldown_active,
+        };
+        let client = RemoteClient::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let expect_ok = |outcome: &Result<Value, CallFail>, what: &str| {
+            if let Err(f) = outcome {
+                panic!("{what} failed: {}", f.clone().into_string());
+            }
+        };
+
+        // (a) Cooldown armed, locally held index: local
+        // dispatch answers — no knock, no gate.
+        let (knocked, outcome) = rt.block_on(exec_work_once(
+            &client,
+            &snap(true),
+            "GET",
+            &format!("/v1/indexes/{index_id}?branch=main"),
+            None,
+        ));
+        assert!(!knocked, "a locally held index must not knock");
+        expect_ok(&outcome, "local index read");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // (b) Cooldown armed, locally held unit: same.
+        let (knocked, outcome) = rt.block_on(exec_work_once(
+            &client,
+            &snap(true),
+            "GET",
+            &format!("/v1/units/{unit_id}"),
+            None,
+        ));
+        assert!(!knocked, "a locally held unit must not knock");
+        expect_ok(&outcome, "local unit read");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // (c) Cooldown armed, an id this library does NOT
+        // hold (a server-owned unit): local dispatch falls
+        // through (UNHANDLED), the gate stops the knock —
+        // the Gated verdict, and the stub's counter proves
+        // zero knocks happened.
+        let (knocked, outcome) = rt.block_on(exec_work_once(
+            &client,
+            &snap(true),
+            "GET",
+            "/v1/units/not-held-here",
+            None,
+        ));
+        assert!(!knocked, "the gate must stop the knock");
+        match outcome {
+            Err(CallFail::Transport(msg)) => assert!(
+                msg.contains(
+                    "backoff gate: GET /v1/units/not-held-here not attempted"
+                ),
+                "unexpected gate wording: {msg}"
+            ),
+            Err(CallFail::Http(e)) => {
+                panic!("expected the gate's Transport verdict, got Http: {e}")
+            }
+            Ok(_) => panic!("expected the gate's Transport verdict, got Ok"),
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "the gate let a knock through"
+        );
+
+        // (d) Control, cooldown NOT armed: the same read
+        // knocks exactly once and lands the stub's answer —
+        // proving the counter counts, and the gate alone
+        // stopped case (c).
+        let (knocked, outcome) = rt.block_on(exec_work_once(
+            &client,
+            &snap(false),
+            "GET",
+            "/v1/units/not-held-here",
+            None,
+        ));
+        assert!(knocked, "disarmed, the fallthrough must knock");
+        expect_ok(&outcome, "stub read");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = server_thread.join();
+        drop(local);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
