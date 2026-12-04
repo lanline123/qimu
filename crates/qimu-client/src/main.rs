@@ -375,11 +375,6 @@ impl<F> NavStack<F> {
 /// frames in stack order; Confirm is the top-most kind and is the
 /// only one allowed to stack over another overlay (over PageEdit).
 enum Overlay {
-    /// `index_id` is captured when the window opens (audit M2):
-    /// the window renders and acts on that index's detail frame
-    /// only, and closes if a different frame is current — it
-    /// must never silently rebind to whatever detail is open.
-    AllVersions { entry_pos: usize, index_id: String },
     Present(PresentState),
     PageEdit(PageEditState),
     Light(LightState),
@@ -1325,6 +1320,14 @@ struct App {
     /// returns; cleared on every settle and by any fresh
     /// unit opening that is not the dive's.
     pick_version_for: Option<String>,
+    /// The 更换版本 session (user ruling 2026-12-04
+    /// 23:20): Some while an index entry's module #31
+    /// stands open for the version swap — the pick bar
+    /// renders the session's 确认更换 / 取消 bar there.
+    /// Set by the detail's SwapVersion dispatch; cleared
+    /// on every settle, and by the bar itself when its
+    /// frame has closed (stale).
+    version_swap: Option<VersionSwapSession>,
     /// The wall pick's state snapshot taken just before a
     /// card click feeds the selection (Insert / CreateIndex
     /// picks): if the click turns out to be the first half
@@ -1667,6 +1670,7 @@ impl App {
             share_dialog: None,
             create_index_dialog: None,
             pick_version_for: None,
+            version_swap: None,
             pick_click_snap: None,
             pull_dialog: None,
             push_dialog: None,
@@ -3033,9 +3037,6 @@ impl App {
                 Some(Overlay::PickTemplate(_)) => {
                     self.overlays.pop();
                 }
-                Some(Overlay::AllVersions { .. }) => {
-                    self.overlays.pop();
-                }
                 Some(Overlay::DeckInfo(_)) => {
                     self.overlays.pop();
                 }
@@ -3098,111 +3099,6 @@ impl App {
         }
     }
 
-    /// 全部历史版本 (drill retrofit): the old index.more_for
-    /// full-history Window, now an overlay above the detail frame.
-    /// Data comes from the open Detail frame; picking a version
-    /// commits through switch_entry_version and closes.
-    fn all_versions_ui(&mut self, ui: &mut egui::Ui, entry_pos: usize, index_id: &str) -> bool {
-        // Opened against one index's detail frame; if that frame
-        // is no longer current, close instead of rebinding to
-        // whatever detail the user opened meanwhile (audit M2).
-        let frame_matches = matches!(
-            self.index.stack.top(),
-            IndexFrame::Detail(d) if d.index_id == index_id
-        );
-        if !frame_matches {
-            return false;
-        }
-        let entries_now = self.current_entries();
-        let rid = entries_now
-            .get(entry_pos)
-            .map(|e| s(e, "rendition_id"))
-            .unwrap_or_default();
-        let entry_lang = entries_now
-            .get(entry_pos)
-            .map(|e| s(e, "lang"))
-            .unwrap_or_default();
-        let (versions, cur_id) = match self.index.stack.top() {
-            IndexFrame::Detail(d) => {
-                let resolved = d
-                    .detail
-                    .get("resolved_entries")
-                    .and_then(|r| r.as_array())
-                    .and_then(|a| a.get(entry_pos))
-                    .and_then(|re| re.get("resolved"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let cur_id = if resolved.is_object() {
-                    s(&resolved, "id")
-                } else {
-                    String::new()
-                };
-                // #20.1.1 language narrowing (user ruling
-                // 2026-12-03): this window reads the same
-                // candidate set as the card quick strip and
-                // narrows it to the entry's language line
-                // the same way.
-                let versions = index::narrow_versions_to_line(
-                    d.unit_versions.get(&rid).map(|v| &v[..]).unwrap_or(&[]),
-                    &resolved,
-                    d.unit_rendition_lang
-                        .get(&rid)
-                        .map(|x| x.as_str())
-                        .unwrap_or(""),
-                    &entry_lang,
-                );
-                (versions, cur_id)
-            }
-            _ => (Vec::new(), String::new()),
-        };
-        let latest_id = versions.first().map(|v| s(v, "id")).unwrap_or_default();
-        let mut open = true;
-        let mut switch: Option<(String, String, bool)> = None;
-        egui::Window::new("全部历史版本")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(430.0)
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            for v in &versions {
-                                let vid = s(v, "id");
-                                let is_cur = vid == cur_id;
-                                ui.vertical(|ui| {
-                                    if self.thumb_button(ui, &vid, 0, 110.0, is_cur) {
-                                        switch =
-                                            Some((vid.clone(), s(v, "semver"), vid == latest_id));
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "v{} · {} 页",
-                                            s(v, "semver"),
-                                            i(v, "page_count")
-                                        ))
-                                        .small()
-                                        .color(
-                                            palette_color(if is_cur {
-                                                ACCENT_DEEP
-                                            } else {
-                                                TEXT_WEAK
-                                            }),
-                                        ),
-                                    );
-                                });
-                            }
-                        });
-                    });
-            });
-        if let Some((vid, sv, is_latest)) = switch {
-            self.switch_entry_version(entry_pos, &vid, &sv, is_latest);
-            return false;
-        }
-        open
-    }
-
     fn overlay_ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -3211,13 +3107,6 @@ impl App {
     ) -> Option<Overlay> {
         match ov {
             Overlay::Confirm(c) => self.confirm_ui(ui, c),
-            Overlay::AllVersions { entry_pos, index_id } => {
-                if self.all_versions_ui(ui, entry_pos, &index_id) {
-                    Some(Overlay::AllVersions { entry_pos, index_id })
-                } else {
-                    None
-                }
-            }
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
             Overlay::PickTemplate(t) => self.pick_template_ui(ui, t),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),

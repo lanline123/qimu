@@ -1366,18 +1366,12 @@ impl App {
         self.pdf_view = None;
         // Overlays: the DeckInfo overlay snapshots an org showroom
         // item; an armed Confirm would execute against the NEW
-        // context if left open (purge-all above all), and the
-        // all-versions window reads its target from whatever
-        // detail frame is current when it renders — all three go
+        // context if left open (purge-all above all) — both go
         // (audit M2). The folder-delete confirm is an App field
         // with the same exposure and goes too. Page-editor
         // overlays are local work and stay.
-        self.overlays.retain(|o| {
-            !matches!(
-                o,
-                Overlay::DeckInfo(_) | Overlay::Confirm(_) | Overlay::AllVersions { .. }
-            )
-        });
+        self.overlays
+            .retain(|o| !matches!(o, Overlay::DeckInfo(_) | Overlay::Confirm(_)));
         self.folder_delete_confirm = None;
         // Undo stack: entries snapshot the previous context's
         // local operations; an account reset starts the stack

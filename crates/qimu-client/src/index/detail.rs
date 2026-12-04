@@ -1616,10 +1616,8 @@ impl App {
                                         .on_hover_text(tr("打开版本管理，切换这个条目引用的版本"));
                                     blocked_rects.push(version_resp.rect);
                                     if version_resp.clicked() {
-                                        self.overlays.push(Overlay::AllVersions {
-                                            entry_pos: pos,
-                                            index_id: st.index_id.clone(),
-                                        });
+                                        *action = Some(IndexDetailAction::SwapVersion(pos));
+                                        return;
                                     }
                                 },
                             );
@@ -1822,10 +1820,8 @@ impl App {
                                     ));
                                     blocked_rects.push(more_resp.rect);
                                     if more_resp.clicked() && !read_only {
-                                        self.overlays.push(Overlay::AllVersions {
-                                            entry_pos: pos,
-                                            index_id: st.index_id.clone(),
-                                        });
+                                        *action = Some(IndexDetailAction::SwapVersion(pos));
+                                        return;
                                     }
                                 }
                             });
@@ -2304,9 +2300,7 @@ impl App {
                 let rid = s(&entry, "rendition_id");
                 // #20.1.1 language narrowing (user ruling
                 // 2026-12-03): the quick strip offers only
-                // the entry's own language line — the
-                // all-versions window narrows the same set
-                // the same way (main.rs all_versions_ui).
+                // the entry's own language line.
                 let versions = narrow_versions_to_line(
                     st.unit_versions.get(&rid).map(|v| &v[..]).unwrap_or(&[]),
                     &ver,

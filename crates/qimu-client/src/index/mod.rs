@@ -67,6 +67,15 @@ pub(super) enum IndexDetailAction {
         commit: Option<String>,
     },
     OpenUnit(String, usize),
+    /// 条目「更换版本」 (user ruling 2026-12-04 23:20): jump
+    /// to the entry's module #31 on the maintenance return
+    /// ticket, with a VersionSwapSession standing: #31's
+    /// top carries the shared pick bar （确认更换 / 取消）,
+    /// the entry's current version echoes selected in the
+    /// version wall, and the confirm commits through
+    /// switch_entry_version's semantics. The retired
+    /// all-versions popup's replacement.
+    SwapVersion(usize),
     Export(&'static str),
     Commit(Vec<Value>, &'static str),
     Insert(usize),
@@ -1001,6 +1010,33 @@ pub(super) enum PickState {
         /// selection (the feeds prune it).
         versions: Vec<PickVersion>,
     },
+}
+
+/// The 更换版本 session (user ruling 2026-12-04 23:20):
+/// while it stands, the entry's module #31 carries the
+/// shared pick bar with 确认更换 / 取消， and the swap
+/// reads the version the detail points at ON THE ENTRY'S
+/// OWN rendition line (the retired all-versions popup
+/// narrowed to that line; the swap keeps the narrowing).
+/// The jump itself rides the maintenance return ticket
+/// (IndexMaintenanceReturn), so both settles land back on
+/// the entry exactly like 页面维护's return; the session
+/// only names what the bar acts on. A session whose unit
+/// frame has closed (the detail's own back settles the
+/// return through the ticket alone) is stale and dropped
+/// by the bar's next render.
+#[derive(Clone)]
+pub(super) struct VersionSwapSession {
+    pub(super) index_id: String,
+    pub(super) index_name: String,
+    pub(super) entry_pos: usize,
+    pub(super) unit_id: String,
+    pub(super) rendition_id: String,
+    /// The entry's resolved version when the session
+    /// opened (empty when it resolved to none): the echo
+    /// selection in the version wall, and the confirm's
+    /// no-pick fallback on the line.
+    pub(super) current_version_id: String,
 }
 
 /// The create flow's confirm-step dialog state (user ruling

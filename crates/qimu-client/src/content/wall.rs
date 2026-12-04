@@ -112,7 +112,7 @@ impl App {
                         bottom: 14,
                     })
                     .show(ui, |ui| {
-                        if self.pick.is_some() {
+                        if self.pick.is_some() || self.version_swap.is_some() {
                             page_side_frame().show(ui, |ui| self.pick_bar(ui));
                         }
                         // The bind session (user ruling
@@ -449,7 +449,7 @@ impl App {
                 bottom: 14,
             })
             .show(ui, |ui| {
-            if self.pick.is_some() {
+            if self.pick.is_some() || self.version_swap.is_some() {
                 // The pick bar is frame content, not scroll
                 // content: hand the reserve back so the bar
                 // keeps the page's 22px right line unchanged.

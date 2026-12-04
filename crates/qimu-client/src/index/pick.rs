@@ -52,6 +52,16 @@ impl App {
     /// The context bar shown on the content page while a pick mode
     /// (pages / insert) is active.
     pub(crate) fn pick_bar(&mut self, ui: &mut egui::Ui) {
+        // The 更换版本 session's bar (user ruling 2026-12-04
+        // 23:20): while an entry's module #31 stands open for
+        // the swap, the bar is the session's own and nothing
+        // else renders here. (A swap session and a pick never
+        // stand together — both are entered from the index
+        // detail, which only one flow can leave at a time.)
+        if self.version_swap.is_some() {
+            self.version_swap_bar(ui);
+            return;
+        }
         let Some(pick) = self.pick.clone() else {
             return;
         };
@@ -839,6 +849,204 @@ impl App {
     pub(super) fn cancel_pick_version(&mut self) {
         self.pick_version_for = None;
         self.close_unit_detail();
+    }
+
+    /// The 更换版本 bar (user ruling 2026-12-04 23:20): the
+    /// shared pick bar's own frame and discipline — 确认更换
+    /// commits the version the detail points at on the
+    /// entry's line, 取消 / Esc returns changing nothing.
+    /// A session whose frame has closed (the detail's own
+    /// back settles the return through the maintenance
+    /// ticket) is stale: drop it and render nothing.
+    fn version_swap_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(session) = self.version_swap.clone() else {
+            return;
+        };
+        let on_target = matches!(
+            self.content.stack.top(),
+            ContentFrame::Unit(st) if st.unit_id == session.unit_id
+        );
+        if !on_target {
+            self.version_swap = None;
+            return;
+        }
+        // The session's return rides the maintenance
+        // ticket: once the ticket is gone (the detail's
+        // own back settled the return without the bar),
+        // the session is over even if its frame stands
+        // again later — drop it rather than resurrect
+        // the bar over a plain visit.
+        let ticket_live = self.index_maintenance_return.as_ref().is_some_and(|r| {
+            r.index_id == session.index_id && r.entry_pos == session.entry_pos
+        });
+        if !ticket_live {
+            self.version_swap = None;
+            return;
+        }
+        // Esc is the bar's own cancel (the pick states'
+        // discipline): consumed here only while no overlay
+        // is up — an open overlay (a #105 light over the
+        // detail, say) owns the frame's keys first. The
+        // app-level back key stands down for the session
+        // (esc_interaction_active).
+        if self.overlays.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cancel_version_swap();
+            return;
+        }
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Frame::NONE
+            .fill(palette_color(CHIP_BLUE_BG))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(craft_i18n::fmt(
+                            tr("为索引「{name}」更换版本 · 第 {n} 条"),
+                            &[
+                                ("name", session.index_name.as_str()),
+                                ("n", (session.entry_pos + 1).to_string().as_str()),
+                            ],
+                        ))
+                        .strong()
+                        .size(13.0),
+                    );
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if ui.button("取消").clicked() {
+                                cancel = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(tr("确认更换"))
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(ACCENT)
+                                    .corner_radius(6),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                        },
+                    );
+                });
+            });
+        ui.add_space(10.0);
+        if confirm {
+            self.confirm_version_swap();
+        } else if cancel {
+            self.cancel_version_swap();
+        }
+    }
+
+    /// The version the open #31 points at for the swap
+    /// session, read on the ENTRY's own rendition line (the
+    /// retired popup narrowed to that line; the swap keeps
+    /// the narrowing): the card selection when it names a
+    /// version of the line; the line's latest when the
+    /// working card is the pick (the dive's rule — a draft
+    /// is never a lock target); the entry's current version
+    /// when nothing on the line is picked. Err names why no
+    /// version can be read: "no_line" — the line is gone or
+    /// has no published version; "other_line" — the standing
+    /// selection sits on another line (the full-display wall
+    /// lets a click land anywhere; only this line's picks
+    /// count for the entry).
+    fn detail_swap_version(&self, session: &VersionSwapSession) -> Result<PickVersion, &'static str> {
+        let ContentFrame::Unit(st) = self.content.stack.top() else {
+            return Err("no_line");
+        };
+        if st.unit_id != session.unit_id {
+            return Err("no_line");
+        }
+        let rows = rendition_rows(&st.detail);
+        let Some(row) = rows.iter().find(|r| r.rendition_id == session.rendition_id) else {
+            return Err("no_line");
+        };
+        let Some(latest) = row.latest.clone() else {
+            return Err("no_line");
+        };
+        let make = |v: &Value| PickVersion {
+            unit_id: session.unit_id.clone(),
+            rendition_id: row.rendition_id.clone(),
+            version_id: s(v, "id"),
+            semver: s(v, "semver"),
+            locked: s(v, "id") != s(&latest, "id"),
+        };
+        if let Some(vid) = &st.selected_version {
+            if let Some(v) = row.versions.iter().find(|v| &s(v, "id") == vid) {
+                return Ok(make(v));
+            }
+            if st.selected_working_card
+                && row.working.as_ref().is_some_and(|w| &s(w, "id") == vid)
+            {
+                return Ok(make(&latest));
+            }
+            if *vid != session.current_version_id {
+                return Err("other_line");
+            }
+        }
+        // No pick on the line (or the echoed current
+        // version, handled above when it still stands): the
+        // current version when it still stands on the line,
+        // else the line's latest.
+        if let Some(v) = row
+            .versions
+            .iter()
+            .find(|v| s(v, "id") == session.current_version_id)
+        {
+            return Ok(make(v));
+        }
+        Ok(make(&latest))
+    }
+
+    /// The swap bar's 确认更换： commit the pointed-at
+    /// version through switch_entry_version (the line's
+    /// latest restores follow-latest; a historical pick
+    /// locks the entry to it) and return to the index
+    /// detail on the maintenance ticket. A line with
+    /// nothing to point at keeps the session open and says
+    /// why (the dive's discipline).
+    pub(super) fn confirm_version_swap(&mut self) {
+        let Some(session) = self.version_swap.clone() else {
+            return;
+        };
+        match self.detail_swap_version(&session) {
+            Ok(pv) => {
+                self.version_swap = None;
+                self.switch_entry_version(
+                    session.entry_pos,
+                    &pv.version_id,
+                    &pv.semver,
+                    !pv.locked,
+                );
+                if !self.return_from_index_maintenance() {
+                    self.page = Page::Index;
+                }
+            }
+            Err("other_line") => {
+                self.msg = tr("请先点选该条目版本线中的一个版本").to_owned();
+            }
+            Err(_) => {
+                self.msg = tr("该版本线暂无已发布版本，无法指定").to_owned();
+            }
+        }
+    }
+
+    /// The swap bar's 取消 (and Esc): return to the index
+    /// detail on the maintenance ticket, the entry
+    /// untouched. Without a ticket (defensive), close the
+    /// detail and land on the index page.
+    pub(super) fn cancel_version_swap(&mut self) {
+        self.version_swap = None;
+        if !self.return_from_index_maintenance() {
+            self.close_unit_detail();
+            self.page = Page::Index;
+        }
     }
 
     /// One wall-card click in the swap pick: the radio feed

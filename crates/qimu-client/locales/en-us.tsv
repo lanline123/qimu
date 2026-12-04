@@ -1083,3 +1083,6 @@
 	未找到可标记的版本	No markable versions found
 	此产品的材料不可逐条对位，暂不可切换	This product's materials cannot be aligned entry by entry; switching is unavailable for now
 	材料不在本地库，暂不可切换	The materials are not in the local library; switching is unavailable for now
+	确认更换	Confirm change
+	为索引「{name}」更换版本 · 第 {n} 条	Change the version for index "{name}" · entry {n}
+	请先点选该条目版本线中的一个版本	Select a version on this entry's version line first

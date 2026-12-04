@@ -216,6 +216,93 @@ impl App {
                         self.index_maintenance_return = None;
                     }
                 }
+                Some(IndexDetailAction::SwapVersion(entry_pos)) => {
+                    // 更换版本 (user ruling 2026-12-04 23:20):
+                    // the entry's module #31 under the shared
+                    // pick bar — the all-versions popup is
+                    // retired. The jump rides the maintenance
+                    // return ticket like 页面维护's; the
+                    // session names the entry and its line,
+                    // and the opened frame is landed on the
+                    // entry's rendition with its current
+                    // version selected, so the version wall
+                    // echoes it. A failed open drops both the
+                    // ticket and the session.
+                    let (ret, unit_id, rendition_id, version_id, policy) =
+                        match self.index.stack.top() {
+                            IndexFrame::Detail(st) => {
+                                let re = st
+                                    .detail
+                                    .get("resolved_entries")
+                                    .and_then(|rows| rows.as_array())
+                                    .and_then(|rows| rows.get(entry_pos));
+                                let entry = re
+                                    .and_then(|re| re.get("entry"))
+                                    .cloned()
+                                    .unwrap_or(json!({}));
+                                (
+                                    Some(IndexMaintenanceReturn {
+                                        index_id: st.index_id.clone(),
+                                        branch: st.branch.clone(),
+                                        entry_pos,
+                                    }),
+                                    s(&entry, "unit_id"),
+                                    s(&entry, "rendition_id"),
+                                    re.and_then(|re| re.get("resolved"))
+                                        .map(|r| s(r, "id"))
+                                        .unwrap_or_default(),
+                                    re.map(|re| {
+                                        entry_policy_view(&re["entry"], &re["resolved"])
+                                    }),
+                                )
+                            }
+                            _ => (
+                                None,
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                None,
+                            ),
+                        };
+                    let index_name = self.current_index_name();
+                    let swap_index_id = ret
+                        .as_ref()
+                        .map(|r| r.index_id.clone())
+                        .unwrap_or_default();
+                    self.close_unit_detail();
+                    self.index_maintenance_return = ret;
+                    self.version_swap = Some(VersionSwapSession {
+                        index_id: swap_index_id,
+                        index_name,
+                        entry_pos,
+                        unit_id: unit_id.clone(),
+                        rendition_id: rendition_id.clone(),
+                        current_version_id: version_id.clone(),
+                    });
+                    self.open_unit_detail(&unit_id);
+                    let opened = matches!(
+                        self.content.stack.top(),
+                        ContentFrame::Unit(st) if st.unit_id == unit_id
+                    );
+                    if opened {
+                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                            if let Some(policy) = policy {
+                                st.entry_policy = Some(policy);
+                            }
+                            if !rendition_id.is_empty() {
+                                st.selected_rendition = Some(rendition_id);
+                            }
+                            if !version_id.is_empty() {
+                                st.selected_version = Some(version_id);
+                                st.selected_working_card = false;
+                            }
+                        }
+                        self.page = Page::Content;
+                    } else {
+                        self.index_maintenance_return = None;
+                        self.version_swap = None;
+                    }
+                }
                 Some(IndexDetailAction::Export(kind)) => {
                     if let IndexFrame::Detail(st) = self.index.stack.top() {
                         let index = st.detail.get("index").cloned().unwrap_or_default();

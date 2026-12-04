@@ -4773,7 +4773,7 @@ impl App {
     /// sdInfo panel (T5): the four metadata fields of the
     /// user's definition — page count, version, submitter,
     /// visible scope — as a read-only overlay in the
-    /// Confirm / AllVersions form (centered Window; closes
+    /// Confirm form (centered Window; closes
     /// via its X, the close button, or Esc, like its siblings).
     pub(super) fn deck_info_ui(&mut self, ui: &mut egui::Ui, st: DeckInfoState) -> Option<Overlay> {
         let mut open = true;

@@ -388,7 +388,6 @@ impl App {
                     id.name = format!("演示厅 · {} · {view}", st.title);
                     id.path.push(view.to_string());
                 }
-                Overlay::AllVersions { .. } => id.dialog("423", "全部历史版本"),
                 Overlay::PickTemplate(_) => id.dialog("424", "从模板新建"),
                 Overlay::DeckInfo(_) => id.dialog("425", "演示稿信息"),
                 Overlay::InsertOrder(_) => id.dialog("426", "调整插入顺序"),

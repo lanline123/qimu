@@ -854,6 +854,21 @@ impl App {
         if self.pick_version_target().is_some() {
             return true;
         }
+        // The 更换版本 session (user ruling 2026-12-04
+        // 23:20): Esc is the swap bar's own cancel while
+        // the session's #31 stands on top — the pick bar
+        // consumes the key in its render pass, so the
+        // app-level back key stands down. Scoped to the
+        // session's frame: anywhere else the session is
+        // stale and the bar drops it on its next render.
+        if let Some(session) = &self.version_swap {
+            if matches!(
+                self.content.stack.top(),
+                ContentFrame::Unit(st) if st.unit_id == session.unit_id
+            ) {
+                return true;
+            }
+        }
         if self.card_press.is_some() || self.folder_press.is_some() {
             return true;
         }
@@ -1024,7 +1039,7 @@ impl App {
     /// Any overlay or standalone dialog that must shield the
     /// wall from the keyboard Delete shortcut. The overlay
     /// stack covers Confirm / Light / PickTemplate / PageEdit /
-    /// DeckInfo / Present / AllVersions; the rest are the
+    /// DeckInfo / Present; the rest are the
     /// App-level windows and modals drawn beside it, plus the
     /// index detail's pending more-action modal and the
     /// toolbar popup menus. The search-results window is
