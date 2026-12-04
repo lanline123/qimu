@@ -606,6 +606,38 @@ impl Store {
         }
     }
 
+    /// May `actor` disable or re-enable `target`'s account
+    /// (audit G5, user ruling 2026-12-04 15:54)? A super
+    /// anyone; a dept_admin only plain members of their own
+    /// department subtree — never another dept_admin, never
+    /// a super, never anyone outside the subtree or without
+    /// a department; a member nobody. (The super's ban on
+    /// disabling their own live account stays at the route,
+    /// which owns the session identity.)
+    pub fn actor_can_set_member_disabled(
+        &self,
+        actor: &UserRec,
+        target: &UserRec,
+    ) -> SResult<bool> {
+        match OrgRole::parse(&actor.role) {
+            OrgRole::Super => Ok(true),
+            OrgRole::DeptAdmin => {
+                if OrgRole::parse(&target.role) != OrgRole::Member {
+                    return Ok(false);
+                }
+                let own = match actor.dept_id.as_deref() {
+                    Some(d) => d,
+                    None => return Ok(false),
+                };
+                match target.dept_id.as_deref() {
+                    Some(d) => self.dept_within(d, own),
+                    None => Ok(false),
+                }
+            }
+            OrgRole::Member => Ok(false),
+        }
+    }
+
     /// May `actor` manage (create under, rename) department
     /// `dept_id`? A super anywhere; a dept_admin only inside
     /// their own subtree; a member never.

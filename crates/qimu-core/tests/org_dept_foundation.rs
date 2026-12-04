@@ -111,6 +111,42 @@ fn member_add_permit_matrix() {
 }
 
 #[test]
+fn member_disable_permit_matrix() {
+    let (_root, o) = org("disable");
+    // Extra cast: a second dept_admin inside R&D's subtree, a
+    // member in marketing (outside), a member with no dept.
+    let lead2 = o
+        .store
+        .create_user("lead2", "Lead2", "test-password", Some(&o.fe), "dept_admin")
+        .unwrap();
+    let mkt_mem = o
+        .store
+        .create_user("mktmem", "Mkt", "test-password", Some(&o.mkt), "member")
+        .unwrap();
+    let free_mem = o
+        .store
+        .create_user("free", "Free", "test-password", None, "member")
+        .unwrap();
+    let sup = o.store.user_by_id(&o.super_id).unwrap();
+    let lead = o.store.user_by_id(&o.lead_id).unwrap();
+    let mem = o.store.user_by_id(&o.member_id).unwrap();
+    let can = |actor: &qimu_core::store::UserRec, target: &qimu_core::store::UserRec| {
+        o.store.actor_can_set_member_disabled(actor, target).unwrap()
+    };
+    // Super may disable anyone (self-disable is a route rule).
+    assert!(can(&sup, &mem));
+    assert!(can(&sup, &lead));
+    // Dept_admin: plain members of the own subtree only.
+    assert!(can(&lead, &mem));
+    assert!(!can(&lead, &lead2)); // never another dept_admin
+    assert!(!can(&lead, &sup)); // never a super
+    assert!(!can(&lead, &mkt_mem)); // never outside the subtree
+    assert!(!can(&lead, &free_mem)); // never the department-less
+    // Member: nobody.
+    assert!(!can(&mem, &mkt_mem));
+}
+
+#[test]
 fn org_audit_records_who_what_when() {
     let (_root, o) = org("audit");
     let sup = o.store.user_by_id(&o.super_id).unwrap();

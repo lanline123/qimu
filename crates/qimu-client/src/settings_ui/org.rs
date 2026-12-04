@@ -320,6 +320,23 @@ impl App {
                                         if ui.button("调整部门 / 角色").clicked() {
                                             begin_edit_user = Some(u.clone());
                                         }
+                                    } else if !is_super
+                                        && uid != self.my_id
+                                        && s(u, "role") == "member"
+                                    {
+                                        // Dept admin (audit G5): the
+                                        // roster reaching this page is
+                                        // already scoped to their
+                                        // subtree server-side, and the
+                                        // server re-checks the permit
+                                        // on the write itself — plain
+                                        // members only.
+                                        if ui
+                                            .button(if disabled { "启用" } else { "停用" })
+                                            .clicked()
+                                        {
+                                            toggle_disable = Some((uid.clone(), !disabled));
+                                        }
                                     }
                                 },
                             );

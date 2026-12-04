@@ -428,13 +428,26 @@ pub(crate) async fn disable_user(
     Json(req): Json<DisableReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if !OrgRole::parse(&user.role).is_super() {
-        return Err(forbidden());
-    }
-    if id == user.id && req.disabled {
-        return Err(bad("不能停用当前登录的超级管理员账号"));
-    }
     let store = st.store.lock().unwrap();
+    if OrgRole::parse(&user.role).is_super() {
+        if id == user.id && req.disabled {
+            return Err(bad("不能停用当前登录的超级管理员账号"));
+        }
+    } else {
+        // Dept-admin path (audit G5, user ruling 2026-12-04):
+        // a dept_admin disables/re-enables plain members of
+        // their own subtree only — the permit question is
+        // core's `actor_can_set_member_disabled`. A target
+        // that does not exist reads as forbidden, not as an
+        // existence leak.
+        let target = store.user_by_id(&id).map_err(|_| forbidden())?;
+        if !store
+            .actor_can_set_member_disabled(&user, &target)
+            .map_err(bad)?
+        {
+            return Err(forbidden());
+        }
+    }
     store.set_user_disabled(&id, req.disabled).map_err(bad)?;
     let _ = store.record_org_audit(
         &user,
