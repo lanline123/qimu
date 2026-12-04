@@ -2436,4 +2436,83 @@ mod tests {
             .unwrap()
             .is_err());
     }
+
+    /// The wall-cover data half (#20 cover fix, 2026-12-04):
+    /// an import-shaped index — a Locked entry pinned to the
+    /// version the import created — must surface that very
+    /// version as its detail payload's first resolved entry,
+    /// and the cover refinement must keep the anchor for the
+    /// anchor's own language. The refresh pass and
+    /// `App::cover_from_detail` build the wall's cover on
+    /// exactly these two reads; if either ever answers
+    /// empty, every card on the wall renders the plain
+    /// placeholder even though the fill machinery is sound.
+    #[test]
+    fn imported_index_detail_yields_its_pinned_cover_anchor() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let fragment = fragment_bytes();
+        let (index_id, version_id) = {
+            let store = local.store.lock().unwrap();
+            let unit = store
+                .create_unit(
+                    "模块",
+                    None,
+                    &local.default_group_id,
+                    &local.owner.display_name,
+                    "zh",
+                    "",
+                )
+                .unwrap();
+            let rendition = store
+                .get_or_create_rendition(&unit.id, "deck", "zh")
+                .unwrap();
+            let version = store
+                .insert_version(
+                    &rendition.id,
+                    SemVer::parse("1.0.0").unwrap(),
+                    1,
+                    "tester",
+                    "",
+                    &fragment,
+                    "normal",
+                )
+                .unwrap();
+            // The import's entry shape (core import.rs):
+            // Locked to the created version, semver captured,
+            // language stamped from the pinned version.
+            let entry = IndexEntry {
+                unit_id: Id(unit.id.clone()),
+                rendition_id: Id(rendition.id.clone()),
+                lang: "zh".to_string(),
+                policy: EntryPolicy::Locked {
+                    version_id: Id(version.id.clone()),
+                },
+                locked_semver: Some("1.0.0".to_string()),
+                excerpt_slots: None,
+                provisional: None,
+            };
+            let index = store
+                .create_index(
+                    "索引",
+                    None,
+                    &local.default_group_id,
+                    "tester",
+                    "private",
+                    vec![entry],
+                )
+                .unwrap();
+            (index.id.clone(), version.id.clone())
+        };
+        let detail = local.index_detail(&index_id, "main").unwrap();
+        assert_eq!(
+            detail["resolved_entries"][0]["resolved"]["id"],
+            version_id.as_str()
+        );
+        let (cover_vid, fell_back) = local
+            .index_cover_at_lang(&version_id, None, "zh")
+            .unwrap();
+        assert_eq!(cover_vid, version_id);
+        assert!(!fell_back);
+    }
 }

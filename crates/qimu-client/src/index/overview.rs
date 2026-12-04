@@ -1163,6 +1163,21 @@ impl App {
         let virt = total_cards >= FLOW_VIRTUALIZE_MIN;
         let mut open = None;
         egui::ScrollArea::vertical()
+            // No horizontal auto-shrink (the fork egui default
+            // is [true, true]): for a vertical-only area the
+            // DISABLED axis follows the content's width, so a
+            // wall whose widest row is two cards wide parks
+            // its floating bar at that row's right edge —
+            // mid-content — instead of at the content box's
+            // edge the reserve below computes for (#20 scroll
+            // fix, 2026-12-04). The #30 wall never showed it:
+            // its folder rules allocate the full width in
+            // every block, pinning the content's minimum width
+            // to the box. This wall's rows are only as wide as
+            // their cards, so pin the width to the available
+            // box here; the vertical axis keeps its
+            // shrink-to-content behaviour.
+            .auto_shrink([false, true])
             // Right reserve (the content wall's form, user
             // ruling 2026-11-30, extended to this wall
             // 2026-12-02): the floating scroll bar allocates

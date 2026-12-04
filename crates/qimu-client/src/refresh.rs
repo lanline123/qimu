@@ -574,6 +574,27 @@ impl App {
         }
         self.indexes = local.list_indexes();
         self.indexes_gen += 1;
+        // The content-language list loads FIRST in this
+        // function too (the refresh_org discipline, 2026-12-02,
+        // extended here by the #20 cover fix, 2026-12-04):
+        // every presentation resolution below reads the
+        // preference — the showroom rows' head and the cover
+        // pass's (index, language) keys. The pass used to run
+        // BEFORE this load, when lang_options still stood at
+        // its startup default and the preference read as the
+        // built-in fallback head ("zh"): covers were resolved
+        // and keyed under the fallback, the stored list then
+        // landed and re-keyed every lookup to its own head,
+        // and no later automatic pass re-resolved them — on
+        // any install whose stored head is not the fallback,
+        // every wall cover read empty for the whole session
+        // while each code path looked healthy in isolation.
+        // The list's local copy lives in this library's own
+        // settings, so a library switch must re-read it here —
+        // the org sweep that used to carry the load cannot be
+        // relied on (its tail is starved on a standalone
+        // install; see load_content_languages_local).
+        self.load_content_languages_local();
         // The local wall's rows present in the global
         // content-language preference head (wall
         // language-follow fix point 3): the same list head
@@ -596,13 +617,6 @@ impl App {
         // mirroring the REST loop in refresh_all_rest (which skips
         // indexes whose tags are already remembered).
         self.reread_index_meta_local(None);
-        // The content-language list follows the library: its
-        // local copy lives in this library's own settings, so a
-        // library switch must re-read it here — the org sweep
-        // that used to carry the load cannot be relied on (its
-        // tail is starved on a standalone install; see
-        // load_content_languages_local).
-        self.load_content_languages_local();
     }
 
     /// The L5 slice (design §1.1): per-index cover + search-tag
@@ -1023,6 +1037,10 @@ impl App {
     /// entry — while the settings text above still lists
     /// every stored name verbatim.
     pub(super) fn apply_languages_payload(&mut self, v: &Value) {
+        // The priority in force before this payload lands:
+        // compared against the outcome below for the cover
+        // self-healing invalidation.
+        let prev_priority = self.lang_priority_codes();
         if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
             let names: Vec<String> = l
                 .iter()
@@ -1044,6 +1062,24 @@ impl App {
                     })
                     .collect();
             }
+        }
+        // Cover self-healing (#20 cover fix, 2026-12-04):
+        // wall covers are keyed by (index, preference head),
+        // so a payload that actually MOVES the priority
+        // retires every cover resolved under the old head —
+        // clear the map and re-mark the meta slice; the
+        // frame-point pass re-resolves under the new head.
+        // This is the invalidation on_content_language_promoted
+        // performs for the Swap seat, extended to the one
+        // funnel every list load applies through (the local
+        // load, a server list landing, the settings save,
+        // #105's add/remove): a list that lands after a cover
+        // pass already ran can no longer strand the old
+        // head's covers for the rest of the session. A
+        // payload that changes nothing costs nothing.
+        if self.lang_priority_codes() != prev_priority {
+            self.index_covers.clear();
+            self.mark(Change::IndexMeta);
         }
     }
 
