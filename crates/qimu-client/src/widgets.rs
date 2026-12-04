@@ -81,7 +81,7 @@ pub(super) fn confirm_pop(
     confirm_label: &str,
 ) -> ConfirmPopOutcome {
     let width = 252.0;
-    let screen = ctx.screen_rect();
+    let screen = ctx.viewport_rect();
     let x = (anchor.right() - width)
         .max(screen.min.x + 8.0)
         .min((screen.max.x - width - 8.0).max(screen.min.x + 8.0));
