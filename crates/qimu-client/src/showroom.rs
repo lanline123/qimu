@@ -2581,15 +2581,13 @@ impl App {
         if self.normal_here() {
             return;
         }
-        let (item, reorder_changed, saved_copy, view_lang, lang_src_ok, lang_avail) =
+        let (item, reorder_changed, saved_copy, view_lang) =
             match self.showroom.stack.top() {
                 SrFrame::Deck(st) => (
                     st.item.clone(),
                     deck_reorder_changed(st),
                     st.saved_copy.clone(),
                     st.view_lang.clone(),
-                    st.lang_src.is_some(),
-                    st.lang_avail.clone(),
                 ),
                 SrFrame::Wall => return,
             };
@@ -2605,94 +2603,10 @@ impl App {
                 .local_showroom
                 .iter()
                 .any(|item| s(item, "id") == item_id);
-        // 整份语言切换 (lang-switch line C, user ruling
-        // 2026-12-03 14:32: the tool row's Swap slot + a
-        // language menu, the index detail's own form): the
-        // menu lists the deck's bound-language union in
-        // global priority order with the current language
-        // check-marked (the slot itself cannot show it — the
-        // known cost of the icon form). Availability is the
-        // open-time probe's stored outcome; each disabled
-        // state names its own reason. Entering a switch is
-        // also gated on a clean page order: a pending
-        // reorder addresses the original pages, so it is
-        // saved or restored first, never carried across.
-        {
-            let own_lang = deck_own_lang(&item);
-            let cur_lang = view_lang.clone().unwrap_or_else(|| own_lang.clone());
-            let prio = self.lang_priority_codes();
-            let mut avail_sorted: Vec<String> = lang_avail.clone().unwrap_or_default();
-            avail_sorted.sort_by_key(|c| {
-                prio.iter().position(|p| p == c).unwrap_or(usize::MAX)
-            });
-            avail_sorted.dedup();
-            if switched && !own_lang.is_empty() && !avail_sorted.contains(&own_lang) {
-                // The switch back must always be reachable,
-                // even if a later probe's union lost the
-                // deck's own language.
-                avail_sorted.insert(0, own_lang.clone());
-            }
-            let foreign = avail_sorted.iter().any(|c| *c != own_lang);
-            let (swap_enabled, swap_label) = if !lang_src_ok {
-                (false, "切换语言：此演示的页面不可逐条对位，暂不可切换")
-            } else if lang_avail.is_none() {
-                (false, "切换语言：页面不在本地库，暂不可切换")
-            } else if !switched && !foreign {
-                (false, "切换语言：暂无其他语言的绑定页")
-            } else if !switched && reorder_changed {
-                (false, "切换语言：请先另存或恢复未保存的页序调整")
-            } else {
-                (true, "切换语言")
-            };
-            let mut lang_pick: Option<Option<String>> = None;
-            let mut pref_pick: Option<String> = None;
-            if swap_enabled {
-                let resp = self.tool_slot_sized(
-                    ui,
-                    true,
-                    switched,
-                    swap_label,
-                    ChromeIcon::Swap,
-                    24.0,
-                );
-                egui::Popup::menu(&resp).show(|ui| {
-                    ui.set_min_width(156.0);
-                    for code in &avail_sorted {
-                        let name = self.lang_list_name(code);
-                        let label = if *code == cur_lang {
-                            format!("✓ {name}")
-                        } else if *code == own_lang {
-                            format!("{name}（原文）")
-                        } else {
-                            name
-                        };
-                        if ui.add(egui::Button::new(label)).clicked() {
-                            // One pick, two effects (user
-                            // ruling 2026-12-04): the switch
-                            // below, and the pick's promotion
-                            // to the global preference.
-                            pref_pick = Some(code.clone());
-                            lang_pick = Some(if *code == own_lang {
-                                None
-                            } else {
-                                Some(code.clone())
-                            });
-                            ui.close();
-                        }
-                    }
-                });
-            } else {
-                self.tool_slot(ui, false, false, swap_label, ChromeIcon::Swap);
-            }
-            if let Some(pick) = lang_pick {
-                if pick != view_lang {
-                    self.deck_lang_switch(pick);
-                }
-            }
-            if let Some(code) = pref_pick {
-                self.promote_content_language(&code);
-            }
-        }
+        // 整份语言切换：本页的语言座位是顶部工具栏的
+        // 标准 Swap 座位（详情模式，用户 2026-12-04 乙案）——
+        // 此处原自有槽位已撤除，切换与晋升都由座位接管
+        // （index_controls 的 index_toolbar）。
         if self.tool_slot(
             ui,
             from_org && !in_library && !switched,

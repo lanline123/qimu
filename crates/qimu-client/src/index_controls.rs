@@ -262,12 +262,81 @@ impl App {
         let on_index = self.page == Page::Index;
         let editor = on_index && matches!(self.index.stack.top(), IndexFrame::Detail(_));
         let overview = on_index && matches!(self.index.stack.top(), IndexFrame::Overview(_));
-        // A deck detail carries its own Swap seat in its
-        // detail toolbar; while one stands, the toolbar's
-        // seat below stands down entirely so the page keeps
-        // exactly one language seat.
-        let deck_open = self.page == Page::Showroom
+        // Toolbar Swap seat, deck-detail mode (user ruling
+        // 2026-12-04, 乙案): the seat is a standing toolbar
+        // resident like 主页 — on a deck detail it renders
+        // in detail mode and takes the switch over from the
+        // detail toolbar's own Swap slot, which is retired.
+        // The open deck's switch state is read once here,
+        // like the index probe below: its standing view
+        // language, its own language, the probe's available
+        // languages and the pending-reorder gate.
+        let deck_detail = self.page == Page::Showroom
             && matches!(self.showroom.stack.top(), SrFrame::Deck(_));
+        let deck_view_lang = if deck_detail {
+            match self.showroom.stack.top() {
+                SrFrame::Deck(d) => d.view_lang.clone(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let deck_switched = deck_view_lang.is_some();
+        let deck_own = if deck_detail {
+            match self.showroom.stack.top() {
+                SrFrame::Deck(d) => deck_own_lang(&d.item),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
+        let deck_cur_lang = deck_view_lang.clone().unwrap_or_else(|| deck_own.clone());
+        let deck_src_ok = deck_detail
+            && matches!(self.showroom.stack.top(), SrFrame::Deck(d) if d.lang_src.is_some());
+        let deck_avail = if deck_detail {
+            match self.showroom.stack.top() {
+                SrFrame::Deck(d) => d.lang_avail.clone(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let deck_reorder = deck_detail
+            && match self.showroom.stack.top() {
+                SrFrame::Deck(d) => deck_reorder_changed(d),
+                _ => false,
+            };
+        // The deck menu's languages in global priority
+        // order. While switched, the deck's own language
+        // is always present — it is the way back, even if
+        // a later probe's union lost it.
+        let mut deck_langs: Vec<String> = deck_avail.clone().unwrap_or_default();
+        {
+            let prio = self.lang_priority_codes();
+            deck_langs
+                .sort_by_key(|c| prio.iter().position(|p| p == c).unwrap_or(usize::MAX));
+        }
+        deck_langs.dedup();
+        if deck_switched && !deck_own.is_empty() && !deck_langs.contains(&deck_own) {
+            deck_langs.insert(0, deck_own.clone());
+        }
+        let deck_foreign = deck_langs.iter().any(|c| *c != deck_own);
+        // Why the seat cannot open its menu on a deck
+        // detail, when it cannot — the same gates the
+        // retired slot named, in the same order.
+        let deck_tip: Option<&'static str> = if !deck_detail {
+            None
+        } else if !deck_src_ok {
+            Some("此演示的页面不可逐条对位，暂不可切换")
+        } else if deck_avail.is_none() {
+            Some("页面不在本地库，暂不可切换")
+        } else if !deck_switched && !deck_foreign {
+            Some("暂无其他语言的绑定页")
+        } else if !deck_switched && deck_reorder {
+            Some("请先另存或恢复未保存的页序调整")
+        } else {
+            None
+        };
         let (merge_ready, merge_reason) = if on_index {
             match self.index.stack.top() {
                 IndexFrame::Detail(d) => {
@@ -536,9 +605,12 @@ impl App {
             // view-level, read-only — unchanged), and the
             // pick ALSO promotes the picked language to the
             // global content-language preference. With a
-            // deck detail open the seat stands down (the
-            // deck's own Swap slot is that page's seat, with
-            // the same dual effect). Everywhere else the
+            // deck detail open the seat is that page's
+            // switch too (detail mode, the same dual
+            // effect) — the deck detail toolbar's own Swap
+            // slot is retired, so this seat is the page's
+            // only one, and it stays up under the view
+            // slots as well. Everywhere else the
             // seat is the preference's own entry: the menu
             // lists the content-language list in priority
             // order with the check on the standing
@@ -546,11 +618,52 @@ impl App {
             // when a module detail stands open underneath,
             // re-lands it by the new preference.
             let mut lang_pick: Option<Option<String>> = None;
+            let mut deck_pick: Option<Option<String>> = None;
             let mut pref_pick: Option<String> = None;
             let mut global_pick: Option<String> = None;
-            if deck_open {
-                // No seat here: the deck detail's own Swap
-                // slot is this page's language seat.
+            if deck_detail {
+                let swap = if let Some(tip) = deck_tip {
+                    icons.tool_with_tip(
+                        ui,
+                        ChromeIcon::Swap,
+                        "切换语言",
+                        tip,
+                        false,
+                        deck_switched,
+                        true,
+                    )
+                } else {
+                    icons.tool(ui, ChromeIcon::Swap, "切换语言", true, deck_switched, true)
+                };
+                if deck_tip.is_none() {
+                    egui::Popup::menu(&swap).show(|ui| {
+                        ui.set_min_width(156.0);
+                        for code in &deck_langs {
+                            let name = self.lang_list_name(code);
+                            let label = if *code == deck_cur_lang {
+                                format!("✓ {name}")
+                            } else if *code == deck_own {
+                                format!("{name}（原文）")
+                            } else {
+                                name
+                            };
+                            if ui.add(egui::Button::new(label)).clicked() {
+                                // One pick, two effects
+                                // (user ruling 2026-12-04):
+                                // the deck switch below,
+                                // and the pick's promotion
+                                // to the global preference.
+                                pref_pick = Some(code.clone());
+                                deck_pick = Some(if *code == deck_own {
+                                    None
+                                } else {
+                                    Some(code.clone())
+                                });
+                                ui.close();
+                            }
+                        }
+                    });
+                }
             } else if editor {
                 let swap = if let Some(tip) = switch_tip {
                     icons.tool_with_tip(
@@ -650,6 +763,11 @@ impl App {
                 match pick {
                     Some(code) => self.apply_lang_switch(&code),
                     None => self.clear_lang_switch(),
+                }
+            }
+            if let Some(pick) = deck_pick {
+                if pick != deck_view_lang {
+                    self.deck_lang_switch(pick);
                 }
             }
             if let Some(code) = pref_pick {
