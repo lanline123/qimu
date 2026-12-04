@@ -206,11 +206,8 @@ fn submission_chain_transitions() {
     let s = &o.store;
     // Org-tier at gate one: landing is refused by the
     // no-skip rule inside the landing itself.
-    s.insert_submission(
-        &submission("sub1", &o.member_c.id, "pending_dept", "org_public"),
-        "{}",
-    )
-    .unwrap();
+    s.insert_submission(&submission("sub1", &o.member_c.id, "pending_dept", "org_public"), &serde_json::to_string(&empty_manifest()).unwrap())
+        .unwrap();
     let err = s
         .land_submission("sub1", &empty_manifest(), "谁")
         .unwrap_err();
@@ -230,11 +227,8 @@ fn submission_chain_transitions() {
         "rejected"
     );
     // …and from the department gate, but never twice.
-    s.insert_submission(
-        &submission("sub2", &o.member_c.id, "pending_dept", "dept_sub"),
-        "{}",
-    )
-    .unwrap();
+    s.insert_submission(&submission("sub2", &o.member_c.id, "pending_dept", "dept_sub"), &serde_json::to_string(&empty_manifest()).unwrap())
+        .unwrap();
     s.set_submission_rejected("sub2", "部门理由", &o.head_c.id)
         .unwrap();
     assert!(s.set_submission_rejected("sub2", "再次", &o.head_c.id).is_err());
