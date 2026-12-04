@@ -885,6 +885,15 @@ impl App {
         if matches!(self.pick, Some(PickState::Insert { .. })) {
             return true;
         }
+        // The swap pick （模块更换， user ruling 2026-12-04):
+        // the same discipline — at the wall the pick bar
+        // consumes Esc as the swap's cancel; inside the
+        // version dive the pick_version_target arm above has
+        // already claimed the key (the dive steps back to
+        // the wall, the session alive).
+        if matches!(self.pick, Some(PickState::SwapModule { .. })) {
+            return true;
+        }
         // The #105 bind drawer (phase 2): while it matches the
         // open light's page, Esc belongs to it — an armed or
         // pending drag cancels, a bare drawer closes — and

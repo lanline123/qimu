@@ -164,6 +164,23 @@ impl App {
             self.cancel_pick();
             return;
         }
+        // The swap pick's Esc (user ruling 2026-12-04
+        // 23:24): at the wall it cancels the whole swap back
+        // to the index detail, the entry untouched — the
+        // Insert discipline above, consumed here in the
+        // bar's own pass with the app-level back key standing
+        // down (esc_interaction_active). Inside the version
+        // dive the key is already settled at the top of this
+        // fn (the dive's own cancel steps back to the wall,
+        // the session alive) — the layering the spec rules:
+        // #31 Esc → #30 pick, #30 Esc → cancel.
+        if matches!(pick, PickState::SwapModule { .. })
+            && self.overlays.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.cancel_pick();
+            return;
+        }
         // The Bind session's Esc inside a #31 frame (the
         // 2026-12-03 layering, completed on the same
         // 2026-12-04 report's sweep): the wall face
@@ -191,6 +208,7 @@ impl App {
         let mut cancel = false;
         let mut bind_confirm = false;
         let mut create_open = false;
+        let mut swap_confirm = false;
         egui::Frame::NONE
             .fill(palette_color(CHIP_BLUE_BG))
             .corner_radius(8)
@@ -226,6 +244,20 @@ impl App {
                                         selected.len()
                                     ),
                                 })
+                                .strong()
+                                .size(13.0),
+                            );
+                        }
+                        PickState::SwapModule {
+                            index_name,
+                            entry_pos,
+                            ..
+                        } => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "为索引「{index_name}」更换模块 · 将替换第 {} 条",
+                                    entry_pos + 1
+                                ))
                                 .strong()
                                 .size(13.0),
                             );
@@ -331,6 +363,30 @@ impl App {
                                     order = true;
                                 }
                             }
+                            PickState::SwapModule { .. } => {
+                                // 确定 alone on the right (user
+                                // ruling 2026-12-04 23:24): no
+                                // 调整顺序 in this mode — the
+                                // swap takes exactly one module,
+                                // there is no order to adjust.
+                                // Always live: the radio seed
+                                // guarantees a selection (the
+                                // home module at worst, whose
+                                // confirm is a no-op exit).
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(tr("确定"))
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(6),
+                                    )
+                                    .clicked()
+                                {
+                                    swap_confirm = true;
+                                }
+                            }
                             PickState::Bind {
                                 anchor,
                                 selected,
@@ -401,6 +457,8 @@ impl App {
             }
         } else if create_open {
             self.open_create_index_dialog();
+        } else if swap_confirm {
+            self.confirm_swap_module();
         } else if cancel {
             self.cancel_pick();
         } else if insert {
@@ -580,7 +638,7 @@ impl App {
 
     /// The version-dive's target when it is live: the block
     /// whose #31 stands open on top of the wall for the
-    /// Insert / CreateIndex pick (the pick bar renders the
+    /// Insert / CreateIndex / SwapModule pick (the pick bar renders the
     /// dive's confirm bar there). A target whose frame has
     /// closed — the ordinary back button pops the detail
     /// without consulting the bar — reads inactive, which
@@ -590,7 +648,9 @@ impl App {
         let uid = self.pick_version_for.as_ref()?;
         if !matches!(
             self.pick,
-            Some(PickState::Insert { .. }) | Some(PickState::CreateIndex { .. })
+            Some(PickState::Insert { .. })
+                | Some(PickState::CreateIndex { .. })
+                | Some(PickState::SwapModule { .. })
         ) {
             return None;
         }
@@ -728,6 +788,16 @@ impl App {
     /// When the shown line has no published version the
     /// dive stays open and says why.
     pub(super) fn confirm_pick_version(&mut self) {
+        // The swap pick's dive settles the whole swap on
+        // its 确定 (user ruling 2026-12-04 23:24): module
+        // and pointed-at version land in one commit,
+        // straight back to the index — where the Insert /
+        // CreateIndex dive below only records the choice
+        // and returns to the wall pick.
+        if matches!(self.pick, Some(PickState::SwapModule { .. })) {
+            self.confirm_swap_dive();
+            return;
+        }
         let Some(uid) = self.pick_version_for.clone() else {
             return;
         };
@@ -759,6 +829,173 @@ impl App {
     pub(super) fn cancel_pick_version(&mut self) {
         self.pick_version_for = None;
         self.close_unit_detail();
+    }
+
+    /// One wall-card click in the swap pick: the radio feed
+    /// (user ruling 2026-12-04 23:24) — the clicked module
+    /// becomes the selection and the previous one releases;
+    /// clicking the selected card simply re-selects it, so
+    /// the selection can never be emptied from the wall. A
+    /// block that cannot form an entry refuses with the
+    /// sibling picks' message.
+    pub(crate) fn swap_pick_select(&mut self, item: &Value) {
+        if !matches!(self.pick, Some(PickState::SwapModule { .. })) {
+            return;
+        }
+        if self.insert_pick_for_item(item).is_none() {
+            self.msg = "该模块暂无可用版本".into();
+            return;
+        }
+        let uid = s(&item.get("unit").cloned().unwrap_or(json!({})), "id");
+        if let Some(PickState::SwapModule { selected, .. }) = &mut self.pick {
+            *selected = uid;
+        }
+    }
+
+    /// Double-click on a wall card in the swap pick: dive
+    /// into the candidate's #31 to point at the concrete
+    /// version the swapped entry will take (user ruling
+    /// 2026-12-04 23:24). The dived module becomes the
+    /// selection (the radio feed — a dive is a pick of that
+    /// module, pending its version). The detail lands on
+    /// the take the entry will inherit: for the home module
+    /// its current line and resolved version are
+    /// preselected; for any other module its default line
+    /// (the Insert resolution) with nothing preselected —
+    /// an untouched 确定 there reads as the line's latest,
+    /// a follow (detail_pick_version's rule).
+    pub(crate) fn swap_version_dive(&mut self, item: &Value) {
+        let uid = s(&item.get("unit").cloned().unwrap_or(json!({})), "id");
+        if self.insert_pick_for_item(item).is_none() {
+            self.msg = "该模块暂无可用版本".into();
+            return;
+        }
+        let (home, default_rend) = match &self.pick {
+            Some(PickState::SwapModule { home, .. }) => (
+                home.clone(),
+                self.insert_pick_for_item(item).map(|p| p.rendition_id),
+            ),
+            _ => return,
+        };
+        if let Some(PickState::SwapModule { selected, .. }) = &mut self.pick {
+            *selected = uid.clone();
+        }
+        self.open_unit_detail(&uid);
+        let opened = matches!(
+            self.content.stack.top(),
+            ContentFrame::Unit(st) if st.unit_id == uid
+        );
+        if !opened {
+            return;
+        }
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if uid == home.unit_id {
+                st.selected_rendition = Some(home.rendition_id.clone());
+                if !home.version_id.is_empty() {
+                    st.selected_version = Some(home.version_id.clone());
+                }
+                st.selected_working_card = false;
+            } else if let Some(rend) = &default_rend {
+                st.selected_rendition = Some(rend.clone());
+            }
+        }
+        self.pick_version_for = Some(uid);
+    }
+
+    /// The swap pick's wall 确定 (no dive): re-point the
+    /// entry at the selected module on the module's in-use
+    /// take — the entry model's default resolution for a
+    /// fresh reference (pick_entry_json with no version
+    /// choice): follow-latest on the line the wall item
+    /// resolves to, excerpts cleared (they addressed the
+    /// old module's pages). Confirming the home module
+    /// untouched exits without a commit: rebuilding that
+    /// entry from the default resolution would silently
+    /// drop a locked pin to follow-latest.
+    pub(super) fn confirm_swap_module(&mut self) {
+        let Some(PickState::SwapModule {
+            entry_pos,
+            home,
+            selected,
+            ..
+        }) = self.pick.clone()
+        else {
+            return;
+        };
+        if selected == home.unit_id {
+            self.cancel_pick();
+            return;
+        }
+        let Some(pick) = self
+            .units
+            .iter()
+            .find(|u| {
+                s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == selected
+            })
+            .and_then(|u| self.insert_pick_for_item(u))
+        else {
+            self.msg = "该模块暂无可用版本".into();
+            return;
+        };
+        let mut es = self.current_entries();
+        if entry_pos >= es.len() {
+            self.pick = None;
+            self.page = Page::Index;
+            self.msg = "条目已变化，请重新更换".into();
+            return;
+        }
+        es[entry_pos] = pick_entry_json(&pick, None);
+        self.pick = None;
+        self.page = Page::Index;
+        self.commit_entries(es, "模块更换");
+    }
+
+    /// The swap dive's 确定 (the pick bar in the
+    /// candidate's #31): settle module AND the pointed-at
+    /// version in one commit, straight back to the index
+    /// (user ruling 2026-12-04 23:24). The version lands by
+    /// the 更换版本 rule the dive's PickVersion already
+    /// encodes: the line's latest keeps the entry on
+    /// follow-latest for the chosen line, a historical
+    /// version locks it (pick_entry_json). When the shown
+    /// line has no published version the dive stays open
+    /// and says why — the shared dive's guard.
+    pub(super) fn confirm_swap_dive(&mut self) {
+        let Some(uid) = self.pick_version_for.clone() else {
+            return;
+        };
+        let Some(PickState::SwapModule { entry_pos, .. }) = self.pick.clone()
+        else {
+            return;
+        };
+        let Some(pv) = self.detail_pick_version(&uid) else {
+            self.msg = tr("该版本线暂无已发布版本，无法指定").to_owned();
+            return;
+        };
+        let Some(base) = self
+            .units
+            .iter()
+            .find(|u| s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == uid)
+            .and_then(|u| self.insert_pick_for_item(u))
+        else {
+            self.msg = "该模块暂无可用版本".into();
+            return;
+        };
+        let mut es = self.current_entries();
+        if entry_pos >= es.len() {
+            self.pick = None;
+            self.pick_version_for = None;
+            self.close_unit_detail();
+            self.page = Page::Index;
+            self.msg = "条目已变化，请重新更换".into();
+            return;
+        }
+        es[entry_pos] = pick_entry_json(&base, Some(&pv));
+        self.pick = None;
+        self.pick_version_for = None;
+        self.close_unit_detail();
+        self.page = Page::Index;
+        self.commit_entries(es, "模块更换");
     }
 
     pub(crate) fn insert_pick_selected(&self, unit_id: &str) -> bool {

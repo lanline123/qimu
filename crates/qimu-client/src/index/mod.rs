@@ -100,6 +100,15 @@ pub(super) enum IndexDetailAction {
     /// already active, the anchored entry staying the
     /// replace target.
     RePick(usize),
+    /// 模块更换 (user ruling 2026-12-04 23:24, confirmed
+    /// 23:26): the entry card's 页面维护 button, renamed —
+    /// the plain jump into the module's #31 is abolished
+    /// with the name; the click enters the #30 pick (the
+    /// 重选页面 page and machinery) in the single-select
+    /// swap mode (PickState::SwapModule): the entry's
+    /// current module starts selected and located, one
+    /// 确定 re-points THIS entry at the chosen module.
+    SwapModule(usize),
     SwitchVersion(usize, String, String, bool),
     /// Open the historical snapshot wall for one commit
     /// (snapshot design §2.1): the payload is fetched when
@@ -877,6 +886,33 @@ pub(super) enum PickState {
         /// entries are written, and lives and dies with the
         /// block's selection (the feeds prune it).
         versions: Vec<PickVersion>,
+    },
+    /// 模块更换 (user ruling 2026-12-04 23:24, confirmed
+    /// 23:26): the #30 pick in single-select swap mode,
+    /// entered from one entry card's 模块更换 button. The
+    /// session re-points exactly one entry at exactly one
+    /// module: the selection is a radio (a wall click moves
+    /// it, it never empties), the bar carries no 调整顺序,
+    /// and a double-click dives into the candidate's #31
+    /// (bar and session follow) where 确定 settles module
+    /// AND the pointed-at version in one commit, straight
+    /// back to #20.1.1.
+    SwapModule {
+        index_name: String,
+        /// The entry the swap re-points.
+        entry_pos: usize,
+        /// The entry's take at session start — its resolved
+        /// module, line and version: the selection's seed,
+        /// and the dive's preselect when the home module
+        /// itself is dived into. Confirming the home module
+        /// untouched on the wall is a no-op exit, so a
+        /// locked entry's pin can never silently drop to
+        /// follow-latest through a rebuild.
+        home: InsertPick,
+        /// The single selected candidate module (unit id):
+        /// seeded with the home module; a wall click or a
+        /// dive moves it to that card's module.
+        selected: String,
     },
     Bind {
         /// The #105 light the button was clicked in, stashed

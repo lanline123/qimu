@@ -1550,17 +1550,30 @@ impl App {
                                         st.confirm_remove_entry = Some(pos);
                                     }
                                     let uid = s(&entry, "unit_id");
+                                    // 模块更换 (user ruling
+                                    // 2026-12-04 23:24): the
+                                    // button formerly named
+                                    // 页面维护 — its plain jump
+                                    // into the module's #31 is
+                                    // abolished with the name.
+                                    // The click enters the #30
+                                    // pick in single-select swap
+                                    // mode for this entry. It
+                                    // writes the entry, so the
+                                    // switched view greys it
+                                    // with the other entry
+                                    // writes (更换版本's rule).
                                     let maint_resp = ui
                                         .add_enabled(
-                                            !uid.is_empty(),
+                                            !read_only && !uid.is_empty(),
                                             egui::Button::new(
-                                                egui::RichText::new("页面维护").size(11.5),
+                                                egui::RichText::new(tr("模块更换")).size(11.5),
                                             ),
                                         )
-                                        .on_hover_text("跳到内容页编辑这个模块");
+                                        .on_hover_text("到选页页为这个条目更换引用的模块");
                                     blocked_rects.push(maint_resp.rect);
                                     if maint_resp.clicked() {
-                                        *action = Some(IndexDetailAction::OpenUnit(uid, pos));
+                                        *action = Some(IndexDetailAction::SwapModule(pos));
                                         return;
                                     }
                                     if locked {

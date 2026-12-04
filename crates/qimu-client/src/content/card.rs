@@ -64,6 +64,13 @@ impl App {
                         self.insert_pick_selected(&uid)
                     } else if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
                         self.create_index_pick_selected(&uid)
+                    } else if let Some(PickState::SwapModule { selected, .. }) = &self.pick {
+                        // The swap pick's radio (user ruling
+                        // 2026-12-04): exactly one card wears
+                        // the ring — the seeded home module
+                        // until a click or a dive moves the
+                        // selection to another module.
+                        selected == &uid
                     } else if let Some(PickState::Bind { blocks, .. }) = &self.pick {
                         // The bind session's whole-block take
                         // (user ruling 2026-12-03): the ring
@@ -400,6 +407,22 @@ impl App {
             }
         } else if import_locked && (click.clicked() || click.double_clicked()) {
             self.say("该页正在导入成块，完成后再操作");
+        } else if matches!(self.pick, Some(PickState::SwapModule { .. }))
+            && (click.clicked() || click.double_clicked())
+        {
+            // The swap pick's click contract (user ruling
+            // 2026-12-04): a plain click moves the single
+            // selection to this card (the radio feed — the
+            // first half of a double-click feeding it is
+            // harmless, the dive selects the same module);
+            // a double-click dives into the module's #31 to
+            // point at a concrete version, the bar and the
+            // session following it there.
+            if click.double_clicked() {
+                self.swap_version_dive(item);
+            } else {
+                self.swap_pick_select(item);
+            }
         } else if matches!(
             self.pick,
             Some(PickState::CreateIndex { .. }) | Some(PickState::Insert { .. })

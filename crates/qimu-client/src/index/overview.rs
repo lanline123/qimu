@@ -389,6 +389,66 @@ impl App {
                     self.close_unit_detail();
                     self.page = Page::Content;
                 }
+                Some(IndexDetailAction::SwapModule(pos)) => {
+                    // 模块更换 (user ruling 2026-12-04
+                    // 23:24): seed the swap pick with the
+                    // entry's current take, read off the
+                    // detail's own resolved rows the way the
+                    // re-pick seed reads them — the entry's
+                    // module enters selected, the wall
+                    // scroll-locates its card, and a dive
+                    // back into that same module preselects
+                    // the version the entry now resolves to.
+                    let home = match self.index.stack.top() {
+                        IndexFrame::Detail(st) => st
+                            .detail
+                            .get("resolved_entries")
+                            .and_then(|rows| rows.as_array())
+                            .and_then(|rows| rows.get(pos))
+                            .map(|row| {
+                                let entry =
+                                    row.get("entry").cloned().unwrap_or(json!({}));
+                                let resolved =
+                                    row.get("resolved").cloned().unwrap_or(Value::Null);
+                                InsertPick {
+                                    unit_id: s(&entry, "unit_id"),
+                                    rendition_id: s(&entry, "rendition_id"),
+                                    version_id: s(&resolved, "id"),
+                                    semver: s(&resolved, "semver"),
+                                }
+                            }),
+                        _ => None,
+                    };
+                    let Some(home) = home.filter(|h| !h.unit_id.is_empty()) else {
+                        return;
+                    };
+                    // The swapped entry becomes the detail's
+                    // anchored one, so the return lands on it
+                    // (the re-pick dispatch's settling, same
+                    // reason).
+                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
+                        st.entry_anchor = Some(pos);
+                        st.entry_sel.clear();
+                    }
+                    let seed_unit = home.unit_id.clone();
+                    self.pick = Some(PickState::SwapModule {
+                        index_name: self.current_index_name(),
+                        entry_pos: pos,
+                        home,
+                        selected: seed_unit.clone(),
+                    });
+                    self.close_unit_detail();
+                    // Locate the seeded module's card: the
+                    // wall's one-shot scroll target (the
+                    // paste route's mechanism) — the first
+                    // render that builds the card scrolls it
+                    // into view. close_unit_detail leaves the
+                    // wall frame on top of the content stack.
+                    if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
+                        w.scroll_to_unit = Some(seed_unit);
+                    }
+                    self.page = Page::Content;
+                }
                 Some(IndexDetailAction::SwitchVersion(pos, id, semver, is_latest)) => {
                     self.switch_entry_version(pos, &id, &semver, is_latest);
                 }
