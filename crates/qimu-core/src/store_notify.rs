@@ -2318,7 +2318,7 @@ impl Store {
             self.conn
                 .execute(
                     "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
-                    params![asm_id, serde_json::to_string(&next).map_err(db_err)?],
+                    params![asm_id, serde_json::to_string(&next).map_err(|e| e.to_string())?],
                 )
                 .map_err(db_err)?;
             for (pos, old_entry, new_entry) in hits {

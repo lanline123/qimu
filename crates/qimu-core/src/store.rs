@@ -1741,7 +1741,7 @@ pub struct IndexEntriesSnap {
 /// endpoint moving keep the source's filing — they become
 /// cross-module bindings, which the version-id-based
 /// resolution already reads — and are not recorded here.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BindingUnitMove {
     pub binding_id: String,
     pub from_unit_id: String,

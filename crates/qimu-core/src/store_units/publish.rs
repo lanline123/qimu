@@ -1134,18 +1134,6 @@ impl Store {
         if ver.status != "rejected" {
             return Err("只有未通过版本可以恢复".into());
         }
-        // Whether the restore is this row's FIRST publish (a
-        // draft that was marked not-passed before it ever
-        // published): only then is it a formalization the
-        // provisional settle belongs to.
-        let published_ms: i64 = self
-            .conn
-            .query_row(
-                "SELECT published_ms FROM versions WHERE id=?1",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
         // A version published before its rejection keeps its
         // original publish stamp; one that was never published
         // is stamped now — the restore IS its publish.
