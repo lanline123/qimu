@@ -262,7 +262,7 @@ pub(super) fn compose_index_submit_msg(
 /// check mark (user ruling 2026-12-05): light-blue fill
 /// (CHIP_BLUE_BG) + accent bold name. Every other row
 /// is a plain button.
-fn swap_lang_row(label: String, current: bool) -> egui::Button {
+fn swap_lang_row(label: String, current: bool) -> egui::Button<'static> {
     if current {
         egui::Button::new(
             egui::RichText::new(label)
