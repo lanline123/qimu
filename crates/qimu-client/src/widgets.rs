@@ -51,6 +51,99 @@ pub(super) fn dlg_close_x(ui: &mut egui::Ui) -> bool {
     .clicked()
 }
 
+/// One frame of `confirm_pop`: where the pop landed (the
+/// caller registers it as blocked with its surface's hit
+/// arbitration) and which of its two answers was clicked.
+pub(super) struct ConfirmPopOutcome {
+    pub rect: egui::Rect,
+    pub confirmed: bool,
+    pub cancelled: bool,
+}
+
+/// Anchored confirmation popover — the prototype's .del-pop,
+/// modernized (2026-12-04): a small floating panel hung 8px
+/// under the control that armed it, right-aligned to it.
+/// Modern flat surface on the site scale: PANEL_BG fill, 1px
+/// FIELD_BORDER stroke, radius 6, a soft shadow; a strong
+/// 13px question over a 12px weak explanation, then a
+/// right-aligned row of the shared button family — ghost
+/// 取消, danger-filled confirm. Presentation only, by
+/// contract: the caller owns the armed state and acts on the
+/// outcome; the pop never dismisses or commits on its own
+/// (no outside-click close — the prototype pop closes from
+/// its own buttons or by being replaced, and so does this).
+pub(super) fn confirm_pop(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: egui::Rect,
+    title: &str,
+    body: &str,
+    confirm_label: &str,
+) -> ConfirmPopOutcome {
+    let width = 252.0;
+    let screen = ctx.screen_rect();
+    let x = (anchor.right() - width)
+        .max(screen.min.x + 8.0)
+        .min((screen.max.x - width - 8.0).max(screen.min.x + 8.0));
+    let pos = egui::pos2(x, anchor.bottom() + 8.0);
+    let mut outcome = ConfirmPopOutcome {
+        rect: egui::Rect::NOTHING,
+        confirmed: false,
+        cancelled: false,
+    };
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            let inner = egui::Frame::new()
+                .fill(palette_color(PANEL_BG))
+                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(12))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 8],
+                    blur: 24,
+                    spread: 0,
+                    color: if LIGHT_THEME.get() {
+                        egui::Color32::from_rgba_unmultiplied(20, 25, 40, 32)
+                    } else {
+                        egui::Color32::from_black_alpha(110)
+                    },
+                })
+                .show(ui, |ui| {
+                    ui.set_width(width - 24.0);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.label(
+                        egui::RichText::new(title)
+                            .strong()
+                            .size(13.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(body)
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if btn_danger(ui, confirm_label).clicked() {
+                            outcome.confirmed = true;
+                        }
+                        if btn_weak(ui, tr("取消")).clicked() {
+                            outcome.cancelled = true;
+                        }
+                    });
+                });
+            outcome.rect = inner.response.rect;
+        });
+    outcome
+}
+
 /// Ink compensation for the hand-painted #7c title-bar name
 /// (diagnosis 2026-11-30): the name's layout box already sits
 /// exactly on the bar's centre line, but the glyph ink rides

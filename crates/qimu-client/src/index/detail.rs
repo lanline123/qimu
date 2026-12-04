@@ -1339,6 +1339,11 @@ impl App {
         let live = live.as_ref();
 
         let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+        // The 删除 button's rect, captured in the chip row
+        // below: the armed remove-confirmation pop hangs
+        // from it (drawn after the frame, at the bottom of
+        // this function).
+        let mut delete_anchor: Option<egui::Rect> = None;
         let mut strip_pick: Option<String> = None;
         let frame_resp = card_frame_square()
             .inner_margin(egui::Margin {
@@ -1540,6 +1545,7 @@ impl App {
                                         )
                                         .on_hover_text("从这个索引移除这个条目（模块保留）");
                                     blocked_rects.push(delete_resp.rect);
+                                    delete_anchor = Some(delete_resp.rect);
                                     if delete_resp.clicked() {
                                         st.confirm_remove_entry = Some(pos);
                                     }
@@ -1675,45 +1681,6 @@ impl App {
                                 .color(palette_color(TEXT_WEAK)),
                         );
                     }
-                    if let Some(live) = live {
-                        if st.confirm_remove_entry == Some(pos) {
-                            ui.add_space(4.0);
-                            let entry_name = unit_name.as_str();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "删除条目「{entry_name}」？"
-                                ))
-                                .strong()
-                                .size(12.5),
-                            );
-                            ui.label(
-                                egui::RichText::new(
-                                    "只从这个索引里移除这一个条目，内容库里的模块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。",
-                                )
-                                .size(12.0)
-                                .color(palette_color(TEXT_WEAK)),
-                            );
-                            ui.horizontal(|ui| {
-                                let cancel_resp = btn_weak(ui, "取消");
-                                blocked_rects.push(cancel_resp.rect);
-                                if cancel_resp.clicked() {
-                                    st.confirm_remove_entry = None;
-                                }
-                                let confirm_resp = btn_danger(ui, "确认删除");
-                                blocked_rects.push(confirm_resp.rect);
-                                if confirm_resp.clicked() {
-                                    let mut es = live.entries.to_vec();
-                                    es.remove(pos);
-                                    *action = Some(IndexDetailAction::Commit(
-                                        es,
-                                        "删除条目",
-                                    ));
-                                    st.confirm_remove_entry = None;
-                                    return;
-                                }
-                            });
-                        }
-                    }
                     // Version quick strip (prototype
                     // .entry-quick): one small card per
                     // version of the entry's line, new
@@ -1838,6 +1805,39 @@ impl App {
             });
             });
         });
+        // Entry-remove confirmation (prototype .del-pop,
+        // modernized 2026-12-04): the shared confirm_pop
+        // floats under the card's 删除 button instead of
+        // the old in-flow block, so arming it no longer
+        // grows the card. Presentation only — the armed
+        // state, the cancel path and the commit are the
+        // pre-modernization ones, verbatim.
+        if st.confirm_remove_entry == Some(pos) {
+            if let (Some(l), Some(anchor)) = (live, delete_anchor) {
+                let pop = confirm_pop(
+                    ui.ctx(),
+                    egui::Id::new(("entry_del_pop", pos)),
+                    anchor,
+                    &craft_i18n::fmt(
+                        tr("删除条目「{name}」？"),
+                        &[("name", &unit_name)],
+                    ),
+                    tr("只从这个索引里移除这一个条目，内容库里的模块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。"),
+                    tr("确认删除"),
+                );
+                blocked_rects.push(pop.rect);
+                st.remove_pop_rect = Some(pop.rect);
+                if pop.cancelled {
+                    st.confirm_remove_entry = None;
+                }
+                if pop.confirmed {
+                    let mut es = l.entries.to_vec();
+                    es.remove(pos);
+                    *action = Some(IndexDetailAction::Commit(es, "删除条目"));
+                    st.confirm_remove_entry = None;
+                }
+            }
+        }
         EntryCardOutcome {
             rect: frame_resp.response.rect,
             blocked: blocked_rects,
@@ -2251,6 +2251,11 @@ impl App {
                 insert_bar(ui, 0, action, st.insert_choice, st.pinned_seam == Some(0));
             insert_rects.push((0, first_insert));
             content_rects.push(first_insert);
+            // The armed entry-remove pop re-registers its
+            // rect as its card renders (entry_card, below);
+            // start each pass clear so a disarmed pop
+            // leaves nothing behind.
+            st.remove_pop_rect = None;
             for (pos, re) in resolved.iter().enumerate() {
                 let entry = re.get("entry").cloned().unwrap_or(json!({}));
                 // This row's switch disposition (langswitch
@@ -2423,8 +2428,10 @@ impl App {
                 // Shift. A release that ends an armed drag is
                 // suppressed — the drag already spoke for it.
                 let interact_pos = ui.input(|i| i.pointer.interact_pos());
-                let over_child = interact_pos
-                    .is_some_and(|p| blocked_rects.iter().any(|rect| rect.contains(p)));
+                let over_child = interact_pos.is_some_and(|p| {
+                    blocked_rects.iter().any(|rect| rect.contains(p))
+                        || st.remove_pop_rect.is_some_and(|rect| rect.contains(p))
+                });
                 if !over_child {
                     let resp = ui.interact(
                         card_rect,
@@ -2540,7 +2547,13 @@ impl App {
                 let release = ui.input(|i| i.pointer.interact_pos());
                 if let (Some(o), Some(r)) = (origin, release) {
                     let viewport = ui.clip_rect();
-                    let on_content = content_rects.iter().any(|rect| rect.contains(o))
+                    // A click on the armed remove pop is a
+                    // click on content, never a blank click.
+                    let on_pop = st
+                        .remove_pop_rect
+                        .is_some_and(|rect| rect.contains(o) || rect.contains(r));
+                    let on_content = on_pop
+                        || content_rects.iter().any(|rect| rect.contains(o))
                         || content_rects.iter().any(|rect| rect.contains(r));
                     if viewport.contains(o)
                         && viewport.contains(r)
@@ -2675,11 +2688,20 @@ impl App {
                     && ui.input(|i| i.pointer.primary_pressed())
                 {
                     if let Some(origin) = ui.input(|i| i.pointer.press_origin()) {
-                        if let Some((cp, rect)) = card_rects
+                        // A press that starts on the armed
+                        // remove pop belongs to the pop, not
+                        // to the card it floats over.
+                        let mut hit = card_rects
                             .iter()
                             .find(|(_, r)| r.contains(origin))
-                            .copied()
+                            .copied();
+                        if st
+                            .remove_pop_rect
+                            .is_some_and(|rect| rect.contains(origin))
                         {
+                            hit = None;
+                        }
+                        if let Some((cp, rect)) = hit {
                             let title = resolved
                                 .get(cp)
                                 .and_then(|r| r.get("unit_name"))

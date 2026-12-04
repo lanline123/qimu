@@ -552,9 +552,17 @@ pub(super) struct IndexDetailState {
     pub(super) commit_graph: Option<Result<Value, String>>,
     /// Entry-wall remove confirmation (prototype .del-pop
     /// inrow, drill re-audit N2): the entry position whose
-    /// inline 删除 confirmation is armed. The card's × only
-    /// arms it; the removal commits from the pop's 确认删除.
+    /// remove-confirmation pop is armed. The card's 删除
+    /// button only arms it; the removal commits from the
+    /// pop's 确认删除 (modernized floating pop, 2026-12-04).
     pub(super) confirm_remove_entry: Option<usize>,
+    /// Screen rect of the armed remove pop, rewritten by
+    /// entry_card on every frame it draws the pop and
+    /// cleared by the wall at the top of each card pass:
+    /// the wall's click / blank-click / long-press
+    /// arbitration treats it as blocked, so the floating
+    /// pop never falls through to the cards beneath it.
+    pub(super) remove_pop_rect: Option<egui::Rect>,
     /// Insert-strip choice (paste plan §2.3): the strip
     /// position whose click found in-app clipboard pages
     /// waiting — the strip renders its two-way choice
@@ -686,6 +694,7 @@ impl IndexDetailState {
             tag_snapshots: Default::default(),
             commit_graph: None,
             confirm_remove_entry: None,
+            remove_pop_rect: None,
             insert_choice: None,
             pinned_seam: None,
             entry_anchor: None,

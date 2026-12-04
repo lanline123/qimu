@@ -436,6 +436,8 @@
 	确认修改	Confirm changes
 	确认修改密码	Confirm password change
 	确认删除	Confirm deletion
+	删除条目「{name}」？	Remove entry "{name}"?
+	只从这个索引里移除这一个条目，内容库里的模块不受影响；删除会生成一条提交，可在下方提交图 / 历史版本里找回。	This removes just this one entry from this index; the module in the content library is not affected. The removal creates a commit, so you can find it again in the commit graph / version history below.
 	确认删除产品	Confirm product deletion
 	确认删除文件夹	Confirm folder deletion
 	确认新密码	Confirm new password
