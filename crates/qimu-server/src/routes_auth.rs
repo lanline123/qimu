@@ -1,4 +1,5 @@
 use super::*;
+use qimu_core::store_org::OrgRole;
 
 // ---------------- auth & profile ----------------
 
@@ -216,12 +217,40 @@ pub(crate) async fn org(State(st): State<St>, headers: HeaderMap) -> Api<Value> 
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
     let departments = store.list_departments().map_err(bad)?;
-    let users = if user.role == "member" {
-        Value::Array(vec![])
-    } else {
-        json!(store.list_users().map_err(bad)?)
+    // Roster scope is enforced here, not left to the client:
+    // a member gets no roster at all, a dept_admin only their
+    // own subtree's members, a super the whole company.
+    let users = match OrgRole::parse(&user.role) {
+        OrgRole::Member => Value::Array(vec![]),
+        OrgRole::Super => json!(store.list_users().map_err(bad)?),
+        OrgRole::DeptAdmin => {
+            let own = user.dept_id.clone().unwrap_or_default();
+            let mut kept = Vec::new();
+            for u in store.list_users().map_err(bad)? {
+                let in_scope = match u.dept_id.as_deref() {
+                    Some(d) => store.dept_within(d, &own).map_err(bad)?,
+                    None => false,
+                };
+                if in_scope {
+                    kept.push(u);
+                }
+            }
+            json!(kept)
+        }
     };
     Ok(Json(json!({ "departments": departments, "users": users })))
+}
+
+/// GET /v1/org/audit — the organisation-management audit
+/// trail (super only). Newest first, capped.
+pub(crate) async fn org_audit(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if !OrgRole::parse(&user.role).is_super() {
+        return Err(forbidden());
+    }
+    let store = st.store.lock().unwrap();
+    let rows = store.list_org_audit(200).map_err(bad)?;
+    Ok(Json(json!({ "audit": rows })))
 }
 
 pub(crate) fn contact_rows(
@@ -293,7 +322,7 @@ pub(crate) async fn create_dept(
     Json(req): Json<DeptReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role == "member" {
+    if !OrgRole::parse(&user.role).can_manage_org() {
         return Err(forbidden());
     }
     let store = st.store.lock().unwrap();
@@ -304,19 +333,18 @@ pub(crate) async fn create_dept(
         // Department scope (audit H1, same root as create_user):
         // a dept_admin grows the tree only inside their own
         // subtree — never at the root, never under another
-        // department.
-        if user.role == "dept_admin" {
-            let own = user.dept_id.as_deref().ok_or_else(forbidden)?;
-            if !store.dept_within(pid, own).map_err(bad)? {
-                return Err(forbidden());
-            }
+        // department. The scope question itself is core's
+        // `actor_can_manage_dept` (relay-model foundation).
+        if !store.actor_can_manage_dept(&user, pid).map_err(bad)? {
+            return Err(forbidden());
         }
-    } else if user.role == "dept_admin" {
+    } else if !OrgRole::parse(&user.role).is_super() {
         return Err(forbidden());
     }
     let d = store
         .create_department(&req.name, req.parent_id.as_deref())
         .map_err(bad)?;
+    let _ = store.record_org_audit(&user, "dept.create", &d.id, &req.name);
     Ok(Json(json!(d)))
 }
 
@@ -335,43 +363,56 @@ pub(crate) async fn create_user(
     Json(req): Json<CreateUserReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role == "member" {
+    let actor_role = OrgRole::parse(&user.role);
+    if !actor_role.can_manage_org() {
         return Err(forbidden());
     }
     // Role ceiling (audit H1): the requested role is validated
     // as an enum and clamped by the caller's own role — only a
     // super may mint another super or a dept_admin; a dept_admin
     // mints members only, and only into their own department
-    // subtree. (Core create_user re-validates the enum as the
-    // last line.)
+    // subtree. The whole permit question — role ceiling and
+    // department scope together — is core's
+    // `actor_can_add_member` (relay-model foundation); core
+    // create_user re-validates the role enum as the last line.
     let role = req.role.as_deref().unwrap_or("member");
     if !matches!(role, "member" | "dept_admin" | "super") {
         return Err(bad(format!("未知角色：{role}")));
     }
-    if role != "member" && user.role != "super" {
-        return Err(forbidden());
-    }
     let store = st.store.lock().unwrap();
-    if user.role == "dept_admin" {
-        match (req.dept_id.as_deref(), user.dept_id.as_deref()) {
-            (Some(d), Some(own)) => {
-                if !store.dept_within(d, own).map_err(bad)? {
-                    return Err(forbidden());
-                }
-            }
-            (Some(_), None) => return Err(forbidden()),
-            _ => {}
-        }
+    // A dept_admin's adds always land inside their own
+    // department: a missing department in the request means
+    // their own, never "no department".
+    let dept_owned: Option<String> = match (req.dept_id.as_deref(), actor_role) {
+        (None, OrgRole::DeptAdmin) => user.dept_id.clone(),
+        (d, _) => d.map(str::to_string),
+    };
+    if !store
+        .actor_can_add_member(&user, dept_owned.as_deref(), OrgRole::parse(role))
+        .map_err(bad)?
+    {
+        return Err(forbidden());
     }
     let u = store
         .create_user(
             &req.username,
             &req.display_name,
             &req.password,
-            req.dept_id.as_deref(),
+            dept_owned.as_deref(),
             role,
         )
         .map_err(bad)?;
+    let _ = store.record_org_audit(
+        &user,
+        "user.create",
+        &u.id,
+        &format!(
+            "{} · {} · {}",
+            u.username,
+            role,
+            dept_owned.as_deref().unwrap_or("")
+        ),
+    );
     Ok(Json(json!(u)))
 }
 
@@ -387,7 +428,7 @@ pub(crate) async fn disable_user(
     Json(req): Json<DisableReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role != "super" {
+    if !OrgRole::parse(&user.role).is_super() {
         return Err(forbidden());
     }
     if id == user.id && req.disabled {
@@ -395,6 +436,12 @@ pub(crate) async fn disable_user(
     }
     let store = st.store.lock().unwrap();
     store.set_user_disabled(&id, req.disabled).map_err(bad)?;
+    let _ = store.record_org_audit(
+        &user,
+        if req.disabled { "user.disable" } else { "user.enable" },
+        &id,
+        "",
+    );
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -410,17 +457,15 @@ pub(crate) async fn rename_dept(
     Json(req): Json<RenameDeptReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role == "member" {
+    if !OrgRole::parse(&user.role).can_manage_org() {
         return Err(forbidden());
     }
     let store = st.store.lock().unwrap();
-    if user.role == "dept_admin" {
-        let own = user.dept_id.as_deref().ok_or_else(forbidden)?;
-        if !store.dept_within(&id, own).map_err(bad)? {
-            return Err(forbidden());
-        }
+    if !store.actor_can_manage_dept(&user, &id).map_err(bad)? {
+        return Err(forbidden());
     }
     store.rename_department(&id, &req.name).map_err(bad)?;
+    let _ = store.record_org_audit(&user, "dept.rename", &id, &req.name);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -437,7 +482,7 @@ pub(crate) async fn update_user_org(
     Json(req): Json<UpdateUserOrgReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role != "super" {
+    if !OrgRole::parse(&user.role).is_super() {
         return Err(forbidden());
     }
     if id == user.id && req.role != "super" {
@@ -452,6 +497,16 @@ pub(crate) async fn update_user_org(
     let updated = store
         .update_user_org(&id, dept_opt, &req.role)
         .map_err(bad)?;
+    let _ = store.record_org_audit(
+        &user,
+        "user.update_org",
+        &id,
+        &format!(
+            "{} · {}",
+            updated.role,
+            updated.dept_id.as_deref().unwrap_or("")
+        ),
+    );
     Ok(Json(json!(updated)))
 }
 

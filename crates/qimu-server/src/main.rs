@@ -896,6 +896,7 @@ async fn main() {
         )
         .route("/v1/me/profile", axum::routing::put(put_profile))
         .route("/v1/org", get(org))
+        .route("/v1/org/audit", get(org_audit))
         .route("/v1/org/contacts", get(org_contacts))
         .route("/v1/org/departments", post(create_dept))
         .route("/v1/org/departments/:id/rename", post(rename_dept))

@@ -430,7 +430,19 @@ impl App {
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(10.0);
-            ui.label(egui::RichText::new("创建新成员账号").strong().size(13.5));
+            ui.label(
+                egui::RichText::new(if is_super {
+                    "创建新成员账号"
+                } else {
+                    // A dept_admin's form is the relay model's
+                    // "add an employee to my department" door:
+                    // role and department are already clamped to
+                    // member + own subtree above and server-side.
+                    "添加本部门员工"
+                })
+                .strong()
+                .size(13.5),
+            );
             ui.add_space(6.0);
             if !is_super {
                 self.settings.user_role_pick = "member".into();

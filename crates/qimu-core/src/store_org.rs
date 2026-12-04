@@ -7,7 +7,79 @@
 use crate::auth::{hash_password, new_id, new_token, now_ms, verify_password};
 use crate::store::*;
 use rusqlite::{params, OptionalExtension};
+use serde::Serialize;
 use std::collections::HashSet;
+
+// ---------- roles: the single determination point ----------
+
+/// The three organisation roles of the relay model (PLAN §2).
+/// Storage stays the TEXT column it has always been; every
+/// privilege question in core and the server goes through this
+/// enum instead of comparing role strings at the call site, so
+/// a new check lands here once and every later line (review
+/// chain, visibility derivation) reuses it. Parsing is
+/// fail-closed: an unknown string reads as `Member`, never as
+/// a privileged role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrgRole {
+    Super,
+    DeptAdmin,
+    Member,
+}
+
+impl OrgRole {
+    pub fn parse(role: &str) -> OrgRole {
+        match role {
+            "super" => OrgRole::Super,
+            "dept_admin" => OrgRole::DeptAdmin,
+            _ => OrgRole::Member,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            OrgRole::Super => "super",
+            OrgRole::DeptAdmin => "dept_admin",
+            OrgRole::Member => "member",
+        }
+    }
+
+    /// The full-organisation administrator (the console role).
+    pub fn is_super(&self) -> bool {
+        matches!(self, OrgRole::Super)
+    }
+
+    /// May hold a department-scoped management surface at all
+    /// (a super sees the whole tree, a dept_admin their subtree,
+    /// a member none of it).
+    pub fn can_manage_org(&self) -> bool {
+        !matches!(self, OrgRole::Member)
+    }
+
+    /// May this role mint an account of `target` role at all?
+    /// Department scope is a separate question — see
+    /// `Store::actor_can_add_member`.
+    pub fn can_mint(&self, target: OrgRole) -> bool {
+        match self {
+            OrgRole::Super => true,
+            OrgRole::DeptAdmin => matches!(target, OrgRole::Member),
+            OrgRole::Member => false,
+        }
+    }
+}
+
+/// One organisation-management audit row (relay model PLAN §5):
+/// who acted, what they did, on whom/what, when.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrgAuditRec {
+    pub id: String,
+    pub actor_id: String,
+    pub actor_name: String,
+    pub action: String,
+    pub target_id: String,
+    pub detail: String,
+    pub created_ms: i64,
+}
 
 impl Store {
     // ---------- users / auth ----------
@@ -492,6 +564,111 @@ impl Store {
             .map_err(db_err)?;
         let rows = stmt
             .query_map(params![user_id], |r| r.get::<_, String>(0))
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    // ---------- relay-model foundation: role scope + audit ----------
+
+    /// May `actor` add an account of role `target_role` into
+    /// department `target_dept`? This is THE member-add permit
+    /// of the relay model (PLAN §2): a super anywhere; a
+    /// dept_admin only members, only into their own department
+    /// subtree; a member never. A missing department is a
+    /// super-only landing — a dept_admin's adds always land
+    /// inside their own tree (the route defaults a missing
+    /// department to the dept_admin's own before asking).
+    pub fn actor_can_add_member(
+        &self,
+        actor: &UserRec,
+        target_dept: Option<&str>,
+        target_role: OrgRole,
+    ) -> SResult<bool> {
+        let role = OrgRole::parse(&actor.role);
+        if !role.can_mint(target_role) {
+            return Ok(false);
+        }
+        match role {
+            OrgRole::Super => Ok(true),
+            OrgRole::DeptAdmin => {
+                let own = match actor.dept_id.as_deref() {
+                    Some(d) => d,
+                    None => return Ok(false),
+                };
+                match target_dept {
+                    Some(d) => self.dept_within(d, own),
+                    None => Ok(false),
+                }
+            }
+            OrgRole::Member => Ok(false),
+        }
+    }
+
+    /// May `actor` manage (create under, rename) department
+    /// `dept_id`? A super anywhere; a dept_admin only inside
+    /// their own subtree; a member never.
+    pub fn actor_can_manage_dept(&self, actor: &UserRec, dept_id: &str) -> SResult<bool> {
+        match OrgRole::parse(&actor.role) {
+            OrgRole::Super => Ok(true),
+            OrgRole::DeptAdmin => match actor.dept_id.as_deref() {
+                Some(own) => self.dept_within(dept_id, own),
+                None => Ok(false),
+            },
+            OrgRole::Member => Ok(false),
+        }
+    }
+
+    /// Record one organisation-management action (the relay
+    /// model's audit trail, PLAN §5): who acted, what they
+    /// did, on whom/what, when. `detail` is a small human
+    /// summary; it must never carry secrets (no passwords,
+    /// no keys).
+    pub fn record_org_audit(
+        &self,
+        actor: &UserRec,
+        action: &str,
+        target_id: &str,
+        detail: &str,
+    ) -> SResult<()> {
+        self.conn
+            .execute(
+                "INSERT INTO org_audit(id, actor_id, actor_name, action, target_id, detail, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    new_id("aud"),
+                    actor.id,
+                    actor.display_name,
+                    action,
+                    target_id,
+                    detail,
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Newest-first audit rows for the admin surface.
+    pub fn list_org_audit(&self, limit: i64) -> SResult<Vec<OrgAuditRec>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, actor_id, actor_name, action, target_id, detail, created_ms FROM org_audit ORDER BY created_ms DESC, rowid DESC LIMIT ?1",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![limit], |r| {
+                Ok(OrgAuditRec {
+                    id: r.get(0)?,
+                    actor_id: r.get(1)?,
+                    actor_name: r.get(2)?,
+                    action: r.get(3)?,
+                    target_id: r.get(4)?,
+                    detail: r.get(5)?,
+                    created_ms: r.get(6)?,
+                })
+            })
             .map_err(db_err)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(db_err)?;

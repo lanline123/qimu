@@ -1,0 +1,136 @@
+//! Relay-model foundation (PLAN §2/§5): the role determination
+//! point, the member-add permit matrix, and the organisation
+//! audit trail. The permit matrix is the security contract the
+//! review-chain and visibility lines will build on: a dept_admin
+//! adds members only, only into their own subtree; appointing a
+//! dept_admin or a super is a super-only act; a member adds
+//! nobody.
+
+use qimu_core::store::Store;
+use qimu_core::store_org::OrgRole;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn temp_store(tag: &str) -> (std::path::PathBuf, Store) {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("qimu-orgdept-{tag}-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let store = Store::open(&root).unwrap();
+    (root, store)
+}
+
+struct Org {
+    store: Store,
+    rd: String,
+    fe: String,
+    mkt: String,
+    super_id: String,
+    lead_id: String,
+    member_id: String,
+}
+
+/// company → {R&D → frontend, marketing}; a super at the root,
+/// a dept_admin in R&D, a member in frontend.
+fn org(tag: &str) -> (std::path::PathBuf, Org) {
+    let (root, store) = temp_store(tag);
+    let company = store.create_department("公司", None).unwrap();
+    let rd = store.create_department("研发部", Some(&company.id)).unwrap();
+    let fe = store.create_department("前端组", Some(&rd.id)).unwrap();
+    let mkt = store.create_department("市场部", Some(&company.id)).unwrap();
+    let sup = store
+        .create_user("root", "Root", "test-password", None, "super")
+        .unwrap();
+    let lead = store
+        .create_user("lead", "Lead", "test-password", Some(&rd.id), "dept_admin")
+        .unwrap();
+    let mem = store
+        .create_user("mem", "Mem", "test-password", Some(&fe.id), "member")
+        .unwrap();
+    (
+        root,
+        Org {
+            store,
+            rd: rd.id,
+            fe: fe.id,
+            mkt: mkt.id,
+            super_id: sup.id,
+            lead_id: lead.id,
+            member_id: mem.id,
+        },
+    )
+}
+
+#[test]
+fn role_parse_is_fail_closed() {
+    assert_eq!(OrgRole::parse("super"), OrgRole::Super);
+    assert_eq!(OrgRole::parse("dept_admin"), OrgRole::DeptAdmin);
+    assert_eq!(OrgRole::parse("member"), OrgRole::Member);
+    // Anything unknown — a typo, a future string, empty — reads
+    // as the least-privileged role, never as an administrator.
+    assert_eq!(OrgRole::parse("supper"), OrgRole::Member);
+    assert_eq!(OrgRole::parse(""), OrgRole::Member);
+    assert!(!OrgRole::parse("bogus").can_manage_org());
+    assert!(OrgRole::parse("dept_admin").can_manage_org());
+    assert!(OrgRole::Super.can_mint(OrgRole::Super));
+    assert!(OrgRole::DeptAdmin.can_mint(OrgRole::Member));
+    assert!(!OrgRole::DeptAdmin.can_mint(OrgRole::DeptAdmin));
+    assert!(!OrgRole::Member.can_mint(OrgRole::Member));
+}
+
+#[test]
+fn member_add_permit_matrix() {
+    let (_root, o) = org("matrix");
+    let sup = o.store.user_by_id(&o.super_id).unwrap();
+    let lead = o.store.user_by_id(&o.lead_id).unwrap();
+    let mem = o.store.user_by_id(&o.member_id).unwrap();
+    let can = |actor: &qimu_core::store::UserRec, dept: Option<&str>, role: OrgRole| {
+        o.store.actor_can_add_member(actor, dept, role).unwrap()
+    };
+    // Super: any role, any department, or none.
+    assert!(can(&sup, Some(&o.mkt), OrgRole::Super));
+    assert!(can(&sup, Some(&o.fe), OrgRole::DeptAdmin));
+    assert!(can(&sup, None, OrgRole::Member));
+    // Dept_admin: members only, own subtree only (R&D and its
+    // child frontend are in; marketing and "no department" out).
+    assert!(can(&lead, Some(&o.rd), OrgRole::Member));
+    assert!(can(&lead, Some(&o.fe), OrgRole::Member));
+    assert!(!can(&lead, Some(&o.mkt), OrgRole::Member));
+    assert!(!can(&lead, None, OrgRole::Member));
+    assert!(!can(&lead, Some(&o.fe), OrgRole::DeptAdmin));
+    assert!(!can(&lead, Some(&o.fe), OrgRole::Super));
+    // Member: nobody, anywhere.
+    assert!(!can(&mem, Some(&o.fe), OrgRole::Member));
+    // Dept management scope follows the same subtree rule.
+    assert!(o.store.actor_can_manage_dept(&lead, &o.fe).unwrap());
+    assert!(!o.store.actor_can_manage_dept(&lead, &o.mkt).unwrap());
+    assert!(o.store.actor_can_manage_dept(&sup, &o.mkt).unwrap());
+    assert!(!o.store.actor_can_manage_dept(&mem, &o.fe).unwrap());
+}
+
+#[test]
+fn org_audit_records_who_what_when() {
+    let (_root, o) = org("audit");
+    let sup = o.store.user_by_id(&o.super_id).unwrap();
+    let lead = o.store.user_by_id(&o.lead_id).unwrap();
+    o.store
+        .record_org_audit(&lead, "user.create", "usr_x", "newhire · member · rd")
+        .unwrap();
+    o.store
+        .record_org_audit(&sup, "dept.create", "dep_y", "市场部")
+        .unwrap();
+    let rows = o.store.list_org_audit(10).unwrap();
+    assert_eq!(rows.len(), 2);
+    // Newest first; actor identity rides the row.
+    assert_eq!(rows[0].action, "dept.create");
+    assert_eq!(rows[0].actor_id, o.super_id);
+    assert_eq!(rows[1].action, "user.create");
+    assert_eq!(rows[1].actor_id, o.lead_id);
+    assert_eq!(rows[1].actor_name, "Lead");
+    assert_eq!(rows[1].target_id, "usr_x");
+    assert!(rows[1].created_ms > 0);
+    // The limit is honoured.
+    assert_eq!(o.store.list_org_audit(1).unwrap().len(), 1);
+}
