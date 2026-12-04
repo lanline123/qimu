@@ -1136,4 +1136,211 @@ impl Store {
         }
         Ok(expired)
     }
+
+    /// Grace window for the orphan staging sweep, in
+    /// milliseconds: a staging directory whose newest content
+    /// is younger than this is never touched. The stage →
+    /// insert window of a live create-submission request is a
+    /// single HTTP request (seconds even for a large package:
+    /// the bytes are staged to local disk as they arrive), and
+    /// an upload in flight keeps producing fresh mtimes, so
+    /// 24h clears that window by orders of magnitude while
+    /// still draining crash debris a day after it lands —
+    /// far inside the 30-day pending retention window. The
+    /// grace is deliberately independent of
+    /// `SUBMISSION_TTL_KEY`: the TTL's "never expire" escape
+    /// hatch governs *pending submissions* (rows with a
+    /// submitter and a record), not row-less crash debris,
+    /// which has no owner to protect.
+    pub const SUBMISSION_STAGING_ORPHAN_GRACE_MS: i64 = 86_400_000;
+
+    /// Sweep orphaned submission staging directories
+    /// (data-consistency audit F10, 2026-12-04).
+    ///
+    /// Every row-driven cleanup (`delete_submission`, the
+    /// land/reject handler clears, `sweep_expired_submissions`)
+    /// can only see staging whose submission row exists. Two
+    /// debris classes fall outside that net:
+    ///
+    /// * **Row-less directories** — the create-submission
+    ///   handler stages the package bytes *before* the row
+    ///   insert (the insert is the commit point); a process
+    ///   crash, kill or power loss inside that window — or a
+    ///   failed best-effort clear on the error path — leaves
+    ///   a directory whose row never existed.
+    /// * **Terminal-row directories** — landing, rejection
+    ///   and expiry all flip the row first and clear staging
+    ///   afterwards; a crash between the flip and the clear
+    ///   (or a silently failed `remove_dir_all`, whose
+    ///   result `clear_submission_staging` drops) leaves the
+    ///   package behind a `landed` / `rejected` / `expired`
+    ///   row that no path ever looks at again.
+    ///
+    /// A directory is removed only when it is provably dead:
+    /// it maps to no row, or to a row in a terminal state,
+    /// AND its newest content (the latest mtime anywhere in
+    /// the tree) is older than
+    /// `SUBMISSION_STAGING_ORPHAN_GRACE_MS`. A `pending`
+    /// row's directory is live by definition (awaiting
+    /// review is the normal state, up to the TTL) and is
+    /// never touched; a directory in an unrecognized state,
+    /// a non-directory entry, a symlink, or a tree that
+    /// cannot be fully stat'ed is kept — uncertainty always
+    /// resolves to "keep". Multi-instance safe: another
+    /// process mid-upload keeps its directory's mtimes
+    /// fresh, so the grace window is also the cross-process
+    /// guard.
+    ///
+    /// Best-effort by contract: per-directory failures are
+    /// logged and skipped, removals are logged, and the
+    /// caller never fails. Returns the names of the
+    /// directories actually removed.
+    pub fn sweep_orphan_submission_staging(&self, now: i64) -> Vec<String> {
+        let staging_root = self.root.join("staging");
+        // Claimed set: directory name → row state, for every
+        // submission row that exists. The name goes through
+        // the same sanitizing mapping as every staging path,
+        // so plain ids claim themselves and hashed
+        // `invalid-…` names claim their hash name.
+        let mut claimed: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        {
+            let prepared = self
+                .conn
+                .prepare("SELECT id, state FROM submissions");
+            match prepared {
+                Ok(mut stmt) => {
+                    let rows = stmt.query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    });
+                    match rows {
+                        Ok(mapped) => {
+                            for row in mapped {
+                                match row {
+                                    Ok((id, state)) => {
+                                        if let Some(name) = self
+                                            .submission_staging_dir(&id)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                        {
+                                            claimed.insert(name.to_string(), state);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "submission staging orphan sweep skipped: {e}"
+                                        );
+                                        return Vec::new();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "submission staging orphan sweep skipped: {e}"
+                            );
+                            return Vec::new();
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("submission staging orphan sweep skipped: {e}");
+                    return Vec::new();
+                }
+            }
+        }
+        let entries = match std::fs::read_dir(&staging_root) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Vec::new();
+            }
+            Err(e) => {
+                eprintln!("submission staging orphan sweep skipped: {e}");
+                return Vec::new();
+            }
+        };
+        let mut removed: Vec<String> = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            // Only real directories are staging packages.
+            // Files and symlinks in the root were not made by
+            // any staging path — keep them, untouched.
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => {}
+                _ => continue,
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let reason = match claimed.get(&name) {
+                None => "no submission row",
+                Some(state) if state == "pending" => continue,
+                Some(state)
+                    if state == "landed"
+                        || state == "rejected"
+                        || state == "expired" =>
+                {
+                    "submission already terminal"
+                }
+                // A state this build does not know: the row
+                // may still have a live reader in a newer
+                // build. Keep.
+                Some(_) => continue,
+            };
+            let latest = match dir_tree_latest_mtime_ms(&entry.path()) {
+                Some(ms) => ms,
+                // A tree that cannot be fully read may be a
+                // package mid-write behind a locked file —
+                // uncertainty keeps.
+                None => continue,
+            };
+            if now - latest < Self::SUBMISSION_STAGING_ORPHAN_GRACE_MS {
+                continue;
+            }
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => {
+                    eprintln!(
+                        "submission staging orphan swept: {name} ({reason})"
+                    );
+                    removed.push(name);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "submission staging orphan sweep: cannot remove {name}: {e}"
+                    );
+                }
+            }
+        }
+        removed
+    }
+}
+
+/// The newest mtime (ms since epoch) anywhere in a directory
+/// tree — the tree's last-activity timestamp. `None` when any
+/// entry cannot be stat'ed or listed: callers treat an
+/// unreadable tree as live rather than guessing. A timestamp
+/// before the epoch collapses to 0 (as old as it gets).
+fn dir_tree_latest_mtime_ms(path: &std::path::Path) -> Option<i64> {
+    fn mtime_ms(md: &std::fs::Metadata) -> Option<i64> {
+        let t = md.modified().ok()?;
+        Some(
+            t.duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0),
+        )
+    }
+    let mut latest = mtime_ms(&std::fs::metadata(path).ok()?)?;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).ok()? {
+            let entry = entry.ok()?;
+            let md = entry.metadata().ok()?;
+            latest = latest.max(mtime_ms(&md)?);
+            if md.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Some(latest)
 }

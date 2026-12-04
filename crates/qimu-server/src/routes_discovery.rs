@@ -52,9 +52,21 @@ pub(crate) async fn submission_ttl_task(st: St) {
     tick.tick().await; // the immediate first tick stands in for the startup pass
     loop {
         tick.tick().await;
-        let swept = {
+        let (swept, orphans) = {
             let store = st.store.lock().unwrap();
-            store.sweep_expired_submissions(qimu_core::auth::now_ms())
+            (
+                store.sweep_expired_submissions(qimu_core::auth::now_ms()),
+                // Orphan staging sweep (audit F10): the
+                // expiry sweep above is row-driven and can
+                // never see staging whose row never existed
+                // or is already terminal. The startup pass
+                // for this runs inside Store::open's
+                // best-effort tier; this hourly beat is the
+                // long-running counterpart. Best-effort by
+                // contract — it logs removals itself and
+                // never fails.
+                store.sweep_orphan_submission_staging(qimu_core::auth::now_ms()),
+            )
         };
         match swept {
             Ok(ids) if !ids.is_empty() => {
@@ -65,6 +77,12 @@ pub(crate) async fn submission_ttl_task(st: St) {
             }
             Ok(_) => {}
             Err(e) => eprintln!("投稿过期清扫失败：{e}"),
+        }
+        if !orphans.is_empty() {
+            println!(
+                "投稿暂存孤儿清扫：{} 个无主暂存目录已删除",
+                orphans.len()
+            );
         }
     }
 }

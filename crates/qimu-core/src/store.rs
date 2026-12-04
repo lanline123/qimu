@@ -2548,6 +2548,17 @@ impl Store {
         if let Err(e) = store.retry_pending_provisional_settles("系统") {
             eprintln!("provisional settle retry skipped: {e}");
         }
+        // Submission staging orphan sweep (data-consistency
+        // audit F10, 2026-12-04): staging directories whose
+        // submission row never existed (crash between stage
+        // and insert) or whose row is already terminal are
+        // invisible to every row-driven cleanup. The sweep
+        // is filesystem-only, grace-gated and best-effort by
+        // contract (it logs and never fails), so it sits in
+        // this tier as a plain call; on stores that never
+        // staged a submission the staging root simply does
+        // not exist and the call is a no-op.
+        store.sweep_orphan_submission_staging(now_ms());
         Ok(store)
     }
 
