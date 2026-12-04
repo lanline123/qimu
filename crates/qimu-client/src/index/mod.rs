@@ -869,14 +869,19 @@ pub(super) enum PickState {
         at: usize,
         selected: Vec<InsertPick>,
         /// 重选页面 replace mode (user ruling 2026-11-27;
-        /// caliber completed by user ruling 2026-12-04
-        /// 02:16): Some(pos) = the confirm REPLACES the
-        /// entry at pos instead of inserting beside it;
-        /// None = plain insert. In replace mode the
-        /// dispatch seeds `selected` (and, for a locked
-        /// entry, `versions`) with the entry's current
-        /// take, so its page shows active on entry and a
-        /// click toggles it off like any other pick.
+        /// caliber completed by user rulings 2026-12-04
+        /// 02:16 and 23:28): Some(pos) = the pick is the
+        /// index's GLOBAL re-pick, entered from the entry
+        /// at pos — the confirm settles the WHOLE entry
+        /// set to the session's activated modules (see
+        /// `settle_repick` in pick.rs); pos itself is now
+        /// only the entry the flow was entered from.
+        /// None = plain insert beside a seam. In replace
+        /// mode the dispatch seeds `selected` (and, for a
+        /// locked entry, `versions`) with EVERY entry's
+        /// current take, so the wall echoes the index's
+        /// modules active and a click toggles one off
+        /// like any other pick.
         replace: Option<usize>,
         /// Per-block version choices from the version-dive
         /// (double-click a wall card into its #31 and confirm

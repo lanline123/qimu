@@ -234,10 +234,9 @@ impl App {
                         } => {
                             ui.label(
                                 egui::RichText::new(match replace {
-                                    Some(pos) => format!(
-                                        "为索引「{index_name}」重选页面 · 已选 {} 项 · 将替换第 {} 条",
-                                        selected.len(),
-                                        pos + 1
+                                    Some(_) => format!(
+                                        "为索引「{index_name}」重选页面 · 已选 {} 项",
+                                        selected.len()
                                     ),
                                     None => format!(
                                         "为索引「{index_name}」插入条目 · 已选 {} 项 · 插入到第 {at} 条之后",
@@ -785,8 +784,15 @@ impl App {
     /// NOT recorded: the block simply follows the default
     /// again and any earlier choice for it clears (the
     /// switch_entry_version rule, extended to the line).
-    /// When the shown line has no published version the
-    /// dive stays open and says why.
+    /// The re-pick (replace mode) is the one exception
+    /// (user ruling 2026-12-04 23:28): its confirm settles
+    /// the index's whole entry set against the session's
+    /// records, so a dive the user confirmed must leave
+    /// its record even when it lands on the default — a
+    /// cleared choice there would read as "never dived"
+    /// and silently restore the entry the dive meant to
+    /// move. When the shown line has no published version
+    /// the dive stays open and says why.
     pub(super) fn confirm_pick_version(&mut self) {
         // The swap pick's dive settles the whole swap on
         // its 确定 (user ruling 2026-12-04 23:24): module
@@ -814,7 +820,11 @@ impl App {
             && default
                 .as_ref()
                 .is_some_and(|d| d.rendition_id == pv.rendition_id);
-        if is_default {
+        let repick = matches!(
+            self.pick,
+            Some(PickState::Insert { replace: Some(_), .. })
+        );
+        if is_default && !repick {
             self.clear_pick_version(&uid);
         } else {
             self.set_pick_version(pv);
@@ -1321,24 +1331,28 @@ impl App {
             return;
         }
         let mut es = self.current_entries();
-        // 重选页面 (replace mode): the picked entries take the
-        // place of the entry at `replace` — removed first, then
-        // inserted at the same position in pick order. The
-        // cancel path never reaches here, so a cancelled re-pick
-        // leaves the entry untouched.
-        let (mut at, message) = match replace {
-            Some(pos) => {
-                if pos >= es.len() {
-                    self.pick = None;
-                    self.page = Page::Index;
-                    self.msg = "原条目已不存在，无法重选页面".into();
-                    return;
-                }
-                es.remove(pos);
-                (pos, "重选页面")
-            }
-            None => (at.min(es.len()), "插入条目"),
-        };
+        // 重选页面 (replace mode) is the index's GLOBAL
+        // re-pick (user ruling 2026-12-04 23:28): the
+        // confirm settles the whole entry set — it becomes
+        // exactly the session's activated modules, in
+        // session order — instead of replacing the one
+        // anchored entry in place (the pre-23:28 landing,
+        // removed). The cancel path never reaches here, so
+        // a cancelled re-pick leaves the index untouched.
+        if replace.is_some() {
+            let settled = self.settle_repick(&selected, &versions, &es);
+            self.pick = None;
+            self.page = Page::Index;
+            // Commit routing: a re-pick commits through
+            // the re-pick commit (user ruling 2026-12-04
+            // 02:16 — 重选页面 is excepted from the switched
+            // view's read-only discipline by name); it
+            // passes while switched and re-applies the
+            // switch on the reload the commit triggers.
+            self.commit_entries_repick(settled, "重选页面");
+            return;
+        }
+        let mut at = at.min(es.len());
         for pick in selected {
             // A block with a version choice enters on its
             // choice (locked to the version, or on its
@@ -1349,20 +1363,140 @@ impl App {
         }
         self.pick = None;
         self.page = Page::Index;
-        // Commit routing: a fresh insertion commits
-        // through the insert-class commit (insert opening,
-        // user ruling 2026-12-04 01:43, 乙); a re-pick
-        // commits through the re-pick commit (user ruling
-        // 2026-12-04 02:16 — 重选页面 is excepted from the
-        // switched view's read-only discipline by name).
-        // Both classes pass while switched and re-apply
-        // the switch on the reload their commit triggers;
-        // every other entry commit keeps standing down
-        // while switched.
-        match replace {
-            Some(_) => self.commit_entries_repick(es, message),
-            None => self.commit_entries_insert(es, message),
+        // A fresh insertion commits through the
+        // insert-class commit (insert opening, user ruling
+        // 2026-12-04 01:43, 乙): it passes while switched
+        // and re-applies the switch on the reload its
+        // commit triggers; every other entry commit keeps
+        // standing down while switched.
+        self.commit_entries_insert(es, "插入条目");
+    }
+
+    /// Whether a recorded version choice restates what an
+    /// existing entry already says — the same locked
+    /// version, or follow-latest on the entry's own line.
+    /// A restating choice is no change: the settle reuses
+    /// the entry row verbatim (its excerpt and every other
+    /// field stand), only a choice that MOVES the landing
+    /// rewrites the row.
+    fn pick_choice_restates_entry(entry: &Value, choice: &PickVersion) -> bool {
+        let locked_id = entry
+            .get("policy")
+            .and_then(|p| p.get("locked"))
+            .and_then(|l| l.get("version_id"))
+            .and_then(|v| v.as_str());
+        match locked_id {
+            Some(vid) => choice.locked && choice.version_id == vid,
+            None => {
+                !choice.locked && choice.rendition_id == s(entry, "rendition_id")
+            }
         }
+    }
+
+    /// The re-pick's global settle (user ruling
+    /// 2026-12-04 23:28, follow rule completed 23:30): one
+    /// output entry per activated module, in the session's
+    /// selection order (the order overlay's order IS the
+    /// selection's order). Per module:
+    /// - a version choice the dive recorded and that
+    ///   MOVES the module's landing rewrites the row on
+    ///   the choice (latest → follow on its line, older →
+    ///   locked to it);
+    /// - a module already in the index whose landing the
+    ///   session never moved keeps its original row
+    ///   VERBATIM — matched by module, so its pin / follow
+    ///   state and excerpt all stand;
+    /// - a newly activated module lands on the module's
+    ///   in-use version (`repick_landing_entry`).
+    /// Modules the session deactivated simply have no
+    /// output row; an original whose module never made it
+    /// into the selection (it resolved to nothing at seed
+    /// time) drops the same way — the settled set IS the
+    /// activated set.
+    fn settle_repick(
+        &self,
+        selected: &[InsertPick],
+        versions: &[PickVersion],
+        originals: &[Value],
+    ) -> Vec<Value> {
+        let mut out: Vec<Value> = Vec::with_capacity(selected.len());
+        for pick in selected {
+            let orig = originals
+                .iter()
+                .find(|e| s(e, "unit_id") == pick.unit_id);
+            let choice = versions.iter().find(|v| v.unit_id == pick.unit_id);
+            let entry = match (orig, choice) {
+                (Some(e), Some(c)) if Self::pick_choice_restates_entry(e, c) => {
+                    e.clone()
+                }
+                (_, Some(c)) => pick_entry_json(pick, Some(c)),
+                (Some(e), None) => e.clone(),
+                (None, None) => self.repick_landing_entry(pick),
+            };
+            out.push(entry);
+        }
+        out
+    }
+
+    /// A newly activated module's entry in a re-pick
+    /// settle, landed on the module's IN-USE version — the
+    /// three-key derivation (language priority, then the
+    /// use marker, then the highest number) the #30 wall
+    /// cover itself runs (`wall_cover_row`). The follow
+    /// rule (user ruling 2026-12-04 23:30): when the
+    /// landing IS the line's head, the entry is written
+    /// follow-latest, so it keeps following the module's
+    /// new versions from here on; when the landing sits
+    /// below the head — the use marker is the only key
+    /// that can hold it there — the entry locks to the
+    /// landing version. The head test reruns the row's
+    /// derivation with the use marker stripped and
+    /// compares where it lands. A module the wall data
+    /// cannot resolve falls back to the pick's own
+    /// default resolution, the plain insert's landing.
+    fn repick_landing_entry(&self, pick: &InsertPick) -> Value {
+        let codes = self.lang_priority_codes();
+        let item = self.units.iter().find(|u| {
+            s(&u.get("unit").cloned().unwrap_or(json!({})), "id") == pick.unit_id
+        });
+        if let Some(item) = item {
+            if let Some(rends) = item.get("renditions").and_then(|r| r.as_array()) {
+                if let Some((row, in_use)) = wall_cover_row(&codes, rends) {
+                    let rendition_id =
+                        s(&row.get("rendition").cloned().unwrap_or(json!({})), "id");
+                    let version_id = s(&in_use, "id");
+                    if !rendition_id.is_empty() && !version_id.is_empty() {
+                        let landing = InsertPick {
+                            unit_id: pick.unit_id.clone(),
+                            rendition_id,
+                            version_id: version_id.clone(),
+                            semver: s(&in_use, "semver"),
+                        };
+                        let mut bare = row.clone();
+                        if let Some(obj) = bare.as_object_mut() {
+                            obj.remove("use_sel");
+                        }
+                        let at_head = wall_cover_version(&bare, &codes)
+                            .map(|h| s(&h, "id"))
+                            .is_some_and(|id| id == version_id);
+                        if at_head {
+                            return pick_entry_json(&landing, None);
+                        }
+                        return pick_entry_json(
+                            &landing,
+                            Some(&PickVersion {
+                                unit_id: pick.unit_id.clone(),
+                                rendition_id: landing.rendition_id.clone(),
+                                version_id,
+                                semver: landing.semver.clone(),
+                                locked: true,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        pick_entry_json(pick, None)
     }
 
 }

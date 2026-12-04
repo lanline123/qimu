@@ -313,9 +313,15 @@ impl App {
                     // to nothing (its module is gone) or
                     // carries no rendition seeds nothing —
                     // the user picks fresh for it. The
-                    // replace target stays the anchored
-                    // entry alone; toggle and confirm
-                    // semantics are unchanged.
+                    // confirm is the index's global settle
+                    // (user ruling 2026-12-04 23:28): the
+                    // entry set becomes exactly the
+                    // session's activated modules in
+                    // session order, surviving modules
+                    // keeping their original rows verbatim
+                    // (settle_repick in pick.rs); the
+                    // anchored entry is only the door the
+                    // flow was entered through.
                     let (seed_sel, seed_ver) = match self.index.stack.top() {
                         IndexFrame::Detail(st) => {
                             let rows = st
