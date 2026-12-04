@@ -459,9 +459,7 @@ pub(crate) async fn review_showroom(
     Json(req): Json<ReviewReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role != "super" {
-        return Err(forbidden());
-    }
+    require_reviewer(&user)?;
     let note = req.note.as_deref().unwrap_or("");
     // The review door speaks exactly two states (audit L2).
     if !matches!(req.state.as_str(), "live" | "rejected") {

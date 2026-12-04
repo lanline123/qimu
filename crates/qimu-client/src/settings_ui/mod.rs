@@ -150,8 +150,14 @@ pub(super) fn sections_for_context(signed_in: bool, role: &str) -> Vec<&'static 
         sections.push("企业订阅");
         sections.push("对象存储");
     }
-    if role != "member" {
+    if role == "super" {
         sections.extend(["公司公共资料", "内容语言", "AI 翻译", "离线缓存策略"]);
+    } else if role != "member" {
+        // 公司公共资料 follows its write gate (audit G7): the
+        // server PUT is super-only, so a dept head who could
+        // open the section but never save through it was a
+        // misaligned third door. The read-side sections stay.
+        sections.extend(["内容语言", "AI 翻译", "离线缓存策略"]);
     }
     sections
 }
@@ -802,7 +808,7 @@ mod tests {
 
         let dept = sections_for_context(true, "dept_admin");
         assert!(dept.contains(&"组织管理"));
-        assert!(dept.contains(&"公司公共资料"));
+        assert!(!dept.contains(&"公司公共资料"));
         assert!(!dept.contains(&"高级功能与备份"));
 
         let sup = sections_for_context(true, "super");

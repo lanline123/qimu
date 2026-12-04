@@ -260,6 +260,34 @@ pub(crate) async fn list_notifications(
     Ok(Json(json!({ "items": items })))
 }
 
+/// Review-queue gates (relay-model convergence, audit gap
+/// G1 — the form only): every door that lists, reads or acts
+/// on the review queue goes through these two named checks
+/// instead of open-coded role comparisons, so the two-gate
+/// chain (dept head first, admin publishes) has exactly one
+/// place to land when the review-chain line widens them with
+/// the department scope. Today's semantics are unchanged:
+/// the queue is the admin's, and a submitter may read and
+/// retract their own submissions.
+pub(crate) fn require_reviewer(user: &UserRec) -> Result<(), (StatusCode, Json<Value>)> {
+    if user.role == "super" {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
+pub(crate) fn require_reviewer_or_submitter(
+    user: &UserRec,
+    submitter_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    if user.role == "super" || user.id == submitter_id {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
 pub(crate) async fn list_submissions(
     State(st): State<St>,
     headers: HeaderMap,
@@ -272,11 +300,9 @@ pub(crate) async fn list_submissions(
             .list_submissions_by_submitter(&user.id)
             .map_err(bad)?
     } else {
-        // The review queue face: supers only, mirroring the
-        // showroom review gate.
-        if user.role != "super" {
-            return Err(forbidden());
-        }
+        // The review queue face: reviewers only, through the
+        // one named gate (require_reviewer).
+        require_reviewer(&user)?;
         store
             .list_submissions(q.get("state").map(|s| s.as_str()))
             .map_err(bad)?
@@ -291,9 +317,7 @@ pub(crate) async fn review_submission(
     Json(req): Json<ReviewReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    if user.role != "super" {
-        return Err(forbidden());
-    }
+    require_reviewer(&user)?;
     let note = req.note.as_deref().unwrap_or("");
     let store = st.store.lock().unwrap();
     let sub = store
@@ -393,9 +417,7 @@ pub(crate) async fn submission_manifest_view(
         .get_submission(&id)
         .map_err(bad)?
         .ok_or_else(not_found)?;
-    if user.role != "super" && sub.submitter_id != user.id {
-        return Err(forbidden());
-    }
+    require_reviewer_or_submitter(&user, &sub.submitter_id)?;
     let manifest_json = store.submission_manifest(&id).map_err(bad)?;
     let manifest: Value = serde_json::from_str(&manifest_json)
         .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;
@@ -421,9 +443,7 @@ pub(crate) async fn submission_staged_file(
         .get_submission(&id)
         .map_err(bad)?
         .ok_or_else(not_found)?;
-    if user.role != "super" && sub.submitter_id != user.id {
-        return Err(forbidden());
-    }
+    require_reviewer_or_submitter(&user, &sub.submitter_id)?;
     let manifest_json = store.submission_manifest(&id).map_err(bad)?;
     let manifest: SubmissionManifest = serde_json::from_str(&manifest_json)
         .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;
@@ -457,10 +477,7 @@ pub(crate) async fn delete_submission(
     if sub.state == "landed" {
         return Err(bad("已落地的提交记录是落地谱系凭证，不能删除"));
     }
-    let allowed = user.role == "super" || sub.submitter_id == user.id;
-    if !allowed {
-        return Err(forbidden());
-    }
+    require_reviewer_or_submitter(&user, &sub.submitter_id)?;
     store.delete_submission(&id).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }

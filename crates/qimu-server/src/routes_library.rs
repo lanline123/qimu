@@ -48,6 +48,25 @@ pub(crate) fn presented_unit_name(
     })
 }
 
+/// Org-structure maintenance gate (relay-model convergence,
+/// audit gap G3): on the server store, the folder tree and the
+/// titles / notes of organization content are the
+/// administrator's console surface (PLAN §2/§6 — keeping the
+/// org tree is the admin's job; dept heads review their own
+/// dept's applications and manage its members, they do not
+/// keep the shared tree). These write doors used to answer any
+/// signed-in user; they now take a named gate, narrowed to
+/// super. The folder-delete doors' extra dept_admin arm is
+/// audit gap G2's separate fix and is deliberately not
+/// mirrored here.
+pub(crate) fn need_org_maintainer(user: &UserRec) -> Result<(), (StatusCode, Json<Value>)> {
+    if user.role == "super" {
+        Ok(())
+    } else {
+        Err(forbidden())
+    }
+}
+
 pub(crate) async fn folders(
     State(st): State<St>,
     headers: HeaderMap,
@@ -87,7 +106,9 @@ pub(crate) async fn create_folder(
     headers: HeaderMap,
     Json(req): Json<FolderReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     let f = store
         .create_folder(
@@ -113,7 +134,9 @@ pub(crate) async fn rename_folder(
     Path(id): Path<String>,
     Json(req): Json<RenameReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store
         .rename_folder(&id, &req.name, req.lang.as_deref())
@@ -132,7 +155,9 @@ pub(crate) async fn rename_index(
     Path(id): Path<String>,
     Json(req): Json<RenameReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store
         .rename_index(&id, &req.name, req.lang.as_deref())
@@ -150,7 +175,9 @@ pub(crate) async fn rename_showroom(
     Path(id): Path<String>,
     Json(req): Json<RenameReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store
         .rename_showroom(&id, &req.name, req.lang.as_deref())
@@ -166,7 +193,9 @@ pub(crate) async fn set_index_note(
     Path(id): Path<String>,
     Json(req): Json<NoteReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store.set_index_note(&id, &req.note).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
@@ -180,7 +209,9 @@ pub(crate) async fn set_folder_note(
     Path(id): Path<String>,
     Json(req): Json<NoteReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store.set_folder_note(&id, &req.note).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
@@ -202,7 +233,9 @@ pub(crate) async fn move_folder(
     Path(id): Path<String>,
     Json(req): Json<MoveFolderReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store
         .move_folder(&id, req.parent_id.as_deref(), req.before_id.as_deref())
@@ -227,7 +260,9 @@ pub(crate) async fn move_units(
     headers: HeaderMap,
     Json(req): Json<MoveUnitsReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store
         .move_units(&req.ids, req.folder_id.as_deref(), req.before_id.as_deref())
@@ -554,7 +589,9 @@ pub(crate) async fn set_folder_color(
     Path(id): Path<String>,
     Json(req): Json<FolderColorReq>,
 ) -> Api<Value> {
-    let _ = auth(&st, &headers)?;
+    let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
+
     let store = st.store.lock().unwrap();
     store
         .set_folder_color(&id, req.color.as_deref())
@@ -585,6 +622,7 @@ pub(crate) async fn set_folder_main_index(
     Json(req): Json<MainIndexReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
+    need_org_maintainer(&user)?;
     let store = st.store.lock().unwrap();
     if let Some(xid) = req.index_id.as_deref() {
         let idx = store.get_index(xid).map_err(bad)?;
