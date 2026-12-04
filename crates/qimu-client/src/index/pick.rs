@@ -141,6 +141,49 @@ impl App {
             self.cancel_pick();
             return;
         }
+        // The Insert pick's Esc (user report 2026-12-04:
+        // Esc was dead in this pick — no face consumed it,
+        // and the app-level back key reads the wall's back
+        // label, which is None at the wall root, so the key
+        // silently did nothing while the bar's 取消 button
+        // worked). The same cancel the bar's button runs:
+        // back to the index detail, the entry set untouched
+        // — consumed here in the bar's own pass, the
+        // CreateIndex discipline above, with the app-level
+        // back key standing down for the live pick
+        // (esc_interaction_active). The one overlay this
+        // pick can raise is the insert-order overlay; while
+        // it is up the overlay stack owns the frame's keys,
+        // so the bar consumes only when no overlay is open.
+        // The version dive's Esc is settled above, before
+        // this arm can see the key.
+        if matches!(pick, PickState::Insert { .. })
+            && self.overlays.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.cancel_pick();
+            return;
+        }
+        // The Bind session's Esc inside a #31 frame (the
+        // 2026-12-03 layering, completed on the same
+        // 2026-12-04 report's sweep): the wall face
+        // consumes its own Esc (content_wall), but inside
+        // a unit frame no face consumed the key while the
+        // app-level back key stands down for the whole
+        // session — Esc was dead in #31 too. The bar rides
+        // both mounts, so the arm keys on the frame: on a
+        // unit frame the press steps the session back one
+        // level (bind_pick_escape — deck view, dive frame,
+        // then the session cancel), exactly the back
+        // button's layering on this page; on the wall the
+        // wall's own consumer keeps the key.
+        if matches!(pick, PickState::Bind { .. })
+            && matches!(self.content.stack.top(), ContentFrame::Unit(_))
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.bind_pick_escape();
+            return;
+        }
         let is_bind = matches!(pick, PickState::Bind { .. });
         let mut confirm = false;
         let mut insert = false;

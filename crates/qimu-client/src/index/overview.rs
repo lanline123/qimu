@@ -282,72 +282,91 @@ impl App {
                     }
                 }
                 Some(IndexDetailAction::RePick(pos)) => {
-                    // Seed the pick with the entry's own
+                    // Seed the pick with the index's whole
                     // current take (user ruling 2026-12-04
-                    // 02:16): the block the entry now uses
-                    // enters the pick already selected — its
-                    // wall card renders active — so a plain
-                    // click toggles it off and another block
-                    // on; a locked entry also seeds its
-                    // version choice, so an unchanged confirm
+                    // 02:16, echo widened on the user's
+                    // 2026-12-04 report: entering from one
+                    // entry lit only that entry's block, the
+                    // rest of the index's blocks read
+                    // unselected): EVERY entry's resolved
+                    // block enters the pick already selected
+                    // — its wall card renders active — so
+                    // the wall echoes what the index now
+                    // involves, and a plain click toggles a
+                    // block off or another on. The set is
+                    // gathered per entry from the detail's
+                    // own resolved rows (locked and
+                    // follow-latest alike, each by its
+                    // actual resolution, in the switched
+                    // view as at home — the rows are the
+                    // detail's own unswitched payload: the
+                    // pick writes real entries, so the home
+                    // resolution is the truth to echo) and
+                    // deduped by module: a block several
+                    // entries resolve to enters once, on
+                    // its first entry's resolution. A
+                    // locked entry also seeds its version
+                    // choice, so an unchanged confirm
                     // reproduces the locked row instead of
                     // silently dropping the pin to
-                    // follow-latest. The seed reads the
-                    // detail's own (unswitched) row: the pick
-                    // writes real entries, so the home
-                    // resolution is the truth to echo, in
-                    // whichever language the wall is viewing.
-                    // An entry that resolves to nothing (its
-                    // module is gone) or carries no rendition
-                    // seeds nothing — the user picks fresh.
+                    // follow-latest. An entry that resolves
+                    // to nothing (its module is gone) or
+                    // carries no rendition seeds nothing —
+                    // the user picks fresh for it. The
+                    // replace target stays the anchored
+                    // entry alone; toggle and confirm
+                    // semantics are unchanged.
                     let (seed_sel, seed_ver) = match self.index.stack.top() {
                         IndexFrame::Detail(st) => {
-                            let row = st
+                            let rows = st
                                 .detail
                                 .get("resolved_entries")
                                 .and_then(|r| r.as_array())
-                                .and_then(|a| a.get(pos))
                                 .cloned()
-                                .unwrap_or(Value::Null);
-                            let entry = row.get("entry").cloned().unwrap_or(json!({}));
-                            let resolved =
-                                row.get("resolved").cloned().unwrap_or(Value::Null);
-                            let unit_id = s(&entry, "unit_id");
-                            let rendition_id = s(&entry, "rendition_id");
-                            let version_id = s(&resolved, "id");
-                            if unit_id.is_empty()
-                                || rendition_id.is_empty()
-                                || version_id.is_empty()
-                            {
-                                (Vec::new(), Vec::new())
-                            } else {
-                                let sel = vec![InsertPick {
+                                .unwrap_or_default();
+                            let mut sel: Vec<InsertPick> = Vec::new();
+                            let mut ver: Vec<PickVersion> = Vec::new();
+                            for row in &rows {
+                                let entry =
+                                    row.get("entry").cloned().unwrap_or(json!({}));
+                                let resolved =
+                                    row.get("resolved").cloned().unwrap_or(Value::Null);
+                                let unit_id = s(&entry, "unit_id");
+                                let rendition_id = s(&entry, "rendition_id");
+                                let version_id = s(&resolved, "id");
+                                if unit_id.is_empty()
+                                    || rendition_id.is_empty()
+                                    || version_id.is_empty()
+                                    || sel.iter().any(|p| p.unit_id == unit_id)
+                                {
+                                    continue;
+                                }
+                                sel.push(InsertPick {
                                     unit_id: unit_id.clone(),
                                     rendition_id: rendition_id.clone(),
                                     version_id,
                                     semver: s(&resolved, "semver"),
-                                }];
-                                let ver = match entry_policy_view(&entry, &resolved) {
-                                    EntryPolicyView::Locked { semver } => {
-                                        let locked_id = entry
-                                            .get("policy")
-                                            .and_then(|p| p.get("locked"))
-                                            .and_then(|l| l.get("version_id"))
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("")
-                                            .to_string();
-                                        vec![PickVersion {
-                                            unit_id,
-                                            rendition_id,
-                                            version_id: locked_id,
-                                            semver,
-                                            locked: true,
-                                        }]
-                                    }
-                                    EntryPolicyView::FollowLatest => Vec::new(),
-                                };
-                                (sel, ver)
+                                });
+                                if let EntryPolicyView::Locked { semver } =
+                                    entry_policy_view(&entry, &resolved)
+                                {
+                                    let locked_id = entry
+                                        .get("policy")
+                                        .and_then(|p| p.get("locked"))
+                                        .and_then(|l| l.get("version_id"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    ver.push(PickVersion {
+                                        unit_id,
+                                        rendition_id,
+                                        version_id: locked_id,
+                                        semver,
+                                        locked: true,
+                                    });
+                                }
                             }
+                            (sel, ver)
                         }
                         _ => (Vec::new(), Vec::new()),
                     };

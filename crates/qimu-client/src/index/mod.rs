@@ -92,8 +92,13 @@ pub(super) enum IndexDetailAction {
     /// live — its object is the anchored entry (the entry
     /// the user last clicked; the first entry when nothing
     /// was ever clicked). The dispatch seeds the insert
-    /// pick's replace mode with the entry's current take,
-    /// so its page enters the pick already active.
+    /// pick's replace mode with the index's whole current
+    /// take — every entry's resolved block, deduped by
+    /// module (echo widened on the user's 2026-12-04
+    /// report: only the originating entry's block lit) —
+    /// so the blocks the index involves enter the pick
+    /// already active, the anchored entry staying the
+    /// replace target.
     RePick(usize),
     SwitchVersion(usize, String, String, bool),
     /// Open the historical snapshot wall for one commit

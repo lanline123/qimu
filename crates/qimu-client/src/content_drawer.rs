@@ -1884,6 +1884,42 @@ impl App {
         self.finish_bind_session(light, home_page, restore_len, restore_unit);
     }
 
+    /// The session's Esc inside a #31 frame (the pick bar
+    /// consumes the key there; the wall face keeps its own
+    /// consumer): the back button's layering on the
+    /// content page, one step per press — an open deck
+    /// view (the thumbnails / notes face) folds back to
+    /// the detail face; a dive frame (bind_dive_into_block
+    /// pushed one over the wall) closes back to the wall
+    /// with the session live; at the session's home frame
+    /// the press is the session's cancel, back to the
+    /// light. The home depth is the depth the session
+    /// restores to (restore_len), plus the entry frame
+    /// itself when the session pushed it
+    /// (start_bind31_pick's entry_pushed): a frame above
+    /// home depth is a dive — in every bind flow it sits
+    /// directly over the wall, so close_unit_detail's
+    /// pop-to-wall lands exactly on it.
+    pub(super) fn bind_pick_escape(&mut self) {
+        let Some(PickState::Bind {
+            restore_len,
+            entry_pushed,
+            ..
+        }) = &self.pick
+        else {
+            return;
+        };
+        let home_depth = *restore_len + usize::from(*entry_pushed);
+        if self.close_top_unit_deck_view() {
+            return;
+        }
+        if self.content.stack.depth() > home_depth {
+            self.close_unit_detail();
+            return;
+        }
+        self.cancel_bind_pick();
+    }
+
     /// The shared return: refresh the light's bindings (a
     /// confirm's new rows show in the modules at once),
     /// restore the content stack to the frames the session

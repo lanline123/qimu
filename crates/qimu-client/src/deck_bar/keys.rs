@@ -874,6 +874,17 @@ impl App {
         if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
             return true;
         }
+        // The Insert pick （重选页面 / 插入条目， user
+        // report 2026-12-04): Esc cancels the pick back to
+        // the index detail — the pick bar consumes the key
+        // in its own render pass, so the app-level back key
+        // stands down while it is live, the CreateIndex
+        // discipline above. (Before this arm the key fell
+        // through to the back path, whose label is None at
+        // the wall root — Esc read as dead in the pick.)
+        if matches!(self.pick, Some(PickState::Insert { .. })) {
+            return true;
+        }
         // The #105 bind drawer (phase 2): while it matches the
         // open light's page, Esc belongs to it — an armed or
         // pending drag cancels, a bare drawer closes — and
