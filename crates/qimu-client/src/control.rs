@@ -176,7 +176,7 @@ enum Line {
 /// Read one `\n`-terminated line of at most MAX_LINE bytes
 /// without buffering more than MAX_LINE + 1.
 fn read_line(r: &mut impl std::io::BufRead) -> Line {
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     let mut buf = Vec::new();
     let limit = (MAX_LINE as u64).saturating_add(1);
     match r.by_ref().take(limit).read_until(b'\n', &mut buf) {
