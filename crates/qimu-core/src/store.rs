@@ -2559,6 +2559,15 @@ impl Store {
         // staged a submission the staging root simply does
         // not exist and the call is a no-op.
         store.sweep_orphan_submission_staging(now_ms());
+        // Orphan file sweep (data-consistency audit F9):
+        // the file store's reclamation pass, throttled to
+        // once a day per library and best-effort in the
+        // same posture — a library whose sweep cannot run
+        // must still open; the files simply wait for the
+        // next open.
+        if let Err(e) = store.maybe_sweep_orphan_files() {
+            eprintln!("file gc skipped: {e}");
+        }
         Ok(store)
     }
 
