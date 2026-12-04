@@ -2086,7 +2086,7 @@ impl LocalStore {
                     // the list.
                     let _appended = store.sync_base_languages()?;
                     let names = local_language_names(&store);
-                    let codes = store.base_lang_order()?;
+                    let codes = store.base_lang_order();
                     let disp: Vec<String> = codes
                         .iter()
                         .map(|c| {
@@ -2111,7 +2111,7 @@ impl LocalStore {
                         .unwrap_or_default();
                     let store = self.lock_timed("PUT /v1/settings/base-languages");
                     store.set_base_lang_order(&codes)?;
-                    Ok(json!({ "ok": true, "codes": store.base_lang_order()? }))
+                    Ok(json!({ "ok": true, "codes": store.base_lang_order() }))
                 }
                 // ---- settings: AI translation, LOCAL card
                 // (AI-translation localization, user ruling

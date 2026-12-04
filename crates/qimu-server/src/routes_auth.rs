@@ -696,7 +696,7 @@ pub(crate) async fn base_languages(State(st): State<St>, headers: HeaderMap) -> 
     let names: Vec<String> = raw
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
-    let codes = store.base_lang_order().map_err(bad)?;
+    let codes = store.base_lang_order();
     let disp: Vec<String> = codes
         .iter()
         .map(|c| {
@@ -726,7 +726,7 @@ pub(crate) async fn put_base_languages(
     }
     let store = st.store.lock().unwrap();
     store.set_base_lang_order(&req.codes).map_err(bad)?;
-    let codes = store.base_lang_order().map_err(bad)?;
+    let codes = store.base_lang_order();
     Ok(Json(json!({ "ok": true, "codes": codes })))
 }
 
