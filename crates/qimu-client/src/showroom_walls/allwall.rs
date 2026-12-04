@@ -130,7 +130,7 @@ impl App {
         ] {
             num(&mut hash, list.len() as u64);
             for item in list {
-                value(hash, item);
+                value(&mut hash, item);
             }
             num(&mut hash, 0x9e37_79b9_7f4a_7c15);
         }
