@@ -2130,7 +2130,7 @@ impl App {
                 .and_then(|h| h.get("head").map(|c| s(c, "id")))
                 .unwrap_or_default();
             if !head_commit_id.is_empty() && ui.button("发布当前头部").clicked() {
-                actions.push(CanonicalAction::PublishPins(head_commit_id));
+                actions.push(CanonicalAction::PublishPins(head_commit_id.clone()));
             }
             if !head_commit_id.is_empty() && ui.button("推送到演示厅").clicked() {
                 actions.push(CanonicalAction::PushShowroom(None));
