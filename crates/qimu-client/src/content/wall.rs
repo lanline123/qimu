@@ -357,14 +357,15 @@ impl App {
     fn module_workspace_ui(&mut self, ui: &mut egui::Ui) {
         // The list read carries each module's follow-latest card
         // presentation, resolved per language (line A2): the
-        // requested language is the content-language priority's
-        // head — the same first choice the legacy wall's cover
-        // walk takes.
-        let requested_language = self
-            .lang_priority_codes()
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "zh".to_string());
+        // requested language is the global content-language
+        // preference (`pref_lang`, line L1) — the same first
+        // choice the legacy wall's cover walk takes.
+        let pref = self.pref_lang();
+        let requested_language = if pref.is_empty() {
+            "zh".to_string()
+        } else {
+            pref
+        };
         let modules = self.call_work("GET", &format!("/v1/modules?language={requested_language}"), None)
             .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
             .unwrap_or_default();

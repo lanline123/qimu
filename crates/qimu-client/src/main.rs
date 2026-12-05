@@ -1234,6 +1234,15 @@ struct App {
     /// (code, label) target-language options from the server's
     /// languages setting; codes are what renditions store.
     lang_options: Vec<(String, String)>,
+    /// The global content-language preference's in-memory
+    /// mirror (language spec 2026-12-06 §二.2, line L1):
+    /// the `content_language` setting's stored code, folded
+    /// in with every languages payload and moved at once by
+    /// a successful preference write. None before the first
+    /// pick is written (or before the first payload lands):
+    /// `pref_lang` then reads the content list's head, the
+    /// preference's initial value.
+    content_lang_pref: Option<String>,
     /// DeckCraft handoff (present migration): the managed DeckCraft
     /// desktop instance, its watcher channel and generation counter,
     /// and the auto-quit preference (persisted in present.json).
@@ -1666,6 +1675,7 @@ impl App {
             base_lang_notice: None,
             ai_status: None,
             lang_options: Vec::new(),
+            content_lang_pref: None,
             workspace_controls: WorkspaceControls::default(),
             toast_msg: String::new(),
             toast_since: 0.0,

@@ -2859,7 +2859,7 @@ impl Store {
         // Base-language table baseline (user ruling
         // 2026-12-05 01:37): a library with no stored table
         // yet gets its initial one generated from the
-        // current content priority, silently (the initial
+        // content list's standing order, silently (the initial
         // build is not a round of new languages and raises
         // no notice). Best-effort like its neighbours.
         if let Err(e) = store.sync_base_languages() {

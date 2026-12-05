@@ -925,6 +925,10 @@ async fn main() {
         )
         .route("/v1/settings/languages", get(languages).put(put_languages))
         .route(
+            "/v1/settings/content-language",
+            get(content_language).put(put_content_language),
+        )
+        .route(
             "/v1/settings/base-languages",
             get(base_languages).put(put_base_languages),
         )

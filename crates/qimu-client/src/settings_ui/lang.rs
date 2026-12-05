@@ -332,34 +332,41 @@ impl App {
     }
 
     /// 设置 → 外观与语言 → 内容语言管理 (language priority,
-    /// user ruling 2026-12-02): the global content-language
-    /// list managed as an ORDER — position 1 is the primary
-    /// language (badged as such; there is no separate
-    /// switch), and #30 / #31 / #105 choose what they
-    /// display by walking this order. Additions append at
-    /// the end; rows drag to reorder; a language with
-    /// content (pages marked with it, renditions in it,
-    /// #105 bindings into it) cannot be deleted, an unused
-    /// one can. #105's 新增语言 is the same list's other
-    /// door.
+    /// user ruling 2026-12-02; preference split off by the
+    /// language spec 2026-12-06 §二.2, line L1): the global
+    /// content-language LIST — its members and names. The
+    /// list's order is the old model's standing priority
+    /// walk, nothing more: WHICH language is the global
+    /// content-language preference is a separate
+    /// single-value setting, badged on its row below and
+    /// set by the row's 设为偏好 button (the very write
+    /// the toolbar Swap performs) — it is NOT the head
+    /// row, and setting it moves no row. The base-language
+    /// order is likewise its own card （基准语言） over its
+    /// own setting. Additions append at the end; rows drag
+    /// to reorder; a language with content (pages marked
+    /// with it, renditions in it, #105 bindings into it)
+    /// cannot be deleted, an unused one can. #105's
+    /// 新增语言 is the same list's other door.
     pub(crate) fn settings_lang_priority(&mut self, ui: &mut egui::Ui) {
         if self.settings.lang_mgmt.is_none() {
             self.lang_mgmt_reload_async();
         }
         let mut names = self.settings.lang_mgmt.clone().unwrap_or_default();
         let used = self.settings.lang_mgmt_used.clone();
+        let pref_code = self.pref_lang();
         let mut drag = self.settings.lang_mgmt_drag;
         let mut add_name: Option<String> = None;
         let mut remove_idx: Option<usize> = None;
         let mut refuse_idx: Option<usize> = None;
-        let mut main_idx: Option<usize> = None;
+        let mut pref_idx: Option<usize> = None;
         let mut drag_swap: Option<(usize, usize)> = None;
         let mut drag_ended = false;
         settings_card(ui, |ui| {
             section_title(
                 ui,
                 "内容语言管理",
-                "清单顺序即显示优先级：第 1 位是主要语言，#30、#31、#105 按顺序取模块拥有的第一种语言显示。拖动排序，有内容的语言不能删除。",
+                "清单是内容语言的成员与名称表。全局内容语言偏好是独立设置（行上标出，点「设为偏好」更改，工具栏切换语言写的也是它），与清单顺序无关；基准语言顺序在「基准语言」卡里单独管理。拖动排序，有内容的语言不能删除。",
             );
             let mut row_rects: Vec<egui::Rect> = Vec::new();
             for (idx, name) in names.iter().enumerate() {
@@ -387,8 +394,8 @@ impl App {
                                     .size(13.0)
                                     .color(palette_color(TEXT_MAIN)),
                             );
-                            if idx == 0 {
-                                badge(ui, tr("主要语言"), BadgeTone::Ok);
+                            if lang_code_of(name) == pref_code {
+                                badge(ui, tr("内容语言偏好"), BadgeTone::Ok);
                             }
                             if in_use {
                                 badge(ui, tr("已有内容"), BadgeTone::Info);
@@ -403,8 +410,10 @@ impl App {
                                             remove_idx = Some(idx);
                                         }
                                     }
-                                    if idx > 0 && ui.button(tr("设为主要")).clicked() {
-                                        main_idx = Some(idx);
+                                    if lang_code_of(name) != pref_code
+                                        && ui.button(tr("设为偏好")).clicked()
+                                    {
+                                        pref_idx = Some(idx);
                                     }
                                 },
                             );
@@ -471,12 +480,20 @@ impl App {
                 self.say(craft_i18n::fmt(tr("已从清单移除「{name}」"), &[("name", &removed)]));
             }
         }
-        if let Some(idx) = main_idx {
-            if idx > 0 && idx < names.len() {
-                let n = names.remove(idx);
-                names.insert(0, n);
-                self.lang_mgmt_save(names.clone());
-                self.say(tr("已设为主要语言"));
+        if let Some(idx) = pref_idx {
+            // 设为偏好 writes the preference ONLY (line
+            // L1): the row does not move and the list is
+            // not saved — the two acts the old 设为主要
+            // fused (set the preference / reorder the list)
+            // are separate now, and reordering stays the
+            // drag's own act above.
+            if idx < names.len() {
+                let code = lang_code_of(&names[idx]);
+                if self.set_content_language_preference(&code) {
+                    self.say(tr("已设为内容语言偏好"));
+                } else {
+                    self.say(tr("设置内容语言偏好失败"));
+                }
             }
         }
         if let Some(nm) = add_name {

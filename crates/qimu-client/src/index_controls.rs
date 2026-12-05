@@ -684,25 +684,29 @@ impl App {
             // switched; the entry wall's own writes stay
             // live (user ruling 2026-12-05 12:43).
             //
-            // Preference line (user ruling 2026-12-04: one
-            // pick, two effects): this seat is the Swap
-            // button on EVERY page. With an index detail
-            // open it is the detail's own switch (temporary,
-            // view-level), and the
-            // pick ALSO promotes the picked language to the
-            // global content-language preference. With a
-            // deck detail open the seat is that page's
-            // switch too (detail mode, the same dual
-            // effect) — the deck detail toolbar's own Swap
-            // slot is retired, so this seat is the page's
-            // only one, and it stays up under the view
-            // slots as well. Everywhere else the
-            // seat is the preference's own entry: the menu
-            // lists the content-language list in priority
-            // order with the standing preference's row
-            // highlighted, and a pick only promotes — plus,
-            // when a module detail stands open underneath,
-            // re-lands it by the new preference.
+            // Preference line (language spec 2026-12-06
+            // §四, line L1 — superseding the 2026-12-04
+            // \"one pick, two effects\" promotion): this seat
+            // is the Swap button on EVERY page, and every
+            // pick writes the ONE global content-language
+            // preference — a single-value setting; the write
+            // never reorders the content-language list and
+            // never touches the base-language table. With an
+            // index or deck detail open the pick ALSO runs
+            // that face's own temporary switch (the old
+            // faces' own chain, theirs until phase 6): the
+            // switch is the face's, the preference write is
+            // the seat's, and neither reorders anything.
+            // The deck detail toolbar's own Swap slot stays
+            // retired, so this seat is the deck page's only
+            // one, and it stays up under the view slots as
+            // well. Everywhere else the seat is the
+            // preference's own entry: the menu lists the
+            // content-language list with the standing
+            // preference's row highlighted, and a pick only
+            // writes the preference — plus, when a module
+            // detail stands open underneath, re-lands it by
+            // the new preference.
             let mut lang_pick: Option<Option<String>> = None;
             let mut deck_pick: Option<Option<String>> = None;
             let mut pd_pick: Option<Option<String>> = None;
@@ -728,11 +732,15 @@ impl App {
                         for code in &deck_langs {
                             let name = self.lang_list_name(code);
                             if ui.add(swap_lang_row(name, *code == deck_cur_lang)).clicked() {
-                                // One pick, two effects
-                                // (user ruling 2026-12-04):
+                                // One pick, two effects:
                                 // the deck switch below,
-                                // and the pick's promotion
-                                // to the global preference.
+                                // and the pick's write of
+                                // the global content-language
+                                // preference (line L1: a
+                                // single-value write — the
+                                // 2026-12-04 promotion's
+                                // list reorder is retired
+                                // by the 2026-12-06 spec).
                                 pref_pick = Some(code.clone());
                                 deck_pick = Some(if *code == deck_own {
                                     None
@@ -818,16 +826,18 @@ impl App {
                         for code in &pd_langs {
                             let name = self.lang_list_name(code);
                             if ui.add(swap_lang_row(name, *code == pd_cur_lang)).clicked() {
-                                // One pick, two effects
-                                // (user ruling 2026-12-04):
+                                // One pick, two effects:
                                 // the product switch below,
-                                // and the pick's promotion
-                                // to the global preference.
-                                // A pick that changes no
-                                // switch state (the standing
-                                // row while unswitched, the
-                                // current row while
-                                // switched) only promotes.
+                                // and the pick's write of
+                                // the global content-language
+                                // preference (line L1: a
+                                // single-value write, no
+                                // list reorder). A pick that
+                                // changes no switch state
+                                // (the standing row while
+                                // unswitched, the current
+                                // row while switched) only
+                                // writes the preference.
                                 pref_pick = Some(code.clone());
                                 if pd_switched && *code == pd_stand {
                                     pd_pick = Some(None);
@@ -862,8 +872,9 @@ impl App {
                     );
                     egui::Popup::menu(&swap).show(|ui| {
                         ui.set_min_width(156.0);
-                        for (i, (code, name)) in pairs.iter().enumerate() {
-                            if ui.add(swap_lang_row(name.clone(), i == 0)).clicked() {
+                        for (code, name) in &pairs {
+                            let standing = *code == self.pref_lang();
+                            if ui.add(swap_lang_row(name.clone(), standing)).clicked() {
                                 global_pick = Some(code.clone());
                                 ui.close();
                             }
@@ -888,35 +899,27 @@ impl App {
                 }
             }
             if let Some(code) = pref_pick {
-                self.promote_content_language(&code);
+                self.set_content_language_preference(&code);
             }
             if let Some(code) = global_pick {
                 // Wall language-follow (user ruling
-                // 2026-12-04): a global promotion that
-                // actually moves the first preference
+                // 2026-12-04): a preference write that
+                // actually moves the preference
                 // invalidates the walls' presentations —
                 // covers retire and the wall lists
                 // re-read, so #10–#14 / #20 present the
                 // new preference in place. The detail
                 // seat above (pref_pick) deliberately
                 // does NOT come through here: a detail
-                // face's own promotion re-derives its
-                // own presentation, and the walls pick
+                // face's own preference write re-derives
+                // its own presentation, and the walls pick
                 // the change up on their next ordinary
                 // re-read rather than double-firing.
-                let pref_before = self
-                    .lang_priority_codes()
-                    .first()
-                    .cloned()
-                    .unwrap_or_default();
-                if self.promote_content_language(&code) {
-                    let pref_after = self
-                        .lang_priority_codes()
-                        .first()
-                        .cloned()
-                        .unwrap_or_default();
+                let pref_before = self.pref_lang();
+                if self.set_content_language_preference(&code) {
+                    let pref_after = self.pref_lang();
                     if pref_after != pref_before {
-                        self.on_content_language_promoted();
+                        self.on_content_language_preference_changed();
                     }
                 }
                 // A module detail standing open re-lands
