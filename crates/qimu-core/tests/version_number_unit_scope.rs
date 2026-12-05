@@ -184,33 +184,6 @@ fn unbind_renumbers_the_departed_side_only() {
     assert!(store.list_renumbers("v-zh").unwrap().is_empty());
 }
 
-/// departed (counterpart) side takes a fresh module
-/// number, the set side keeps the shared number.
-#[test]
-fn unbind_renumbers_the_departed_side_only() {
-    let root = temp_root("unbind");
-    seed(
-        &root,
-        &format!(
-            "{}\n{}\n{}",
-            unit_sql(),
-            version_sql("v-zh", "r-zh", "2.0.0", 1, &["pg_a"], "zh"),
-            version_sql("v-en", "r-en", "2.0.0", 2, &["pg_a_en"], "en"),
-        ),
-    );
-    let store = Store::open(&root).unwrap();
-    let b = store
-        .add_page_binding("u1", "v-zh", 0, "v-en", 0, "manual", "tester")
-        .unwrap();
-    store.delete_page_binding("u1", &b.id).unwrap();
-    assert_eq!(store.get_version("v-en").unwrap().semver, "2.1.0");
-    assert_eq!(store.get_version("v-zh").unwrap().semver, "2.0.0");
-    assert_eq!(store.bound_version_set("v-en").len(), 1);
-    // The renumber left a ledger record on the departed row.
-    assert_eq!(store.list_renumbers("v-en").unwrap().len(), 1);
-    assert!(store.list_renumbers("v-zh").unwrap().is_empty());
-}
-
 /// ④ A version whose number nobody else carries is
 /// not in a set at all: unbinding it is a no-op and
 /// nobody is renumbered.
@@ -232,29 +205,6 @@ fn unbind_without_a_shared_number_renumbers_nobody() {
     assert_eq!(store.get_version("v-en").unwrap().semver, "1.0.0");
     assert_eq!(store.get_version("v-zh").unwrap().semver, "2.0.0");
     assert!(store.list_renumbers("v-en").unwrap().is_empty());
-}
-
-/// (the old-scope stock shape): unbinding shares no
-/// number, so nobody is renumbered.
-#[test]
-fn unbind_without_a_shared_number_renumbers_nobody() {
-    let root = temp_root("unbinddiff");
-    seed(
-        &root,
-        &format!(
-            "{}\n{}\n{}",
-            unit_sql(),
-            version_sql("v-zh", "r-zh", "2.0.0", 1, &["pg_a"], "zh"),
-            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_a_en"], "en"),
-        ),
-    );
-    let store = Store::open(&root).unwrap();
-    let b = store
-        .add_page_binding("u1", "v-zh", 0, "v-en", 0, "manual", "tester")
-        .unwrap();
-    store.delete_page_binding("u1", &b.id).unwrap();
-    assert_eq!(store.get_version("v-en").unwrap().semver, "1.0.0");
-    assert_eq!(store.get_version("v-zh").unwrap().semver, "2.0.0");
 }
 
 /// ②′ Unbinding is a version-level act: stock pairing
@@ -286,31 +236,3 @@ fn unbind_is_version_level_rows_do_not_gate_it() {
     assert_eq!(store.bound_version_set("v-zh").len(), 1);
 }
 
-/// page rows between the pair, deleting the first leaves
-/// the set (and the number) standing; only the last row's
-/// deletion renumbers the departed side.
-#[test]
-fn partial_unbind_renumbers_only_when_the_last_row_goes() {
-    let root = temp_root("unbindpartial");
-    seed(
-        &root,
-        &format!(
-            "{}\n{}\n{}",
-            unit_sql(),
-            version_sql("v-zh", "r-zh", "2.0.0", 1, &["pg_a", "pg_b"], "zh"),
-            version_sql("v-en", "r-en", "2.0.0", 2, &["pg_a_en", "pg_b_en"], "en"),
-        ),
-    );
-    let store = Store::open(&root).unwrap();
-    let b1 = store
-        .add_page_binding("u1", "v-zh", 0, "v-en", 0, "manual", "tester")
-        .unwrap();
-    let b2 = store
-        .add_page_binding("u1", "v-zh", 1, "v-en", 1, "manual", "tester")
-        .unwrap();
-    store.delete_page_binding("u1", &b1.id).unwrap();
-    assert_eq!(store.get_version("v-en").unwrap().semver, "2.0.0");
-    store.delete_page_binding("u1", &b2.id).unwrap();
-    assert_eq!(store.get_version("v-en").unwrap().semver, "2.1.0");
-    assert_eq!(store.get_version("v-zh").unwrap().semver, "2.0.0");
-}

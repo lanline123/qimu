@@ -206,29 +206,6 @@ fn pinned_number_without_target_member_falls_back_marked() {
     assert!(r.entry.is_none());
 }
 
-/// presentation falls back to the pinned version
-/// itself under the missing mark — NOT to the English
-/// line head (2.1), and NOT to the same-number English
-/// 2.0 the bindings do not reach (stock same-number
-/// unbound versions exist; the bare number never
-/// unions them in).
-#[test]
-fn pinned_number_without_target_member_falls_back_marked() {
-    let root = temp_root("pin-fallback");
-    seed_three_lines(&root);
-    let store = Store::open(&root).unwrap();
-
-    let out = store
-        .lang_switch_resolve(&[item("v-zh20", false)], "en");
-    let r = &out.entries[0];
-    assert_eq!(r.state, "missing");
-    assert!(
-        r.home.is_none(),
-        "no English member stands in the set, so no English home may be named"
-    );
-    assert!(r.entry.is_none());
-}
-
 /// The English 2.0 carries the pinned Chinese 2.0's
 /// number, so it IS the set's English member: the
 /// English presentation takes it, unmarked — no
@@ -238,31 +215,6 @@ fn pinned_number_takes_the_same_number_member() {
     let root = temp_root("pin-bound");
     seed_three_lines(&root);
     let store = Store::open(&root).unwrap();
-
-    let out = store
-        .lang_switch_resolve(&[item("v-zh20", false)], "en");
-    let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    assert_eq!(
-        r.home.as_ref().map(|h| h.version_id.as_str()),
-        Some("v-en20"),
-        "the set's English member presents, at the pinned number"
-    );
-    assert!(r.pairs.iter().all(|p| !p.marked_missing));
-    assert!(r.missing_pages.is_empty());
-}
-
-/// makes the English presentation take the member,
-/// unmarked — the set changed, the resolution follows
-/// it live.
-#[test]
-fn pinned_number_takes_the_bound_member_after_binding() {
-    let root = temp_root("pin-bound");
-    seed_three_lines(&root);
-    let store = Store::open(&root).unwrap();
-    store
-        .add_page_binding("u", "v-zh20", 0, "v-en20", 0, "manual", "tester")
-        .unwrap();
 
     let out = store
         .lang_switch_resolve(&[item("v-zh20", false)], "en");
@@ -292,33 +244,6 @@ fn unbinding_the_member_returns_the_pinned_presentation_to_fallback() {
         "2.0.0",
         "the departed member left the set's number"
     );
-
-    let out = store
-        .lang_switch_resolve(&[item("v-zh20", false)], "en");
-    let r = &out.entries[0];
-    assert_eq!(r.state, "missing");
-    assert!(r.home.is_none());
-}
-
-/// set: the English presentation returns to the
-/// fallback under the missing mark. (Deleting the
-/// last binding may renumber the departed version —
-/// the forward-only numbering rule — so this asserts
-/// on resolution state and homes, never on the
-/// departed version's number.)
-#[test]
-fn unbinding_the_member_returns_the_pinned_presentation_to_fallback() {
-    let root = temp_root("pin-unbound");
-    seed_three_lines(&root);
-    let store = Store::open(&root).unwrap();
-    store
-        .add_page_binding("u", "v-zh20", 0, "v-en20", 0, "manual", "tester")
-        .unwrap();
-    let rows = store.list_page_bindings("u").unwrap();
-    assert_eq!(rows.len(), 1);
-    for row in &rows {
-        store.delete_page_binding("u", &row.id).unwrap();
-    }
 
     let out = store
         .lang_switch_resolve(&[item("v-zh20", false)], "en");
