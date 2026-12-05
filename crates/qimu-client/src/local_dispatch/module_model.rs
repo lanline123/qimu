@@ -282,14 +282,33 @@ mod tests {
         }))["version"].clone();
         let version_id = version["id"].as_str().unwrap();
         call(&local, "POST", &["v1","module-versions",version_id,"languages"], "", json!({"language":"en"}));
-        call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
+        let created_page = call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
             "language":"en","content_hash":"page-hash","title":"Page 1","description":""
-        }));
+        }))["page"].clone();
         let pages = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
         assert_eq!(pages["pages"].as_array().unwrap().len(), 1);
         let fallback = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=fr&base_languages=en,zh", json!({}));
         assert_eq!(fallback["language"], "en");
         assert_eq!(fallback["fallback"], true);
+        let second_version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
+            "kind":"draft"
+        }))["version"].clone();
+        let second_id = second_version["id"].as_str().unwrap();
+        let shared = call(&local, "POST", &["v1","module-versions",second_id,"page-references"], "", json!({
+            "language":"en","page_id":created_page["id"]
+        }))["page"].clone();
+        assert_eq!(shared["id"], created_page["id"], "page reference must reuse the global entity");
+        assert_ne!(shared["reference_id"], created_page["reference_id"], "each placement has its own identity");
+        call(&local, "DELETE", &["v1","module-page-references",shared["reference_id"].as_str().unwrap()], "", json!({}));
+        assert_eq!(
+            call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}))["pages"].as_array().unwrap().len(),
+            1,
+            "deleting one placement must not delete another reference to the shared page"
+        );
+        assert_eq!(
+            call(&local, "GET", &["v1","module-versions",second_id,"pages"], "language=en", json!({}))["pages"].as_array().unwrap().len(),
+            0
+        );
 
         let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
             "name":"Test index","group_id":local.default_group_id,"folder_id":""
