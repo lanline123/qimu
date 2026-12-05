@@ -1,4 +1,5 @@
 use super::*;
+use crate::content_detail::{canonical_detail_payload, CanonicalUnit};
 
 // 条目打开与重读：详情栈、远程落地回填、附件与 PDF 打开。
 

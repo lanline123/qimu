@@ -1,4 +1,5 @@
 use super::*;
+use crate::content_detail::canonical_detail_payload;
 
 // 元数据编辑与条目策略视图：MetaField / EntryPolicyView + 详情宿主。
 
