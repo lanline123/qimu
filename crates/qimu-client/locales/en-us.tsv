@@ -1095,3 +1095,8 @@
 	已简单绑定到《{target}》	Merged and bound into “{target}”
 	并入失败：{e}	Merge failed: {e}
 	简单绑定失败：{e}	Simple bind failed: {e}
+	并入失败：无法确认版本语言（源版本未动）	Merge failed: could not determine the versions' languages (source version untouched)
+	绑定失败：源版本尚未取得正式版本号（源版本保留）	Binding failed: the source version has no official version number yet (source version kept)
+	绑定失败：目标版本尚未取得正式版本号（源版本保留）	Binding failed: the target version has no official version number yet (source version kept)
+	入集失败：{error}（源版本及页面保留）	Failed to join the version set: {error} (source version and its pages kept)
+	已将{lang}版本整版加入版本集（同号 {num}），源版本及全部页面保留	The {lang} version has joined the version set as a whole (same number {num}); the source version and all its pages are kept

@@ -195,20 +195,15 @@ impl App {
     }
 
     /// Version card dropped onto another version card
-    /// (user ruling 2026-12-03): the source version's
-    /// pages run through the standing page-level language
-    /// split — the merge gestures' own semantics, widened
-    /// from one page to the whole version. Different
-    /// language: every source page binds to the target's
-    /// pages in sequence order (overflow onto the target's
-    /// last page, bind_split_batch's caliber) and the
-    /// source stands untouched. Same language: every page
-    /// moves into the target （成组） and the source
-    /// dissolves — see merge_version_card_same_lang. A
-    /// working draft on either side formalizes first
-    /// （卷入即转正）; an unresolved language on either
-    /// side refuses the whole gesture — a card drop never
-    /// half-lands on a guess.
+    /// (version-set model, user ruling 2026-12-05): different
+    /// languages join by VERSION, not by pairing individual
+    /// pages. Both drafts formalize through the matched
+    /// channel first; if both sides are already published
+    /// under different numbers, Core moves the source onto
+    /// the target's set number. The source version and its
+    /// complete ordered page list remain untouched.
+    /// Same-language drops keep the existing grouped-merge
+    /// behavior below.
     pub(crate) fn drag_merge_version_card(
         &mut self,
         unit_id: &str,
@@ -227,16 +222,15 @@ impl App {
             detail_version_lang(&detail, source_version_id),
             detail_version_lang(&detail, target_version_id),
         ) else {
-            self.say("并入失败：无法确认版本语言（源版本未动）");
+            self.say(tr("并入失败：无法确认版本语言（源版本未动）"));
             return;
         };
-        if src_lang != dst_lang {
-            // Binding involvement: both sides formalize
-            // through the matched channel (binding
-            // same-number, user ruling 2026-12-03) — the
-            // side formalized second takes the first side's
-            // resulting number, so the bound pair shares
-            // one number whichever side carried one first.
+        if lang_code_of(&src_lang) != lang_code_of(&dst_lang) {
+            // Formalize drafts in place before asking Core to
+            // join the set. If one side is still a draft, the
+            // matched publish gives it the counterpart's number;
+            // two already-published versions are joined by the
+            // version-level bind endpoint below.
             let Some(src_num) = self.formalize_bind_version(
                 unit_id,
                 source_version_id,
@@ -245,63 +239,50 @@ impl App {
             ) else {
                 return;
             };
-            let ov = (!src_num.is_empty()).then_some(src_num.as_str());
-            if self
-                .formalize_bind_version(
-                    unit_id,
-                    target_version_id,
-                    Some((unit_id, source_version_id)),
-                    ov,
-                )
-                .is_none()
-            {
+            if src_num.is_empty() {
+                self.say(tr("绑定失败：源版本尚未取得正式版本号（源版本保留）"));
                 return;
             }
-            let anchor_ids =
-                detail_version_page_ids(&detail, target_version_id).unwrap_or_default();
-            let src_ids =
-                detail_version_page_ids(&detail, source_version_id).unwrap_or_default();
-            if anchor_ids.is_empty() {
-                self.say("绑定失败：目标版本没有页面可配对（源版本未动）");
-                return;
-            }
-            if src_ids.is_empty() {
-                self.say("绑定失败：源版本没有页面可绑定");
-                return;
-            }
-            let source_pages: Vec<(String, i64)> = src_ids
-                .iter()
-                .enumerate()
-                .map(|(idx, pid)| (pid.clone(), idx as i64))
-                .collect();
-            let total = source_pages.len();
-            let (landed, added) = self.bind_split_batch(
+            let Some(target_num) = self.formalize_bind_version(
                 unit_id,
                 target_version_id,
-                anchor_ids.len(),
-                0,
-                unit_id,
-                source_version_id,
-                &source_pages,
-            );
-            if landed == 0 {
-                self.say("绑定失败：绑定未能写入（源版本未动）");
+                Some((unit_id, source_version_id)),
+                Some(&src_num),
+            ) else {
+                return;
+            };
+            if target_num.is_empty() {
+                self.say(tr("绑定失败：目标版本尚未取得正式版本号（源版本保留）"));
                 return;
             }
-            self.push_bind_split_undo(unit_id, added);
+
+            // Published versions can still carry different
+            // numbers after formalization. This is the actual
+            // version-set write; page_bindings are deliberately
+            // not involved in membership.
+            if src_num != target_num {
+                if let Err(error) = self.call_work(
+                    "POST",
+                    &format!("/v1/units/{unit_id}/versions/{source_version_id}/bind"),
+                    Some(json!({ "anchor_version_id": target_version_id })),
+                ) {
+                    self.say(craft_i18n::fmt(
+                        tr("入集失败：{error}（源版本及页面保留）"),
+                        &[("error", &error)],
+                    ));
+                    return;
+                }
+            }
+
             self.reload_unit_detail(unit_id);
             self.changed(Change::Units);
-            if landed < total {
-                self.say(format!(
-                    "已绑定 {landed}/{total} 页（{}，语言不同未并入页面）· 源版本保留",
-                    lang_display_name(&src_lang)
-                ));
-            } else {
-                self.say(format!(
-                    "已将 {total} 页按序绑定（{}，语言不同未并入页面）· 源版本保留",
-                    lang_display_name(&src_lang)
-                ));
-            }
+            self.say(craft_i18n::fmt(
+                tr("已将{lang}版本整版加入版本集（同号 {num}），源版本及全部页面保留"),
+                &[
+                    ("lang", &lang_display_name(&src_lang)),
+                    ("num", &target_num),
+                ],
+            ));
             return;
         }
         // Merge involvement: the standing formalize, one
