@@ -342,22 +342,28 @@ pub fn ensure_language_group(
     if language.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName("language is required".into()));
     }
-    let existing: Option<(String,String)> = conn.query_row(
-        "SELECT l.id,g.id FROM module_language_contents_v2 l
-         JOIN module_page_groups_v2 g ON g.language_content_id=l.id
-         WHERE l.version_id=?1 AND l.language=?2",
+    let proposed_language_id = crate::auth::new_id("lc");
+    conn.execute(
+        "INSERT INTO module_language_contents_v2(id,version_id,language) VALUES(?1,?2,?3)
+         ON CONFLICT(version_id,language) DO NOTHING",
+        params![proposed_language_id,version_id,language],
+    )?;
+    let language_id: String = conn.query_row(
+        "SELECT id FROM module_language_contents_v2 WHERE version_id=?1 AND language=?2",
         params![version_id,language],
-        |r|Ok((r.get(0)?,r.get(1)?))
-    ).optional()?;
-    let (language_id,group_id)=if let Some(ids)=existing { ids } else {
-        let language_id=crate::auth::new_id("lc");
-        let group_id=crate::auth::new_id("pg");
-        conn.execute("INSERT INTO module_language_contents_v2(id,version_id,language) VALUES(?1,?2,?3)",
-            params![language_id,version_id,language])?;
-        conn.execute("INSERT INTO module_page_groups_v2(id,language_content_id) VALUES(?1,?2)",
-            params![group_id,language_id])?;
-        (language_id,group_id)
-    };
+        |r| r.get(0),
+    )?;
+    let proposed_group_id = crate::auth::new_id("pg");
+    conn.execute(
+        "INSERT INTO module_page_groups_v2(id,language_content_id) VALUES(?1,?2)
+         ON CONFLICT(language_content_id) DO NOTHING",
+        params![proposed_group_id,language_id],
+    )?;
+    let group_id: String = conn.query_row(
+        "SELECT id FROM module_page_groups_v2 WHERE language_content_id=?1",
+        params![language_id],
+        |r| r.get(0),
+    )?;
     Ok((
         LanguageContent{id:language_id,version_id:version_id.to_string(),language,page_group_id:group_id.clone()},
         PageGroup{id:group_id,language_content_id:language_id}
@@ -1127,8 +1133,8 @@ mod tests {
         conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-group','source-zh')",[]).unwrap();
         conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('source-page','source-group',0,'source')",[]).unwrap();
         conn.execute(
-            "CREATE TRIGGER reject_source_consumption BEFORE DELETE ON module_versions_v2
-             WHEN OLD.id='source' BEGIN SELECT RAISE(ABORT,'injected merge failure'); END",[]
+            "CREATE TRIGGER reject_source_consumption BEFORE INSERT ON module_version_consumptions_v2
+             WHEN NEW.version_id='source' BEGIN SELECT RAISE(ABORT,'injected merge failure'); END",[]
         ).unwrap();
 
         let result=merge_versions(&mut conn,&VersionMergeRequest {
