@@ -38,6 +38,14 @@ pub(crate) struct ContentState {
     /// Content page mode: the local-cache management view
     /// (prototype #6b) replaces the wall while this is set.
     pub(crate) cache_open: bool,
+    /// Canonical module/version workspace (PR11 foundation rollout).
+    /// It is deliberately separate from the legacy content-wall frame
+    /// until the module and page-group UI migration is complete.
+    pub(crate) module_workspace: bool,
+    pub(crate) module_selected_id: Option<String>,
+    pub(crate) module_new_name: String,
+    pub(crate) module_increment: String,
+    pub(crate) module_merge_source: Option<String>,
     /// Deferred host-frame restore of the bind session
     /// (user ruling 2026-12-03): the wall entry pops the
     /// unit frame the #105 light was floating over, and the
@@ -59,6 +67,11 @@ impl Default for ContentState {
             scroll_intent: None,
             import_group: String::new(),
             cache_open: false,
+            module_workspace: false,
+            module_selected_id: None,
+            module_new_name: String::new(),
+            module_increment: "patch".to_string(),
+            module_merge_source: None,
             bind_host_restore: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
