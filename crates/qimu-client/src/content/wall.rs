@@ -549,7 +549,10 @@ impl App {
                     // a folder with no blocks keeps a one-card-high
                     // placeholder so its section still shows.
                     // Folder-less blocks close the flow as one
-                    // untitled group (no fake folder name). The
+                    // group under the shared 「未分类」 header
+                    // (the tree's sentinel is a filing bucket
+                    // alongside the folders — user ruling
+                    // 2026-12-05). The
                     // sidebar selection only scrolls the matching
                     // block into view; it stays the create / import
                     // target folder, never a display filter.
@@ -980,18 +983,50 @@ impl App {
                     // Folder-less blocks (and blocks whose folder
                     // no longer exists — or whose folder id names
                     // another board's folder, which this flow never
-                    // renders as a block): one untitled card group
-                    // closing the flow. Units live only on this
-                    // board, so a block filed under a foreign folder
-                    // has no other home surface; it joins the loose
-                    // group instead of vanishing (orphan check
-                    // 2026-11-30).
+                    // renders as a block): one card group closing
+                    // the flow under the shared 「未分类」 group
+                    // header — the tree carries the sentinel as a
+                    // filing bucket alongside the real folders,
+                    // and the tail group heads itself the same way
+                    // (user ruling 2026-12-05). Units live only on
+                    // this board, so a block filed under a foreign
+                    // folder has no other home surface; it joins
+                    // this group instead of vanishing (orphan
+                    // check 2026-11-30).
                     let root_items = &derived.root;
                     if show_tail && !root_items.is_empty() {
                         if !first_block {
                             ui.add_space(14.0);
                         }
                         let root_top = ui.cursor().min.y;
+                        // The tail's header always builds for
+                        // real (a single header, no metrics
+                        // entry): a sidebar click on the
+                        // 未分类 sentinel registers the scroll
+                        // intent naming it, and the wall lands
+                        // on the header like a folder block's.
+                        let tail_anchor = matches!(
+                            &scroll_intent,
+                            Some(Some(want)) if want.is_empty()
+                        );
+                        let y0 = ui.cursor().min.y;
+                        let tail_hdr = group_header(
+                            ui,
+                            &tr("未分类"),
+                            None,
+                            0,
+                            |_| {},
+                        );
+                        // The header row is content for the
+                        // blank-click hit test, like a folder
+                        // block's header.
+                        w.header_rects.push(egui::Rect::from_min_max(
+                            egui::pos2(clip.min.x, y0),
+                            egui::pos2(clip.max.x, ui.cursor().min.y),
+                        ));
+                        if tail_anchor {
+                            ui.scroll_to_rect(tail_hdr, Some(egui::Align::TOP));
+                        }
                         if virt {
                             self.flow_grid_virtual(
                                 ui,
