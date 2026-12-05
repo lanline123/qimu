@@ -1750,20 +1750,23 @@ fn resolve_publish_tag_plan(
 pub(super) struct IndexFolderSection {
     pub(super) key: String,
     /// The section's display name in the wall group header:
-    /// the folder's OWN name for a real folder (the #30
-    /// caliber — user ruling 2026-12-05: group headers show
-    /// the bare name with depth indentation, never the full
-    /// path); the pseudo sections keep their standing names
-    /// (「根目录」 for the folder-less bucket, 「未分类」 for a
-    /// bucket whose folder is gone) in the data — the
-    /// overview no longer paints them (see `headless`).
+    /// for a real folder, its ancestor chain joined with
+    /// "/" (user ruling 2026-12-05: the hierarchy reads in
+    /// the header text itself — the drawing is flat at
+    /// every depth; this supersedes the bare-name caliber
+    /// of the same morning); the pseudo sections keep
+    /// their standing names (「根目录」 for the folder-less
+    /// bucket, 「未分类」 for a bucket whose folder is gone)
+    /// in the data — the overview no longer paints them
+    /// (see `headless`).
     pub(super) label: String,
     /// The folder's note for the group header's note slot;
     /// `None` for the pseudo sections (no folder behind
     /// them, so no note slot at all).
     pub(super) note: Option<String>,
-    /// The folder's tree depth (header name size /
-    /// indentation); 0 for the pseudo sections.
+    /// The folder's tree depth; 0 for the pseudo sections.
+    /// (The header drawing no longer sizes or indents by
+    /// it — see `label`.)
     pub(super) depth: usize,
     /// Whether the section paints WITHOUT a group header:
     /// the two pseudo sections (the folder-less bucket and
@@ -1832,6 +1835,38 @@ pub(super) fn resolve_folder_path(
     names.join(" / ")
 }
 
+/// The group-header label of a folder: its ancestor
+/// chain joined with "/" (a top-level folder shows its
+/// bare name) — the hierarchy reads in the header text
+/// itself now that the header drawing is flat at every
+/// depth (user ruling 2026-12-05, superseding the
+/// bare-name caliber of the same morning). Mirrors
+/// `resolve_folder_path`'s walk, minus its preset-path
+/// shortcut: the header caliber is the name chain.
+fn folder_chain_label(folders: &[Value], folder: &Value, priority: &[String]) -> String {
+    let mut names = vec![crate::content_light::obj_name_resolved(
+        folder,
+        "name",
+        None,
+        priority,
+    )];
+    let mut parent = folder["parent_id"].as_str();
+    for _ in 0..folders.len() {
+        let Some(next) = parent.and_then(|pid| folders.iter().find(|f| s(f, "id") == pid)) else {
+            break;
+        };
+        names.push(crate::content_light::obj_name_resolved(
+            next,
+            "name",
+            None,
+            priority,
+        ));
+        parent = next["parent_id"].as_str();
+    }
+    names.reverse();
+    names.join("/")
+}
+
 /// Tree depth of a folder in `folders` (its ancestor
 /// count), with a runaway guard against a cyclic parent
 /// chain.
@@ -1891,8 +1926,8 @@ pub(super) fn partition_overview_indexes(
     let mut buckets: Vec<(String, String, Vec<Value>)> = Vec::new();
     // Bucket lookup by key (the linear find rescanned every
     // bucket per item) and the section label — the folder's
-    // own name — computed only when a bucket is created,
-    // once per distinct folder, not once per item.
+    // ancestor chain — computed only when a bucket is
+    // created, once per distinct folder, not once per item.
     let mut bucket_at: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for item in scoped_items.iter() {
@@ -1905,19 +1940,17 @@ pub(super) fn partition_overview_indexes(
         if let Some(&at) = bucket_at.get(&key) {
             buckets[at].2.push(item.clone());
         } else {
-            // The section label is the folder's OWN name
-            // (group headers show the bare name with depth
-            // indentation, never the resolved path — user
-            // ruling 2026-12-05, the #30 caliber); a bucket
-            // whose folder is gone from the table keeps the
-            // standing 「未分类」 name.
+            // The section label is the folder's ancestor
+            // chain joined with "/" (user ruling
+            // 2026-12-05: the hierarchy reads in the
+            // header text itself); a bucket whose folder
+            // is gone from the table keeps the standing
+            // 「未分类」 name.
             let label = if folder_id.is_empty() {
                 "根目录".to_string()
             } else {
                 match folders.iter().find(|f| s(f, "id") == folder_id) {
-                    Some(f) => {
-                        crate::content_light::obj_name_resolved(f, "name", None, priority)
-                    }
+                    Some(f) => folder_chain_label(folders, f, priority),
                     None => "未分类".to_string(),
                 }
             };
@@ -2026,7 +2059,7 @@ pub(super) fn partition_overview_indexes(
             }
         }
         sections.push(IndexFolderSection {
-            label: crate::content_light::obj_name_resolved(f, "name", None, priority),
+            label: folder_chain_label(folders, f, priority),
             note: Some(s(f, "note")),
             depth: folder_tree_depth(folders, &id),
             headless: false,
@@ -2132,11 +2165,11 @@ mod tests {
         assert_eq!(s(&sections[0].cards[0], "id"), "idx2");
         assert_eq!(sections[0].cards.len(), 3);
         assert_eq!(s(&sections[0].cards[2], "id"), "idx5");
-        // The section label is the folder's OWN name with
-        // its tree depth (group headers take the #30 form,
-        // user ruling 2026-12-05) — not the resolved path
-        // this assertion used to pin.
-        assert_eq!(sections[1].label, "华东");
+        // The section label is the folder's ancestor
+        // chain joined with "/" (user ruling 2026-12-05:
+        // the hierarchy reads in the header text itself),
+        // and the depth rides along as data.
+        assert_eq!(sections[1].label, "公司介绍/华东");
         assert_eq!(sections[1].depth, 1);
         assert_eq!(sections[0].depth, 0);
 
@@ -2168,7 +2201,7 @@ mod tests {
         let keys: Vec<&str> = sections.iter().map(|sec| sec.key.as_str()).collect();
         assert_eq!(keys, ["f1", "f2", "f3"]);
         assert_eq!(sections[1].cards.len(), 0);
-        assert_eq!(sections[1].label, "空夹");
+        assert_eq!(sections[1].label, "公司介绍/空夹");
         assert_eq!(sections[1].depth, 1);
         assert_eq!(sections[0].note.as_deref(), Some("总览"));
         assert_eq!(sections[1].note.as_deref(), Some(""));

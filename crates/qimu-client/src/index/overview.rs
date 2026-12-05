@@ -1468,8 +1468,8 @@ impl App {
                     } else {
                         // The shared group header (user ruling
                         // 2026-12-05: every wall's group headers
-                        // take the #30 form — the folder's bare
-                        // name at its depth size, its note beside
+                        // take the #30 form — the folder's
+                        // ancestor-chain label, its note beside
                         // it, the full-width rule; the old
                         // 「· N 份」 count goes with the old form).
                         let sec_hdr = group_header(

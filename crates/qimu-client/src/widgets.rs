@@ -192,12 +192,14 @@ pub(super) fn page_title_bar<R>(
         })
 }
 
-/// The one wall group header (user ruling 2026-12-05: every
-/// wall's group headers take the #30 form): the folder /
-/// group name on the left (strong; its size steps down with
-/// tree depth — 15 / 13.5 / 12.5 — and subfolders indent
-/// 16px per level), the folder's note in 12px weak type
-/// beside it, then 6px and a solid 1px full-width rule.
+/// The one wall group header (user rulings 2026-12-05:
+/// every wall's group headers take the #30 form, flattened
+/// later the same day): the folder / group name on the
+/// left (strong, 15px at every tree depth, no indent —
+/// callers pass a real folder's name as its ancestor
+/// chain joined with "/", so the hierarchy reads in the
+/// text itself), the folder's note in 12px weak type
+/// beside it, then 4px and a solid 1px full-width rule.
 /// `note` is the note slot: `Some` renders the folder's note
 /// (an empty note shows the faint 「添加备注」 placeholder,
 /// exactly #30's form); `None` leaves the slot out entirely
@@ -221,17 +223,14 @@ pub(super) fn group_header(
     depth: usize,
     extra: impl FnOnce(&mut egui::Ui),
 ) -> egui::Rect {
-    let name_size = match depth {
-        0 => 15.0,
-        1 => 13.5,
-        _ => 12.5,
-    };
+    // Flat at every depth (user ruling 2026-12-05): one
+    // size, no indent. `depth` stays in the signature so
+    // no caller moves; it no longer shapes the drawing.
+    let _ = depth;
+    let name_size = 15.0;
     let saved_spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
     let row = ui.horizontal(|ui| {
-        if depth > 0 {
-            ui.add_space(depth as f32 * 16.0);
-        }
         let _ = ui.add(
             egui::Label::new(
                 egui::RichText::new(name)
@@ -269,7 +268,7 @@ pub(super) fn group_header(
         }
         extra(ui);
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
     let (line, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
     ui.painter().rect_filled(line, 0.0, palette_color(SEPARATOR));

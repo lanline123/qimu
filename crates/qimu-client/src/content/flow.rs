@@ -144,10 +144,34 @@ impl App {
         }
     }
 
+    /// The header display name of a folder: its ancestor
+    /// chain joined with "/" (a top-level folder shows its
+    /// bare name) — the hierarchy reads in the header text
+    /// itself now that the shared header drawing is flat
+    /// at every depth (user ruling 2026-12-05).
+    fn folder_chain_name(&self, f: &Value) -> String {
+        let mut names = vec![self.obj_name(f, "name", None)];
+        let mut parent = s(f, "parent_id");
+        for _ in 0..self.folders.len() {
+            if parent.is_empty() {
+                break;
+            }
+            let Some(next) = self.folders.iter().find(|x| s(x, "id") == parent) else {
+                break;
+            };
+            names.push(self.obj_name(next, "name", None));
+            parent = s(next, "parent_id");
+        }
+        names.reverse();
+        names.join("/")
+    }
+
     /// One folder block header in the content wall's folder flow:
-    /// the folder name on the left (strong; its size steps down
-    /// with tree depth) with the folder's note in small type
-    /// beside it, and a solid rule underneath. The texts are
+    /// the folder's ancestor-chain name on the left (strong;
+    /// the hierarchy reads in the name itself — the shared
+    /// header drawing is flat at every depth) with the
+    /// folder's note in small type beside it, and a solid
+    /// rule underneath. The texts are
     /// display-only: the in-place editor a header double-click
     /// used to open was retired by the dual-state tree ruling
     /// (user ruling 2026-12-04 — a double-click names the
@@ -183,12 +207,14 @@ impl App {
         if !editing_name && !editing_note {
             // The display path draws through the shared
             // group header (user ruling 2026-12-05: every
-            // wall's group headers take this one's form) —
-            // the same widgets in the same order, so this
-            // wall's rendering is unchanged. The in-place
-            // editor path below is unreached (see the doc
-            // comment above) and keeps its own drawing.
-            let rect = group_header(ui, &name, Some(&note), depth, |_| {});
+            // wall's group headers take this one's form),
+            // headed by the folder's ancestor chain (see
+            // folder_chain_name). The in-place editor path
+            // below is unreached (see the doc comment
+            // above) and keeps its own drawing — and the
+            // bare name, which is what an editor would edit.
+            let chain = self.folder_chain_name(f);
+            let rect = group_header(ui, &chain, Some(&note), depth, |_| {});
             if scroll_here {
                 ui.scroll_to_rect(rect, Some(egui::Align::TOP));
             }

@@ -1314,8 +1314,9 @@ impl App {
     /// drop-empties rationale above is superseded). Under a
     /// filter anchor the groups narrow to the anchor's
     /// subtree, the same set the items narrow by. Each
-    /// group carries the folder's own name, its note and
-    /// its tree depth for the shared group header. The
+    /// group carries the folder's ancestor-chain label,
+    /// its note and its tree depth for the shared group
+    /// header. The
     /// folder set is this client's own table: folders the
     /// server has not synced here cannot head a group.
     pub(super) fn plaza_folder_groups(
@@ -1353,7 +1354,27 @@ impl App {
                 .cloned()
                 .collect();
             let (name, note) = match self.folders.iter().find(|f| s(f, "id") == fid) {
-                Some(f) => (self.obj_name(f, "name", None), s(f, "note")),
+                Some(f) => {
+                    // The header label is the folder's
+                    // ancestor chain joined with "/" (user
+                    // ruling 2026-12-05: the hierarchy reads
+                    // in the header text itself — the
+                    // drawing is flat at every depth).
+                    let mut names = vec![self.obj_name(f, "name", None)];
+                    let mut parent = s(f, "parent_id");
+                    for _ in 0..self.folders.len() {
+                        if parent.is_empty() {
+                            break;
+                        }
+                        let Some(next) = self.folders.iter().find(|x| s(x, "id") == parent) else {
+                            break;
+                        };
+                        names.push(self.obj_name(next, "name", None));
+                        parent = s(next, "parent_id");
+                    }
+                    names.reverse();
+                    (names.join("/"), s(f, "note"))
+                }
                 None => (raw_name, String::new()),
             };
             out.push((fid, name, note, depth, list));
