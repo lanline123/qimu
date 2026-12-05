@@ -260,8 +260,9 @@ fn adjusted_plan_remove_merge_rename_shapes_what_commit_lands() {
     assert_eq!(landed[1].1, 2);
     assert_eq!(
         db_content_record_count(&root),
-        4,
-        "the merged commit reused every entity the first commit created"
+        6,
+        "the merged commit reused the four entities the first commit \
+         created and created only the removed block's two pages"
     );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
