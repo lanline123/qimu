@@ -98,98 +98,98 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS modules_v2 (
+         CREATE TABLE IF NOT EXISTS modules (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             description TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS module_versions_v2 (
+         CREATE TABLE IF NOT EXISTS module_versions (
             id TEXT PRIMARY KEY,
-            module_id TEXT NOT NULL REFERENCES modules_v2(id) ON DELETE RESTRICT,
+            module_id TEXT NOT NULL REFERENCES modules(id) ON DELETE RESTRICT,
             kind TEXT NOT NULL CHECK(kind IN ('draft','formal')),
             number TEXT,
             created_ms INTEGER NOT NULL,
             CHECK((kind='draft' AND number IS NULL) OR
                   (kind='formal' AND number IS NOT NULL AND length(number)>0))
          );
-         CREATE UNIQUE INDEX IF NOT EXISTS module_versions_v2_formal_number
-            ON module_versions_v2(module_id, number) WHERE kind='formal';
-         CREATE INDEX IF NOT EXISTS module_versions_v2_module
-            ON module_versions_v2(module_id, created_ms);
-         CREATE TABLE IF NOT EXISTS module_version_consumptions_v2 (
-            version_id TEXT PRIMARY KEY REFERENCES module_versions_v2(id) ON DELETE RESTRICT,
-            survivor_version_id TEXT NOT NULL REFERENCES module_versions_v2(id) ON DELETE RESTRICT,
+         CREATE UNIQUE INDEX IF NOT EXISTS module_versions_formal_number
+            ON module_versions(module_id, number) WHERE kind='formal';
+         CREATE INDEX IF NOT EXISTS module_versions_module
+            ON module_versions(module_id, created_ms);
+         CREATE TABLE IF NOT EXISTS module_version_consumptions (
+            version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE RESTRICT,
+            survivor_version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE RESTRICT,
             consumed_ms INTEGER NOT NULL,
             CHECK(version_id<>survivor_version_id)
          );
-         CREATE INDEX IF NOT EXISTS module_version_consumptions_v2_survivor
-            ON module_version_consumptions_v2(survivor_version_id);
-         CREATE TABLE IF NOT EXISTS module_language_contents_v2 (
+         CREATE INDEX IF NOT EXISTS module_version_consumptions_survivor
+            ON module_version_consumptions(survivor_version_id);
+         CREATE TABLE IF NOT EXISTS module_language_contents (
             id TEXT PRIMARY KEY,
-            version_id TEXT NOT NULL REFERENCES module_versions_v2(id) ON DELETE CASCADE,
+            version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE CASCADE,
             language TEXT NOT NULL CHECK(length(language)>0),
             UNIQUE(version_id, language)
          );
-         CREATE TABLE IF NOT EXISTS module_page_groups_v2 (
+         CREATE TABLE IF NOT EXISTS module_page_groups (
             id TEXT PRIMARY KEY,
             language_content_id TEXT NOT NULL UNIQUE
-                REFERENCES module_language_contents_v2(id) ON DELETE CASCADE
+                REFERENCES module_language_contents(id) ON DELETE CASCADE
          );
-         CREATE TABLE IF NOT EXISTS module_pages_v2 (
+         CREATE TABLE IF NOT EXISTS module_pages (
             id TEXT PRIMARY KEY,
-            group_id TEXT NOT NULL REFERENCES module_page_groups_v2(id) ON DELETE CASCADE,
+            group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
             position INTEGER NOT NULL CHECK(position>=0),
             content_hash TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL DEFAULT '',
             description TEXT NOT NULL DEFAULT '',
             UNIQUE(group_id, position)
          );
-         CREATE INDEX IF NOT EXISTS module_pages_v2_order
-            ON module_pages_v2(group_id, position);
-         CREATE TABLE IF NOT EXISTS module_page_group_correspondences_v2 (
+         CREATE INDEX IF NOT EXISTS module_pages_order
+            ON module_pages(group_id, position);
+         CREATE TABLE IF NOT EXISTS module_page_group_correspondences (
             id TEXT PRIMARY KEY,
-            left_group_id TEXT NOT NULL REFERENCES module_page_groups_v2(id) ON DELETE CASCADE,
-            right_group_id TEXT NOT NULL REFERENCES module_page_groups_v2(id) ON DELETE CASCADE,
+            left_group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
+            right_group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
             relation TEXT NOT NULL DEFAULT 'corresponds',
             CHECK(left_group_id<>right_group_id),
             UNIQUE(left_group_id, right_group_id)
          );
-         CREATE TABLE IF NOT EXISTS module_indexes_v2 (
+         CREATE TABLE IF NOT EXISTS module_indexes (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             created_ms INTEGER NOT NULL
          );
-         CREATE TABLE IF NOT EXISTS module_index_branches_v2 (
-            index_id TEXT NOT NULL REFERENCES module_indexes_v2(id) ON DELETE CASCADE,
+         CREATE TABLE IF NOT EXISTS module_index_branches (
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
             name TEXT NOT NULL,
             head_commit_id TEXT,
             created_ms INTEGER NOT NULL,
             PRIMARY KEY(index_id,name)
          );
-         CREATE TABLE IF NOT EXISTS module_index_commits_v2 (
+         CREATE TABLE IF NOT EXISTS module_index_commits (
             id TEXT PRIMARY KEY,
-            index_id TEXT NOT NULL REFERENCES module_indexes_v2(id) ON DELETE CASCADE,
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
             branch TEXT NOT NULL,
             parent_commit_id TEXT,
             author TEXT NOT NULL,
             message TEXT NOT NULL,
             created_ms INTEGER NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS module_index_commits_v2_branch
-            ON module_index_commits_v2(index_id,branch,created_ms);
-         CREATE TABLE IF NOT EXISTS module_index_entries_v2 (
-            commit_id TEXT NOT NULL REFERENCES module_index_commits_v2(id) ON DELETE CASCADE,
+         CREATE INDEX IF NOT EXISTS module_index_commits_branch
+            ON module_index_commits(index_id,branch,created_ms);
+         CREATE TABLE IF NOT EXISTS module_index_entries (
+            commit_id TEXT NOT NULL REFERENCES module_index_commits(id) ON DELETE CASCADE,
             position INTEGER NOT NULL CHECK(position>=0),
             module_id TEXT NOT NULL,
-            version_id TEXT NOT NULL REFERENCES module_versions_v2(id) ON DELETE RESTRICT,
+            version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE RESTRICT,
             language TEXT NOT NULL DEFAULT '',
             policy_json TEXT NOT NULL DEFAULT '{}',
             entry_json TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY(commit_id,position)
          );
-         CREATE INDEX IF NOT EXISTS module_index_entries_v2_version
-            ON module_index_entries_v2(version_id);
+         CREATE INDEX IF NOT EXISTS module_index_entries_version
+            ON module_index_entries(version_id);
          INSERT INTO module_model_meta(key,value)
             VALUES('schema_version','1')
             ON CONFLICT(key) DO NOTHING;"
@@ -236,7 +236,7 @@ pub fn create_module(
         created_ms: crate::auth::now_ms(),
     };
     conn.execute(
-        "INSERT INTO modules_v2(id,name,description,created_ms) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO modules(id,name,description,created_ms) VALUES(?1,?2,?3,?4)",
         params![module.id,module.name,module.description,module.created_ms],
     )?;
     Ok(module)
@@ -245,7 +245,7 @@ pub fn create_module(
 /// Load a module by its stable identity.
 pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<Module>> {
     conn.query_row(
-        "SELECT id,name,description,created_ms FROM modules_v2 WHERE id=?1",
+        "SELECT id,name,description,created_ms FROM modules WHERE id=?1",
         params![module_id],
         |r| Ok(Module {
             id: r.get(0)?,
@@ -259,7 +259,7 @@ pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option
 /// List modules by creation order.
 pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
     let mut stmt = conn.prepare(
-        "SELECT id,name,description,created_ms FROM modules_v2 ORDER BY created_ms,id"
+        "SELECT id,name,description,created_ms FROM modules ORDER BY created_ms,id"
     )?;
     let rows = stmt.query_map([], |r| Ok(Module {
         id: r.get(0)?,
@@ -282,7 +282,7 @@ pub fn update_module(
         return Err(rusqlite::Error::InvalidParameterName("module name is required".into()));
     }
     let changed = conn.execute(
-        "UPDATE modules_v2 SET name=?2,description=?3 WHERE id=?1",
+        "UPDATE modules SET name=?2,description=?3 WHERE id=?1",
         params![module_id,name,description],
     )?;
     if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
@@ -313,7 +313,7 @@ pub fn create_version(
     let id = crate::auth::new_id("mv");
     let created_ms = crate::auth::now_ms();
     conn.execute(
-        "INSERT INTO module_versions_v2(id,module_id,kind,number,created_ms) VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO module_versions(id,module_id,kind,number,created_ms) VALUES(?1,?2,?3,?4,?5)",
         params![id,module_id,kind.as_str(),normalized_number,created_ms]
     )?;
     Ok(ModuleVersion { id,module_id:module_id.to_string(),kind,number:normalized_number,created_ms })
@@ -331,23 +331,23 @@ pub fn ensure_language_group(
     }
     let proposed_language_id = crate::auth::new_id("lc");
     conn.execute(
-        "INSERT INTO module_language_contents_v2(id,version_id,language) VALUES(?1,?2,?3)
+        "INSERT INTO module_language_contents(id,version_id,language) VALUES(?1,?2,?3)
          ON CONFLICT(version_id,language) DO NOTHING",
         params![proposed_language_id,version_id,language],
     )?;
     let language_id: String = conn.query_row(
-        "SELECT id FROM module_language_contents_v2 WHERE version_id=?1 AND language=?2",
+        "SELECT id FROM module_language_contents WHERE version_id=?1 AND language=?2",
         params![version_id,language],
         |r| r.get(0),
     )?;
     let proposed_group_id = crate::auth::new_id("pg");
     conn.execute(
-        "INSERT INTO module_page_groups_v2(id,language_content_id) VALUES(?1,?2)
+        "INSERT INTO module_page_groups(id,language_content_id) VALUES(?1,?2)
          ON CONFLICT(language_content_id) DO NOTHING",
         params![proposed_group_id,language_id],
     )?;
     let group_id: String = conn.query_row(
-        "SELECT id FROM module_page_groups_v2 WHERE language_content_id=?1",
+        "SELECT id FROM module_page_groups WHERE language_content_id=?1",
         params![language_id],
         |r| r.get(0),
     )?;
@@ -369,12 +369,12 @@ pub fn append_page(
     let tx=conn.transaction()?;
     let (_,group)=ensure_language_group(&tx,version_id,language)?;
     let position: i64=tx.query_row(
-        "SELECT COALESCE(MAX(position)+1,0) FROM module_pages_v2 WHERE group_id=?1",
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_pages WHERE group_id=?1",
         params![group.id],|r|r.get(0)
     )?;
     let id=crate::auth::new_id("page");
     tx.execute(
-        "INSERT INTO module_pages_v2(id,group_id,position,content_hash,title,description)
+        "INSERT INTO module_pages(id,group_id,position,content_hash,title,description)
          VALUES(?1,?2,?3,?4,?5,?6)",
         params![id,group.id,position,content_hash,title,description]
     )?;
@@ -385,7 +385,7 @@ pub fn append_page(
 /// Load a module version and reject malformed legacy-style combinations.
 pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     conn.query_row(
-        "SELECT id,module_id,kind,number,created_ms FROM module_versions_v2 WHERE id=?1",
+        "SELECT id,module_id,kind,number,created_ms FROM module_versions WHERE id=?1",
         params![id],
         |r| {
             let kind: String = r.get(2)?;
@@ -409,7 +409,7 @@ pub fn resolve_version_id(conn: &Connection, version_id: &str) -> rusqlite::Resu
     let mut current = version_id.to_string();
     for _ in 0..64 {
         let next: Option<String> = conn.query_row(
-            "SELECT survivor_version_id FROM module_version_consumptions_v2 WHERE version_id=?1",
+            "SELECT survivor_version_id FROM module_version_consumptions WHERE version_id=?1",
             params![current],
             |r| r.get(0),
         ).optional()?;
@@ -475,7 +475,7 @@ pub fn merge_versions(
 
     for source_id in &plan.consumed_version_ids {
         let mut stmt = tx.prepare(
-            "SELECT id,language FROM module_language_contents_v2 WHERE version_id=?1 ORDER BY language"
+            "SELECT id,language FROM module_language_contents WHERE version_id=?1 ORDER BY language"
         )?;
         let source_langs = stmt.query_map(params![source_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
             .collect::<Result<Vec<_>,_>>()?;
@@ -484,14 +484,14 @@ pub fn merge_versions(
         for (source_language_id, language) in source_langs {
             languages += 1;
             let target_language: Option<(String,String)> = tx.query_row(
-                "SELECT id,(SELECT id FROM module_page_groups_v2 WHERE language_content_id=module_language_contents_v2.id)
-                 FROM module_language_contents_v2 WHERE version_id=?1 AND language=?2",
+                "SELECT id,(SELECT id FROM module_page_groups WHERE language_content_id=module_language_contents.id)
+                 FROM module_language_contents WHERE version_id=?1 AND language=?2",
                 params![plan.survivor_version_id, language],
                 |r| Ok((r.get(0)?,r.get(1)?))
             ).optional()?;
 
             let source_group: String = tx.query_row(
-                "SELECT id FROM module_page_groups_v2 WHERE language_content_id=?1",
+                "SELECT id FROM module_page_groups WHERE language_content_id=?1",
                 params![source_language_id], |r| r.get(0)
             )?;
             let target_group = if let Some((_, group_id)) = target_language {
@@ -499,23 +499,23 @@ pub fn merge_versions(
             } else {
                 let new_language_id = crate::auth::new_id("lc");
                 tx.execute(
-                    "INSERT INTO module_language_contents_v2(id,version_id,language) VALUES(?1,?2,?3)",
+                    "INSERT INTO module_language_contents(id,version_id,language) VALUES(?1,?2,?3)",
                     params![new_language_id,plan.survivor_version_id,language]
                 )?;
                 let group_id = crate::auth::new_id("pg");
                 tx.execute(
-                    "INSERT INTO module_page_groups_v2(id,language_content_id) VALUES(?1,?2)",
+                    "INSERT INTO module_page_groups(id,language_content_id) VALUES(?1,?2)",
                     params![group_id,new_language_id]
                 )?;
                 group_id
             };
 
             let start: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(position)+1,0) FROM module_pages_v2 WHERE group_id=?1",
+                "SELECT COALESCE(MAX(position)+1,0) FROM module_pages WHERE group_id=?1",
                 params![target_group], |r| r.get(0)
             )?;
             let mut page_stmt = tx.prepare(
-                "SELECT id,position,content_hash,title,description FROM module_pages_v2 WHERE group_id=?1 ORDER BY position"
+                "SELECT id,position,content_hash,title,description FROM module_pages WHERE group_id=?1 ORDER BY position"
             )?;
             let source_pages = page_stmt.query_map(params![source_group], |r| Ok((
                 r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,
@@ -526,7 +526,7 @@ pub fn merge_versions(
             let mut moved_in_group = 0i64;
             for (page_id, _, hash, title, description) in source_pages {
                 tx.execute(
-                    "UPDATE module_pages_v2 SET group_id=?1,position=?2 WHERE id=?3",
+                    "UPDATE module_pages SET group_id=?1,position=?2 WHERE id=?3",
                     params![target_group,start+moved_in_group,page_id]
                 )?;
                 // Metadata is deliberately retained; positions are rewritten
@@ -539,19 +539,19 @@ pub fn merge_versions(
             // Preserve language-group correspondence by re-pointing endpoints
             // to the surviving group; self-links and duplicates are discarded.
             tx.execute(
-                "UPDATE OR IGNORE module_page_group_correspondences_v2
+                "UPDATE OR IGNORE module_page_group_correspondences
                  SET left_group_id=?1 WHERE left_group_id=?2 AND right_group_id<>?1",
                 params![target_group,source_group]
             )?;
             tx.execute(
-                "UPDATE OR IGNORE module_page_group_correspondences_v2
+                "UPDATE OR IGNORE module_page_group_correspondences
                  SET right_group_id=?1 WHERE right_group_id=?2 AND left_group_id<>?1",
                 params![target_group,source_group]
             )?;
-            tx.execute("DELETE FROM module_page_group_correspondences_v2 WHERE left_group_id=?1 OR right_group_id=?1",
+            tx.execute("DELETE FROM module_page_group_correspondences WHERE left_group_id=?1 OR right_group_id=?1",
                 params![source_group])?;
-            tx.execute("DELETE FROM module_page_groups_v2 WHERE id=?1",params![source_group])?;
-            tx.execute("DELETE FROM module_language_contents_v2 WHERE id=?1",params![source_language_id])?;
+            tx.execute("DELETE FROM module_page_groups WHERE id=?1",params![source_group])?;
+            tx.execute("DELETE FROM module_language_contents WHERE id=?1",params![source_language_id])?;
         }
     }
 
@@ -560,7 +560,7 @@ pub fn merge_versions(
 
     for source_id in &plan.consumed_version_ids {
         tx.execute(
-            "INSERT INTO module_version_consumptions_v2(version_id,survivor_version_id,consumed_ms)
+            "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms)
              VALUES(?1,?2,?3)",
             params![source_id,plan.survivor_version_id,crate::auth::now_ms()],
         )?;
@@ -587,9 +587,9 @@ pub fn create_index(conn: &mut Connection, name: &str) -> rusqlite::Result<Strin
     let tx = conn.transaction()?;
     let id = crate::auth::new_id("idx");
     let now = crate::auth::now_ms();
-    tx.execute("INSERT INTO module_indexes_v2(id,name,created_ms) VALUES(?1,?2,?3)", params![id,name,now])?;
+    tx.execute("INSERT INTO module_indexes(id,name,created_ms) VALUES(?1,?2,?3)", params![id,name,now])?;
     tx.execute(
-        "INSERT INTO module_index_branches_v2(index_id,name,head_commit_id,created_ms) VALUES(?1,'main',NULL,?2)",
+        "INSERT INTO module_index_branches(index_id,name,head_commit_id,created_ms) VALUES(?1,'main',NULL,?2)",
         params![id,now],
     )?;
     tx.commit()?;
@@ -609,13 +609,13 @@ pub fn create_index_branch(
     }
     let head: Option<String> = if let Some(from) = from_branch {
         conn.query_row(
-            "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name=?2",
+            "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
             params![index_id,from],
             |r| r.get(0),
         )?
     } else { None };
     conn.execute(
-        "INSERT INTO module_index_branches_v2(index_id,name,head_commit_id,created_ms) VALUES(?1,?2,?3,?4)",
+        "INSERT INTO module_index_branches(index_id,name,head_commit_id,created_ms) VALUES(?1,?2,?3,?4)",
         params![index_id,branch,head,crate::auth::now_ms()],
     )?;
     Ok(())
@@ -632,14 +632,14 @@ pub fn commit_index_entries(
 ) -> rusqlite::Result<String> {
     let tx = conn.transaction()?;
     let parent: Option<String> = tx.query_row(
-        "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name=?2",
+        "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
         params![index_id,branch],
         |r| r.get(0),
     )?;
     let commit_id = crate::auth::new_id("ic");
     let created_ms = crate::auth::now_ms();
     tx.execute(
-        "INSERT INTO module_index_commits_v2(id,index_id,branch,parent_commit_id,author,message,created_ms)
+        "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![commit_id,index_id,branch,parent,author,message,created_ms],
     )?;
@@ -657,13 +657,13 @@ pub fn commit_index_entries(
         let policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
         tx.execute(
-            "INSERT INTO module_index_entries_v2(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+            "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![commit_id,position as i64,version.module_id,entry.version_id,entry.language,policy.to_string(),payload.to_string()],
         )?;
     }
     tx.execute(
-        "UPDATE module_index_branches_v2 SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+        "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
         params![index_id,branch,commit_id],
     )?;
     tx.commit()?;
@@ -673,7 +673,7 @@ pub fn commit_index_entries(
 /// Read the exact entry sequence stored in an immutable commit.
 pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT version_id,language,policy_json,entry_json FROM module_index_entries_v2
+        "SELECT version_id,language,policy_json,entry_json FROM module_index_entries
          WHERE commit_id=?1 ORDER BY position"
     )?;
     let rows = stmt.query_map(params![commit_id], |r| Ok(ModuleIndexEntry {
@@ -694,7 +694,7 @@ fn reanchor_index_branch_heads(
     consumed_version_ids: &[String],
 ) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare(
-        "SELECT index_id,name,head_commit_id FROM module_index_branches_v2
+        "SELECT index_id,name,head_commit_id FROM module_index_branches
          WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
     )?;
     let branches = stmt.query_map([], |r| Ok((
@@ -706,7 +706,7 @@ fn reanchor_index_branch_heads(
     for (index_id, branch, head_id) in branches {
         let mut entry_stmt = tx.prepare(
             "SELECT position,module_id,version_id,language,policy_json,entry_json
-             FROM module_index_entries_v2 WHERE commit_id=?1 ORDER BY position"
+             FROM module_index_entries WHERE commit_id=?1 ORDER BY position"
         )?;
         let rows = entry_stmt.query_map(params![head_id], |r| Ok((
             r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
@@ -717,7 +717,7 @@ fn reanchor_index_branch_heads(
         if !rows.iter().any(|row| consumed_version_ids.contains(&row.2)) { continue; }
         let commit_id = crate::auth::new_id("ic");
         tx.execute(
-            "INSERT INTO module_index_commits_v2(id,index_id,branch,parent_commit_id,author,message,created_ms)
+            "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
              VALUES(?1,?2,?3,?4,'system','版本合并：引用重锚定',?5)",
             params![commit_id,index_id,branch,head_id,crate::auth::now_ms()],
         )?;
@@ -732,13 +732,13 @@ fn reanchor_index_branch_heads(
                 (survivor_module_id.to_string(),survivor_version_id.to_string(),payload.to_string())
             } else { (module_id,version_id,entry_json) };
             tx.execute(
-                "INSERT INTO module_index_entries_v2(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+                "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
                  VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![commit_id,position,new_module,new_version,language,policy_json,new_payload],
             )?;
         }
         tx.execute(
-            "UPDATE module_index_branches_v2 SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+            "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
             params![index_id,branch,commit_id],
         )?;
         changed_branches += 1;
@@ -752,8 +752,8 @@ fn reanchor_index_branch_heads(
 pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<ModuleVersion>> {
     let mut stmt = conn.prepare(
         "SELECT id,module_id,kind,number,created_ms
-         FROM module_versions_v2 WHERE module_id=?1
-           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions_v2 c WHERE c.version_id=module_versions_v2.id)
+         FROM module_versions WHERE module_id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
          ORDER BY created_ms,id"
     )?;
     let rows = stmt.query_map(params![module_id], |r| {
@@ -786,7 +786,7 @@ pub fn formalize_version(
         return Err(rusqlite::Error::InvalidParameterName("only an active draft can be formalized".into()));
     }
     tx.execute(
-        "UPDATE module_versions_v2 SET kind='formal',number=?2 WHERE id=?1",
+        "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
         params![version_id, number],
     )?;
     tx.commit()?;
@@ -802,9 +802,9 @@ pub fn list_pages(
     let normalized = language.trim().to_ascii_lowercase();
     let mut stmt = conn.prepare(
         "SELECT p.id,p.group_id,p.position,p.content_hash,p.title,p.description
-         FROM module_pages_v2 p
-         JOIN module_page_groups_v2 g ON g.id=p.group_id
-         JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+         FROM module_pages p
+         JOIN module_page_groups g ON g.id=p.group_id
+         JOIN module_language_contents l ON l.id=g.language_content_id
          WHERE l.version_id=?1 AND l.language=?2
          ORDER BY p.position"
     )?;
@@ -831,7 +831,7 @@ pub fn update_page(
     description: &str,
 ) -> rusqlite::Result<()> {
     let changed = conn.execute(
-        "UPDATE module_pages_v2
+        "UPDATE module_pages
          SET content_hash=?2,title=?3,description=?4 WHERE id=?1",
         params![page_id, content_hash, title, description],
     )?;
@@ -852,14 +852,14 @@ pub fn reorder_pages(
     let tx = conn.transaction()?;
     let normalized = language.trim().to_ascii_lowercase();
     let group_id: String = tx.query_row(
-        "SELECT g.id FROM module_page_groups_v2 g
-         JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+        "SELECT g.id FROM module_page_groups g
+         JOIN module_language_contents l ON l.id=g.language_content_id
          WHERE l.version_id=?1 AND l.language=?2",
         params![version_id, normalized],
         |r| r.get(0),
     )?;
     let mut stmt = tx.prepare(
-        "SELECT id FROM module_pages_v2 WHERE group_id=?1 ORDER BY position"
+        "SELECT id FROM module_pages WHERE group_id=?1 ORDER BY position"
     )?;
     let current = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -877,12 +877,12 @@ pub fn reorder_pages(
 
     let offset = current.len() as i64 + 1;
     tx.execute(
-        "UPDATE module_pages_v2 SET position=position+?2 WHERE group_id=?1",
+        "UPDATE module_pages SET position=position+?2 WHERE group_id=?1",
         params![group_id, offset],
     )?;
     for (position, page_id) in ordered_page_ids.iter().enumerate() {
         tx.execute(
-            "UPDATE module_pages_v2 SET position=?2 WHERE id=?1 AND group_id=?3",
+            "UPDATE module_pages SET position=?2 WHERE id=?1 AND group_id=?3",
             params![page_id, position as i64, group_id],
         )?;
     }
@@ -894,25 +894,25 @@ pub fn reorder_pages(
 pub fn delete_page(conn: &mut Connection, page_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     let group_id: String = tx.query_row(
-        "SELECT group_id FROM module_pages_v2 WHERE id=?1",
+        "SELECT group_id FROM module_pages WHERE id=?1",
         params![page_id],
         |r| r.get(0),
     )?;
-    tx.execute("DELETE FROM module_pages_v2 WHERE id=?1", params![page_id])?;
+    tx.execute("DELETE FROM module_pages WHERE id=?1", params![page_id])?;
     let mut stmt = tx.prepare(
-        "SELECT id FROM module_pages_v2 WHERE group_id=?1 ORDER BY position"
+        "SELECT id FROM module_pages WHERE group_id=?1 ORDER BY position"
     )?;
     let ids = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;
     drop(stmt);
     let offset = ids.len() as i64 + 1;
     tx.execute(
-        "UPDATE module_pages_v2 SET position=position+?2 WHERE group_id=?1",
+        "UPDATE module_pages SET position=position+?2 WHERE group_id=?1",
         params![group_id, offset],
     )?;
     for (position, id) in ids.iter().enumerate() {
         tx.execute(
-            "UPDATE module_pages_v2 SET position=?2 WHERE id=?1",
+            "UPDATE module_pages SET position=?2 WHERE id=?1",
             params![id, position as i64],
         )?;
     }
@@ -929,7 +929,7 @@ pub fn delete_language(
     let tx = conn.transaction()?;
     let normalized = language.trim().to_ascii_lowercase();
     let changed = tx.execute(
-        "DELETE FROM module_language_contents_v2 WHERE version_id=?1 AND language=?2",
+        "DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2",
         params![version_id, normalized],
     )?;
     if changed == 0 {
@@ -950,14 +950,14 @@ pub fn add_group_correspondence(
         return Err(rusqlite::Error::InvalidParameterName("a page group cannot correspond to itself".into()));
     }
     let left: (String, String) = conn.query_row(
-        "SELECT l.version_id,l.language FROM module_page_groups_v2 g
-         JOIN module_language_contents_v2 l ON l.id=g.language_content_id WHERE g.id=?1",
+        "SELECT l.version_id,l.language FROM module_page_groups g
+         JOIN module_language_contents l ON l.id=g.language_content_id WHERE g.id=?1",
         params![left_group_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let right: (String, String) = conn.query_row(
-        "SELECT l.version_id,l.language FROM module_page_groups_v2 g
-         JOIN module_language_contents_v2 l ON l.id=g.language_content_id WHERE g.id=?1",
+        "SELECT l.version_id,l.language FROM module_page_groups g
+         JOIN module_language_contents l ON l.id=g.language_content_id WHERE g.id=?1",
         params![right_group_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
@@ -972,7 +972,7 @@ pub fn add_group_correspondence(
         (right_group_id, left_group_id)
     };
     conn.execute(
-        "INSERT INTO module_page_group_correspondences_v2(id,left_group_id,right_group_id,relation)
+        "INSERT INTO module_page_group_correspondences(id,left_group_id,right_group_id,relation)
          VALUES(?1,?2,?3,?4)
          ON CONFLICT(left_group_id,right_group_id) DO UPDATE SET relation=excluded.relation",
         params![crate::auth::new_id("corr"), a, b, relation],
@@ -984,7 +984,7 @@ pub fn add_group_correspondence(
 /// Cascades remove its language groups and pages.
 pub fn delete_version(conn: &mut Connection, version_id: &str) -> rusqlite::Result<()> {
     let changed = conn.execute(
-        "DELETE FROM module_versions_v2 WHERE id=?1",
+        "DELETE FROM module_versions WHERE id=?1",
         params![version_id],
     )?;
     if changed == 0 {
@@ -1002,34 +1002,34 @@ mod tests {
     fn version_identity_and_language_group_constraints_are_database_enforced() {
         let conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('draft-a','m','draft',NULL,1)",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents_v2 VALUES('lang-a','draft-a','zh')",[]).unwrap();
-        assert!(conn.execute("INSERT INTO module_language_contents_v2 VALUES('lang-b','draft-a','zh')",[]).is_err());
-        conn.execute("INSERT INTO module_page_groups_v2 VALUES('group-a','lang-a')",[]).unwrap();
-        assert!(conn.execute("INSERT INTO module_page_groups_v2 VALUES('group-b','lang-a')",[]).is_err());
-        conn.execute("INSERT INTO module_versions_v2 VALUES('formal-a','m','formal','1.1',2)",[]).unwrap();
-        assert!(conn.execute("INSERT INTO module_versions_v2 VALUES('formal-b','m','formal','1.1',3)",[]).is_err());
-        conn.execute("INSERT INTO module_versions_v2 VALUES('draft-b','m','draft',NULL,4)",[]).unwrap();
+        conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('draft-a','m','draft',NULL,1)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('lang-a','draft-a','zh')",[]).unwrap();
+        assert!(conn.execute("INSERT INTO module_language_contents VALUES('lang-b','draft-a','zh')",[]).is_err());
+        conn.execute("INSERT INTO module_page_groups VALUES('group-a','lang-a')",[]).unwrap();
+        assert!(conn.execute("INSERT INTO module_page_groups VALUES('group-b','lang-a')",[]).is_err());
+        conn.execute("INSERT INTO module_versions VALUES('formal-a','m','formal','1.1',2)",[]).unwrap();
+        assert!(conn.execute("INSERT INTO module_versions VALUES('formal-b','m','formal','1.1',3)",[]).is_err());
+        conn.execute("INSERT INTO module_versions VALUES('draft-b','m','draft',NULL,4)",[]).unwrap();
     }
     #[test]
     fn merge_uses_subject_identity_combines_languages_and_rebuilds_correspondence() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules_v2 VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('subject','module-a','formal','2.4',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('source','module-b','formal','8.1',2)",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents_v2 VALUES('subject-zh','subject','zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_page_groups_v2 VALUES('subject-zh-group','subject-zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('page-a','subject-zh-group',0,'A')",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents_v2 VALUES('source-zh','source','zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-zh-group','source-zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('page-b','source-zh-group',0,'B')",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents_v2 VALUES('source-ja','source','ja')",[]).unwrap();
-        conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-ja-group','source-ja')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('page-c','source-ja-group',0,'C')",[]).unwrap();
+        conn.execute("INSERT INTO modules VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('source','module-b','formal','8.1',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('subject-zh','subject','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('subject-zh-group','subject-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('page-a','subject-zh-group',0,'A')",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('page-b','source-zh-group',0,'B')",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('source-ja','source','ja')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('source-ja-group','source-ja')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('page-c','source-ja-group',0,'C')",[]).unwrap();
         conn.execute(
-            "INSERT INTO module_page_group_correspondences_v2(id,left_group_id,right_group_id)
+            "INSERT INTO module_page_group_correspondences(id,left_group_id,right_group_id)
              VALUES('corr-a','source-zh-group','source-ja-group')",[]
         ).unwrap();
         let outcome=merge_versions(&mut conn,&VersionMergeRequest {
@@ -1047,22 +1047,22 @@ mod tests {
         assert_eq!(resolve_version_id(&conn,"source").unwrap(),"subject");
         assert!(!list_versions(&conn,"module-b").unwrap().iter().any(|v| v.id=="source"));
         let zh: i64=conn.query_row(
-            "SELECT COUNT(*) FROM module_pages_v2 p JOIN module_page_groups_v2 g ON g.id=p.group_id
-             JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+            "SELECT COUNT(*) FROM module_pages p JOIN module_page_groups g ON g.id=p.group_id
+             JOIN module_language_contents l ON l.id=g.language_content_id
              WHERE l.version_id='subject' AND l.language='zh'",[],|r|r.get(0)
         ).unwrap();
         let ja: i64=conn.query_row(
-            "SELECT COUNT(*) FROM module_pages_v2 p JOIN module_page_groups_v2 g ON g.id=p.group_id
-             JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+            "SELECT COUNT(*) FROM module_pages p JOIN module_page_groups g ON g.id=p.group_id
+             JOIN module_language_contents l ON l.id=g.language_content_id
              WHERE l.version_id='subject' AND l.language='ja'",[],|r|r.get(0)
         ).unwrap();
         assert_eq!((zh,ja),(2,1));
         let correspondence_count: i64=conn.query_row(
-            "SELECT COUNT(*) FROM module_page_group_correspondences_v2 c
-             JOIN module_page_groups_v2 l ON l.id=c.left_group_id
-             JOIN module_language_contents_v2 ll ON ll.id=l.language_content_id
-             JOIN module_page_groups_v2 r ON r.id=c.right_group_id
-             JOIN module_language_contents_v2 rr ON rr.id=r.language_content_id
+            "SELECT COUNT(*) FROM module_page_group_correspondences c
+             JOIN module_page_groups l ON l.id=c.left_group_id
+             JOIN module_language_contents ll ON ll.id=l.language_content_id
+             JOIN module_page_groups r ON r.id=c.right_group_id
+             JOIN module_language_contents rr ON rr.id=r.language_content_id
              WHERE ll.version_id='subject' AND ll.language='zh'
                AND rr.version_id='subject' AND rr.language='ja'",[],|r|r.get(0)
         ).unwrap();
@@ -1073,14 +1073,14 @@ mod tests {
     fn failed_merge_rolls_back_without_consuming_any_source() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('subject','m','draft',NULL,1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('source','m','formal','1.0',2)",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents_v2 VALUES('source-zh','source','zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-group','source-zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('source-page','source-group',0,'source')",[]).unwrap();
+        conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','m','draft',NULL,1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('source','m','formal','1.0',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('source-group','source-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('source-page','source-group',0,'source')",[]).unwrap();
         conn.execute(
-            "CREATE TRIGGER reject_source_consumption BEFORE INSERT ON module_version_consumptions_v2
+            "CREATE TRIGGER reject_source_consumption BEFORE INSERT ON module_version_consumptions
              WHEN NEW.version_id='source' BEGIN SELECT RAISE(ABORT,'injected merge failure'); END",[]
         ).unwrap();
 
@@ -1092,7 +1092,7 @@ mod tests {
         assert!(get_version(&conn,"source").unwrap().is_some());
         assert!(get_version(&conn,"subject").unwrap().is_some());
         let source_page_owner: String=conn.query_row(
-            "SELECT g.id FROM module_pages_v2 p JOIN module_page_groups_v2 g ON g.id=p.group_id
+            "SELECT g.id FROM module_pages p JOIN module_page_groups g ON g.id=p.group_id
              WHERE p.id='source-page'",[],|r|r.get(0)
         ).unwrap();
         assert_eq!(source_page_owner,"source-group");
@@ -1103,7 +1103,7 @@ mod tests {
     fn draft_formalization_is_explicit_and_numbers_remain_unique() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
         let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
         assert_eq!(draft.kind, VersionKind::Draft);
         let formal = formalize_version(&mut conn, &draft.id, " 1.2 ").unwrap();
@@ -1118,16 +1118,16 @@ mod tests {
     fn page_order_is_a_complete_permutation_and_delete_compacts_positions() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)", []).unwrap();
-        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('v','m','draft',NULL,1)", []).unwrap();
+        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lang_id, group_id) in [("lc","pg")] {
-            conn.execute("INSERT INTO module_language_contents_v2 VALUES(?1,'v','zh')", [lang_id]).unwrap();
-            conn.execute("INSERT INTO module_page_groups_v2 VALUES(?1,?2)", params![group_id,lang_id]).unwrap();
+            conn.execute("INSERT INTO module_language_contents VALUES(?1,'v','zh')", [lang_id]).unwrap();
+            conn.execute("INSERT INTO module_page_groups VALUES(?1,?2)", params![group_id,lang_id]).unwrap();
         }
         for (id, position) in [("p1",0i64),("p2",1),("p3",2)] {
             conn.execute(
-                "INSERT INTO module_pages_v2(id,group_id,position,title) VALUES(?1,'pg',?2,?1)",
+                "INSERT INTO module_pages(id,group_id,position,title) VALUES(?1,'pg',?2,?1)",
                 params![id,position],
             ).unwrap();
         }
@@ -1144,21 +1144,21 @@ mod tests {
     fn deleting_one_language_removes_its_correspondence_only() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('v','m','draft',NULL,1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lc, group, lang) in [("zh-lc","zh-pg","zh"),("ja-lc","ja-pg","ja"),("en-lc","en-pg","en")] {
-            conn.execute("INSERT INTO module_language_contents_v2 VALUES(?1,'v',?2)", params![lc,lang]).unwrap();
-            conn.execute("INSERT INTO module_page_groups_v2 VALUES(?1,?2)", params![group,lc]).unwrap();
+            conn.execute("INSERT INTO module_language_contents VALUES(?1,'v',?2)", params![lc,lang]).unwrap();
+            conn.execute("INSERT INTO module_page_groups VALUES(?1,?2)", params![group,lc]).unwrap();
         }
         add_group_correspondence(&conn,"zh-pg","ja-pg","translation").unwrap();
         add_group_correspondence(&conn,"ja-pg","en-pg","translation").unwrap();
         assert!(add_group_correspondence(&conn,"zh-pg","en-pg","invalid-cross-version").is_ok());
         delete_language(&mut conn,"v","ja").unwrap();
         let langs: Vec<String> = {
-            let mut stmt=conn.prepare("SELECT language FROM module_language_contents_v2 WHERE version_id='v' ORDER BY language").unwrap();
+            let mut stmt=conn.prepare("SELECT language FROM module_language_contents WHERE version_id='v' ORDER BY language").unwrap();
             stmt.query_map([],|r|r.get(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap()
         };
         assert_eq!(langs,vec!["en","zh"]);
-        let links: i64=conn.query_row("SELECT COUNT(*) FROM module_page_group_correspondences_v2",[],|r|r.get(0)).unwrap();
+        let links: i64=conn.query_row("SELECT COUNT(*) FROM module_page_group_correspondences",[],|r|r.get(0)).unwrap();
         assert_eq!(links,1);
     }
 
@@ -1166,8 +1166,8 @@ mod tests {
     fn merge_reanchors_all_branch_heads_without_rewriting_history_or_entry_policy() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules_v2 VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions_v2 VALUES('subject','ma','formal','1.0',1),('source','mb','draft',NULL,2),('other','ma','formal','2.0',3)", []).unwrap();
+        conn.execute("INSERT INTO modules VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1),('source','mb','draft',NULL,2),('other','ma','formal','2.0',3)", []).unwrap();
 
         let index_id = create_index(&mut conn, "Index").unwrap();
         let initial_entries = vec![
@@ -1194,11 +1194,11 @@ mod tests {
         }).unwrap();
 
         let main_head: String = conn.query_row(
-            "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name='main'",
+            "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name='main'",
             params![index_id],|r|r.get(0)
         ).unwrap();
         let release_head: String = conn.query_row(
-            "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name='release'",
+            "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name='release'",
             params![index_id],|r|r.get(0)
         ).unwrap();
         assert_ne!(main_head,old_main_2);
