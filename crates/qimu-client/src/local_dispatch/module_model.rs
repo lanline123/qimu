@@ -287,6 +287,9 @@ mod tests {
         }));
         let pages = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
         assert_eq!(pages["pages"].as_array().unwrap().len(), 1);
+        let fallback = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=fr&base_languages=en,zh", json!({}));
+        assert_eq!(fallback["language"], "en");
+        assert_eq!(fallback["fallback"], true);
 
         let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
             "name":"Test index","group_id":local.default_group_id,"folder_id":""
