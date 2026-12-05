@@ -40,16 +40,22 @@ license = "MIT OR Apache-2.0"
 # can also deliver clipboard chords as Event::Key (with the eframe
 # NativeOptions plumbing), so the client's own Ctrl+X/C/V handlers
 # can fire on Windows. The winit pin below stays on storytold.
+# Qimu-local deviation: pdfcraft is taken from our fork
+# lanline123/pdfcraft, branch qimu/no-embedded-fonts (base = the
+# locked storytold rev 27287c2), which carries exactly one patch on
+# top: pdfcraft-fonts no longer embeds Inter/Dancing Script — the
+# Latin and script faces resolve from the system at runtime (user
+# ruling 2026-12-05; ~1.38 MB of font bytes out of the client exe).
 [patch.crates-io]
-hayro = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-hayro-interpret = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-hayro-syntax = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-hayro-cmap = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-hayro-postscript = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-hayro-jbig2 = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-lopdf = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-vello_common = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
-vello_cpu = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
+hayro = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+hayro-interpret = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+hayro-syntax = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+hayro-cmap = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+hayro-postscript = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+hayro-jbig2 = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+lopdf = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+vello_common = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
+vello_cpu = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
 # krilla: mirrored from craft-libs' own root patch. Its crates/pdf is
 # written against the vendored, patched krilla carried inside the
 # craft-libs repo and refuses to compile against the crates.io

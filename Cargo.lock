@@ -2948,7 +2948,7 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.7.1"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "bytemuck",
  "hayro-interpret",
@@ -2978,7 +2978,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.7.0"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -3003,7 +3003,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.3.0"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
@@ -3027,11 +3027,11 @@ checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
 [[package]]
 name = "hayro-syntax"
 version = "0.7.2"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "flate2",
  "hayro-ccitt",
- "hayro-jbig2 0.3.0 (git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9)",
+ "hayro-jbig2 0.3.0 (git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159)",
  "hayro-jpeg2000",
  "memchr",
  "rustc-hash 2.1.3",
@@ -3852,7 +3852,7 @@ dependencies = [
 [[package]]
 name = "lopdf"
 version = "0.45.0"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "aes 0.9.4",
  "bitflags 2.13.2",
@@ -4719,7 +4719,7 @@ dependencies = [
 [[package]]
 name = "pdfcraft-cos"
 version = "0.21.1"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "craft-pdf",
 ]
@@ -4727,7 +4727,7 @@ dependencies = [
 [[package]]
 name = "pdfcraft-fonts"
 version = "0.21.1"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "harfrust 0.12.0",
  "pdfcraft-cos",
@@ -4738,12 +4738,12 @@ dependencies = [
 [[package]]
 name = "pdfcraft-geom"
 version = "0.21.1"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 
 [[package]]
 name = "pdfcraft-render"
 version = "0.21.1"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "bytemuck",
  "getrandom 0.4.3",
@@ -7250,7 +7250,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vello_common"
 version = "0.0.8"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "bytemuck",
  "fearless_simd",
@@ -7299,7 +7299,7 @@ dependencies = [
 [[package]]
 name = "vello_cpu"
 version = "0.0.8"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 dependencies = [
  "bytemuck",
  "glifo 0.1.1",
@@ -8758,9 +8758,9 @@ dependencies = [
 [[patch.unused]]
 name = "hayro-cmap"
 version = "0.1.0"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"
 
 [[patch.unused]]
 name = "hayro-postscript"
 version = "0.1.0"
-source = "git+https://github.com/storytold/pdfcraft?rev=27287c297d25d505a8720ea6da2e7af38693bfa9#27287c297d25d505a8720ea6da2e7af38693bfa9"
+source = "git+https://github.com/lanline123/pdfcraft?rev=3a54a869115722ac449788cd777c9a3647d6a159#3a54a869115722ac449788cd777c9a3647d6a159"

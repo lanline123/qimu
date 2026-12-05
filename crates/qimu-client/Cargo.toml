@@ -70,9 +70,12 @@ aes-gcm = "0.10"
 image = "0.25"
 # storytold/craft-libs (MIT OR Apache-2.0), pinned git rev — see design/组件接入台账.md
 craft-atomic = { git = "https://github.com/lanline123/craft-libs", rev = "b9c7b6970382acb1da090d83eb21e51f7006763a" }
-# PdfCraft page rasterizer (storytold/pdfcraft@27287c2, MIT OR Apache-2.0):
-# renders attachment PDFs to page images for the in-client preview.
-pdfcraft-render = { git = "https://github.com/storytold/pdfcraft", rev = "27287c297d25d505a8720ea6da2e7af38693bfa9" }
+# PdfCraft page rasterizer (our fork lanline123/pdfcraft@3a54a869,
+# branch qimu/no-embedded-fonts on storytold@27287c2, MIT OR
+# Apache-2.0): renders attachment PDFs to page images for the
+# in-client preview. The fork patch removes pdfcraft-fonts' embedded
+# Inter/Dancing Script bytes (system-resolved instead).
+pdfcraft-render = { git = "https://github.com/lanline123/pdfcraft", rev = "3a54a869115722ac449788cd777c9a3647d6a159" }
 # craft-update protocol layer (storytold/craft-libs@b9c7b69, MIT OR
 # Apache-2.0): parse_github_release_list + offers_update +
 # download_url_under_mirror drive the LAN update-mirror check (prompt only).
