@@ -90,26 +90,8 @@ pub(crate) struct FlowEdit {
     pub(crate) text: String,
 }
 
-
-#[derive(Default)]
-/// A parked merge drop awaiting the user's choice
-/// (#30 drop confirmation, user ruling 2026-12-05
-/// 16:19): the source and target unit ids, and the
-/// target set's number when the 「简单绑定」 combo is
-/// eligible for this pair (probed once at drop time;
-/// None = only the plain merge is offered).
-#[derive(Clone)]
-pub(crate) struct MergeConfirm {
-    pub(crate) source: String,
-    pub(crate) target: String,
-    pub(crate) simple_number: Option<String>,
-}
-
 #[derive(Default)]
 pub(crate) struct WallState {
-    /// The parked merge drop confirmation, if one
-    /// stands (see MergeConfirm).
-    pub(crate) merge_confirm: Option<MergeConfirm>,
     pub(crate) search_text: String,
     pub(crate) search_hits: Option<Value>,
     /// Single-click selection on the wall (the accent ring). The

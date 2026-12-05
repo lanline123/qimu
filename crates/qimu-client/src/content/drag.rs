@@ -237,54 +237,8 @@ impl App {
                 }
                 self.changed(Change::Units);
             }
-            Err(e) => self.msg = format!("并入失败：{e}"),
-        }
-    }
-
-    /// The merge drop confirmation (user ruling
-    /// 2026-12-05 16:19): while a drop stands parked in
-    /// `w.merge_confirm`, paint the choice — the plain
-    /// merge always, the 「简单绑定」 combo only when
-    /// the drop-time probe found the pair eligible —
-    /// and run exactly what the user picks. Rendered
-    /// from content_wall every frame until it resolves.
-    pub(crate) fn merge_confirm_ui(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
-        let Some(mc) = w.merge_confirm.clone() else {
-            return;
-        };
-        let src_name = self.unit_name(&mc.source);
-        let tgt_name = self.unit_name(&mc.target);
-        let mut choice: Option<bool> = None;
-        let mut cancel = false;
-        egui::Window::new(tr("合并"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ui.ctx(), |ui| {
-                ui.label(craft_i18n::fmt(
-                    tr("将《{source}》并入《{target}》？"),
-                    &[("source", &src_name), ("target", &tgt_name)],
-                ));
-                ui.horizontal(|ui| {
-                    if ui.button(tr("合并")).clicked() {
-                        choice = Some(false);
-                    }
-                    if mc.simple_number.is_some() && ui.button(tr("简单绑定")).clicked() {
-                        choice = Some(true);
-                    }
-                    if ui.button(tr("取消")).clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if cancel {
-            w.merge_confirm = None;
-        } else if let Some(simple) = choice {
-            w.merge_confirm = None;
-            if simple {
-                self.card_drag_simple_bind(&mc.source, &mc.target, w);
-            } else {
-                self.card_drag_merge(&mc.source, &mc.target, w);
+            Err(e) => {
+                self.msg = craft_i18n::fmt(tr("并入失败：{e}"), &[("e", &e)]);
             }
         }
     }
@@ -408,7 +362,9 @@ impl App {
                 }
                 self.changed(Change::Units);
             }
-            Err(e) => self.msg = format!("简单绑定失败：{e}"),
+            Err(e) => {
+                self.msg = craft_i18n::fmt(tr("简单绑定失败：{e}"), &[("e", &e)]);
+            }
         }
     }
 

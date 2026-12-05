@@ -746,13 +746,15 @@ impl LocalStore {
                 }
                 ("POST", ["v1", "units", id, "simple-bind-check"]) => {
                     // 「简单绑定」 eligibility probe (user
-                    // ruling 2026-12-05 16:19): the #30
-                    // drop confirmation asks, before it
-                    // renders, whether the combo may be
-                    // offered beside the plain merge for
-                    // this (target, source) pair. Read-only;
-                    // the combo itself re-checks inside
-                    // its own transaction.
+                    // ruling 2026-12-05 17:55): the #30
+                    // merge drop probes the pair on
+                    // release and branches on the answer —
+                    // an eligible pair runs the combo at
+                    // once, every other pair the plain
+                    // merge; there is no confirmation.
+                    // Read-only; the combo itself
+                    // re-checks inside its own
+                    // transaction.
                     let store = self.store.lock().unwrap();
                     let info = store.simple_bind_check(
                         id,
