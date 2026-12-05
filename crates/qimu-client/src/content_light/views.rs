@@ -12,6 +12,7 @@ impl App {
     /// governance state is not touched.
     pub(crate) fn open_unit_deck_view(&mut self, view: UnitDeckView) {
         self.commit_top_unit_notes();
+        let codes = self.lang_priority_codes();
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             // The commit above filed (or deliberately kept)
             // the buffers; an editor left marked open would
@@ -21,7 +22,7 @@ impl App {
             st.notes_edit_failed = None;
             st.deck_view = view;
             if view == UnitDeckView::Notes {
-                seed_unit_notes(st, &self.lang_priority_codes());
+                seed_unit_notes(st, &codes);
             }
         }
     }

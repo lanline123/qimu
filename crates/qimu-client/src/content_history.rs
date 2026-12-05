@@ -2,6 +2,7 @@ use super::*;
 use crate::content_bind::cross_bound_lang_codes;
 use crate::content_detail::page_id_at;
 use crate::content_detail::row_using_version;
+use crate::content_detail::unit_using_version;
 
 // ----------------------------------------------------------------
 // #101 模块详情 — 历史版本墙簇. Split from content_detail.rs
