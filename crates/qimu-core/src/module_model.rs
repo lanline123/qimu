@@ -1697,6 +1697,46 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_version_copies_page_references_not_global_page_entities() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO modules(id,name,description,created_ms) VALUES
+             ('source-module','Source','',1),('target-module','Target','',2)",
+            [],
+        ).unwrap();
+        let source_draft = create_version(&conn, "source-module", VersionKind::Draft, None).unwrap();
+        let source = formalize_version(&mut conn, &source_draft.id, Increment::Patch).unwrap();
+        let page_a = append_page(&mut conn, &source.id, "zh", "hash-a", "A", "").unwrap();
+        let page_b = append_page(&mut conn, &source.id, "zh", "hash-b", "B", "").unwrap();
+
+        let copied = copy_version(&mut conn, &source.id, "target-module", VersionKind::Draft, None).unwrap();
+        let source_pages = list_pages(&conn, &source.id, "zh").unwrap();
+        let copied_pages = list_pages(&conn, &copied.id, "zh").unwrap();
+
+        assert_eq!(copied.kind, VersionKind::Draft);
+        assert_eq!(
+            copied_pages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec![page_a.id.as_str(), page_b.id.as_str()],
+            "copying a module version must preserve the shared page entity IDs and order",
+        );
+        assert_ne!(
+            copied_pages[0].reference_id,
+            source_pages[0].reference_id,
+            "the copied page group must own independent reference identities",
+        );
+        assert_ne!(
+            copied_pages[0].group_id,
+            source_pages[0].group_id,
+            "the copied version must own its own language page group",
+        );
+        assert_eq!(copied_pages[0].reference_count, 2);
+        update_page(&conn, &page_a.id, "edited-hash", "Edited A", "global").unwrap();
+        assert_eq!(list_pages(&conn, &source.id, "zh").unwrap()[0].title, "Edited A");
+        assert_eq!(list_pages(&conn, &copied.id, "zh").unwrap()[0].title, "Edited A");
+    }
+
+    #[test]
     fn deleting_one_language_collects_only_pages_without_other_references() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
