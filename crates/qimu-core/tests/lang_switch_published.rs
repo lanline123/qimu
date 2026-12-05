@@ -329,11 +329,10 @@ fn unknown_version_is_unavailable() {
 /// the working resolution: same kept verdicts, same
 /// available-language union, so the switch menus never
 /// learn a second dialect. The union itself follows the
-/// working resolution's binding-set caliber (user ruling
-/// 2026-12-05 01:37): this fixture's English version is
-/// merely HELD by the block, bound by no row, so the
-/// union names Chinese only — the retired block harvest
-/// named English here.
+/// working resolution's version-set caliber (user ruling
+/// 2026-12-05 15:56): this fixture's English version
+/// stands at its OWN number, in no set with the Chinese
+/// version, so the union names Chinese only.
 #[test]
 fn empty_target_delegates_to_working_resolution() {
     let root = temp_root("probe");
@@ -346,7 +345,7 @@ fn empty_target_delegates_to_working_resolution() {
              {}
              {}",
             version_sql("v-zh1", "r-zh", "1.0.0", 1, &["pg_a"], "zh"),
-            version_sql("v-en1", "r-en", "1.0.0", 2, &["pg_a_en"], "en"),
+            version_sql("v-en1", "r-en", "2.0.0", 2, &["pg_a_en"], "en"),
         ),
     );
     let store = Store::open(&root).unwrap();

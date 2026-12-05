@@ -1682,6 +1682,25 @@ pub struct MergeRebinds {
     pub mounts_after: Vec<LangMountSnap>,
 }
 
+/// Simple-bind eligibility (user ruling 2026-12-05
+/// 16:19): the #30 combo action merge + formalize +
+/// set-join is offered only when the source module
+/// holds exactly ONE version, the target module's
+/// published versions carry exactly ONE number (one
+/// version set), and that set holds no member yet in
+/// the source version's language. The check names the
+/// version that would move, the set's anchor member
+/// (whose number the formalized version takes) and
+/// the number itself, so the combo runs on exactly
+/// the facts the offer was made on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimpleBindInfo {
+    pub source_version_id: String,
+    pub source_lang: String,
+    pub anchor_version_id: String,
+    pub number: String,
+}
+
 impl MergeRebinds {
     pub fn is_empty(&self) -> bool {
         self.index_entries.is_empty()
@@ -4885,20 +4904,30 @@ mod version_management_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // The matched gate's other side, for the draft form: a
-    // number also held by a version that is NOT the
-    // counterpart still refuses.
+    // The matched gate under the version-set model
+    // (user ruling 2026-12-05 15:56): a version holding
+    // the same number on the same line is not a
+    // third party — carrying the number IS set
+    // membership — so the matched publish proceeds and
+    // the draft lands on the shared number, in the set
+    // with both holders. (The row-era gate refused
+    // here, when the set was read off binding rows the
+    // holder had none of.)
     #[test]
-    fn draft_matched_publish_refuses_third_party_holders() {
+    fn draft_matched_publish_admits_a_same_number_holder() {
         let (store, root) = store();
         insert_version_lang(&store, "holder", "r1", "2.0.0", "normal", "zh");
         insert_version_lang(&store, "partner", "r1", "2.0.0", "normal", "en");
         insert_unnumbered(&store, "draft", "r1");
-        assert!(
-            store
-                .publish_draft("draft", Some(""), "tester", None, Some("partner"))
-                .is_err()
-        );
+        let published = store
+            .publish_draft("draft", Some(""), "tester", None, Some("partner"))
+            .unwrap();
+        assert_eq!(published.semver, "2.0.0");
+        assert_eq!(published.status, "normal");
+        let set = store.bound_version_set("partner");
+        assert_eq!(set.len(), 3);
+        assert!(set.iter().any(|v| v.id == "holder"));
+        assert!(set.iter().any(|v| v.id == "draft"));
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5273,20 +5302,22 @@ mod version_management_tests {
         assert_eq!(entry.lang, "");
     }
 
-    // The matched gate's other side: a number also held by a
-    // version that is NOT the counterpart still refuses, and
-    // an unnumbered counterpart cannot lend a number.
+    // The matched gate's two sides under the version-set
+    // model (user ruling 2026-12-05 15:56): a same-number
+    // holder is a set member, not a third party, so the
+    // working draft formalizes onto the shared number;
+    // an unnumbered counterpart still cannot lend a
+    // number and refuses.
     #[test]
-    fn matched_publish_refuses_third_party_holders_and_unnumbered_partners() {
+    fn matched_publish_admits_set_holders_and_refuses_unnumbered_partners() {
         let (store1, root1) = store();
         insert_version_lang(&store1, "holder", "r1", "2.0.0", "normal", "zh");
         insert_version_lang(&store1, "partner", "r1", "2.0.0", "normal", "en");
         insert_version(&store1, "working", "r1", "", "working");
-        assert!(
-            store1
-                .publish_working_draft("working", "", "tester", None, Some("partner"))
-                .is_err()
-        );
+        let published = store1
+            .publish_working_draft("working", "", "tester", None, Some("partner"))
+            .unwrap();
+        assert_eq!(published.semver, "2.0.0");
         drop(store1);
         std::fs::remove_dir_all(root1).unwrap();
 
