@@ -162,6 +162,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS module_indexes (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
+            group_id TEXT NOT NULL DEFAULT '',
+            folder_id TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS module_index_branches (
@@ -203,6 +205,15 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
 
 
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndex {
+    pub id: String,
+    pub name: String,
+    pub group_id: String,
+    pub folder_id: String,
+    pub created_ms: i64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleIndexEntry {
@@ -651,6 +662,74 @@ pub fn create_index(conn: &mut Connection, name: &str) -> rusqlite::Result<Strin
     )?;
     tx.commit()?;
     Ok(id)
+}
+
+/// Create a group-scoped index for the canonical module index model.
+pub fn create_index_in_group(
+    conn: &mut Connection,
+    name: &str,
+    group_id: &str,
+    folder_id: &str,
+) -> rusqlite::Result<ModuleIndex> {
+    let name = name.trim();
+    let group_id = group_id.trim();
+    if name.is_empty() || group_id.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("index name and group are required".into()));
+    }
+    let tx = conn.transaction()?;
+    let index = ModuleIndex {
+        id: crate::auth::new_id("idx"),
+        name: name.to_string(),
+        group_id: group_id.to_string(),
+        folder_id: folder_id.trim().to_string(),
+        created_ms: crate::auth::now_ms(),
+    };
+    tx.execute(
+        "INSERT INTO module_indexes(id,name,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5)",
+        params![index.id,index.name,index.group_id,index.folder_id,index.created_ms],
+    )?;
+    tx.execute(
+        "INSERT INTO module_index_branches(index_id,name,head_commit_id,created_ms) VALUES(?1,'main',NULL,?2)",
+        params![index.id,index.created_ms],
+    )?;
+    tx.commit()?;
+    Ok(index)
+}
+
+pub fn get_index(conn: &Connection, index_id: &str) -> rusqlite::Result<Option<ModuleIndex>> {
+    conn.query_row(
+        "SELECT id,name,group_id,folder_id,created_ms FROM module_indexes WHERE id=?1",
+        params![index_id],
+        |r| Ok(ModuleIndex {
+            id:r.get(0)?, name:r.get(1)?, group_id:r.get(2)?, folder_id:r.get(3)?, created_ms:r.get(4)?
+        }),
+    ).optional()
+}
+
+pub fn list_indexes(conn: &Connection) -> rusqlite::Result<Vec<ModuleIndex>> {
+    let mut stmt=conn.prepare("SELECT id,name,group_id,folder_id,created_ms FROM module_indexes ORDER BY created_ms DESC,id")?;
+    let rows=stmt.query_map([],|r|Ok(ModuleIndex {
+        id:r.get(0)?,name:r.get(1)?,group_id:r.get(2)?,folder_id:r.get(3)?,created_ms:r.get(4)?
+    }))?;
+    rows.collect()
+}
+
+pub fn update_index(
+    conn: &Connection,
+    index_id: &str,
+    name: &str,
+    folder_id: &str,
+) -> rusqlite::Result<()> {
+    let name=name.trim();
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("index name is required".into()));
+    }
+    let changed=conn.execute(
+        "UPDATE module_indexes SET name=?2,folder_id=?3 WHERE id=?1",
+        params![index_id,name,folder_id.trim()],
+    )?;
+    if changed==0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    Ok(())
 }
 
 /// Create a branch from another branch's current immutable commit.
@@ -1488,6 +1567,22 @@ impl crate::store::Store {
 
     pub fn create_module_index(&mut self, name: &str) -> Result<String, String> {
         create_index(&mut self.conn, name).map_err(|e| e.to_string())
+    }
+
+    pub fn create_module_index_in_group(&mut self, name: &str, group_id: &str, folder_id: &str) -> Result<ModuleIndex, String> {
+        create_index_in_group(&mut self.conn, name, group_id, folder_id).map_err(|e| e.to_string())
+    }
+
+    pub fn get_module_index(&self, index_id: &str) -> Result<Option<ModuleIndex>, String> {
+        get_index(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_indexes(&self) -> Result<Vec<ModuleIndex>, String> {
+        list_indexes(&self.conn).map_err(|e| e.to_string())
+    }
+
+    pub fn update_module_index(&self, index_id: &str, name: &str, folder_id: &str) -> Result<(), String> {
+        update_index(&self.conn, index_id, name, folder_id).map_err(|e| e.to_string())
     }
 
 
