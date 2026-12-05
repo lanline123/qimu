@@ -1325,42 +1325,80 @@ pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusq
 /// Cascades remove its language groups and pages.
 /// Delete an active version and collect page entities whose final reference
 /// disappears. Index foreign keys intentionally reject deleting referenced versions.
-pub fn delete_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()>{
-    if resolve_version_id(conn,version_id)?!=version_id{
-        return Err(rusqlite::Error::InvalidParameterName("consumed versions cannot be deleted independently".into()));
+/// Delete a set of active versions as one atomic operation. The request must
+/// belong to one module, contain no duplicate IDs, and leave at least one
+/// active formal version. Page entities are reclaimed only after all of the
+/// selected versions' references have been removed.
+pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Result<()>{
+    if version_ids.is_empty(){
+        return Err(rusqlite::Error::InvalidParameterName("version deletion requires at least one version".into()));
     }
     let tx=conn.transaction()?;
-    let version=get_version(&tx,version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if version.kind==VersionKind::Formal {
-        let formal_count:i64=tx.query_row(
+    let mut unique=std::collections::HashSet::new();
+    let mut versions=Vec::with_capacity(version_ids.len());
+    let mut module_id:Option<String>=None;
+    for id in version_ids {
+        if !unique.insert(id.as_str()) {
+            return Err(rusqlite::Error::InvalidParameterName("duplicate version in deletion request".into()));
+        }
+        if resolve_version_id(&tx,id)?!=*id {
+            return Err(rusqlite::Error::InvalidParameterName("consumed versions cannot be deleted independently".into()));
+        }
+        let version=get_version(&tx,id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if module_id.as_deref().is_some_and(|module|module!=version.module_id) {
+            return Err(rusqlite::Error::InvalidParameterName("versions from different modules cannot be deleted together".into()));
+        }
+        module_id=Some(version.module_id.clone());
+        versions.push(version);
+    }
+    let module_id=module_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let deleting_formal=versions.iter().filter(|v|v.kind==VersionKind::Formal).count() as i64;
+    if deleting_formal>0 {
+        let active_formal:i64=tx.query_row(
             "SELECT COUNT(*) FROM module_versions
              WHERE module_id=?1 AND kind='formal'
                AND NOT EXISTS (
                  SELECT 1 FROM module_version_consumptions c
                  WHERE c.version_id=module_versions.id
                )",
-            params![version.module_id],
+            params![module_id],
             |r|r.get(0),
         )?;
-        if formal_count<=1 {
+        if active_formal-deleting_formal<1 {
             return Err(rusqlite::Error::InvalidParameterName(
                 "cannot delete the last formal version of a module".into()
             ));
         }
     }
-    let page_ids={
+    let mut page_ids=std::collections::HashSet::new();
+    for version in &versions {
         let mut stmt=tx.prepare(
             "SELECT DISTINCT r.page_id FROM module_page_references r
              JOIN module_page_groups g ON g.id=r.group_id
              JOIN module_language_contents l ON l.id=g.language_content_id
              WHERE l.version_id=?1"
         )?;
-        { let rows = stmt.query_map(params![version_id],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
-    };
-    let changed=tx.execute("DELETE FROM module_versions WHERE id=?1",params![version_id])?;
-    if changed==0{return Err(rusqlite::Error::QueryReturnedNoRows);}
-    for id in page_ids{tx.execute("DELETE FROM module_pages WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",params![id])?;}
+        let rows=stmt.query_map(params![version.id],|r|r.get::<_,String>(0))?;
+        for page_id in rows { page_ids.insert(page_id?); }
+    }
+    for version in &versions {
+        let changed=tx.execute("DELETE FROM module_versions WHERE id=?1",params![version.id])?;
+        if changed==0{return Err(rusqlite::Error::QueryReturnedNoRows);}
+    }
+    for page_id in page_ids {
+        tx.execute(
+            "DELETE FROM module_pages WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",
+            params![page_id]
+        )?;
+    }
     tx.commit()
+}
+
+/// Single-version deletion shares the exact same invariants and transaction
+/// path as batch deletion.
+pub fn delete_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()>{
+    delete_versions(conn,&[version_id.to_string()])
 }
 
 #[cfg(test)]
@@ -1397,6 +1435,35 @@ mod tests {
         delete_version(&mut conn,"formal-a").unwrap();
         assert!(get_version(&conn,"formal-a").unwrap().is_none());
         assert!(get_version(&conn,"formal-b").unwrap().is_some());
+    }
+
+    #[test]
+    fn batch_delete_is_atomic_and_preserves_a_formal_version() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO modules(id,name,description,created_ms) VALUES('batch-m','M','',1)",
+            []
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position)
+             VALUES('batch-f1','batch-m','formal','1.0.0',1,0),
+                   ('batch-f2','batch-m','formal','1.1.0',2,1),
+                   ('batch-d1','batch-m','draft',NULL,3,2)",
+            []
+        ).unwrap();
+
+        let invalid=vec!["batch-f1".to_string(),"batch-f2".to_string(),"batch-d1".to_string()];
+        assert!(delete_versions(&mut conn,&invalid).is_err());
+        assert!(get_version(&conn,"batch-f1").unwrap().is_some());
+        assert!(get_version(&conn,"batch-f2").unwrap().is_some());
+        assert!(get_version(&conn,"batch-d1").unwrap().is_some());
+
+        let valid=vec!["batch-f1".to_string(),"batch-d1".to_string()];
+        delete_versions(&mut conn,&valid).unwrap();
+        assert!(get_version(&conn,"batch-f1").unwrap().is_none());
+        assert!(get_version(&conn,"batch-d1").unwrap().is_none());
+        assert!(get_version(&conn,"batch-f2").unwrap().is_some());
     }
 
     #[test]
