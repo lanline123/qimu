@@ -21,4 +21,4 @@ jobs:
         with:
           components: rustfmt
       - name: Test core and server
-        run: cargo test -p qimu-core -p qimu-server
+        run: cargo test -p qimu-core -p qimu-server -p qimu-client
