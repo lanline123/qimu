@@ -7,7 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -59,14 +59,19 @@ pub struct PageGroup {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Page {
-    /// A page occurrence has its own identity. Content hashes are metadata,
-    /// never identity: equal content may be independently edited or reused.
+    /// Stable global page-entity identity. It is generated independently of
+    /// content and remains unchanged when the page is edited.
     pub id: String,
+    /// Identity of this page's use in one language page group.
+    pub reference_id: String,
     pub group_id: String,
+    /// Position belongs to the reference, never to the page entity.
     pub position: i64,
     pub content_hash: String,
     pub title: String,
     pub description: String,
+    /// Number of live references across all modules and versions.
+    pub reference_count: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,6 +121,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              DROP TABLE IF EXISTS module_index_branches;
              DROP TABLE IF EXISTS module_indexes;
              DROP TABLE IF EXISTS module_page_group_correspondences;
+             DROP TABLE IF EXISTS module_page_references;
              DROP TABLE IF EXISTS module_pages;
              DROP TABLE IF EXISTS module_page_groups;
              DROP TABLE IF EXISTS module_language_contents;
@@ -171,23 +177,24 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE TABLE IF NOT EXISTS module_pages (
             id TEXT PRIMARY KEY,
-            group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
-            position INTEGER NOT NULL CHECK(position>=0),
             content_hash TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL DEFAULT '',
             description TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            updated_ms INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS module_page_references (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
+            page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE RESTRICT,
+            position INTEGER NOT NULL CHECK(position>=0),
+            created_ms INTEGER NOT NULL DEFAULT 0,
             UNIQUE(group_id, position)
          );
-         CREATE INDEX IF NOT EXISTS module_pages_order
-            ON module_pages(group_id, position);
-         CREATE TABLE IF NOT EXISTS module_page_group_correspondences (
-            id TEXT PRIMARY KEY,
-            left_group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
-            right_group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
-            relation TEXT NOT NULL DEFAULT 'corresponds',
-            CHECK(left_group_id<>right_group_id),
-            UNIQUE(left_group_id, right_group_id)
-         );
+         CREATE INDEX IF NOT EXISTS module_page_references_group_order
+            ON module_page_references(group_id, position);
+         CREATE INDEX IF NOT EXISTS module_page_references_page
+            ON module_page_references(page_id);
          CREATE TABLE IF NOT EXISTS module_indexes (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -459,6 +466,9 @@ pub fn ensure_language_group(
 }
 
 /// Append a page to the unique page group for one version language.
+/// Create a new global page entity for a first-time external import and
+/// append a reference to it in the requested language page group. This
+/// operation never deduplicates by content hash.
 pub fn append_page(
     conn: &mut Connection,
     version_id: &str,
@@ -467,20 +477,110 @@ pub fn append_page(
     title: &str,
     description: &str,
 ) -> rusqlite::Result<Page> {
-    let tx=conn.transaction()?;
-    let (_,group)=ensure_language_group(&tx,version_id,language)?;
-    let position: i64=tx.query_row(
-        "SELECT COALESCE(MAX(position)+1,0) FROM module_pages WHERE group_id=?1",
-        params![group.id],|r|r.get(0)
+    let tx = conn.transaction()?;
+    let (_, group) = ensure_language_group(&tx, version_id, language)?;
+    let position: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
+        params![group.id], |r| r.get(0),
     )?;
-    let id=crate::auth::new_id("page");
+    let page_id = crate::auth::new_id("page");
+    let reference_id = crate::auth::new_id("pref");
+    let now = crate::auth::now_ms();
     tx.execute(
-        "INSERT INTO module_pages(id,group_id,position,content_hash,title,description)
-         VALUES(?1,?2,?3,?4,?5,?6)",
-        params![id,group.id,position,content_hash,title,description]
+        "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?5)",
+        params![page_id,content_hash,title,description,now],
     )?;
+    tx.execute(
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![reference_id,group.id,page_id,position,now],
+    )?;
+    let page = page_by_reference(&tx,&reference_id)?;
     tx.commit()?;
-    Ok(Page{id,group_id:group.id,position,content_hash:content_hash.to_string(),title:title.to_string(),description:description.to_string()})
+    Ok(page)
+}
+
+/// Add another use of an existing global page entity. Ordinary drag/drop and
+/// module-version copying use this path; the source page is never cloned.
+pub fn reference_page(
+    conn: &mut Connection,
+    version_id: &str,
+    language: &str,
+    page_id: &str,
+) -> rusqlite::Result<Page> {
+    let tx = conn.transaction()?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
+        params![page_id], |r| r.get(0),
+    )?;
+    if !exists { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    let (_, group) = ensure_language_group(&tx, version_id, language)?;
+    let position: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
+        params![group.id], |r| r.get(0),
+    )?;
+    let reference_id = crate::auth::new_id("pref");
+    tx.execute(
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![reference_id,group.id,page_id,position,crate::auth::now_ms()],
+    )?;
+    let page = page_by_reference(&tx,&reference_id)?;
+    tx.commit()?;
+    Ok(page)
+}
+
+fn page_by_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Page>{
+    conn.query_row(
+        "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,
+                (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
+         FROM module_pages p JOIN module_page_references r ON r.page_id=p.id
+         WHERE r.id=?1",
+        params![reference_id],
+        |r| Ok(Page {
+            id:r.get(0)?,reference_id:r.get(1)?,group_id:r.get(2)?,position:r.get(3)?,
+            content_hash:r.get(4)?,title:r.get(5)?,description:r.get(6)?,reference_count:r.get(7)?,
+        }),
+    )
+}
+
+/// Copy a version into another module while preserving page-entity identity.
+/// Only language groups and page references are copied; page entities are shared.
+pub fn copy_version(
+    conn:&mut Connection,
+    source_version_id:&str,
+    target_module_id:&str,
+    kind:VersionKind,
+    number:Option<&str>,
+)->rusqlite::Result<ModuleVersion>{
+    let tx=conn.transaction()?;
+    if resolve_version_id(&tx,source_version_id)?!=source_version_id {
+        return Err(rusqlite::Error::InvalidParameterName("cannot copy a consumed version".into()));
+    }
+    let source=get_version(&tx,source_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let copied=create_version(&tx,target_module_id,kind,number)?;
+    for language in list_languages(&tx,&source.id)? {
+        let (_,target_group)=ensure_language_group(&tx,&copied.id,&language.language)?;
+        let refs={
+            let mut stmt=tx.prepare("SELECT page_id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
+            stmt.query_map(params![language.page_group_id],|r|r.get::<_,String>(0))?
+                .collect::<Result<Vec<_>,_>>()?
+        };
+        for page_id in refs {
+            let position:i64=tx.query_row(
+                "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
+                params![target_group.id],|r|r.get(0)
+            )?;
+            tx.execute(
+                "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![crate::auth::new_id("pref"),target_group.id,page_id,position,crate::auth::now_ms()]
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(copied)
 }
 
 /// Load a module version and reject malformed legacy-style combinations.
@@ -565,121 +665,83 @@ pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite:
 /// pages stay first. Duplicate languages are combined into the same unique
 /// page group. Every affected active index branch head is re-anchored with a new immutable commit;
 /// consumed identities remain as redirect tombstones for historical commits. Any error rolls back every mutation.
+/// Atomically merge language groups into the explicit subject version.
+/// Source references append in request order; global page entities are never
+/// copied or deduplicated. A language absent from the subject is moved intact.
 pub fn merge_versions(
     conn: &mut Connection,
     request: &VersionMergeRequest,
 ) -> rusqlite::Result<VersionMergeOutcome> {
-    let tx = conn.transaction()?;
-    let plan = plan_merge(&tx, request)?;
-    let mut languages = 0usize;
-    let mut pages = 0usize;
-
+    let tx=conn.transaction()?;
+    let plan=plan_merge(&tx,request)?;
+    let mut languages=0usize;
+    let mut pages=0usize;
     for source_id in &plan.consumed_version_ids {
-        let mut stmt = tx.prepare(
-            "SELECT id,language FROM module_language_contents WHERE version_id=?1 ORDER BY language"
-        )?;
-        let source_langs = stmt.query_map(params![source_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
-            .collect::<Result<Vec<_>,_>>()?;
-        drop(stmt);
-
-        for (source_language_id, language) in source_langs {
-            languages += 1;
-            let target_language: Option<(String,String)> = tx.query_row(
-                "SELECT id,(SELECT id FROM module_page_groups WHERE language_content_id=module_language_contents.id)
-                 FROM module_language_contents WHERE version_id=?1 AND language=?2",
-                params![plan.survivor_version_id, language],
-                |r| Ok((r.get(0)?,r.get(1)?))
-            ).optional()?;
-
-            let source_group: String = tx.query_row(
+        let source_langs={
+            let mut stmt=tx.prepare("SELECT id,language FROM module_language_contents WHERE version_id=?1 ORDER BY language")?;
+            stmt.query_map(params![source_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
+                .collect::<Result<Vec<_>,_>>()?
+        };
+        for (source_language_id,language) in source_langs {
+            languages+=1;
+            let source_group:String=tx.query_row(
                 "SELECT id FROM module_page_groups WHERE language_content_id=?1",
-                params![source_language_id], |r| r.get(0)
+                params![source_language_id],|r|r.get(0)
             )?;
-            let target_group = if let Some((_, group_id)) = target_language {
-                group_id
+            let target:Option<(String,String)>=tx.query_row(
+                "SELECT l.id,g.id FROM module_language_contents l
+                 JOIN module_page_groups g ON g.language_content_id=l.id
+                 WHERE l.version_id=?1 AND l.language=?2",
+                params![plan.survivor_version_id,language],|r|Ok((r.get(0)?,r.get(1)?))
+            ).optional()?;
+            if let Some((_target_language_id,target_group))=target {
+                let start:i64=tx.query_row(
+                    "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
+                    params![target_group],|r|r.get(0)
+                )?;
+                let refs={
+                    let mut stmt=tx.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
+                    stmt.query_map(params![source_group],|r|r.get::<_,String>(0))?
+                        .collect::<Result<Vec<_>,_>>()?
+                };
+                for (offset,reference_id) in refs.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE module_page_references SET group_id=?2,position=?3 WHERE id=?1",
+                        params![reference_id,target_group,start+offset as i64]
+                    )?;
+                }
+                pages+=refs.len();
+                tx.execute("DELETE FROM module_language_contents WHERE id=?1",params![source_language_id])?;
             } else {
-                let new_language_id = crate::auth::new_id("lc");
-                tx.execute(
-                    "INSERT INTO module_language_contents(id,version_id,language) VALUES(?1,?2,?3)",
-                    params![new_language_id,plan.survivor_version_id,language]
+                let count:i64=tx.query_row(
+                    "SELECT COUNT(*) FROM module_page_references WHERE group_id=?1",
+                    params![source_group],|r|r.get(0)
                 )?;
-                let group_id = crate::auth::new_id("pg");
                 tx.execute(
-                    "INSERT INTO module_page_groups(id,language_content_id) VALUES(?1,?2)",
-                    params![group_id,new_language_id]
+                    "UPDATE module_language_contents SET version_id=?2 WHERE id=?1",
+                    params![source_language_id,plan.survivor_version_id]
                 )?;
-                group_id
-            };
-
-            let start: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(position)+1,0) FROM module_pages WHERE group_id=?1",
-                params![target_group], |r| r.get(0)
-            )?;
-            let mut page_stmt = tx.prepare(
-                "SELECT id,position,content_hash,title,description FROM module_pages WHERE group_id=?1 ORDER BY position"
-            )?;
-            let source_pages = page_stmt.query_map(params![source_group], |r| Ok((
-                r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,
-                r.get::<_,String>(3)?,r.get::<_,String>(4)?
-            )))?.collect::<Result<Vec<_>,_>>()?;
-            drop(page_stmt);
-
-            let mut moved_in_group = 0i64;
-            for (page_id, _, hash, title, description) in source_pages {
-                tx.execute(
-                    "UPDATE module_pages SET group_id=?1,position=?2 WHERE id=?3",
-                    params![target_group,start+moved_in_group,page_id]
-                )?;
-                // Metadata is deliberately retained; positions are rewritten
-                // sequentially in the target group's current ordering.
-                let _ = (hash,title,description);
-                pages += 1;
-                moved_in_group += 1;
+                pages+=count as usize;
             }
-
-            // Preserve language-group correspondence by re-pointing endpoints
-            // to the surviving group; self-links and duplicates are discarded.
-            tx.execute(
-                "UPDATE OR IGNORE module_page_group_correspondences
-                 SET left_group_id=?1 WHERE left_group_id=?2 AND right_group_id<>?1",
-                params![target_group,source_group]
-            )?;
-            tx.execute(
-                "UPDATE OR IGNORE module_page_group_correspondences
-                 SET right_group_id=?1 WHERE right_group_id=?2 AND left_group_id<>?1",
-                params![target_group,source_group]
-            )?;
-            tx.execute("DELETE FROM module_page_group_correspondences WHERE left_group_id=?1 OR right_group_id=?1",
-                params![source_group])?;
-            tx.execute("DELETE FROM module_page_groups WHERE id=?1",params![source_group])?;
-            tx.execute("DELETE FROM module_language_contents WHERE id=?1",params![source_language_id])?;
         }
     }
-
-    // Re-anchor every affected active branch head with a new immutable commit.
-    reanchor_index_branch_heads(&tx, &plan.survivor_version_id, &plan.module_id, &plan.consumed_version_ids)?;
-
+    reanchor_index_branch_heads(&tx,&plan.survivor_version_id,&plan.module_id,&plan.consumed_version_ids)?;
     for source_id in &plan.consumed_version_ids {
         tx.execute(
             "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms)
              VALUES(?1,?2,?3)",
-            params![source_id,plan.survivor_version_id,crate::auth::now_ms()],
+            params![source_id,plan.survivor_version_id,crate::auth::now_ms()]
         )?;
     }
     tx.commit()?;
-    Ok(VersionMergeOutcome {
-        survivor_version_id: plan.survivor_version_id,
-        consumed_version_ids: plan.consumed_version_ids,
-        merged_language_count: languages,
-        merged_page_count: pages,
+    Ok(VersionMergeOutcome{
+        survivor_version_id:plan.survivor_version_id,
+        consumed_version_ids:plan.consumed_version_ids,
+        merged_language_count:languages,
+        merged_page_count:pages,
     })
 }
 
-
-
-
-
-/// Create an index repository with an empty main branch.
 pub fn create_index(conn: &mut Connection, name: &str) -> rusqlite::Result<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -1043,231 +1105,158 @@ pub fn formalize_version(
 }
 
 /// Load the ordered pages belonging to one version-language pair.
-pub fn list_pages(
-    conn: &Connection,
-    version_id: &str,
-    language: &str,
-) -> rusqlite::Result<Vec<Page>> {
-    let normalized = language.trim().to_ascii_lowercase();
-    let mut stmt = conn.prepare(
-        "SELECT p.id,p.group_id,p.position,p.content_hash,p.title,p.description
-         FROM module_pages p
-         JOIN module_page_groups g ON g.id=p.group_id
+/// List one language group as page entities joined to local references.
+pub fn list_pages(conn:&Connection,version_id:&str,language:&str)->rusqlite::Result<Vec<Page>>{
+    let normalized=language.trim().to_ascii_lowercase();
+    let mut stmt=conn.prepare(
+        "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,
+                (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
+         FROM module_page_references r
+         JOIN module_pages p ON p.id=r.page_id
+         JOIN module_page_groups g ON g.id=r.group_id
          JOIN module_language_contents l ON l.id=g.language_content_id
          WHERE l.version_id=?1 AND l.language=?2
-         ORDER BY p.position"
+         ORDER BY r.position,r.id"
     )?;
-    let rows = stmt.query_map(params![version_id, normalized], |r| {
-        Ok(Page {
-            id: r.get(0)?,
-            group_id: r.get(1)?,
-            position: r.get(2)?,
-            content_hash: r.get(3)?,
-            title: r.get(4)?,
-            description: r.get(5)?,
-        })
+    let rows=stmt.query_map(params![version_id,normalized],|r|Ok(Page{
+        id:r.get(0)?,reference_id:r.get(1)?,group_id:r.get(2)?,position:r.get(3)?,
+        content_hash:r.get(4)?,title:r.get(5)?,description:r.get(6)?,reference_count:r.get(7)?,
+    }))?;
+    rows.collect()
+}
+
+/// All active module versions that use this shared page entity. Authorization
+/// for a global edit must cover every returned module, not merely one location.
+pub fn get_module_versions_for_page(conn:&Connection,page_id:&str)->rusqlite::Result<Vec<ModuleVersion>>{
+    let mut stmt=conn.prepare(
+        "SELECT DISTINCT v.id,v.module_id,v.kind,v.number,v.created_ms
+         FROM module_versions v
+         JOIN module_language_contents l ON l.version_id=v.id
+         JOIN module_page_groups g ON g.language_content_id=l.id
+         JOIN module_page_references r ON r.group_id=g.id
+         WHERE r.page_id=?1 ORDER BY v.created_ms,v.id"
+    )?;
+    let rows=stmt.query_map(params![page_id],|r|{
+        let kind:String=r.get(2)?;
+        Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?})
     })?;
     rows.collect()
 }
 
-/// Resolve the owning active module version for a page occurrence.
-pub fn get_module_version_for_page(
-    conn: &Connection,
-    page_id: &str,
-) -> rusqlite::Result<Option<ModuleVersion>> {
+pub fn get_module_version_for_page(conn:&Connection,page_id:&str)->rusqlite::Result<Option<ModuleVersion>>{
+    Ok(get_module_versions_for_page(conn,page_id)?.into_iter().next())
+}
+
+pub fn get_module_version_for_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Option<ModuleVersion>>{
     conn.query_row(
         "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms
-         FROM module_pages p
-         JOIN module_page_groups g ON g.id=p.group_id
+         FROM module_page_references r
+         JOIN module_page_groups g ON g.id=r.group_id
          JOIN module_language_contents l ON l.id=g.language_content_id
-         JOIN module_versions v ON v.id=l.version_id
-         WHERE p.id=?1",
-        params![page_id],
-        |r| {
-            let kind: String = r.get(2)?;
-            Ok(ModuleVersion {
-                id: r.get(0)?,
-                module_id: r.get(1)?,
-                kind: if kind == "draft" { VersionKind::Draft } else { VersionKind::Formal },
-                number: r.get(3)?,
-                created_ms: r.get(4)?,
-            })
-        },
+         JOIN module_versions v ON v.id=l.version_id WHERE r.id=?1",
+        params![reference_id],|r|{
+            let kind:String=r.get(2)?;
+            Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?})
+        }
     ).optional()
 }
 
-/// Update page metadata in place. The page occurrence ID and its position
-/// remain stable, including when its content hash changes.
-pub fn update_page(
-    conn: &Connection,
-    page_id: &str,
-    content_hash: &str,
-    title: &str,
-    description: &str,
-) -> rusqlite::Result<()> {
-    let changed = conn.execute(
-        "UPDATE module_pages
-         SET content_hash=?2,title=?3,description=?4 WHERE id=?1",
-        params![page_id, content_hash, title, description],
+/// Edit the one shared page entity. No history or per-reference copy is made.
+pub fn update_page(conn:&Connection,page_id:&str,content_hash:&str,title:&str,description:&str)->rusqlite::Result<()>{
+    let changed=conn.execute(
+        "UPDATE module_pages SET content_hash=?2,title=?3,description=?4,updated_ms=?5 WHERE id=?1",
+        params![page_id,content_hash,title,description,crate::auth::now_ms()]
     )?;
-    if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
+    if changed==0{return Err(rusqlite::Error::QueryReturnedNoRows);}
     Ok(())
 }
 
-/// Reorder a page group using a complete permutation. Partial lists,
-/// duplicates, foreign page IDs and omitted pages are rejected.
-pub fn reorder_pages(
-    conn: &mut Connection,
-    version_id: &str,
-    language: &str,
-    ordered_page_ids: &[String],
-) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    let normalized = language.trim().to_ascii_lowercase();
-    let group_id: String = tx.query_row(
-        "SELECT g.id FROM module_page_groups g
-         JOIN module_language_contents l ON l.id=g.language_content_id
-         WHERE l.version_id=?1 AND l.language=?2",
-        params![version_id, normalized],
-        |r| r.get(0),
+pub fn reorder_pages(conn:&mut Connection,version_id:&str,language:&str,ordered_reference_ids:&[String])->rusqlite::Result<()>{
+    let tx=conn.transaction()?;
+    let normalized=language.trim().to_ascii_lowercase();
+    let group_id:String=tx.query_row(
+        "SELECT g.id FROM module_page_groups g JOIN module_language_contents l ON l.id=g.language_content_id
+         WHERE l.version_id=?1 AND l.language=?2",params![version_id,normalized],|r|r.get(0)
     )?;
-    let mut stmt = tx.prepare(
-        "SELECT id FROM module_pages WHERE group_id=?1 ORDER BY position"
-    )?;
-    let current = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-
-    let mut requested = ordered_page_ids.to_vec();
-    requested.sort();
-    let mut expected = current.clone();
-    expected.sort();
-    if requested != expected {
-        return Err(rusqlite::Error::InvalidParameterName(
-            "page order must be a complete permutation of this language group".into(),
-        ));
-    }
-
-    let offset = current.len() as i64 + 1;
-    tx.execute(
-        "UPDATE module_pages SET position=position+?2 WHERE group_id=?1",
-        params![group_id, offset],
-    )?;
-    for (position, page_id) in ordered_page_ids.iter().enumerate() {
-        tx.execute(
-            "UPDATE module_pages SET position=?2 WHERE id=?1 AND group_id=?3",
-            params![page_id, position as i64, group_id],
-        )?;
-    }
-    tx.commit()
-}
-
-/// Delete one page and compact the remaining positions without changing
-/// the order or identity of any other page.
-pub fn delete_page(conn: &mut Connection, page_id: &str) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    let group_id: String = tx.query_row(
-        "SELECT group_id FROM module_pages WHERE id=?1",
-        params![page_id],
-        |r| r.get(0),
-    )?;
-    tx.execute("DELETE FROM module_pages WHERE id=?1", params![page_id])?;
-    let mut stmt = tx.prepare(
-        "SELECT id FROM module_pages WHERE group_id=?1 ORDER BY position"
-    )?;
-    let ids = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    drop(stmt);
-    let offset = ids.len() as i64 + 1;
-    tx.execute(
-        "UPDATE module_pages SET position=position+?2 WHERE group_id=?1",
-        params![group_id, offset],
-    )?;
-    for (position, id) in ids.iter().enumerate() {
-        tx.execute(
-            "UPDATE module_pages SET position=?2 WHERE id=?1",
-            params![id, position as i64],
-        )?;
-    }
-    tx.commit()
-}
-
-/// Remove a language from a version. Its page group, pages and every
-/// correspondence touching that group are removed; other languages survive.
-pub fn delete_language(
-    conn: &mut Connection,
-    version_id: &str,
-    language: &str,
-) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    let normalized = language.trim().to_ascii_lowercase();
-    let changed = tx.execute(
-        "DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2",
-        params![version_id, normalized],
-    )?;
-    if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    tx.commit()
-}
-
-/// Establish a group-level cross-language correspondence. Both groups must
-/// belong to different languages of the same module version.
-pub fn add_group_correspondence(
-    conn: &Connection,
-    left_group_id: &str,
-    right_group_id: &str,
-    relation: &str,
-) -> rusqlite::Result<()> {
-    if left_group_id == right_group_id {
-        return Err(rusqlite::Error::InvalidParameterName("a page group cannot correspond to itself".into()));
-    }
-    let left: (String, String) = conn.query_row(
-        "SELECT l.version_id,l.language FROM module_page_groups g
-         JOIN module_language_contents l ON l.id=g.language_content_id WHERE g.id=?1",
-        params![left_group_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let right: (String, String) = conn.query_row(
-        "SELECT l.version_id,l.language FROM module_page_groups g
-         JOIN module_language_contents l ON l.id=g.language_content_id WHERE g.id=?1",
-        params![right_group_id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if left.0 != right.0 || left.1 == right.1 {
-        return Err(rusqlite::Error::InvalidParameterName(
-            "corresponding groups must be different languages in the same version".into(),
-        ));
-    }
-    let (a, b) = if left_group_id < right_group_id {
-        (left_group_id, right_group_id)
-    } else {
-        (right_group_id, left_group_id)
+    let current={
+        let mut stmt=tx.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
+        stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
     };
-    conn.execute(
-        "INSERT INTO module_page_group_correspondences(id,left_group_id,right_group_id,relation)
-         VALUES(?1,?2,?3,?4)
-         ON CONFLICT(left_group_id,right_group_id) DO UPDATE SET relation=excluded.relation",
-        params![crate::auth::new_id("corr"), a, b, relation],
-    )?;
+    let mut requested=ordered_reference_ids.to_vec();requested.sort();
+    let mut expected=current.clone();expected.sort();
+    if requested!=expected{return Err(rusqlite::Error::InvalidParameterName("reference order must be a complete permutation of this language group".into()));}
+    let offset=current.len() as i64+1;
+    tx.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",params![group_id,offset])?;
+    for (position,id) in ordered_reference_ids.iter().enumerate(){
+        tx.execute("UPDATE module_page_references SET position=?2 WHERE id=?1 AND group_id=?3",params![id,position as i64,group_id])?;
+    }
+    tx.commit()
+}
+
+fn compact_group_positions(conn:&Connection,group_id:&str)->rusqlite::Result<()>{
+    let ids={
+        let mut stmt=conn.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position,id")?;
+        stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+    };
+    let offset=ids.len() as i64+1;
+    conn.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",params![group_id,offset])?;
+    for (position,id) in ids.iter().enumerate(){conn.execute("UPDATE module_page_references SET position=?2 WHERE id=?1",params![id,position as i64])?;}
     Ok(())
+}
+
+/// Remove one local reference. Delete the global page only after its final
+/// reference is gone; other module/version positions remain independent.
+pub fn delete_page(conn:&mut Connection,reference_id:&str)->rusqlite::Result<()>{
+    let tx=conn.transaction()?;
+    let (group_id,page_id):(String,String)=tx.query_row(
+        "SELECT group_id,page_id FROM module_page_references WHERE id=?1",params![reference_id],|r|Ok((r.get(0)?,r.get(1)?))
+    )?;
+    tx.execute("DELETE FROM module_page_references WHERE id=?1",params![reference_id])?;
+    compact_group_positions(&tx,&group_id)?;
+    tx.execute("DELETE FROM module_pages WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",params![page_id])?;
+    tx.commit()
+}
+
+pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusqlite::Result<()>{
+    let tx=conn.transaction()?;
+    let normalized=language.trim().to_ascii_lowercase();
+    let group_id:Option<String>=tx.query_row(
+        "SELECT g.id FROM module_page_groups g JOIN module_language_contents l ON l.id=g.language_content_id
+         WHERE l.version_id=?1 AND l.language=?2",params![version_id,normalized],|r|r.get(0)
+    ).optional()?;
+    let group_id=group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let page_ids={
+        let mut stmt=tx.prepare("SELECT DISTINCT page_id FROM module_page_references WHERE group_id=?1")?;
+        stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+    };
+    tx.execute("DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2",params![version_id,normalized])?;
+    for id in page_ids{tx.execute("DELETE FROM module_pages WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",params![id])?;}
+    tx.commit()
 }
 
 /// Delete a version only when no live index reference points to it.
 /// Cascades remove its language groups and pages.
-pub fn delete_version(conn: &mut Connection, version_id: &str) -> rusqlite::Result<()> {
-    let changed = conn.execute(
-        "DELETE FROM module_versions WHERE id=?1",
-        params![version_id],
-    )?;
-    if changed == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
+/// Delete an active version and collect page entities whose final reference
+/// disappears. Index foreign keys intentionally reject deleting referenced versions.
+pub fn delete_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()>{
+    if resolve_version_id(conn,version_id)?!=version_id{
+        return Err(rusqlite::Error::InvalidParameterName("consumed versions cannot be deleted independently".into()));
     }
-    Ok(())
+    let tx=conn.transaction()?;
+    let page_ids={
+        let mut stmt=tx.prepare(
+            "SELECT DISTINCT r.page_id FROM module_page_references r
+             JOIN module_page_groups g ON g.id=r.group_id
+             JOIN module_language_contents l ON l.id=g.language_content_id
+             WHERE l.version_id=?1"
+        )?;
+        stmt.query_map(params![version_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+    };
+    let changed=tx.execute("DELETE FROM module_versions WHERE id=?1",params![version_id])?;
+    if changed==0{return Err(rusqlite::Error::QueryReturnedNoRows);}
+    for id in page_ids{tx.execute("DELETE FROM module_pages WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",params![id])?;}
+    tx.commit()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1337,60 +1326,29 @@ mod tests {
         conn.execute("INSERT INTO module_versions VALUES('draft-b','m','draft',NULL,4)",[]).unwrap();
     }
     #[test]
-    fn merge_uses_subject_identity_combines_languages_and_rebuilds_correspondence() {
-        let mut conn=Connection::open_in_memory().unwrap();
-        install(&conn).unwrap();
+    fn merge_uses_subject_identity_combines_languages_without_language_links() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('source','module-b','formal','8.1',2)",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents VALUES('subject-zh','subject','zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_page_groups VALUES('subject-zh-group','subject-zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('page-a','subject-zh-group',0,'A')",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('page-b','source-zh-group',0,'B')",[]).unwrap();
-        conn.execute("INSERT INTO module_language_contents VALUES('source-ja','source','ja')",[]).unwrap();
-        conn.execute("INSERT INTO module_page_groups VALUES('source-ja-group','source-ja')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('page-c','source-ja-group',0,'C')",[]).unwrap();
-        conn.execute(
-            "INSERT INTO module_page_group_correspondences(id,left_group_id,right_group_id)
-             VALUES('corr-a','source-zh-group','source-ja-group')",[]
-        ).unwrap();
-        let outcome=merge_versions(&mut conn,&VersionMergeRequest {
-            subject_version_id:"subject".into(),
-            consumed_version_ids:vec!["source".into()],
-        }).unwrap();
-
+        conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1),('source','module-b','formal','8.1',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('subject-zh','subject','zh'),('source-zh','source','zh'),('source-ja','source','ja')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('subject-zh-group','subject-zh'),('source-zh-group','source-zh'),('source-ja-group','source-ja')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES('page-a','hash-a','A'),('page-b','hash-b','B'),('page-c','hash-c','C')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES
+            ('ref-a','subject-zh-group','page-a',0),('ref-b','source-zh-group','page-b',0),('ref-c','source-ja-group','page-c',0)",[]).unwrap();
+        let outcome=merge_versions(&mut conn,&VersionMergeRequest{subject_version_id:"subject".into(),consumed_version_ids:vec!["source".into()]}).unwrap();
         assert_eq!(outcome.survivor_version_id,"subject");
         assert_eq!(outcome.merged_language_count,2);
         assert_eq!(outcome.merged_page_count,2);
         let subject=get_version(&conn,"subject").unwrap().unwrap();
-        assert_eq!(subject.kind,VersionKind::Formal);
-        assert_eq!(subject.number.as_deref(),Some("2.4"));
-        assert!(get_version(&conn,"source").unwrap().is_some());
+        assert_eq!(subject.kind,VersionKind::Formal); assert_eq!(subject.number.as_deref(),Some("2.4"));
         assert_eq!(resolve_version_id(&conn,"source").unwrap(),"subject");
-        assert!(!list_versions(&conn,"module-b").unwrap().iter().any(|v| v.id=="source"));
-        let zh: i64=conn.query_row(
-            "SELECT COUNT(*) FROM module_pages p JOIN module_page_groups g ON g.id=p.group_id
-             JOIN module_language_contents l ON l.id=g.language_content_id
-             WHERE l.version_id='subject' AND l.language='zh'",[],|r|r.get(0)
-        ).unwrap();
-        let ja: i64=conn.query_row(
-            "SELECT COUNT(*) FROM module_pages p JOIN module_page_groups g ON g.id=p.group_id
-             JOIN module_language_contents l ON l.id=g.language_content_id
-             WHERE l.version_id='subject' AND l.language='ja'",[],|r|r.get(0)
-        ).unwrap();
-        assert_eq!((zh,ja),(2,1));
-        let correspondence_count: i64=conn.query_row(
-            "SELECT COUNT(*) FROM module_page_group_correspondences c
-             JOIN module_page_groups l ON l.id=c.left_group_id
-             JOIN module_language_contents ll ON ll.id=l.language_content_id
-             JOIN module_page_groups r ON r.id=c.right_group_id
-             JOIN module_language_contents rr ON rr.id=r.language_content_id
-             WHERE ll.version_id='subject' AND ll.language='zh'
-               AND rr.version_id='subject' AND rr.language='ja'",[],|r|r.get(0)
-        ).unwrap();
-        assert_eq!(correspondence_count,1);
+        assert!(!list_versions(&conn,"module-b").unwrap().iter().any(|v|v.id=="source"));
+        let zh=list_pages(&conn,"subject","zh").unwrap();
+        let ja=list_pages(&conn,"subject","ja").unwrap();
+        assert_eq!(zh.iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),vec!["page-a","page-b"]);
+        assert_eq!(ja.iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),vec!["page-c"]);
+        let links:i64=conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='module_page_group_correspondences'",[],|r|r.get(0)).unwrap();
+        assert_eq!(links,0);
     }
 
     #[test]
@@ -1402,7 +1360,8 @@ mod tests {
         conn.execute("INSERT INTO module_versions VALUES('source','m','formal','1.0',2)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-group','source-zh')",[]).unwrap();
-        conn.execute("INSERT INTO module_pages(id,group_id,position,title) VALUES('source-page','source-group',0,'source')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,title) VALUES('source-page','source')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES('source-ref','source-group','source-page',0)",[]).unwrap();
         conn.execute(
             "CREATE TRIGGER reject_source_consumption BEFORE INSERT ON module_version_consumptions
              WHEN NEW.version_id='source' BEGIN SELECT RAISE(ABORT,'injected merge failure'); END",[]
@@ -1416,8 +1375,7 @@ mod tests {
         assert!(get_version(&conn,"source").unwrap().is_some());
         assert!(get_version(&conn,"subject").unwrap().is_some());
         let source_page_owner: String=conn.query_row(
-            "SELECT g.id FROM module_pages p JOIN module_page_groups g ON g.id=p.group_id
-             WHERE p.id='source-page'",[],|r|r.get(0)
+            "SELECT group_id FROM module_page_references WHERE page_id='source-page'",[],|r|r.get(0)
         ).unwrap();
         assert_eq!(source_page_owner,"source-group");
     }
@@ -1439,52 +1397,49 @@ mod tests {
     }
 
     #[test]
-    fn page_order_is_a_complete_permutation_and_delete_compacts_positions() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
-        for (lang_id, group_id) in [("lc","pg")] {
-            conn.execute("INSERT INTO module_language_contents VALUES(?1,'v','zh')", [lang_id]).unwrap();
-            conn.execute("INSERT INTO module_page_groups VALUES(?1,?2)", params![group_id,lang_id]).unwrap();
-        }
-        for (id, position) in [("p1",0i64),("p2",1),("p3",2)] {
-            conn.execute(
-                "INSERT INTO module_pages(id,group_id,position,title) VALUES(?1,'pg',?2,?1)",
-                params![id,position],
-            ).unwrap();
-        }
-        assert!(reorder_pages(&mut conn, "v", "zh", &["p1".into(),"p1".into(),"p3".into()]).is_err());
-        reorder_pages(&mut conn, "v", "zh", &["p3".into(),"p1".into(),"p2".into()]).unwrap();
-        let ordered = list_pages(&conn, "v", "zh").unwrap();
-        assert_eq!(ordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["p3","p1","p2"]);
-        delete_page(&mut conn, "p1").unwrap();
-        let remaining = list_pages(&conn, "v", "zh").unwrap();
-        assert_eq!(remaining.iter().map(|p| (p.id.as_str(),p.position)).collect::<Vec<_>>(), vec![("p3",0),("p2",1)]);
+    fn page_entities_are_shared_but_group_order_and_deletion_are_independent() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v1','m','draft',NULL,1),('v2','m','draft',NULL,2)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('lc1','v1','zh'),('lc2','v2','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('g1','lc1'),('g2','lc2')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES('p1','h1','one'),('p2','h2','two'),('p3','h3','three')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES
+            ('r1','g1','p1',0),('r2','g1','p2',1),('r3','g1','p3',2),('r4','g2','p1',0)",[]).unwrap();
+        assert!(reorder_pages(&mut conn,"v1","zh",&["r1".into(),"r1".into(),"r3".into()]).is_err());
+        reorder_pages(&mut conn,"v1","zh",&["r3".into(),"r1".into(),"r2".into()]).unwrap();
+        let ordered=list_pages(&conn,"v1","zh").unwrap();
+        assert_eq!(ordered.iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),vec!["p3","p1","p2"]);
+        assert_eq!(ordered[1].reference_count,2);
+        update_page(&conn,"p1","new-hash","updated","global").unwrap();
+        assert_eq!(list_pages(&conn,"v2","zh").unwrap()[0].title,"updated");
+        delete_page(&mut conn,"r1").unwrap();
+        let remaining=list_pages(&conn,"v1","zh").unwrap();
+        assert_eq!(remaining.iter().map(|p|(p.id.as_str(),p.position)).collect::<Vec<_>>(),vec![("p3",0),("p2",1)]);
+        assert!(get_module_versions_for_page(&conn,"p1").unwrap().iter().any(|v|v.id=="v2"));
+        let p1_exists:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id='p1'",[],|r|r.get(0)).unwrap();
+        assert_eq!(p1_exists,1,"other group still references the shared page");
+        delete_page(&mut conn,"r4").unwrap();
+        let p1_exists:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id='p1'",[],|r|r.get(0)).unwrap();
+        assert_eq!(p1_exists,0,"last reference removal collects the page entity");
     }
 
     #[test]
-    fn deleting_one_language_removes_its_correspondence_only() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
-        for (lc, group, lang) in [("zh-lc","zh-pg","zh"),("ja-lc","ja-pg","ja"),("en-lc","en-pg","en")] {
-            conn.execute("INSERT INTO module_language_contents VALUES(?1,'v',?2)", params![lc,lang]).unwrap();
-            conn.execute("INSERT INTO module_page_groups VALUES(?1,?2)", params![group,lc]).unwrap();
-        }
-        add_group_correspondence(&conn,"zh-pg","ja-pg","translation").unwrap();
-        add_group_correspondence(&conn,"ja-pg","en-pg","translation").unwrap();
-        assert!(add_group_correspondence(&conn,"zh-pg","en-pg","invalid-cross-version").is_ok());
+    fn deleting_one_language_collects_only_pages_without_other_references() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1),('other','m','draft',NULL,2)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('zh-lc','v','zh'),('ja-lc','v','ja'),('en-lc','v','en'),('other-lc','other','en')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('zh-pg','zh-lc'),('ja-pg','ja-lc'),('en-pg','en-lc'),('other-pg','other-lc')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,title) VALUES('shared','shared'),('ja-only','ja'),('en-only','en')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES
+            ('zh-ref','zh-pg','shared',0),('ja-ref','ja-pg','shared',0),('ja-only-ref','ja-pg','ja-only',1),
+            ('en-ref','en-pg','en-only',0),('other-ref','other-pg','shared',0)",[]).unwrap();
         delete_language(&mut conn,"v","ja").unwrap();
-        let langs: Vec<String> = {
-            let mut stmt=conn.prepare("SELECT language FROM module_language_contents WHERE version_id='v' ORDER BY language").unwrap();
-            let rows=stmt.query_map([],|r|r.get(0)).unwrap();
-            rows.collect::<Result<Vec<_>,_>>().unwrap()
-        };
-        assert_eq!(langs,vec!["en".to_string(),"zh".to_string()]);
-        let links: i64=conn.query_row("SELECT COUNT(*) FROM module_page_group_correspondences",[],|r|r.get(0)).unwrap();
-        assert_eq!(links,1);
+        assert_eq!(list_languages(&conn,"v").unwrap().iter().map(|l|l.language.as_str()).collect::<Vec<_>>(),vec!["en","zh"]);
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='shared')",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='ja-only')",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert_eq!(list_pages(&conn,"other","en").unwrap()[0].id,"shared");
     }
 
     #[test]
@@ -1623,24 +1578,26 @@ impl crate::store::Store {
     }
 
     pub fn append_module_page(
-        &mut self,
-        version_id: &str,
-        language: &str,
-        content_hash: &str,
-        title: &str,
-        description: &str,
-    ) -> Result<Page, String> {
-        append_page(&mut self.conn, version_id, language, content_hash, title, description)
-            .map_err(|e| e.to_string())
+        &mut self, version_id:&str, language:&str, content_hash:&str, title:&str, description:&str
+    )->Result<Page,String>{
+        append_page(&mut self.conn,version_id,language,content_hash,title,description).map_err(|e|e.to_string())
+    }
+
+    pub fn reference_module_page(&mut self,version_id:&str,language:&str,page_id:&str)->Result<Page,String>{
+        reference_page(&mut self.conn,version_id,language,page_id).map_err(|e|e.to_string())
+    }
+
+    pub fn copy_module_version(&mut self,source_version_id:&str,target_module_id:&str,kind:VersionKind,number:Option<&str>)->Result<ModuleVersion,String>{
+        copy_version(&mut self.conn,source_version_id,target_module_id,kind,number).map_err(|e|e.to_string())
     }
 
     pub fn reorder_module_pages(
         &mut self,
         version_id: &str,
         language: &str,
-        ordered_page_ids: &[String],
+        ordered_reference_ids: &[String],
     ) -> Result<(), String> {
-        reorder_pages(&mut self.conn, version_id, language, ordered_page_ids)
+        reorder_pages(&mut self.conn, version_id, language, ordered_reference_ids)
             .map_err(|e| e.to_string())
     }
 
@@ -1702,8 +1659,14 @@ impl crate::store::Store {
         ensure_language_group(&self.conn, version_id, language).map_err(|e| e.to_string())
     }
 
-    pub fn get_module_version_for_page(&self, page_id: &str) -> Result<Option<ModuleVersion>, String> {
-        get_module_version_for_page(&self.conn, page_id).map_err(|e| e.to_string())
+    pub fn get_module_version_for_page(&self,page_id:&str)->Result<Option<ModuleVersion>,String>{
+        get_module_version_for_page(&self.conn,page_id).map_err(|e|e.to_string())
+    }
+    pub fn get_module_versions_for_page(&self,page_id:&str)->Result<Vec<ModuleVersion>,String>{
+        get_module_versions_for_page(&self.conn,page_id).map_err(|e|e.to_string())
+    }
+    pub fn get_module_version_for_page_reference(&self,reference_id:&str)->Result<Option<ModuleVersion>,String>{
+        get_module_version_for_reference(&self.conn,reference_id).map_err(|e|e.to_string())
     }
 
     pub fn update_module_page(
@@ -1716,23 +1679,15 @@ impl crate::store::Store {
         update_page(&self.conn, page_id, content_hash, title, description).map_err(|e| e.to_string())
     }
 
-    pub fn delete_module_page(&mut self, page_id: &str) -> Result<(), String> {
-        delete_page(&mut self.conn, page_id).map_err(|e| e.to_string())
+    pub fn delete_module_page_reference(&mut self,reference_id:&str)->Result<(),String>{
+        delete_page(&mut self.conn,reference_id).map_err(|e|e.to_string())
     }
 
     pub fn delete_module_language(&mut self, version_id: &str, language: &str) -> Result<(), String> {
         delete_language(&mut self.conn, version_id, language).map_err(|e| e.to_string())
     }
 
-    pub fn add_module_group_correspondence(
-        &self,
-        left_group_id: &str,
-        right_group_id: &str,
-        relation: &str,
-    ) -> Result<(), String> {
-        add_group_correspondence(&self.conn, left_group_id, right_group_id, relation)
-            .map_err(|e| e.to_string())
-    }
+
 
     pub fn delete_module_version(&mut self, version_id: &str) -> Result<(), String> {
         delete_version(&mut self.conn, version_id).map_err(|e| e.to_string())
