@@ -23,6 +23,7 @@ mod deck;
 mod dispatch;
 mod lease;
 mod payload;
+mod module_model;
 
 pub(super) use dispatch::DispatchOutcome;
 pub(super) use lease::{claimed_write, lazy_lease_id, EDIT_LOCK_TTL_MS, LAZY_LEASE_TTL_MS};
