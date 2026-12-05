@@ -423,8 +423,8 @@ pub(super) fn canonical_pick_default(
     versions
         .iter()
         .filter(|v| s(v, "kind") == "formal")
-        .max_by_key(|v| semver_key(&s(v, "number")))
         .filter(|v| canonical_pick_block_reason(taken, module_id, Some(&s(v, "id"))).is_none())
+        .max_by_key(|v| semver_key(&s(v, "number")))
         .map(|v| Some(s(v, "id")))
 }
 
