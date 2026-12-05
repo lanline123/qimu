@@ -61,16 +61,6 @@ pub(crate) struct ModuleLanguageReq {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ModuleCorrespondenceReq {
-    left_group_id: String,
-    right_group_id: String,
-    #[serde(default = "default_correspondence_relation")]
-    relation: String,
-}
-
-fn default_correspondence_relation() -> String { "corresponds".into() }
-
-#[derive(Deserialize)]
 pub(crate) struct ModuleVersionMergeReq {
     subject_version_id: String,
     consumed_version_ids: Vec<String>,
@@ -235,30 +225,6 @@ pub(crate) async fn delete_module_language_v2(
     };
     module_for_access(&st, &user, &version.module_id, "publish")?;
     st.store.lock().unwrap().delete_module_language(&version_id, &language).map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-pub(crate) async fn add_module_correspondence_v2(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(version_id): Path<String>,
-    Json(req): Json<ModuleCorrespondenceReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let version = {
-        let store = st.store.lock().unwrap();
-        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
-    };
-    module_for_access(&st, &user, &version.module_id, "publish")?;
-    let languages = st.store.lock().unwrap().list_module_languages(&version_id).map_err(bad)?;
-    let valid_left = languages.iter().any(|l| l.page_group_id == req.left_group_id);
-    let valid_right = languages.iter().any(|l| l.page_group_id == req.right_group_id);
-    if !valid_left || !valid_right {
-        return Err(bad("对应关系中的页面组必须属于当前版本"));
-    }
-    st.store.lock().unwrap()
-        .add_module_group_correspondence(&req.left_group_id, &req.right_group_id, &req.relation)
-        .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
