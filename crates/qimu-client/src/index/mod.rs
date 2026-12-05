@@ -6,12 +6,15 @@
 //! - `pick`：选页流——选页条、版本选页、新建索引选页与插入序入口；
 //! - `paste`：条目剪贴板——条目复制/剪切、粘贴落点与 PPT 插入；
 //! - `insert_order`：插入排序——条目插入序的确认面；
+//! - `canonical`：新基座索引面（线 E）——canonical resolved 读与
+//!   commit、钉板与发布/历史面（同一条解析链）；
 //! 本文件只留共享状态类型、语言线 helpers 与页面导航壳（ix_nav_body）。
 //! 新功能落点规矩：新职责域开新的子文件，不往 mod.rs 与既有子文件里堆；
 //! 只有跨域共用的状态类型与 helpers 才进 mod.rs。
 
 use super::*;
 
+mod canonical;
 mod detail;
 mod insert_order;
 mod overview;
@@ -34,6 +37,49 @@ pub(super) struct IndexState {
     pub(super) overview_scroll: Option<Option<String>>,
     pub(super) overview_controls: IndexOverviewControls,
     pub(super) stack: NavStack<IndexFrame>,
+    // Line E canonical surface state (#20.1.1 on the new
+    // foundation). The surface reads and commits through the
+    // canonical module-index routes on every frame, so these
+    // fields are its whole state — nothing else is cached.
+    /// Whether the canonical surface stands in for the legacy
+    /// index stack (the content wall's module-workspace pattern).
+    pub(super) canonical_workspace: bool,
+    /// The index open in the canonical surface.
+    pub(super) canonical_selected_id: Option<String>,
+    /// Branch the canonical surface works on.
+    pub(super) canonical_branch: String,
+    /// Presentation language of the canonical surface ("" = each
+    /// entry's stored language / the base order). Switching it
+    /// only re-reads; it never commits.
+    pub(super) canonical_lang: String,
+    /// Name draft for creating a canonical index.
+    pub(super) canonical_new_name: String,
+    /// The historical commit open in the canonical history face
+    /// (the #20.1.3 analog): a read-only resolved read of that
+    /// commit through the same chain as the working face.
+    pub(super) canonical_history: Option<String>,
+    /// Whether the canonical surface shows the pin board (the
+    /// published face) instead of the working face.
+    pub(super) canonical_pins_open: bool,
+    /// The face's activation target, held by the shared
+    /// state layer's Target Manager (crate::page_ref_state,
+    /// line S4): one mutex target (spec SS3.2), logical seam
+    /// anchors (SS3.3), the SS3.5 lifecycle in its methods. The
+    /// clipboard is a separate app-level state in the same
+    /// module (SS11) and is not this face's to hold.
+    pub(super) canonical_target: crate::page_ref_state::TargetManager,
+    /// Whether the seam-initiated module picker is open. Opening
+    /// it (the circular + on a seam, spec SS3.1) never clears the
+    /// target; cancelling keeps it; a successful insert clears it.
+    pub(super) canonical_pick_open: bool,
+    /// Modules chosen in the picker, in the user's pick order
+    /// (spec SS7.1): confirmation inserts them at the seam in
+    /// exactly this order.
+    pub(super) canonical_pick_selection: Vec<String>,
+    /// Entry ID whose module-replacement picker is open.
+    pub(super) canonical_replace_for: Option<String>,
+    /// Entry ID whose version-change picker is open.
+    pub(super) canonical_version_for: Option<String>,
 }
 
 impl Default for IndexState {
@@ -44,6 +90,18 @@ impl Default for IndexState {
             overview_scroll: None,
             overview_controls: IndexOverviewControls::default(),
             stack: NavStack::new(IndexFrame::Overview(OverviewState::default())),
+            canonical_workspace: false,
+            canonical_selected_id: None,
+            canonical_branch: "main".to_string(),
+            canonical_lang: String::new(),
+            canonical_new_name: String::new(),
+            canonical_history: None,
+            canonical_pins_open: false,
+            canonical_target: crate::page_ref_state::TargetManager::new(),
+            canonical_pick_open: false,
+            canonical_pick_selection: Vec::new(),
+            canonical_replace_for: None,
+            canonical_version_for: None,
         }
     }
 }

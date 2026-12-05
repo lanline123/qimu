@@ -24,6 +24,11 @@ pub(crate) struct ModuleIndexBranchReq {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct ModuleIndexPinReq {
+    commit_id: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct ModuleIndexCommitReq {
     #[serde(default)]
     message: String,
@@ -145,11 +150,15 @@ pub(crate) async fn get_module_index_branch_v2(
     }
     let head = store.get_module_index_branch_head(&index_id, &branch).map_err(bad)?;
     let Some(commit_id) = head else {
-        return Ok(Json(json!({ "branch": branch, "head": null, "entries": [] })));
+        return Ok(Json(json!({ "branch": branch, "head": null, "entries": [], "stored_entries": [] })));
     };
     let commit = store.get_module_index_commit(&commit_id).map_err(bad)?.ok_or_else(not_found)?;
     let entries = store.read_module_index_entries_resolved_for_language(&commit_id, query.get("language").map(String::as_str)).map_err(bad)?;
-    Ok(Json(json!({ "branch": branch, "head": commit, "entries": entries })))
+    // Stored truth rides along, as on the local face: the working
+    // face reads policy labels and its commit base from the stored
+    // entries and pairs them with the resolved rows by entry_id.
+    let stored_entries = store.read_module_index_entries(&commit_id).map_err(bad)?;
+    Ok(Json(json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries })))
 }
 
 pub(crate) async fn list_module_index_commits_v2(
@@ -205,4 +214,42 @@ pub(crate) async fn get_module_index_commit_v2(
     if commit.index_id != index_id { return Err(not_found()); }
     let entries = store.read_module_index_entries_resolved_for_language(&commit_id, query.get("language").map(String::as_str)).map_err(bad)?;
     Ok(Json(json!({ "commit": commit, "entries": entries })))
+}
+
+pub(crate) async fn set_module_index_pins_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Json(req): Json<ModuleIndexPinReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "publish")?;
+    let pin_set = st.store.lock().unwrap()
+        .set_module_index_pins(&index_id, &req.commit_id).map_err(bad)?;
+    Ok(Json(json!({ "pin_set": pin_set })))
+}
+
+pub(crate) async fn get_module_index_pins_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String,String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "read")?;
+    let store = st.store.lock().unwrap();
+    let pin_set = store.list_module_index_pins(&index_id).map_err(bad)?;
+    let entries = store.read_module_index_pins_resolved_for_language(&index_id, query.get("language").map(String::as_str)).map_err(bad)?;
+    Ok(Json(json!({ "pin_set": pin_set, "entries": entries })))
+}
+
+pub(crate) async fn clear_module_index_pins_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "publish")?;
+    st.store.lock().unwrap().clear_module_index_pins(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
 }

@@ -380,12 +380,21 @@ pub(super) fn dispatch(
                     return Err("分支不存在".into());
                 }
                 match store.get_module_index_branch_head(index_id, branch)? {
-                    None => Ok(json!({ "branch": branch, "head": null, "entries": [] })),
+                    None => Ok(json!({ "branch": branch, "head": null, "entries": [], "stored_entries": [] })),
                     Some(commit_id) => {
                         let commit = store.get_module_index_commit(&commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
                         let requested_language = query_value(query, "language");
                         let entries = store.read_module_index_entries_resolved_for_language(&commit_id, requested_language.as_deref())?;
-                        Ok(json!({ "branch": branch, "head": commit, "entries": entries }))
+                        // The stored entries ride along: the
+                        // working face reads its policy labels and
+                        // its commit base from stored truth (the
+                        // resolved read never rewrites policy),
+                        // and pairs stored with resolved rows by
+                        // entry_id (line E; ruling 2026-12-06
+                        // 00:18: locking pins the version the
+                        // resolved read presents).
+                        let stored_entries = store.read_module_index_entries(&commit_id)?;
+                        Ok(json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries }))
                     }
                 }
             }
@@ -417,6 +426,29 @@ pub(super) fn dispatch(
                 let requested_language = query_value(query, "language");
                 let entries = store.read_module_index_entries_resolved_for_language(commit_id, requested_language.as_deref())?;
                 Ok(json!({ "commit": commit, "entries": entries }))
+            }
+            ("POST", ["v1", "module-indexes", index_id, "pins"]) => {
+                // Publish: freeze the named commit's resolved
+                // versions as the index's pin board (line E).
+                let commit_id = body.get("commit_id").and_then(Value::as_str).unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let pin_set = store.set_module_index_pins(index_id, commit_id)?;
+                Ok(json!({ "pin_set": pin_set }))
+            }
+            ("GET", ["v1", "module-indexes", index_id, "pins"]) => {
+                // The published face: the frozen board plus its
+                // entries resolved through the unified chain for
+                // the requested presentation language.
+                let store = local.store.lock().unwrap();
+                let pin_set = store.list_module_index_pins(index_id)?;
+                let requested_language = query_value(query, "language");
+                let entries = store.read_module_index_pins_resolved_for_language(index_id, requested_language.as_deref())?;
+                Ok(json!({ "pin_set": pin_set, "entries": entries }))
+            }
+            ("DELETE", ["v1", "module-indexes", index_id, "pins"]) => {
+                let mut store = local.store.lock().unwrap();
+                store.clear_module_index_pins(index_id)?;
+                Ok(json!({ "ok": true }))
             }
             _ => Err("__NO_ROUTE__".into()),
         }
@@ -1295,5 +1327,77 @@ mod tests {
             "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>".as_bytes().to_vec(),
         ));
         build_zip(&parts)
+    }
+
+    #[test]
+    fn local_pin_board_routes_publish_and_share_the_resolution_chain() {
+        // Line E, ruling 2026-12-06 00:16: the published face (pin
+        // board) and the working face (branch head / historical
+        // commit reads) resolve through ONE chain — exercised
+        // here end to end through the routes the client calls.
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Pin module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+        let mut formal_ids: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+            call(&local, "POST", &["v1","module-versions",draft["id"].as_str().unwrap(),"languages"], "", json!({"language":"zh"}));
+            let formal = call(&local, "POST", &["v1","module-versions",draft["id"].as_str().unwrap(),"formalize"], "", json!({
+                "increment":"patch"
+            }))["version"].clone();
+            formal_ids.push(formal["id"].as_str().unwrap().to_string());
+        }
+        let (v1, v2) = (formal_ids[0].clone(), formal_ids[1].clone());
+
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Pin index","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        let commit = call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
+            "message":"first","entries":[{
+                "version_id":v1,"language":"zh","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"
+            }]
+        }));
+        let commit_id = commit["commit"]["id"].as_str().unwrap().to_string();
+
+        // The branch-head read pairs stored truth with the resolved
+        // read: stored policy/version are the commit base, resolved
+        // rows are the presentation.
+        let head = call(&local, "GET", &["v1","module-indexes",&index_id,"branches","main"], "language=zh", json!({}));
+        assert_eq!(head["stored_entries"][0]["version_id"], v1);
+        assert_eq!(head["stored_entries"][0]["policy_json"], "{\"mode\":\"locked\"}");
+        assert_eq!(head["entries"][0]["version_id"], v1);
+
+        // Publish: the board freezes the presented identity (v1).
+        let published = call(&local, "POST", &["v1","module-indexes",&index_id,"pins"], "", json!({
+            "commit_id": commit_id
+        }));
+        assert_eq!(published["pin_set"]["pins"][0]["version_id"], v1);
+        assert_eq!(published["pin_set"]["commit_id"], commit_id);
+        let board = call(&local, "GET", &["v1","module-indexes",&index_id,"pins"], "language=zh", json!({}));
+        assert_eq!(board["entries"][0]["version_id"], v1);
+
+        // Trash the pinned version. The historical commit read and
+        // the published board land on the same survivor (v2, the
+        // latest active formal) — one chain, both faces.
+        call(&local, "DELETE", &["v1","module-versions",&v1], "", json!({}));
+        let history = call(&local, "GET", &["v1","module-indexes",&index_id,"commits",&commit_id], "language=zh", json!({}));
+        assert_eq!(history["entries"][0]["version_id"], v2);
+        let board_after = call(&local, "GET", &["v1","module-indexes",&index_id,"pins"], "language=zh", json!({}));
+        assert_eq!(board_after["entries"][0]["version_id"], v2);
+        // The frozen board still records what was published.
+        assert_eq!(board_after["pin_set"]["pins"][0]["version_id"], v1);
+
+        // Unpublish empties the board; the index itself is intact.
+        call(&local, "DELETE", &["v1","module-indexes",&index_id,"pins"], "", json!({}));
+        let cleared = call(&local, "GET", &["v1","module-indexes",&index_id,"pins"], "language=zh", json!({}));
+        assert_eq!(cleared["pin_set"], Value::Null);
+        assert_eq!(cleared["entries"].as_array().unwrap().len(), 0);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

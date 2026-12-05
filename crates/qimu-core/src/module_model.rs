@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -157,7 +157,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
         // compatibility migration: discard the previous canonical schema
         // and rebuild it at the current version.
         conn.execute_batch(
-            "DROP TABLE IF EXISTS module_index_entries;
+            "DROP TABLE IF EXISTS module_index_pins;
+             DROP TABLE IF EXISTS module_index_entries;
              DROP TABLE IF EXISTS module_index_commits;
              DROP TABLE IF EXISTS module_index_branches;
              DROP TABLE IF EXISTS module_indexes;
@@ -316,6 +317,27 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_index_entries_version
             ON module_index_entries(version_id);
+         -- The canonical pin board (line E): an index's published
+         -- face, frozen at publish time as one pin per entry
+         -- position of the pinned commit. Like the consumption
+         -- tombstones, commit_id and version_id carry no foreign
+         -- keys: a pin is a historical record of an identity and
+         -- must survive the pinned commit's branch moving on and
+         -- the version being purged; read-time resolution runs
+         -- the identity through the unified chain and falls back
+         -- to the module's latest active formal version.
+         CREATE TABLE IF NOT EXISTS module_index_pins (
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            commit_id TEXT NOT NULL,
+            position INTEGER NOT NULL CHECK(position>=0),
+            entry_id TEXT NOT NULL DEFAULT '',
+            module_id TEXT NOT NULL,
+            version_id TEXT NOT NULL,
+            language TEXT NOT NULL DEFAULT '',
+            policy_json TEXT NOT NULL DEFAULT '{}',
+            created_ms INTEGER NOT NULL,
+            PRIMARY KEY(index_id,position)
+         );
          "
     )?;
     conn.execute(
@@ -345,6 +367,31 @@ pub struct ModuleIndexEntry {
     pub language: String,
     pub policy_json: String,
     pub entry_json: String,
+}
+
+/// One frozen entry of an index's pin board: the version
+/// identity a resolved read presented for this entry position at
+/// publish time, plus the entry's stable ID and stored policy, so
+/// the published face renders the same card facts as the working
+/// face while its resolution runs through the unified chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndexPin {
+    pub position: i64,
+    pub entry_id: String,
+    pub module_id: String,
+    pub version_id: String,
+    pub language: String,
+    pub policy_json: String,
+}
+
+/// An index's whole pin board: the commit it was frozen from and
+/// when. One board per index; re-publishing replaces it whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndexPinSet {
+    pub index_id: String,
+    pub commit_id: String,
+    pub created_ms: i64,
+    pub pins: Vec<ModuleIndexPin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1887,6 +1934,156 @@ pub fn read_index_entries_resolved_for_language(
             language: out_language,
             policy_json,
             entry_json: resolved_entry_json,
+        });
+    }
+    Ok(resolved_entries)
+}
+
+/// Freeze a commit's resolved versions as the index's pin board
+/// (the canonical counterpart of the legacy showroom publish pins
+/// in `store_show.rs`): one pin per entry position, holding the
+/// version identity the resolved read presents now — for a
+/// follow-latest entry, the version it currently follows; for a
+/// fixed entry, its pinned version after the consumption chain.
+/// Re-pinning replaces the whole board in one transaction.
+///
+/// The board freezes identities, not content. Reading it back
+/// (`read_index_pins_resolved_for_language`) runs every identity
+/// through the same unified resolution chain as index entries
+/// (handover §8.4; ruling 2026-12-06 00:16: the published face
+/// shares the working face's chain), so a formal move that
+/// renumbers keeps the pin (the ID never moved, T27), a merge
+/// consumption follows the survivor, and a trashed or purged
+/// version lands on the module's latest active formal version
+/// instead of dangling.
+pub fn set_index_pins(
+    conn: &mut Connection,
+    index_id: &str,
+    commit_id: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<ModuleIndexPinSet> {
+    let commit = get_index_commit(conn, commit_id)?
+        .ok_or_else(|| rusqlite::Error::InvalidParameterName("index commit does not exist".into()))?;
+    if commit.index_id != index_id {
+        return Err(rusqlite::Error::InvalidParameterName("index commit belongs to another index".into()));
+    }
+    let resolved = read_index_entries_resolved_for_language(conn, commit_id, None, base_languages)?;
+    let stored = read_index_entries(conn, commit_id)?;
+    let created_ms = crate::auth::now_ms();
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM module_index_pins WHERE index_id=?1", params![index_id])?;
+    for (position, (resolved_entry, stored_entry)) in resolved.iter().zip(stored.iter()).enumerate() {
+        let payload: serde_json::Value = serde_json::from_str(&resolved_entry.entry_json)
+            .unwrap_or(serde_json::Value::Null);
+        let entry_id = payload.get("entry_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+        let module_id = match get_version(&tx, &resolved_entry.version_id)? {
+            Some(version) => version.module_id,
+            None => payload.get("module_id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+        };
+        tx.execute(
+            "INSERT INTO module_index_pins(index_id,commit_id,position,entry_id,module_id,version_id,language,policy_json,created_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![index_id, commit_id, position as i64, entry_id, module_id,
+                    resolved_entry.version_id, stored_entry.language, stored_entry.policy_json, created_ms],
+        )?;
+    }
+    tx.commit()?;
+    list_index_pins(conn, index_id).map(|set| set.expect("pin board was just written"))
+}
+
+/// The index's pin board as frozen, or None when the index was
+/// never published to the board.
+pub fn list_index_pins(conn: &Connection, index_id: &str) -> rusqlite::Result<Option<ModuleIndexPinSet>> {
+    let mut stmt = conn.prepare(
+        "SELECT commit_id,position,entry_id,module_id,version_id,language,policy_json,created_ms
+         FROM module_index_pins WHERE index_id=?1 ORDER BY position"
+    )?;
+    let rows = stmt.query_map(params![index_id], |r| Ok((
+        r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+        r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
+    )))?.collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if rows.is_empty() { return Ok(None); }
+    let commit_id = rows[0].0.clone();
+    let created_ms = rows[0].7;
+    let pins = rows.into_iter().map(|row| ModuleIndexPin {
+        position: row.1,
+        entry_id: row.2,
+        module_id: row.3,
+        version_id: row.4,
+        language: row.5,
+        policy_json: row.6,
+    }).collect();
+    Ok(Some(ModuleIndexPinSet { index_id: index_id.to_string(), commit_id, created_ms, pins }))
+}
+
+/// Remove the index's pin board (unpublish). The index itself and
+/// its commits are untouched.
+pub fn clear_index_pins(conn: &Connection, index_id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM module_index_pins WHERE index_id=?1", params![index_id])?;
+    Ok(())
+}
+
+/// Read the pin board with every pinned identity resolved through
+/// the unified chain, in the same entry shape as
+/// `read_index_entries_resolved_for_language`: a pinned identity
+/// follows its consumption tombstone to the survivor; a chain end
+/// in the recycle bin (or already purged) lands on the module's
+/// latest active formal version; the returned language is the one
+/// the presentation actually lands in for the resolved version,
+/// so the caller marks a translation gap exactly as it does for
+/// working-face entries (ruling 2026-12-06 00:19: one shared
+/// missing-translation mark). The frozen board is never modified.
+pub fn read_index_pins_resolved_for_language(
+    conn: &Connection,
+    index_id: &str,
+    requested_language: Option<&str>,
+    base_languages: &[String],
+) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
+    let Some(set) = list_index_pins(conn, index_id)? else { return Ok(Vec::new()); };
+    let mut resolved_entries = Vec::with_capacity(set.pins.len());
+    for pin in &set.pins {
+        let effective_language = requested_language
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let stored = pin.language.trim().to_ascii_lowercase();
+                if stored.is_empty() { None } else { Some(stored) }
+            })
+            .or_else(|| {
+                base_languages.first()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or_default();
+        let chained_id = resolve_version_id(conn, &pin.version_id)?;
+        let chained_version = get_version(conn, &chained_id)?;
+        let resolved_id = match &chained_version {
+            Some(version) if version.trashed_ms.is_none() => chained_id,
+            _ => match latest_active_formal_version(conn, &pin.module_id)? {
+                Some(version) => version.id,
+                None => chained_id,
+            },
+        };
+        let resolved_language = resolve_language(conn, &resolved_id, &effective_language, base_languages)?
+            .map(|content| content.language)
+            .unwrap_or_else(|| pin.language.clone());
+        let resolved_module_id = get_version(conn, &resolved_id)?
+            .map(|version| version.module_id)
+            .unwrap_or_else(|| pin.module_id.clone());
+        let payload = serde_json::json!({
+            "module_id": resolved_module_id,
+            "version_id": resolved_id,
+            "entry_id": pin.entry_id,
+            "language": resolved_language,
+            "pinned_version_id": pin.version_id,
+            "pin_commit_id": set.commit_id,
+        });
+        resolved_entries.push(ModuleIndexEntry {
+            version_id: resolved_id,
+            language: resolved_language,
+            policy_json: pin.policy_json.clone(),
+            entry_json: payload.to_string(),
         });
     }
     Ok(resolved_entries)
@@ -4396,6 +4593,141 @@ mod tests {
     }
 
     #[test]
+    fn pin_board_freezes_the_presented_identity_and_ignores_later_formals() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        insert_formal_version(&conn, "m", "f2", "2.0.0", 2, 1);
+        add_language_group(&conn, "f2", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"latest"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        // The entry follows latest (f2 today); the board freezes
+        // the identity the publish presented: f2, with the entry's
+        // stable ID and stored policy carried along.
+        let set = set_index_pins(&mut conn, &index_id, &commit, &[]).unwrap();
+        assert_eq!(set.commit_id, commit);
+        assert_eq!(set.pins.len(), 1);
+        assert_eq!(set.pins[0].version_id, "f2");
+        assert_eq!(set.pins[0].module_id, "m");
+        assert_eq!(set.pins[0].policy_json, r#"{"mode":"latest"}"#);
+        assert!(!set.pins[0].entry_id.is_empty());
+        let entry_id = set.pins[0].entry_id.clone();
+
+        // A newer formal appears: the working face follows it,
+        // the published board does not drift.
+        insert_formal_version(&conn, "m", "f3", "3.0.0", 3, 2);
+        add_language_group(&conn, "f3", "zh");
+        let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+        assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id, "f3");
+        let pinned = read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].version_id, "f2");
+        let payload: serde_json::Value = serde_json::from_str(&pinned[0].entry_json).unwrap();
+        assert_eq!(payload["entry_id"], entry_id);
+        assert_eq!(payload["pinned_version_id"], "f2");
+    }
+
+    #[test]
+    fn pin_board_survives_a_formal_move_renumber() {
+        // T27: the pin references the version object, not its
+        // number — a formal move renumbers in place (same ID)
+        // and the board still lands on the same version.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "vx", "1.0.0", 1, 0);
+        add_language_group(&conn, "vx", "zh");
+        insert_formal_version(&conn, "m", "vy", "2.0.0", 2, 1);
+        add_language_group(&conn, "vy", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "vx".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        set_index_pins(&mut conn, &index_id, &commit, &[]).unwrap();
+        let moved = reorder_versions(&mut conn, "m", "vx",
+            &["vy".to_string(), "vx".to_string()], Some(Increment::Patch)).unwrap();
+        assert_eq!(moved.id, "vx");
+        assert_ne!(moved.number.as_deref(), Some("1.0.0"));
+        let pinned = read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap();
+        assert_eq!(pinned[0].version_id, "vx");
+        assert_eq!(
+            get_resolved_version(&conn, &pinned[0].version_id).unwrap().unwrap().number,
+            moved.number,
+        );
+    }
+
+    #[test]
+    fn pin_board_and_history_share_the_chain_through_consumption_and_trash() {
+        // Ruling 2026-12-06 00:16: the published face and the
+        // working face resolve through ONE chain. A pinned fixed
+        // version that is consumed follows its survivor on both
+        // faces; when the survivor is trashed, both faces land on
+        // the module's latest active formal version.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        insert_formal_version(&conn, "m", "f2", "2.0.0", 2, 1);
+        add_language_group(&conn, "f2", "zh");
+        insert_formal_version(&conn, "m", "f3", "3.0.0", 3, 2);
+        add_language_group(&conn, "f3", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        set_index_pins(&mut conn, &index_id, &commit, &[]).unwrap();
+
+        // f1 is consumed by the f2 subject: the board follows the
+        // consumption chain to the survivor, like the history
+        // read of the original commit does.
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: "f2".into(),
+            consumed_version_ids: vec!["f1".into()],
+        }).unwrap();
+        assert_eq!(read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap()[0].version_id, "f2");
+        assert_eq!(read_index_entries_resolved(&conn, &commit).unwrap()[0].version_id, "f2");
+
+        // The survivor is trashed: both faces land on the latest
+        // active formal (f3) — the published content drifts
+        // with the deletion, by the same chain.
+        delete_version(&mut conn, "f2").unwrap();
+        assert_eq!(read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap()[0].version_id, "f3");
+        assert_eq!(read_index_entries_resolved(&conn, &commit).unwrap()[0].version_id, "f3");
+
+        // The frozen board itself was never rewritten by any of
+        // this: it still records the f1 identity and the original
+        // commit; clearing it empties the published face.
+        let set = list_index_pins(&conn, &index_id).unwrap().unwrap();
+        assert_eq!(set.pins[0].version_id, "f1");
+        assert_eq!(set.commit_id, commit);
+        clear_index_pins(&conn, &index_id).unwrap();
+        assert!(list_index_pins(&conn, &index_id).unwrap().is_none());
+        assert!(read_index_pins_resolved_for_language(&conn, &index_id, Some("zh"), &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pin_board_rejects_a_commit_of_another_index() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        let index_a = create_index(&mut conn, "A").unwrap();
+        let index_b = create_index(&mut conn, "B").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_a, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        let err = set_index_pins(&mut conn, &index_b, &commit, &[]).unwrap_err();
+        assert!(err.to_string().contains("another index"), "{err}");
+        assert!(list_index_pins(&conn, &index_b).unwrap().is_none());
+    }
+
+    #[test]
     fn a_readded_entry_gets_a_fresh_id() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
@@ -4950,6 +5282,34 @@ impl crate::store::Store {
         entries: &[ModuleIndexEntry],
     ) -> Result<String, String> {
         commit_index_entries(&mut self.conn, index_id, branch, author, message, entries)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Freeze a commit's resolved versions as the index's pin
+    /// board (publish). See `set_index_pins`.
+    pub fn set_module_index_pins(&mut self, index_id: &str, commit_id: &str) -> Result<ModuleIndexPinSet, String> {
+        let order = self.base_lang_order();
+        set_index_pins(&mut self.conn, index_id, commit_id, &order).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_index_pins(&self, index_id: &str) -> Result<Option<ModuleIndexPinSet>, String> {
+        list_index_pins(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    pub fn clear_module_index_pins(&mut self, index_id: &str) -> Result<(), String> {
+        clear_index_pins(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// The pin board read through the unified resolution chain,
+    /// for the published face; the board itself is never
+    /// rewritten by reads.
+    pub fn read_module_index_pins_resolved_for_language(
+        &self,
+        index_id: &str,
+        requested_language: Option<&str>,
+    ) -> Result<Vec<ModuleIndexEntry>, String> {
+        let order = self.base_lang_order();
+        read_index_pins_resolved_for_language(&self.conn, index_id, requested_language, &order)
             .map_err(|e| e.to_string())
     }
 

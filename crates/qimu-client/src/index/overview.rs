@@ -41,6 +41,13 @@ impl App {
 
     /// Index content for the overview, detail, or create frame.
     pub(crate) fn ix_main_body(&mut self, ui: &mut egui::Ui) {
+        // Line E: the canonical index surface stands in for the
+        // whole legacy stack while it is open (the content wall's
+        // module-workspace pattern).
+        if self.index.canonical_workspace {
+            self.canonical_index_workspace_ui(ui);
+            return;
+        }
         // Frame-state take-out, same pattern as the content page:
         // a placeholder overview frame sits in the taken frame's
         // place meanwhile and is never rendered.
@@ -1276,6 +1283,17 @@ impl App {
             });
             ui.add_space(6.0);
         }
+        // Line E: entry into the canonical (new-foundation) index
+        // surface. The legacy wall below stays untouched until
+        // phase 6 removes it.
+        ui.horizontal(|ui| {
+            if text_action(ui, "索引（新基座）", palette_color(ACCENT_DEEP), 13.0) {
+                self.index.canonical_workspace = true;
+                self.index.canonical_history = None;
+                self.index.canonical_pins_open = false;
+            }
+        });
+        ui.add_space(6.0);
         if self.index.overview_controls.relationships {
             let items: Vec<Value> = self
                 .indexes
