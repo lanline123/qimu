@@ -137,7 +137,7 @@ pub(crate) async fn update_module_v2(
     Json(req): Json<ModuleUpdateReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    module_for_access(&st, &user, &id, "manage")?;
+    module_for_access(&st, &user, &id, "publish")?;
     let store = st.store.lock().unwrap();
     store.update_module_record(&id, &req.name, &req.description).map_err(bad)?;
     let module = store.get_module_record(&id).map_err(bad)?.ok_or_else(not_found)?;
@@ -257,7 +257,7 @@ pub(crate) async fn delete_module_version_v2(
         let store = st.store.lock().unwrap();
         store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
     };
-    module_for_access(&st, &user, &version.module_id, "manage")?;
+    module_for_access(&st, &user, &version.module_id, "publish")?;
     st.store.lock().unwrap().delete_module_version(&version_id).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
