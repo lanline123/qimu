@@ -242,6 +242,42 @@ pub(super) fn canonical_toggled_entry(stored: &Value, resolved: &Value) -> Value
     row
 }
 
+/// Why a card's policy toggle cannot be offered, when it
+/// cannot (version-slot rulings 2026-12-06 02:15/02:19; the
+/// pre-check line O2's report asked for): toggling rewrites the
+/// entry into the module's OTHER slot kind — a follow-latest
+/// entry locks onto the version its resolved read presents
+/// (fixed:<presented>), a locked entry releases into the
+/// module's latest slot. When a sibling entry already holds
+/// that target slot, the core commit would refuse the whole
+/// write, so the card greys the toggle out up front and names
+/// the reason instead of letting the click fail after the
+/// fact. This is presentation only — the core slot check in
+/// `commit_index_entries` stays the final backstop. The entry
+/// itself never blocks its own toggle: its current slot is the
+/// other kind by construction, and it is excluded by ID
+/// regardless.
+pub(super) fn canonical_toggle_block_reason(
+    stored_entries: &[Value],
+    stored: &Value,
+    resolved: &Value,
+) -> Option<&'static str> {
+    let target = canonical_stored_entry_slot(&canonical_toggled_entry(stored, resolved));
+    let own_id = canonical_entry_id(stored);
+    let held = stored_entries
+        .iter()
+        .filter(|e| canonical_entry_id(e) != own_id)
+        .any(|e| canonical_stored_entry_slot(e) == target);
+    if !held {
+        return None;
+    }
+    if target.1 == "latest" {
+        Some("该模块已有一条保持最新条目")
+    } else {
+        Some("该版本已在本索引中")
+    }
+}
+
 /// The module's latest active formal version ID: the greatest
 /// version number among the formal rows of a module detail read
 /// (trashed and consumed rows never reach the listing).
@@ -819,9 +855,27 @@ impl App {
                             // The policy toggle: the label is the
                             // stored policy (the resolved read
                             // never rewrites it), the lock target
-                            // is the presented version.
+                            // is the presented version. When a
+                            // sibling entry already holds the slot
+                            // the toggle would move this entry
+                            // into, the button renders disabled
+                            // with the reason on hover instead of
+                            // letting the click fail at commit.
                             let policy_label = if card.is_latest { "保持最新" } else { "版本锁定" };
-                            if ui.button(policy_label).clicked() {
+                            let toggle_block = canonical_toggle_block_reason(
+                                &stored_entries,
+                                &card.stored,
+                                &card.resolved,
+                            );
+                            let toggle = ui.add_enabled(
+                                toggle_block.is_none(),
+                                egui::Button::new(policy_label),
+                            );
+                            let toggle = match toggle_block {
+                                Some(reason) => toggle.on_disabled_hover_text(reason),
+                                None => toggle,
+                            };
+                            if toggle.clicked() {
                                 actions.push(CanonicalAction::TogglePolicy(i));
                             }
                             if ui.small_button("↑").clicked() {
@@ -2229,6 +2283,55 @@ mod tests {
         assert_eq!(s(&row, "policy_json"), "{\"mode\":\"latest\"}");
         assert_eq!(s(&row, "version_id"), "v1", "unlock never moves the stored anchor");
         assert_eq!(canonical_entry_id(&row), "e1");
+    }
+
+    #[test]
+    fn toggle_blocked_when_a_sibling_holds_the_target_slot() {
+        // The toggle pre-check (line FIX1, on line O2's
+        // report): the click must not be offered when the
+        // core would refuse it for a slot collision — the
+        // button greys out with a reason instead.
+        // A locked entry releasing would take the module's
+        // latest slot, which a sibling already holds.
+        let latest = entry("e1", "v2", "{\"mode\":\"latest\"}");
+        let locked = entry("e2", "v1", "{\"mode\":\"locked\"}");
+        let entries = vec![latest.clone(), locked.clone()];
+        assert_eq!(
+            canonical_toggle_block_reason(&entries, &locked, &locked),
+            Some("该模块已有一条保持最新条目")
+        );
+        // A latest entry locking onto the version it presents
+        // (v2) is free while no sibling pins v2...
+        assert_eq!(canonical_toggle_block_reason(&entries, &latest, &latest), None);
+        // ...and blocked once a sibling pins that very version.
+        let pinned_v2 = entry("e3", "v2", "{\"mode\":\"locked\"}");
+        let entries = vec![latest.clone(), pinned_v2];
+        assert_eq!(
+            canonical_toggle_block_reason(&entries, &latest, &latest),
+            Some("该版本已在本索引中")
+        );
+    }
+
+    #[test]
+    fn toggle_free_when_the_target_slot_is_unheld() {
+        // No sibling on the target slot: the toggle stays
+        // available in both directions, an entry never blocks
+        // itself, and another module's entries never block —
+        // slots are per (module, slot kind).
+        let latest = entry("e1", "v2", "{\"mode\":\"latest\"}");
+        let entries = vec![latest.clone()];
+        assert_eq!(canonical_toggle_block_reason(&entries, &latest, &latest), None);
+        let locked = entry("e2", "v1", "{\"mode\":\"locked\"}");
+        let entries = vec![locked.clone()];
+        assert_eq!(canonical_toggle_block_reason(&entries, &locked, &locked), None);
+        let foreign_latest = json!({
+            "version_id": "v1",
+            "language": "zh",
+            "policy_json": "{\"mode\":\"latest\"}",
+            "entry_json": "{\"entry_id\":\"e9\",\"module_id\":\"m2\",\"version_id\":\"v1\"}",
+        });
+        let entries = vec![locked.clone(), foreign_latest];
+        assert_eq!(canonical_toggle_block_reason(&entries, &locked, &locked), None);
     }
 
     #[test]
