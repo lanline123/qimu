@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -94,6 +94,10 @@ pub struct Page {
     /// fingerprint (text / loose). Hints only, never identity.
     pub text_fp: String,
     pub loose_fp: String,
+    /// How this reference's landing in its language group was
+    /// decided (design V2 §5, line P5-6): 'explicit' / 'auto' /
+    /// 'manual'. A property of the reference, not the entity.
+    pub provenance: String,
     /// Number of live references across all modules and versions.
     pub reference_count: i64,
 }
@@ -288,12 +292,32 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             notes_text TEXT NOT NULL DEFAULT '',
             updated_ms INTEGER NOT NULL DEFAULT 0
          );
+         -- provenance (fingerprint port design V2 §5, line
+         -- P5-6): how THIS reference's landing in its language
+         -- group was decided -- 'explicit' when the caller named
+         -- the language, 'auto' when import detection placed it,
+         -- 'manual' when a user gesture (place / move / copy)
+         -- created it. It describes the reference's own landing
+         -- decision, never the entity (entities carry no
+         -- language). Priority: explicit / manual outrank auto
+         -- detection -- the import recheck may route a new
+         -- placement by detection only while no human decision
+         -- stands on the entity, and no automatic flow may
+         -- downgrade a manual reference back to auto. Rows
+         -- written without a decision at hand take the 'auto'
+         -- default; per V2 §5.4 a pre-provenance row's source is
+         -- simply unknown (a heuristic, not a record of a human
+         -- choice) -- what the recheck respects as fact is the
+         -- group language the reference stands in, not this
+         -- label alone.
          CREATE TABLE IF NOT EXISTS module_page_references (
             id TEXT PRIMARY KEY,
             group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
             page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE RESTRICT,
             position INTEGER NOT NULL CHECK(position>=0),
             created_ms INTEGER NOT NULL DEFAULT 0,
+            provenance TEXT NOT NULL DEFAULT 'auto'
+                CHECK(provenance IN ('explicit','auto','manual')),
             UNIQUE(group_id, position)
          );
          CREATE INDEX IF NOT EXISTS module_page_references_group_order
@@ -722,9 +746,11 @@ pub fn append_page(
          VALUES(?1,?2,?3,?4,?5,?5)",
         params![page_id, content_hash, title, description, now],
     )?;
+    // The caller of this append names the target language
+    // group: an explicit landing (design V2 §5).
     tx.execute(
-        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
-         VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+         VALUES(?1,?2,?3,?4,?5,'explicit')",
         params![reference_id, group.id, page_id, position, now],
     )?;
     let page = page_by_reference(&tx, &reference_id)?;
@@ -808,6 +834,33 @@ pub fn append_page_with_content_tx(
     description: &str,
     notes_text: &str,
 ) -> rusqlite::Result<Page> {
+    // The established callers of this primitive hand over a
+    // caller-chosen language group: an explicit landing
+    // (design V2 §5). The import commit, whose landing may be
+    // detection-decided, calls the provenance variant below.
+    append_page_with_content_prov_tx(
+        conn, version_id, language, content_hash, fingerprint, text_fp, loose_fp, title,
+        description, notes_text, "explicit",
+    )
+}
+
+/// [`append_page_with_content_tx`] with the landing provenance
+/// recorded on the new reference (design V2 §5, line P5-6):
+/// 'explicit' when the caller named the language, 'auto' when
+/// import detection decided the landing.
+pub fn append_page_with_content_prov_tx(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    text_fp: &str,
+    loose_fp: &str,
+    title: &str,
+    description: &str,
+    notes_text: &str,
+    provenance: &str,
+) -> rusqlite::Result<Page> {
     let (_, group) = ensure_language_group(conn, version_id, language)?;
     let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
@@ -827,9 +880,9 @@ pub fn append_page_with_content_tx(
         params![page_id, content_hash, fingerprint, text_fp, loose_fp, notes_text, now],
     )?;
     conn.execute(
-        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
-         VALUES(?1,?2,?3,?4,?5)",
-        params![reference_id, group.id, page_id, position, now],
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![reference_id, group.id, page_id, position, now, provenance],
     )?;
     page_by_reference(conn, &reference_id)
 }
@@ -1351,9 +1404,13 @@ pub fn append_imported_page(
         params![group.id], |r| r.get(0),
     )?;
     let reference_id = crate::auth::new_id("pref");
+    // The legacy bridge lands the page where the legacy model
+    // already stood it: a system placement, recorded 'auto'
+    // (design V2 §5; the bridge makes no fresh language
+    // decision of its own).
     tx.execute(
-        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
-         VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+         VALUES(?1,?2,?3,?4,?5,'auto')",
         params![reference_id, group.id, page_id, position, now],
     )?;
     let page = page_by_reference(&tx, &reference_id)?;
@@ -1377,14 +1434,28 @@ pub fn reference_page(
 
 /// The transaction body of [`reference_page`]: one more use of
 /// an existing global page entity, created on the caller's
-/// transaction. The import commit phase references
-/// fingerprint-known entities through here, inside the same
-/// transaction as the draft it lands them in.
+/// transaction. Its established callers place the page by a
+/// user gesture (drag/drop onto a group), so the reference is
+/// born 'manual' (design V2 §5, amendment note 4). The import
+/// commit phase, whose landing is caller-named or
+/// detection-decided, calls the provenance variant below.
 pub fn append_reference_tx(
     conn: &Connection,
     version_id: &str,
     language: &str,
     page_id: &str,
+) -> rusqlite::Result<Page> {
+    append_reference_prov_tx(conn, version_id, language, page_id, "manual")
+}
+
+/// [`append_reference_tx`] with the landing provenance recorded
+/// on the new reference (design V2 §5, line P5-6).
+pub fn append_reference_prov_tx(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+    page_id: &str,
+    provenance: &str,
 ) -> rusqlite::Result<Page> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
@@ -1398,17 +1469,39 @@ pub fn append_reference_tx(
     )?;
     let reference_id = crate::auth::new_id("pref");
     conn.execute(
-        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
-         VALUES(?1,?2,?3,?4,?5)",
-        params![reference_id, group.id, page_id, position, crate::auth::now_ms()],
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![reference_id, group.id, page_id, position, crate::auth::now_ms(), provenance],
     )?;
     page_by_reference(conn, &reference_id)
+}
+
+/// Every live reference of one page entity, as (group language,
+/// provenance) pairs in landing order: the fact base the import
+/// language recheck reads (fingerprint port design §6.2, line
+/// P5-6). Group language is the language the reference actually
+/// stands in; provenance is how that landing was decided.
+pub fn reference_group_languages(
+    conn: &Connection,
+    page_id: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT l.language, r.provenance FROM module_page_references r
+         JOIN module_page_groups g ON g.id=r.group_id
+         JOIN module_language_contents l ON l.id=g.language_content_id
+         WHERE r.page_id=?1
+         ORDER BY r.created_ms, r.id",
+    )?;
+    let rows = stmt.query_map(params![page_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    rows.collect()
 }
 
 fn page_by_reference(conn: &Connection, reference_id: &str) -> rusqlite::Result<Page> {
     conn.query_row(
         "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
-                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,''),
+                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,''),r.provenance,
                 (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
          FROM module_pages p JOIN module_page_references r ON r.page_id=p.id
          LEFT JOIN module_page_contents c ON c.page_id=p.id
@@ -1417,7 +1510,8 @@ fn page_by_reference(conn: &Connection, reference_id: &str) -> rusqlite::Result<
         |r| Ok(Page {
             id: r.get(0)?, reference_id: r.get(1)?, group_id: r.get(2)?, position: r.get(3)?,
             content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?,
-            fingerprint: r.get(8)?, text_fp: r.get(9)?, loose_fp: r.get(10)?, reference_count: r.get(11)?,
+            fingerprint: r.get(8)?, text_fp: r.get(9)?, loose_fp: r.get(10)?, provenance: r.get(11)?,
+            reference_count: r.get(12)?,
         }),
     )
 }
@@ -1454,9 +1548,12 @@ pub fn copy_version(
                 "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
                 params![target_group.id], |r| r.get(0)
             )?;
+            // A version copy is a user gesture: the copied
+            // references are born 'manual' (design V2 §5,
+            // amendment note 4).
             tx.execute(
-                "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
-                 VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+                 VALUES(?1,?2,?3,?4,?5,'manual')",
                 params![crate::auth::new_id("pref"), target_group.id, page_id, position, crate::auth::now_ms()]
             )?;
         }
@@ -2949,7 +3046,7 @@ pub fn list_pages(conn: &Connection, version_id: &str, language: &str) -> rusqli
     let normalized = language.trim().to_ascii_lowercase();
     let mut stmt = conn.prepare(
         "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
-                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,''),
+                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,''),r.provenance,
                 (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
          FROM module_page_references r
          JOIN module_pages p ON p.id=r.page_id
@@ -2962,7 +3059,8 @@ pub fn list_pages(conn: &Connection, version_id: &str, language: &str) -> rusqli
     let rows = stmt.query_map(params![version_id, normalized], |r| Ok(Page {
         id: r.get(0)?, reference_id: r.get(1)?, group_id: r.get(2)?, position: r.get(3)?,
         content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?,
-        fingerprint: r.get(8)?, text_fp: r.get(9)?, loose_fp: r.get(10)?, reference_count: r.get(11)?,
+        fingerprint: r.get(8)?, text_fp: r.get(9)?, loose_fp: r.get(10)?, provenance: r.get(11)?,
+        reference_count: r.get(12)?,
     }))?;
     rows.collect()
 }
@@ -3115,6 +3213,12 @@ pub struct PageReferenceSnapshot {
     pub fingerprint: String,
     pub text_fp: String,
     pub loose_fp: String,
+    /// The reference's landing provenance at capture time
+    /// (design V2 §5, line P5-6), written back verbatim by a
+    /// restore: an undo must not silently downgrade a 'manual'
+    /// reference to 'auto' on its way through the history
+    /// layer.
+    pub provenance: String,
 }
 
 /// Capture the current state of one page reference for operation
@@ -3123,13 +3227,13 @@ pub struct PageReferenceSnapshot {
 pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Option<PageReferenceSnapshot>>{
     conn.query_row(
         "SELECT r.id,r.group_id,r.page_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
-                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,'')
+                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,''),r.provenance
          FROM module_page_references r JOIN module_pages p ON p.id=r.page_id
          LEFT JOIN module_page_contents c ON c.page_id=p.id WHERE r.id=?1",
         params![reference_id],|r|Ok(PageReferenceSnapshot{
             reference_id:r.get(0)?,group_id:r.get(1)?,page_id:r.get(2)?,position:r.get(3)?,
             content_hash:r.get(4)?,title:r.get(5)?,description:r.get(6)?,notes_text:r.get(7)?,
-            fingerprint:r.get(8)?,text_fp:r.get(9)?,loose_fp:r.get(10)?,
+            fingerprint:r.get(8)?,text_fp:r.get(9)?,loose_fp:r.get(10)?,provenance:r.get(11)?,
         })
     ).optional()
 }
@@ -3250,9 +3354,9 @@ pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSna
         let mut next_temp=existing.iter().map(|(_,p)|*p).max().unwrap_or(-1)+1;
         for snap in &pending{
             tx.execute(
-                "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
-                 VALUES(?1,?2,?3,?4,?5)",
-                params![snap.reference_id,group_id,snap.page_id,next_temp,now]
+                "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+                 VALUES(?1,?2,?3,?4,?5,?6)",
+                params![snap.reference_id,group_id,snap.page_id,next_temp,now,snap.provenance]
             )?;
             next_temp+=1;
         }

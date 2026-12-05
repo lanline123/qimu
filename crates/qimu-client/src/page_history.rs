@@ -72,6 +72,11 @@ pub fn snapshot_of(page: &Page) -> PageReferenceSnapshot {
         fingerprint: page.fingerprint.clone(),
         text_fp: page.text_fp.clone(),
         loose_fp: page.loose_fp.clone(),
+        // Line P5-6 added the landing provenance (design V2
+        // §5): the live page row carries how its reference's
+        // landing was decided — capture it, so a restore does
+        // not downgrade a 'manual' reference to 'auto'.
+        provenance: page.provenance.clone(),
     }
 }
 

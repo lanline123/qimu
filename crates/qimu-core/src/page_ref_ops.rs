@@ -366,9 +366,14 @@ fn insert_new_refs(
     let mut created: Vec<InsertedRef> = Vec::with_capacity(page_ids.len());
     for page_id in page_ids {
         let reference_id = crate::auth::new_id("pref");
+        // Every reference this service creates is born of a
+        // user gesture (copy / cut-paste / drag placement), so
+        // it is stamped 'manual' (design V2 §5, amendment
+        // note 4): a later automatic flow must never re-decide
+        // its landing as if detection had placed it.
         tx.execute(
-            "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
-             VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+             VALUES(?1,?2,?3,?4,?5,'manual')",
             params![reference_id, group_id, page_id, base, now],
         )?;
         base += 1;

@@ -47,7 +47,16 @@ pub struct ModuleImportPagePlan {
     pub description: String,
     /// The language group this page will land in (explicit
     /// language first, else per-page auto-detection, else zh).
+    /// For a fingerprint-known page this is only the planned
+    /// language: commit re-decides the landing under the
+    /// language recheck rule (fingerprint port design §6.2).
     pub language: String,
+    /// Whether `language` was named by the caller (the import's
+    /// explicit language) rather than decided by detection:
+    /// the new reference's landing provenance (design V2 §5)
+    /// and the recheck's first gate both read it.
+    #[serde(default)]
+    pub language_explicit: bool,
     /// The slide's speaker notes (讲稿), recorded on the
     /// content record when the page is created.
     pub notes_text: String,
@@ -346,6 +355,61 @@ fn lang_marks_of<'a>(codes: impl Iterator<Item = &'a str>) -> Vec<(String, usize
         .collect()
 }
 
+/// The canonical language recheck, as a landing rule for ONE
+/// new reference (fingerprint port design §6.2 -- the canonical
+/// equivalent of the legacy chain's recheck-and-restamp: the
+/// canonical model has no standing home to restamp, and no
+/// existing reference is ever moved by it). `planned` is this
+/// import's per-page outcome without an explicit language (the
+/// auto-detection result, or "zh" when detection earned
+/// nothing); `existing` is the entity's standing fact base --
+/// (group language, provenance) for every live reference, in
+/// landing order (see `reference_group_languages`).
+///
+/// - No standing references: the planned language stands.
+/// - Upgrade: detection named a non-default language, every
+///   standing reference sits in the default (zh) group, and no
+///   standing reference is a human decision (explicit /
+///   manual) -- the new reference lands in the detected
+///   language. This is the legacy "a page first misjudged as
+///   zh heals on re-import" rule, scoped to the new placement.
+/// - Otherwise the facts win: the new reference lands in the
+///   standing references' most common group language (ties
+///   keep the earliest-landed language). A settled placement
+///   -- above all a human one -- outranks re-running detection
+///   over the same text (design V2 §5.2: explicit / manual >
+///   auto detection; V1 §6.2: 人工修正必须赢).
+fn recheck_landing_language(planned: &str, existing: &[(String, String)]) -> String {
+    if existing.is_empty() {
+        return planned.to_string();
+    }
+    let detected = if planned == "zh" { None } else { Some(planned) };
+    let all_default = existing.iter().all(|(language, _)| language == "zh");
+    let human_decided = existing
+        .iter()
+        .any(|(_, provenance)| provenance == "explicit" || provenance == "manual");
+    if let Some(language) = detected {
+        if all_default && !human_decided {
+            return language.to_string();
+        }
+    }
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for (language, _) in existing {
+        match counts.iter_mut().find(|(l, _)| *l == language.as_str()) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((language.as_str(), 1)),
+        }
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for (language, n) in counts {
+        if best.is_none_or(|(_, bn)| n > bn) {
+            best = Some((language, n));
+        }
+    }
+    best.map(|(language, _)| language.to_string())
+        .unwrap_or_else(|| planned.to_string())
+}
+
 impl Store {
     /// Import a PPTX directly into the canonical module model:
     /// open the deck, then commit it as exactly one fresh draft
@@ -420,6 +484,7 @@ impl Store {
                 title,
                 description,
                 language,
+                language_explicit: explicit_language.is_some(),
                 notes_text: notes,
                 known_page_id,
             });
@@ -535,18 +600,39 @@ impl Store {
         for (plan, (hash, text_fp, loose_fp)) in opened.pages.iter().zip(&fragments) {
             let known = crate::module_model::find_page_id_by_fingerprint(&tx, &plan.fingerprint)
                 .map_err(|e| e.to_string())?;
+            // The new reference's landing provenance (design
+            // V2 §5): the caller named the language, or this
+            // import decided the landing itself.
+            let provenance = if plan.language_explicit { "explicit" } else { "auto" };
             match known {
                 Some(page_id) => {
-                    crate::module_model::append_reference_tx(
+                    // Language recheck (fingerprint port design
+                    // §6.2): a fingerprint-known page's landing
+                    // is re-decided against the facts the
+                    // library already holds for the entity --
+                    // never against this deck's text alone. An
+                    // explicit language for this import stands
+                    // as planned; no existing reference is ever
+                    // moved by the recheck.
+                    let landing = if plan.language_explicit {
+                        plan.language.clone()
+                    } else {
+                        let existing =
+                            crate::module_model::reference_group_languages(&tx, &page_id)
+                                .map_err(|e| e.to_string())?;
+                        recheck_landing_language(&plan.language, &existing)
+                    };
+                    crate::module_model::append_reference_prov_tx(
                         &tx,
                         &version.id,
-                        &plan.language,
+                        &landing,
                         &page_id,
+                        provenance,
                     )
                     .map_err(|e| e.to_string())?;
                 }
                 None => {
-                    crate::module_model::append_page_with_content_tx(
+                    crate::module_model::append_page_with_content_prov_tx(
                         &tx,
                         &version.id,
                         &plan.language,
@@ -557,6 +643,7 @@ impl Store {
                         &plan.title,
                         &plan.description,
                         &plan.notes_text,
+                        provenance,
                     )
                     .map_err(|e| e.to_string())?;
                 }

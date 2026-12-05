@@ -96,6 +96,13 @@ pub(crate) struct CanonicalPage {
     pub fingerprint: String,
     pub text_fp: String,
     pub loose_fp: String,
+    /// How this reference's landing in its language group was
+    /// decided (design V2 §5, line P5-6): 'explicit' / 'auto' /
+    /// 'manual', as the pages read carried it. The §9.2
+    /// snapshot enrichment below passes it through, so a
+    /// history restore writes the reference back with its own
+    /// provenance instead of a default.
+    pub provenance: String,
     /// Live references across all modules and versions —
     /// the §6.3 shared-edit notice reads this.
     pub reference_count: i64,
@@ -536,6 +543,10 @@ pub(crate) fn canonical_pages_from(
             fingerprint: s(p, "fingerprint"),
             text_fp: s(p, "text_fp"),
             loose_fp: s(p, "loose_fp"),
+            provenance: {
+                let v = s(p, "provenance");
+                if v.is_empty() { "auto".to_string() } else { v }
+            },
             reference_count: i(p, "reference_count"),
         })
         .collect();
@@ -1250,8 +1261,10 @@ impl App {
 /// fields only matter if the entity was reclaimed before an
 /// undo resurrects it, so assembly takes them best-effort
 /// from the face's rows / a fresh group read.
-pub(crate) type RefEnrichment =
-    HashMap<String, (String, String, String, String, String, String, String)>;
+pub(crate) type RefEnrichment = HashMap<
+    String,
+    (String, String, String, String, String, String, String, String),
+>;
 
 pub(crate) fn enrichment_from_pages(pages: &[CanonicalPage]) -> RefEnrichment {
     pages
@@ -1267,6 +1280,7 @@ pub(crate) fn enrichment_from_pages(pages: &[CanonicalPage]) -> RefEnrichment {
                     p.fingerprint.clone(),
                     p.text_fp.clone(),
                     p.loose_fp.clone(),
+                    p.provenance.clone(),
                 ),
             )
         })
@@ -1278,7 +1292,7 @@ fn snapshot_from_outcome_ref(
     enrich: &RefEnrichment,
 ) -> PageReferenceSnapshot {
     let reference_id = s(v, "reference_id");
-    let (content_hash, title, description, notes_text, fingerprint, text_fp, loose_fp) =
+    let (content_hash, title, description, notes_text, fingerprint, text_fp, loose_fp, provenance) =
         enrich.get(&reference_id).cloned().unwrap_or_default();
     PageReferenceSnapshot {
         reference_id,
@@ -1292,6 +1306,11 @@ fn snapshot_from_outcome_ref(
         fingerprint,
         text_fp,
         loose_fp,
+        // Line P5-6: the reference's landing provenance, from
+        // the enrichment; an unenriched row (a created
+        // reference the face's rows did not cover) falls back
+        // to 'auto' rather than inventing a human decision.
+        provenance: if provenance.is_empty() { "auto".to_string() } else { provenance },
     }
 }
 
@@ -2862,6 +2881,7 @@ mod tests {
                 "fp-a".to_string(),
                 "tfp-a".to_string(),
                 "lfp-a".to_string(),
+                "manual".to_string(),
             ),
         );
         let copy = copy_record_from_outcome(
@@ -2885,10 +2905,12 @@ mod tests {
         assert_eq!(created[0].content_hash, "h-a");
         assert_eq!(created[0].title, "甲");
         assert_eq!(created[0].notes_text, "讲稿甲");
+        assert_eq!(created[0].provenance, "manual");
         // No enrichment available: identity fields still
         // land verbatim, entity fields stay empty.
         assert_eq!(created[1].reference_id, "r-new2");
         assert_eq!(created[1].content_hash, "");
+        assert_eq!(created[1].provenance, "auto");
 
         let delete = delete_record_from_outcome(
             &json!({
