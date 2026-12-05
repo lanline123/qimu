@@ -1148,6 +1148,14 @@ impl LocalStore {
     /// the server embeds it. Returns the deck bytes and the deck's
     /// page count.
     ///
+    /// A canon-anchored item (line SR1-a) assembles from its
+    /// canonical anchor instead: the pin board's resolved
+    /// entries, each entry's resolved version's page sequence
+    /// in reference order, bytes from the canonical content
+    /// channel — the same snapshot the server's canonical
+    /// export funnel takes (line SR1-c), so a local assembly
+    /// and a server assembly of the same item cannot disagree.
+    ///
     /// `None` when the item (or its source index) is not in this
     /// library at all — the deck is not local and the caller keeps
     /// the server path. `Some(Err)` is a local verdict on local
@@ -1164,59 +1172,71 @@ impl LocalStore {
             Ok(None) => return None,
             Err(e) => return Some(Err(e)),
         };
-        let idx_id = match &item.source_index_id {
-            Some(id) => id.clone(),
-            None => return None,
+        let idx_id = match (&item.source_index_id, &item.canon_index_id) {
+            (Some(id), _) => id.clone(),
+            (None, Some(id)) => id.clone(),
+            (None, None) => return None,
         };
         let t0 = std::time::Instant::now();
         let run = || -> Result<(Vec<u8>, i64), String> {
-            let commit = match &item.commit_id {
-                Some(cid) => store.get_commit(cid)?,
-                None => {
-                    let head = store
-                        .branch_head(&idx_id, "main")?
-                        .ok_or_else(|| "来源索引尚无提交".to_string())?;
-                    store.get_commit(&head)?
-                }
-            };
-            // Publish pins applied, mirroring the server's
-            // export funnel: the item assembles its confirmed
-            // formal version, not today's follow-latest drift.
-            let entries = store.pinned_commit_entries(&item, &commit)?;
             let mut pkgs: Vec<Package> = Vec::new();
             let mut bindings: Vec<Binding> = Vec::new();
             let mut binding_scripts: Vec<Vec<String>> = Vec::new();
-            for e in &entries {
-                let version = store
-                    .resolve_entry_version(e)?
-                    .ok_or_else(|| {
-                        "有条目无法解析到版本（模块尚无已发布版本）".to_string()
-                    })?;
-                let singles = store.version_page_packages(&version)?;
-                let chosen: Vec<usize> = match &e.excerpt_slots {
-                    Some(slots) => {
-                        qimu_core::store::excerpt_positions(&version, slots)
+            let commit_id = if let Some(canon_index_id) = &item.canon_index_id {
+                let entries = store.read_showroom_canon_entries(
+                    canon_index_id,
+                    item.canon_commit_id.as_deref(),
+                    None,
+                )?;
+                let (canon_pkgs, canon_bindings, canon_scripts) =
+                    store.canon_export_material(&entries)?;
+                pkgs = canon_pkgs;
+                bindings = canon_bindings;
+                binding_scripts = canon_scripts;
+                item.canon_commit_id.clone().unwrap_or_default()
+            } else {
+                let commit = match &item.commit_id {
+                    Some(cid) => store.get_commit(cid)?,
+                    None => {
+                        let head = store
+                            .branch_head(&idx_id, "main")?
+                            .ok_or_else(|| "来源索引尚无提交".to_string())?;
+                        store.get_commit(&head)?
                     }
-                    None => (0..singles.len()).collect(),
                 };
-                let mut fps = Vec::new();
-                let mut scripts = Vec::new();
-                for i in &chosen {
-                    if let Some(p) = version.pages.get(*i) {
-                        fps.push(p.fp.clone());
+                // Publish pins applied, mirroring the server's
+                // export funnel: the item assembles its confirmed
+                // formal version, not today's follow-latest drift.
+                let entries = store.pinned_commit_entries(&item, &commit)?;
+                for e in &entries {
+                    let version = store
+                        .resolve_entry_version(e)?
+                        .ok_or_else(|| "有条目无法解析到版本（模块尚无已发布版本）".to_string())?;
+                    let singles = store.version_page_packages(&version)?;
+                    let chosen: Vec<usize> = match &e.excerpt_slots {
+                        Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
+                        None => (0..singles.len()).collect(),
+                    };
+                    let mut fps = Vec::new();
+                    let mut scripts = Vec::new();
+                    for i in &chosen {
+                        if let Some(p) = version.pages.get(*i) {
+                            fps.push(p.fp.clone());
+                        }
+                        scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
+                        pkgs.push(singles[*i].clone());
                     }
-                    scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
-                    pkgs.push(singles[*i].clone());
+                    binding_scripts.push(scripts);
+                    bindings.push(Binding {
+                        unit_id: e.unit_id.0.clone(),
+                        rendition_id: e.rendition_id.0.clone(),
+                        version_id: version.id.clone(),
+                        version_semver: version.semver.clone(),
+                        page_fps: fps,
+                    });
                 }
-                binding_scripts.push(scripts);
-                bindings.push(Binding {
-                    unit_id: e.unit_id.0.clone(),
-                    rendition_id: e.rendition_id.0.clone(),
-                    version_id: version.id.clone(),
-                    version_semver: version.semver.clone(),
-                    page_fps: fps,
-                });
-            }
+                commit.id.clone()
+            };
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
@@ -1236,11 +1256,7 @@ impl LocalStore {
                 for scripts in &binding_scripts {
                     for script in scripts {
                         if !script.is_empty() {
-                            qimu_core::pptx::set_notes_text(
-                                &mut assembled,
-                                cursor,
-                                script,
-                            );
+                            qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
                         }
                         cursor += 1;
                     }
@@ -1285,7 +1301,7 @@ impl LocalStore {
                 source: Some(SourceRef {
                     index_id: idx_id.clone(),
                     branch: "main".to_string(),
-                    commit_id: commit.id.clone(),
+                    commit_id,
                     tag: None,
                 }),
                 exported_ms: qimu_core::auth::now_ms(),
@@ -2500,5 +2516,207 @@ mod tests {
             .unwrap();
         assert_eq!(cover_vid, version_id);
         assert!(!fell_back);
+    }
+
+    /// A stored-zip single-page package with the full part
+    /// family (the core export scaffold's shape), carrying
+    /// `text` as its slide's one run — the bytes a canonical
+    /// page entity stores.
+    fn page_package(text: &str) -> Vec<u8> {
+        let slide = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let parts: Vec<(&str, &str)> = vec![
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/presentation.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="9144000" cy="5143500"/></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+            ),
+            ("ppt/slides/slide1.xml", &slide),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+            ),
+            (
+                "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideMasters/slideMaster1.xml",
+                r#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+            ),
+            (
+                "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/theme/theme1.xml",
+                r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#,
+            ),
+        ];
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, text) in &parts {
+            let data = text.as_bytes();
+            let crc = crc32(data);
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&central_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Line SR1-c: a canon-anchored item assembles locally
+    /// from its canonical anchor — before this line the local
+    /// funnel returned None for it (no legacy source index)
+    /// and the server funnel refused it, so a canonical deck
+    /// could not be exported at all.
+    #[test]
+    fn assemble_showroom_deck_builds_a_canonical_items_deck() {
+        use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+        use qimu_core::semver::Increment;
+
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let item_id = {
+            let mut store = local.store.lock().unwrap();
+            let module = store.create_module_record("模块甲", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR1C-A1"),
+                    "fp-a1",
+                    "SR1C-A1",
+                    "",
+                    "讲稿甲一",
+                )
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR1C-A2"),
+                    "fp-a2",
+                    "SR1C-A2",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Patch)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("导出索引", "g1", "")
+                .unwrap();
+            let entry = ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"fixed\"}".to_string(),
+                entry_json: serde_json::json!({
+                    "entry_id": "e-a",
+                    "module_id": module.id,
+                    "version_id": formal.id,
+                })
+                .to_string(),
+            };
+            let commit = store
+                .commit_module_index_entries(&index.id, "main", "tester", "c1", &[entry])
+                .unwrap();
+            store.set_module_index_pins(&index.id, &commit).unwrap();
+            store
+                .insert_showroom_canonical(
+                    "演示",
+                    "",
+                    &index.id,
+                    &commit,
+                    "tester",
+                    "live",
+                    None,
+                    "org_public",
+                )
+                .unwrap()
+                .id
+        };
+
+        let (bytes, page_count) = local
+            .assemble_showroom_deck(&item_id, true)
+            .expect("a canon-anchored item in this library is local")
+            .unwrap();
+        assert_eq!(page_count, 2);
+        let deck = Package::load(&bytes).unwrap();
+        let slides = qimu_core::pptx::slides(&deck).unwrap();
+        assert_eq!(slides.len(), 2);
+        let texts: Vec<String> = slides
+            .iter()
+            .map(|slide| deck.get_text(&slide.part).unwrap())
+            .collect();
+        assert!(texts[0].contains("SR1C-A1"), "texts: {texts:?}");
+        assert!(texts[1].contains("SR1C-A2"), "texts: {texts:?}");
+        // include_notes wrote the first page's speaker script
+        // back into a notes part.
+        assert!(
+            deck.parts.iter().any(|(name, data)| {
+                name.contains("notesSlide") && String::from_utf8_lossy(data).contains("讲稿甲一")
+            }),
+            "the exported deck must carry the page's speaker notes"
+        );
     }
 }

@@ -1159,6 +1159,39 @@ pub(crate) fn build_export_asof(
             user_profile,
         )
     };
+    finish_export(
+        user,
+        pkgs,
+        bindings,
+        binding_scripts,
+        derivative_plan,
+        company_profile,
+        user_profile,
+        source,
+        kind,
+        include_notes,
+    )
+}
+
+/// The assembly segment every export snapshot feeds (legacy
+/// entries and canonical entries alike): assemble the page
+/// packages, swap in registered media derivatives, prune
+/// unused layouts, write speaker scripts back when asked,
+/// resolve personalization, embed the manifest and run the
+/// structural export gate. Runs with no store lock held (the
+/// snapshot segments materialize everything it needs).
+fn finish_export(
+    user: Option<&UserRec>,
+    pkgs: Vec<Package>,
+    bindings: Vec<Binding>,
+    binding_scripts: Vec<Vec<String>>,
+    derivative_plan: qimu_core::store_media::MediaDerivativePlan,
+    company_profile: Vec<(String, String)>,
+    user_profile: Vec<(String, String)>,
+    source: Option<SourceRef>,
+    kind: &str,
+    include_notes: bool,
+) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
     let page_count = pkgs.len() as i64;
     let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
     // Media compression (derivative line): registered
@@ -1241,6 +1274,63 @@ pub(crate) fn build_export_asof(
     // with the problem list as the error.
     qimu_core::pptx::check_exportable(&deck).map_err(bad)?;
     Ok((deck, manifest, page_count))
+}
+
+/// The canonical counterpart of `build_export` (line SR1-c):
+/// the snapshot materializes from resolved canonical entries
+/// (`Store::canon_export_material` — each entry's resolved
+/// version, its landed language's page sequence in reference
+/// order, bytes from the canonical content channel), and the
+/// assembly segment is the shared `finish_export`, so media
+/// derivatives, layout pruning, speaker scripts,
+/// personalization and the export gate apply exactly as they
+/// do to a legacy deck.
+pub(crate) fn build_export_canon(
+    st: &St,
+    user: Option<&UserRec>,
+    entries: &[qimu_core::module_model::ModuleIndexEntry],
+    source: Option<SourceRef>,
+    kind: &str,
+    include_notes: bool,
+) -> Result<(Vec<u8>, Manifest, i64), (StatusCode, Json<Value>)> {
+    let (pkgs, bindings, binding_scripts, derivative_plan, company_profile, user_profile) = {
+        let store = st.store.lock().unwrap();
+        let (pkgs, bindings, binding_scripts) =
+            store.canon_export_material(entries).map_err(bad)?;
+        if pkgs.is_empty() {
+            return Err(bad("没有可导出的页面"));
+        }
+        // The derivative registry and the personalization
+        // profiles resolve against the snapshot under the
+        // same short lock, exactly as the legacy funnel's
+        // snapshot segment reads them.
+        let derivative_plan = store.media_derivative_plan(&pkgs).map_err(bad)?;
+        let company_profile = store.company_profile().map_err(bad)?;
+        let user_profile = match user {
+            Some(u) if kind != "company" => store.profile(&u.id).map_err(bad)?,
+            _ => Vec::new(),
+        };
+        (
+            pkgs,
+            bindings,
+            binding_scripts,
+            derivative_plan,
+            company_profile,
+            user_profile,
+        )
+    };
+    finish_export(
+        user,
+        pkgs,
+        bindings,
+        binding_scripts,
+        derivative_plan,
+        company_profile,
+        user_profile,
+        source,
+        kind,
+        include_notes,
+    )
 }
 
 #[derive(Deserialize)]

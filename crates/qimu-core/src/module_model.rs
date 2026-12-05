@@ -8766,6 +8766,72 @@ impl crate::store::Store {
         }
     }
 
+    /// Materialize resolved canonical entries for export
+    /// assembly (line SR1-c): the snapshot segment the export
+    /// funnels consume, in exactly the shape the legacy
+    /// funnel's snapshot produces from old entries — one
+    /// single-page package per page, one manifest binding per
+    /// entry, one speaker-script list per entry. Each entry
+    /// contributes the pages of its resolved version's group
+    /// in the entry's landed language, in reference order —
+    /// the very sequence the presentation reads — with the
+    /// page bytes taken from the canonical content channel
+    /// (`get_module_page_content`, line C's ownership), never
+    /// from a legacy version fragment. The binding names the
+    /// canonical identities in the legacy binding's fields
+    /// (module in both id slots, the resolved version and its
+    /// formal number), so an exported deck's manifest stays
+    /// traceable to the versions it was assembled from.
+    ///
+    /// An entry whose version carries no group in its landed
+    /// language contributes no pages (its binding still
+    /// records the entry, with an empty page list — the same
+    /// shape a pageless legacy version produces). A version
+    /// identity that no longer resolves at all fails the
+    /// whole materialization, as the legacy funnel fails on
+    /// an unresolvable entry.
+    pub fn canon_export_material(
+        &self,
+        entries: &[ModuleIndexEntry],
+    ) -> Result<
+        (
+            Vec<crate::pptx::Package>,
+            Vec<crate::manifest::Binding>,
+            Vec<Vec<String>>,
+        ),
+        String,
+    > {
+        let mut pkgs: Vec<crate::pptx::Package> = Vec::new();
+        let mut bindings: Vec<crate::manifest::Binding> = Vec::new();
+        let mut binding_scripts: Vec<Vec<String>> = Vec::new();
+        for entry in entries {
+            let version = get_resolved_version(&self.conn, &entry.version_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
+            let pages =
+                list_pages(&self.conn, &version.id, &entry.language).map_err(|e| e.to_string())?;
+            let mut fps = Vec::with_capacity(pages.len());
+            let mut scripts = Vec::with_capacity(pages.len());
+            for page in &pages {
+                let bytes = self
+                    .get_module_page_content(&page.id)?
+                    .ok_or_else(|| format!("页面内容不存在：{}", page.id))?;
+                pkgs.push(crate::pptx::Package::load(&bytes)?);
+                fps.push(page.fingerprint.clone());
+                scripts.push(page.notes_text.clone());
+            }
+            binding_scripts.push(scripts);
+            bindings.push(crate::manifest::Binding {
+                unit_id: version.module_id.clone(),
+                rendition_id: version.module_id.clone(),
+                version_id: version.id.clone(),
+                version_semver: version.number.clone().unwrap_or_default(),
+                page_fps: fps,
+            });
+        }
+        Ok((pkgs, bindings, binding_scripts))
+    }
+
 
 
 }
