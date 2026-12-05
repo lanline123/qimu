@@ -160,6 +160,41 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_index_live_refs_v2_version
             ON module_index_live_refs_v2(version_id);
+         CREATE TABLE IF NOT EXISTS module_indexes_v2 (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS module_index_branches_v2 (
+            index_id TEXT NOT NULL REFERENCES module_indexes_v2(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            head_commit_id TEXT,
+            created_ms INTEGER NOT NULL,
+            PRIMARY KEY(index_id,name)
+         );
+         CREATE TABLE IF NOT EXISTS module_index_commits_v2 (
+            id TEXT PRIMARY KEY,
+            index_id TEXT NOT NULL REFERENCES module_indexes_v2(id) ON DELETE CASCADE,
+            branch TEXT NOT NULL,
+            parent_commit_id TEXT,
+            author TEXT NOT NULL,
+            message TEXT NOT NULL,
+            created_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS module_index_commits_v2_branch
+            ON module_index_commits_v2(index_id,branch,created_ms);
+         CREATE TABLE IF NOT EXISTS module_index_entries_v2 (
+            commit_id TEXT NOT NULL REFERENCES module_index_commits_v2(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK(position>=0),
+            module_id TEXT NOT NULL,
+            version_id TEXT NOT NULL REFERENCES module_versions_v2(id) ON DELETE RESTRICT,
+            language TEXT NOT NULL DEFAULT '',
+            policy_json TEXT NOT NULL DEFAULT '{}',
+            entry_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY(commit_id,position)
+         );
+         CREATE INDEX IF NOT EXISTS module_index_entries_v2_version
+            ON module_index_entries_v2(version_id);
          INSERT INTO module_model_meta(key,value)
             VALUES('schema_version','1')
             ON CONFLICT(key) DO NOTHING;"
@@ -168,6 +203,26 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
 
 
 
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndexEntry {
+    pub version_id: String,
+    pub language: String,
+    pub policy_json: String,
+    pub entry_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleIndexCommit {
+    pub id: String,
+    pub index_id: String,
+    pub branch: String,
+    pub parent_commit_id: Option<String>,
+    pub author: String,
+    pub message: String,
+    pub created_ms: i64,
+}
 
 /// Create a module. Module identity is stable across all its versions.
 pub fn create_module(
@@ -485,6 +540,9 @@ pub fn merge_versions(
         }
     }
 
+    // Re-anchor every affected active branch head with a new immutable commit.
+    reanchor_index_branch_heads(&tx, &plan.survivor_version_id, &plan.module_id, &plan.consumed_version_ids)?;
+
     // Re-anchor all normalized live references before consuming source rows.
     for source_id in &plan.consumed_version_ids {
         tx.execute(
@@ -506,6 +564,172 @@ pub fn merge_versions(
 
 
 
+
+
+/// Create an index repository with an empty main branch.
+pub fn create_index(conn: &mut Connection, name: &str) -> rusqlite::Result<String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("index name is required".into()));
+    }
+    let tx = conn.transaction()?;
+    let id = crate::auth::new_id("idx");
+    let now = crate::auth::now_ms();
+    tx.execute("INSERT INTO module_indexes_v2(id,name,created_ms) VALUES(?1,?2,?3)", params![id,name,now])?;
+    tx.execute(
+        "INSERT INTO module_index_branches_v2(index_id,name,head_commit_id,created_ms) VALUES(?1,'main',NULL,?2)",
+        params![id,now],
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+/// Create a branch from another branch's current immutable commit.
+pub fn create_index_branch(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    from_branch: Option<&str>,
+) -> rusqlite::Result<()> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("branch name is required".into()));
+    }
+    let head: Option<String> = if let Some(from) = from_branch {
+        conn.query_row(
+            "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name=?2",
+            params![index_id,from],
+            |r| r.get(0),
+        )?
+    } else { None };
+    conn.execute(
+        "INSERT INTO module_index_branches_v2(index_id,name,head_commit_id,created_ms) VALUES(?1,?2,?3,?4)",
+        params![index_id,branch,head,crate::auth::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Write an immutable commit and atomically move the branch head.
+pub fn commit_index_entries(
+    conn: &mut Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<String> {
+    let tx = conn.transaction()?;
+    let parent: Option<String> = tx.query_row(
+        "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name=?2",
+        params![index_id,branch],
+        |r| r.get(0),
+    )?;
+    let commit_id = crate::auth::new_id("ic");
+    let created_ms = crate::auth::now_ms();
+    tx.execute(
+        "INSERT INTO module_index_commits_v2(id,index_id,branch,parent_commit_id,author,message,created_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![commit_id,index_id,branch,parent,author,message,created_ms],
+    )?;
+    for (position, entry) in entries.iter().enumerate() {
+        let version = get_version(&tx,&entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let mut payload: serde_json::Value = serde_json::from_str(&entry.entry_json)
+            .map_err(|_| rusqlite::Error::InvalidParameterName("entry_json must be valid JSON".into()))?;
+        let object = payload.as_object_mut()
+            .ok_or_else(|| rusqlite::Error::InvalidParameterName("entry_json must be a JSON object".into()))?;
+        object.insert("module_id".into(),serde_json::Value::String(version.module_id.clone()));
+        object.insert("version_id".into(),serde_json::Value::String(entry.version_id.clone()));
+        let policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
+            .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
+        tx.execute(
+            "INSERT INTO module_index_entries_v2(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+             VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![commit_id,position as i64,version.module_id,entry.version_id,entry.language,policy.to_string(),payload.to_string()],
+        )?;
+    }
+    tx.execute(
+        "UPDATE module_index_branches_v2 SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+        params![index_id,branch,commit_id],
+    )?;
+    tx.commit()?;
+    Ok(commit_id)
+}
+
+/// Read the exact entry sequence stored in an immutable commit.
+pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT version_id,language,policy_json,entry_json FROM module_index_entries_v2
+         WHERE commit_id=?1 ORDER BY position"
+    )?;
+    let rows = stmt.query_map(params![commit_id], |r| Ok(ModuleIndexEntry {
+        version_id: r.get(0)?,
+        language: r.get(1)?,
+        policy_json: r.get(2)?,
+        entry_json: r.get(3)?,
+    }))?;
+    rows.collect()
+}
+
+/// For every active branch head containing a consumed version, create a
+/// replacement commit. Old commits and unrelated entry payloads stay intact.
+fn reanchor_index_branch_heads(
+    tx: &rusqlite::Transaction<'_>,
+    survivor_version_id: &str,
+    survivor_module_id: &str,
+    consumed_version_ids: &[String],
+) -> rusqlite::Result<usize> {
+    let mut stmt = tx.prepare(
+        "SELECT index_id,name,head_commit_id FROM module_index_branches_v2
+         WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
+    )?;
+    let branches = stmt.query_map([], |r| Ok((
+        r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?
+    )))?.collect::<Result<Vec<_>,_>>()?;
+    drop(stmt);
+
+    let mut changed_branches = 0usize;
+    for (index_id, branch, head_id) in branches {
+        let mut entry_stmt = tx.prepare(
+            "SELECT position,module_id,version_id,language,policy_json,entry_json
+             FROM module_index_entries_v2 WHERE commit_id=?1 ORDER BY position"
+        )?;
+        let rows = entry_stmt.query_map(params![head_id], |r| Ok((
+            r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?
+        )))?.collect::<Result<Vec<_>,_>>()?;
+        drop(entry_stmt);
+
+        if !rows.iter().any(|row| consumed_version_ids.contains(&row.2)) { continue; }
+        let commit_id = crate::auth::new_id("ic");
+        tx.execute(
+            "INSERT INTO module_index_commits_v2(id,index_id,branch,parent_commit_id,author,message,created_ms)
+             VALUES(?1,?2,?3,?4,'system','版本合并：引用重锚定',?5)",
+            params![commit_id,index_id,branch,head_id,crate::auth::now_ms()],
+        )?;
+        for (position,module_id,version_id,language,policy_json,entry_json) in rows {
+            let (new_module,new_version,new_payload) = if consumed_version_ids.contains(&version_id) {
+                let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
+                    .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;
+                let object = payload.as_object_mut()
+                    .ok_or_else(|| rusqlite::Error::InvalidParameterName("stored index entry must be an object".into()))?;
+                object.insert("module_id".into(),serde_json::Value::String(survivor_module_id.to_string()));
+                object.insert("version_id".into(),serde_json::Value::String(survivor_version_id.to_string()));
+                (survivor_module_id.to_string(),survivor_version_id.to_string(),payload.to_string())
+            } else { (module_id,version_id,entry_json) };
+            tx.execute(
+                "INSERT INTO module_index_entries_v2(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![commit_id,position,new_module,new_version,language,policy_json,new_payload],
+            )?;
+        }
+        tx.execute(
+            "UPDATE module_index_branches_v2 SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+            params![index_id,branch,commit_id],
+        )?;
+        changed_branches += 1;
+    }
+    Ok(changed_branches)
+}
 
 /// Return all versions for a module, with drafts and formal versions kept
 /// together as peers. Formal versions sort by their creation time only for
