@@ -140,7 +140,6 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("DELETE", ["v1", "module-versions", _])
             | ("POST", ["v1", "module-versions", _, "languages"])
             | ("DELETE", ["v1", "module-versions", _, "languages", _])
-            | ("POST", ["v1", "module-versions", _, "correspondences"])
             | ("POST", ["v1", "module-versions", _, "pages"])
             | ("POST", ["v1", "module-versions", _, "page-references"])
             | ("POST", ["v1", "module-versions", _, "pages", "reorder"])
