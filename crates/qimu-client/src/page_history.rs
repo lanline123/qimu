@@ -57,6 +57,13 @@ pub fn snapshot_of(page: &Page) -> PageReferenceSnapshot {
         content_hash: page.content_hash.clone(),
         title: page.title.clone(),
         description: page.description.clone(),
+        // Line N1 added notes_text to the snapshot (so a
+        // restore does not drop speaker notes); the live
+        // page row carries it — capture it here. (Filled
+        // by line L1's fix round: N1's push left this
+        // initializer behind and the branch did not
+        // compile.)
+        notes_text: page.notes_text.clone(),
     }
 }
 

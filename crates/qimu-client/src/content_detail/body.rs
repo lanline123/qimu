@@ -301,12 +301,14 @@ impl App {
                         .unwrap_or(0);
                     let label_refs: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
                     if let Some(next) = segmented(ui, &label_refs, active, SegStyle::Soft) {
-                        // One pick, two effects (user ruling
-                        // 2026-12-04): the landing below is
-                        // this frame's temporary language
-                        // switch, and the same pick promotes
-                        // the group to the global preference.
-                        self.promote_content_language(&seg_groups[next].3.clone());
+                        // One pick, two effects: the landing
+                        // below is this frame's temporary
+                        // language switch, and the same pick
+                        // writes the global content-language
+                        // preference (line L1: a single-value
+                        // write — the 2026-12-04 promotion's
+                        // list reorder is retired).
+                        self.set_content_language_preference(&seg_groups[next].3.clone());
                         st.selected_rendition = Some(seg_groups[next].1.clone());
                         // Pin the wall to the group's
                         // representative version, or the
