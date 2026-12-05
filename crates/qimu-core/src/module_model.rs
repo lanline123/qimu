@@ -1396,11 +1396,8 @@ impl crate::store::Store {
             conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
             let subject_number = if subject_kind == VersionKind::Formal { Some("3.7") } else { None };
             let source_number = if source_kind == VersionKind::Formal { Some("8.2") } else { None };
-            create_version(&conn,"m",subject_kind,subject_number).unwrap();
-            create_version(&conn,"m",source_kind,source_number).unwrap();
-            let versions=list_versions(&conn,"m").unwrap();
-            let subject=versions.iter().find(|v| v.kind==subject_kind && v.number.as_deref()==subject_number).unwrap().id.clone();
-            let source=versions.iter().find(|v| v.id!=subject).unwrap().id.clone();
+            let subject=create_version(&conn,"m",subject_kind,subject_number).unwrap().id;
+            let source=create_version(&conn,"m",source_kind,source_number).unwrap().id;
             merge_versions(&mut conn,&VersionMergeRequest {
                 subject_version_id:subject.clone(),
                 consumed_version_ids:vec![source.clone()],
