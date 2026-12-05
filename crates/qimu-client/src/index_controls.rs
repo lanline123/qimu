@@ -727,12 +727,7 @@ impl App {
                         ui.set_min_width(156.0);
                         for code in &deck_langs {
                             let name = self.lang_list_name(code);
-                            let label = if *code == deck_own && *code != deck_cur_lang {
-                                format!("{name}（原文）")
-                            } else {
-                                name
-                            };
-                            if ui.add(swap_lang_row(label, *code == deck_cur_lang)).clicked() {
+                            if ui.add(swap_lang_row(name, *code == deck_cur_lang)).clicked() {
                                 // One pick, two effects
                                 // (user ruling 2026-12-04):
                                 // the deck switch below,
@@ -775,22 +770,8 @@ impl App {
                         ui.set_min_width(156.0);
                         for (code, counts) in &switch_langs {
                             let name = self.lang_list_name(code);
-                            // The origin row carries the
-                            // （原文） suffix, the deck
-                            // branch's form: while switched
-                            // it is the way back, and it must
-                            // be recognizable as such (the
-                            // index branch lacked the mark —
-                            // diagnosis 2026-12-05).
-                            let label = if *code == switch_origin
-                                && *code != switch_current
-                            {
-                                format!("{name}（原文）")
-                            } else {
-                                name.clone()
-                            };
                             let resp =
-                                ui.add(swap_lang_row(label, *code == switch_current));
+                                ui.add(swap_lang_row(name.clone(), *code == switch_current));
                             let resp = match counts {
                                 Some(c) => resp.on_hover_text(lang_switch_hover(
                                     switch_total,
