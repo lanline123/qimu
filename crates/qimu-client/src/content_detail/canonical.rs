@@ -1129,7 +1129,8 @@ impl App {
 /// fields only matter if the entity was reclaimed before an
 /// undo resurrects it, so assembly takes them best-effort
 /// from the face's rows / a fresh group read.
-pub(crate) type RefEnrichment = HashMap<String, (String, String, String)>;
+pub(crate) type RefEnrichment =
+    HashMap<String, (String, String, String, String)>;
 
 pub(crate) fn enrichment_from_pages(pages: &[CanonicalPage]) -> RefEnrichment {
     pages
@@ -1141,6 +1142,7 @@ pub(crate) fn enrichment_from_pages(pages: &[CanonicalPage]) -> RefEnrichment {
                     p.content_hash.clone(),
                     p.title.clone(),
                     p.description.clone(),
+                    p.notes_text.clone(),
                 ),
             )
         })
@@ -1152,7 +1154,7 @@ fn snapshot_from_outcome_ref(
     enrich: &RefEnrichment,
 ) -> PageReferenceSnapshot {
     let reference_id = s(v, "reference_id");
-    let (content_hash, title, description) = enrich
+    let (content_hash, title, description, notes_text) = enrich
         .get(&reference_id)
         .cloned()
         .unwrap_or_default();
@@ -1164,6 +1166,7 @@ fn snapshot_from_outcome_ref(
         content_hash,
         title,
         description,
+        notes_text,
     }
 }
 
@@ -1326,7 +1329,7 @@ impl App {
             );
             self.page_ref
                 .target
-                .reference_deleted(list, reference_id);
+                .reference_deleted(&list, &reference_id);
         }
         Ok(count)
     }
@@ -1578,7 +1581,7 @@ impl App {
             .selected_refs
             .iter()
             .filter(|rid| {
-                cu.pages.iter().any(|p| &p.reference_id == **rid)
+                cu.pages.iter().any(|p| p.reference_id == **rid)
             })
             .cloned()
             .collect();
@@ -2212,6 +2215,10 @@ impl App {
             }
             let refs: Vec<String> =
                 cu.pages.iter().map(|p| p.reference_id.clone()).collect();
+            // Toggle requests from the row closures land
+            // after the loop (the loop borrows the rows, so
+            // the selection cannot mutate inside it).
+            let mut ref_toggles: Vec<String> = Vec::new();
             for (slot, p) in cu.pages.iter().enumerate() {
                 let page = p.clone();
                 ui.horizontal(|ui| {
@@ -2229,13 +2236,7 @@ impl App {
                         None => "▢".to_string(),
                     };
                     if ui.button(toggle_label).clicked() {
-                        cu.toggle_ref_selection(&page.reference_id);
-                        if let Some(list) = cu.page_list_id() {
-                            self.page_ref.target.activate_card(
-                                list,
-                                page.reference_id.clone(),
-                            );
-                        }
+                        ref_toggles.push(page.reference_id.clone());
                     }
                     ui.label(format!("{}.", slot + 1));
                     let title = if page.title.is_empty() {
@@ -2285,6 +2286,14 @@ impl App {
                         ));
                     }
                 });
+            }
+            // Apply the row toggles (§7.1 order) and the
+            // target activation that rides each click (§3.2).
+            for rid in ref_toggles {
+                cu.toggle_ref_selection(&rid);
+                if let Some(list) = cu.page_list_id() {
+                    self.page_ref.target.activate_card(list, rid);
+                }
             }
             if cu.pages.is_empty() {
                 ui.label(tr("这个语言页面组还没有页面。"));
@@ -2594,7 +2603,12 @@ mod tests {
         let mut enrich = RefEnrichment::new();
         enrich.insert(
             "r-new".to_string(),
-            ("h-a".to_string(), "甲".to_string(), "d".to_string()),
+            (
+                "h-a".to_string(),
+                "甲".to_string(),
+                "d".to_string(),
+                "讲稿甲".to_string(),
+            ),
         );
         let copy = copy_record_from_outcome(
             &json!({
@@ -2616,6 +2630,7 @@ mod tests {
         assert_eq!(created[0].position, 0);
         assert_eq!(created[0].content_hash, "h-a");
         assert_eq!(created[0].title, "甲");
+        assert_eq!(created[0].notes_text, "讲稿甲");
         // No enrichment available: identity fields still
         // land verbatim, entity fields stay empty.
         assert_eq!(created[1].reference_id, "r-new2");
