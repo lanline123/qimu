@@ -28,7 +28,7 @@
 //! The review
 //! acts' contexts live in review.rs (`ReviewWriteCtx`); the
 //! dialog-state landings for the share and push dialogs
-//! live in prototype_dialogs.rs, whose state fields are
+//! live in share_dialogs.rs, whose state fields are
 //! module-private — this module calls those landings, it
 //! does not reach into the states.
 
@@ -140,7 +140,7 @@ pub(super) enum OrgShape {
     TeamCreate,
     /// Share creation: the response's code decides between
     /// the plain sent line and the code dialog (the landing
-    /// itself lives in prototype_dialogs.rs).
+    /// itself lives in share_dialogs.rs).
     ShareCreate { valid_days: i64, group: bool },
     /// Pull-into-library save: the success line names the
     /// chosen folder.
@@ -161,7 +161,7 @@ pub(super) enum OrgShape {
     /// Push-dialog folder creation: the landing writes
     /// back into the still-open dialog (or its inline
     /// error) and chains the folder-list re-read — both
-    /// dialog landings live in prototype_dialogs.rs.
+    /// dialog landings live in share_dialogs.rs.
     PushFolderCreate { index_id: String },
     /// Language-list save (manager card): BOTH outcomes
     /// re-read the list — the re-read is the write's own

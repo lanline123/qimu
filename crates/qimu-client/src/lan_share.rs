@@ -141,7 +141,7 @@ fn lan_device_name() -> String {
 }
 
 /// File-name stem for a fetched share artifact (the
-/// prototype_dialogs copy is module-private; this is the
+/// share_dialogs copy is module-private; this is the
 /// same folding for the same reason: titles are user
 /// text and path separators must not survive).
 fn lan_file_stem(title: &str) -> String {

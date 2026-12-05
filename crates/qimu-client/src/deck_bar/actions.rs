@@ -287,7 +287,7 @@ impl App {
         // below states why on hover). Pages with no
         // shareable object at all (主页 / 回收站 / 设置 /
         // 消息) stay grey.
-        let share_target: Option<crate::prototype_dialogs::ShareSubject> =
+        let share_target: Option<crate::share_dialogs::ShareSubject> =
             if let Some(st) = self.view_slots.notes.as_ref().filter(|st| {
                 st.home == self.page && st.host == NotesHost::Deck
             }) {
@@ -296,7 +296,7 @@ impl App {
                 // is the current whole object and the view
                 // carries no page selection — the whole deck
                 // shares.
-                Some(crate::prototype_dialogs::ShareSubject::Item(st.item.clone()))
+                Some(crate::share_dialogs::ShareSubject::Item(st.item.clone()))
             } else if deck_open {
             let it = item.clone().unwrap();
             if self.normal_here()
@@ -312,28 +312,28 @@ impl App {
                 // arm's subject, verbatim).
                 let st = self.view_slots.normal.as_ref().unwrap();
                 match st.pages.get(st.selected_page) {
-                    Some(pg) => Some(crate::prototype_dialogs::ShareSubject::Pages {
+                    Some(pg) => Some(crate::share_dialogs::ShareSubject::Pages {
                         title: format!("{} · 第 {} 页", s(&it, "title"), st.selected_page + 1),
                         meta: "演示稿所选页面 · 1 页".to_string(),
                         pages: vec![pg.clone()],
                         unit_id: None,
                     }),
-                    None => Some(crate::prototype_dialogs::ShareSubject::Item(it)),
+                    None => Some(crate::share_dialogs::ShareSubject::Item(it)),
                 }
             } else {
                 match self.showroom.stack.top() {
                     SrFrame::Deck(st) => match st.selected_page.and_then(|p| {
                         deck_display_pages(st).get(p).cloned().map(|pg| (p, pg))
                     }) {
-                        Some((p, pg)) => Some(crate::prototype_dialogs::ShareSubject::Pages {
+                        Some((p, pg)) => Some(crate::share_dialogs::ShareSubject::Pages {
                             title: format!("{} · 第 {} 页", s(&it, "title"), p + 1),
                             meta: "演示稿所选页面 · 1 页".to_string(),
                             pages: vec![pg],
                             unit_id: None,
                         }),
-                        None => Some(crate::prototype_dialogs::ShareSubject::Item(it)),
+                        None => Some(crate::share_dialogs::ShareSubject::Item(it)),
                     },
-                    _ => Some(crate::prototype_dialogs::ShareSubject::Item(it)),
+                    _ => Some(crate::share_dialogs::ShareSubject::Item(it)),
                 }
             }
         } else if self.page == Page::Showroom {
@@ -341,14 +341,14 @@ impl App {
                 .selected_card
                 .as_deref()
                 .and_then(|id| self.find_showroom_item(id))
-                .map(crate::prototype_dialogs::ShareSubject::Item)
+                .map(crate::share_dialogs::ShareSubject::Item)
         } else if self.page == Page::Index {
             match self.index.stack.top() {
                 IndexFrame::Overview(ov) => ov.selected.as_deref().and_then(|id| {
                     self.indexes
                         .iter()
                         .find(|index| s(index, "id") == id)
-                        .map(|index| crate::prototype_dialogs::ShareSubject::Index {
+                        .map(|index| crate::share_dialogs::ShareSubject::Index {
                             title: s(index, "name"),
                             meta: "整个索引".to_string(),
                             index_id: id.to_string(),
@@ -358,7 +358,7 @@ impl App {
                 IndexFrame::Detail(d) => {
                     let targets = d.entry_targets();
                     if targets.is_empty() {
-                        Some(crate::prototype_dialogs::ShareSubject::Index {
+                        Some(crate::share_dialogs::ShareSubject::Index {
                             title: s(&d.detail["index"], "name"),
                             meta: "整个索引".to_string(),
                             index_id: d.index_id.clone(),
@@ -373,7 +373,7 @@ impl App {
                         if pages.is_empty() {
                             None
                         } else {
-                            Some(crate::prototype_dialogs::ShareSubject::Pages {
+                            Some(crate::share_dialogs::ShareSubject::Pages {
                                 title: s(&d.detail["index"], "name"),
                                 meta: format!(
                                     "所选 {} 个条目 · {} 页",
@@ -431,7 +431,7 @@ impl App {
                     if pages.is_empty() {
                         None
                     } else {
-                        Some(crate::prototype_dialogs::ShareSubject::Pages {
+                        Some(crate::share_dialogs::ShareSubject::Pages {
                             title: if ordered.len() == 1 {
                                 self.unit_name(&ordered[0])
                             } else {
@@ -496,7 +496,7 @@ impl App {
                                 )
                             }
                         };
-                        crate::prototype_dialogs::ShareSubject::Version {
+                        crate::share_dialogs::ShareSubject::Version {
                             title,
                             meta,
                             unit_id,
@@ -510,7 +510,7 @@ impl App {
             match self.products.stack.top() {
                 ProductsFrame::Detail(st) => {
                     let p = &st.detail["product"];
-                    Some(crate::prototype_dialogs::ShareSubject::Product {
+                    Some(crate::share_dialogs::ShareSubject::Product {
                         title: s(p, "name"),
                         meta: "整个产品".to_string(),
                         product_id: s(p, "id"),
@@ -521,7 +521,7 @@ impl App {
                     .selected
                     .as_deref()
                     .and_then(|id| self.products.items.iter().find(|p| s(p, "id") == id))
-                    .map(|p| crate::prototype_dialogs::ShareSubject::Product {
+                    .map(|p| crate::share_dialogs::ShareSubject::Product {
                         title: s(p, "name"),
                         meta: "整个产品".to_string(),
                         product_id: s(p, "id"),
@@ -1571,7 +1571,7 @@ impl App {
             .clicked()
         {
             if let Some(subject) = share_target {
-                use crate::prototype_dialogs::ShareSubject;
+                use crate::share_dialogs::ShareSubject;
                 match subject {
                     ShareSubject::Item(deck_item) => self.open_share_dialog(&deck_item),
                     subject => {

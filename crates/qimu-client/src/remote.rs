@@ -457,7 +457,7 @@ pub(super) enum RemoteKind {
     /// state itself is the slot — the fill-in writes the file
     /// and advances the batch.
     ProduceBatchStep,
-    /// Share-link generation (prototype_dialogs.rs
+    /// Share-link generation (share_dialogs.rs
     /// `generate_share_link`): acquisition + artifact write +
     /// the link-share upload in one pipeline; the landing
     /// rides `App::produce_ctx`.
@@ -465,7 +465,7 @@ pub(super) enum RemoteKind {
     /// External-open subject acquisition (ext_open.rs): the
     /// bytes land in `App::produce_ctx`'s continuation.
     ShareExtOpen,
-    /// True-link claim (prototype_dialogs.rs
+    /// True-link claim (share_dialogs.rs
     /// `claim_link_and_import`'s remote half): POST claim +
     /// artifact write on the worker; the import runs in the
     /// fill-in.
@@ -478,7 +478,7 @@ pub(super) enum RemoteKind {
     /// `reload_contacts` leg): a plain REST GET whose landing
     /// rewrites the open dialog's contact rows.
     ContactsReread,
-    /// Push dialog open (prototype_dialogs.rs
+    /// Push dialog open (share_dialogs.rs
     /// `open_push_dialog`'s push-preview GET): the dialog
     /// construction rides `App::dialog_ctx`.
     PushOpen,

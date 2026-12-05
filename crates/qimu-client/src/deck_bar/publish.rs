@@ -231,7 +231,7 @@ impl App {
             };
             return;
         }
-        let pins = match crate::prototype_dialogs::preview_pins(rows) {
+        let pins = match crate::share_dialogs::preview_pins(rows) {
             Ok(pins) => pins,
             Err(e) => {
                 self.msg = format!("{saved_msg}；提交未成：{e}");

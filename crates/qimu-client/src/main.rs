@@ -46,7 +46,7 @@ mod palette;
 mod present;
 mod produce;
 mod products_ui;
-mod prototype_dialogs;
+mod share_dialogs;
 mod refresh;
 mod remote;
 mod review;
@@ -96,7 +96,7 @@ mod org_copy;
 mod org_write;
 mod modal_kit;
 use present::*;
-use prototype_dialogs::{
+use share_dialogs::{
     sanitize_file_stem, PullDialogState, PushDialogState, ShareCodeState, ShareDialogState,
     ShareSentState,
 };
@@ -138,7 +138,7 @@ use org_copy::{
 };
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
-use prototype_dialogs::{DialogCtx, NameProbeSite};
+use share_dialogs::{DialogCtx, NameProbeSite};
 use index_lineage::IndexGraphs;
 use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
@@ -743,7 +743,7 @@ struct App {
     produce_ctx: std::collections::HashMap<u64, ProduceCtx>,
     /// In-flight dialog pipelines (async P3): TM token →
     /// the share-resolve / push-open / server-probe landing
-    /// context (see prototype_dialogs.rs and session.rs).
+    /// context (see share_dialogs.rs and session.rs).
     dialog_ctx: std::collections::HashMap<u64, DialogCtx>,
     /// Async P3: view-constructor supplementary-read
     /// continuations, keyed by flight token (showroom.rs).

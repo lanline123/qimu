@@ -128,7 +128,7 @@ pub fn lan_share_on() -> bool {
         .unwrap_or(true)
 }
 
-/// 待接收记录（lan_resolved_item 形状，见客户端 prototype_dialogs.rs）。
+/// 待接收记录（lan_resolved_item 形状，见客户端 share_dialogs.rs）。
 pub fn pending_list() -> Vec<Value> {
     read_client_settings()
         .get("lan_pending_shares")
