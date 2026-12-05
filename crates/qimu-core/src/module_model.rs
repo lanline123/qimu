@@ -307,7 +307,7 @@ pub fn create_version(
         VersionKind::Formal => {
             let value = number.filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| rusqlite::Error::InvalidParameterName("formal versions require a number".into()))?;
-            Some(value.to_string())
+            Some(value.trim().to_string())
         }
     };
     let id = crate::auth::new_id("mv");
@@ -328,6 +328,9 @@ pub fn ensure_language_group(
     let language = language.trim().to_ascii_lowercase();
     if language.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName("language is required".into()));
+    }
+    if resolve_version_id(conn, version_id)? != version_id {
+        return Err(rusqlite::Error::InvalidParameterName("cannot edit a consumed version".into()));
     }
     let proposed_language_id = crate::auth::new_id("lc");
     conn.execute(
@@ -462,8 +465,8 @@ pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite:
 /// Atomically merge language groups into the explicit subject version.
 /// Source language groups are appended in request order; existing subject
 /// pages stay first. Duplicate languages are combined into the same unique
-/// page group. All index references to consumed versions are re-anchored
-/// before source versions are deleted. Any error rolls back every mutation.
+/// page group. Every affected active index branch head is re-anchored with a new immutable commit;
+/// consumed identities remain as redirect tombstones for historical commits. Any error rolls back every mutation.
 pub fn merge_versions(
     conn: &mut Connection,
     request: &VersionMergeRequest,
@@ -1155,9 +1158,10 @@ mod tests {
         delete_language(&mut conn,"v","ja").unwrap();
         let langs: Vec<String> = {
             let mut stmt=conn.prepare("SELECT language FROM module_language_contents WHERE version_id='v' ORDER BY language").unwrap();
-            stmt.query_map([],|r|r.get(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+            let rows=stmt.query_map([],|r|r.get(0)).unwrap();
+            rows.collect::<Result<Vec<_>,_>>().unwrap()
         };
-        assert_eq!(langs,vec!["en","zh"]);
+        assert_eq!(langs,vec!["en".to_string(),"zh".to_string()]);
         let links: i64=conn.query_row("SELECT COUNT(*) FROM module_page_group_correspondences",[],|r|r.get(0)).unwrap();
         assert_eq!(links,1);
     }
