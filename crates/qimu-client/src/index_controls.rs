@@ -679,14 +679,16 @@ impl App {
             // language's row, and each row's hover carries
             // its coverage. While
             // a switched view stands this button stays
-            // live (active face): it is the way back, and
-            // the write buttons above all grey out.
+            // live (active face): it is the way back. The
+            // index-level seats above grey out while
+            // switched; the entry wall's own writes stay
+            // live (user ruling 2026-12-05 12:43).
             //
             // Preference line (user ruling 2026-12-04: one
             // pick, two effects): this seat is the Swap
             // button on EVERY page. With an index detail
             // open it is the detail's own switch (temporary,
-            // view-level, read-only — unchanged), and the
+            // view-level), and the
             // pick ALSO promotes the picked language to the
             // global content-language preference. With a
             // deck detail open the seat is that page's
@@ -773,8 +775,22 @@ impl App {
                         ui.set_min_width(156.0);
                         for (code, counts) in &switch_langs {
                             let name = self.lang_list_name(code);
+                            // The origin row carries the
+                            // （原文） suffix, the deck
+                            // branch's form: while switched
+                            // it is the way back, and it must
+                            // be recognizable as such (the
+                            // index branch lacked the mark —
+                            // diagnosis 2026-12-05).
+                            let label = if *code == switch_origin
+                                && *code != switch_current
+                            {
+                                format!("{name}（原文）")
+                            } else {
+                                name.clone()
+                            };
                             let resp =
-                                ui.add(swap_lang_row(name.clone(), *code == switch_current));
+                                ui.add(swap_lang_row(label, *code == switch_current));
                             let resp = match counts {
                                 Some(c) => resp.on_hover_text(lang_switch_hover(
                                     switch_total,

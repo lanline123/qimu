@@ -310,7 +310,17 @@ impl App {
                     }
                 }
                 Some(IndexDetailAction::Commit(entries, message)) => {
-                    self.commit_entries(entries, message);
+                    // The wall's Commit producers are the
+                    // entry ops （保持最新 / 删除条目 — entry
+                    // ops, user ruling 2026-12-05 12:43) and
+                    // the drag reorder （排序变更): the drag's
+                    // press never arms while a switched view
+                    // stands, so no reorder commit can arrive
+                    // switched, and the entry-op class —
+                    // pass while switched, re-apply after —
+                    // is the one channel both producers are
+                    // correct under.
+                    self.commit_entries_entry_op(entries, message);
                 }
                 Some(IndexDetailAction::Insert(at)) => {
                     if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
@@ -543,7 +553,53 @@ impl App {
                     self.page = Page::Content;
                 }
                 Some(IndexDetailAction::SwitchVersion(pos, id, semver, is_latest)) => {
-                    self.switch_entry_version(pos, &id, &semver, is_latest);
+                    // While a switched view stands, the
+                    // quick strip offers the PRESENTED
+                    // line's versions (user ruling
+                    // 2026-12-05 12:43: the switched view
+                    // shows the presented language's pages).
+                    // A pick lands on the base entry only
+                    // when it speaks the entry's own line
+                    // (switched_strip_pick_lands): the
+                    // presented line's latest is
+                    // follow-latest on the base entry, an
+                    // own-line version locks it as usual. A
+                    // historical version of the presented
+                    // line would pin the base entry across
+                    // renditions — resolution only ever
+                    // looks inside the entry's own
+                    // rendition, so the pin would silently
+                    // substitute — refuse it here and name
+                    // the way: 更换版本 walks the entry's
+                    // own line in #31, live while switched.
+                    let lands = if !self.idx_view_switched() {
+                        true
+                    } else {
+                        match self.index.stack.top() {
+                            IndexFrame::Detail(st) => {
+                                let rid = st
+                                    .detail
+                                    .get("resolved_entries")
+                                    .and_then(|r| r.as_array())
+                                    .and_then(|rows| rows.get(pos))
+                                    .and_then(|row| row.get("entry"))
+                                    .map(|e| s(e, "rendition_id"))
+                                    .unwrap_or_default();
+                                let own = st
+                                    .unit_versions
+                                    .get(&rid)
+                                    .map(|v| &v[..])
+                                    .unwrap_or(&[]);
+                                switched_strip_pick_lands(own, &id, is_latest)
+                            }
+                            _ => false,
+                        }
+                    };
+                    if lands {
+                        self.switch_entry_version(pos, &id, &semver, is_latest);
+                    } else {
+                        self.msg = "语言切换查看中：呈现语言的历史版本不能直接钉到原条目，请用「更换版本」选原版本线，或先切回原文".into();
+                    }
                 }
                 Some(IndexDetailAction::OpenSnapshot { commit_id, label }) => {
                     let (id, cached) = match self.index.stack.top() {

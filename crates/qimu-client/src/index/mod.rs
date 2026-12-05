@@ -449,9 +449,14 @@ pub(super) struct EntryCardRow {
 /// renders no edit seats at all (user ruling
 /// 2026-12-04 01:24).
 pub(super) struct EntryCardLive<'a> {
-    /// The wall's own switched-view read-only state:
-    /// write affordances render disabled, switches
-    /// stay gated.
+    /// Whether the card's write affordances render
+    /// disabled. The live wall passes false in BOTH
+    /// views (user ruling 2026-12-05 12:43: the entry
+    /// writes are live while a switched view stands —
+    /// they land on the original entries, see
+    /// `commit_entries_entry_op`); the snapshot wall
+    /// passes no live wiring at all, which keeps its
+    /// strip read-only through the `Option`.
     pub(super) read_only: bool,
     /// The entry line's versions for the quick strip
     /// (narrowed to the entry's own language line).
@@ -1155,6 +1160,60 @@ pub(super) fn narrow_versions_to_line(
         .collect()
 }
 
+/// The 保持最新 commit's entry set (user ruling
+/// 2026-12-05 12:43): the entry at `pos` in the
+/// ORIGINAL entry set goes follow-latest, its lock
+/// cleared — the mutation the wall button has always
+/// built, over the base rows in both views. A commit
+/// base is never a switched row's entry: a bound row's
+/// presentation entry is synthetic (locked to the
+/// counterpart version, the counterpart's pages as its
+/// excerpt), and committing it would re-point the
+/// entry at the presentation.
+pub(super) fn entry_follow_latest(entries: &[Value], pos: usize) -> Option<Vec<Value>> {
+    if pos >= entries.len() {
+        return None;
+    }
+    let mut es = entries.to_vec();
+    es[pos]["policy"] = json!("follow_latest");
+    es[pos]["locked_semver"] = Value::Null;
+    Some(es)
+}
+
+/// The 删除条目 commit's entry set: the original entry
+/// set without the row at `pos` (the same base-row
+/// discipline as `entry_follow_latest`).
+pub(super) fn entry_removed(entries: &[Value], pos: usize) -> Option<Vec<Value>> {
+    if pos >= entries.len() {
+        return None;
+    }
+    let mut es = entries.to_vec();
+    es.remove(pos);
+    Some(es)
+}
+
+/// Whether a version quick-strip pick made while a
+/// switched view stands may land on the base entry
+/// (user ruling 2026-12-05 12:43). The strip in the
+/// switched view offers the PRESENTED line's versions;
+/// a pick lands on the base entry only when it speaks
+/// the entry's own line: the presented line's latest
+/// reads as follow-latest on the base entry (a
+/// line-neutral write, always lands), and a historical
+/// pick lands when the version belongs to the entry's
+/// OWN line. A historical pick from the presented line
+/// would pin the base entry across renditions —
+/// resolution only ever looks inside the entry's own
+/// rendition, so the pin would silently substitute —
+/// and is refused at the dispatch instead.
+pub(super) fn switched_strip_pick_lands(
+    own_line: &[Value],
+    version_id: &str,
+    is_latest: bool,
+) -> bool {
+    is_latest || own_line.iter().any(|v| s(v, "id") == version_id)
+}
+
 /// The entry JSON for one picked block, written by both
 /// confirms (create-index submit, insert confirm): the
 /// block's version choice when one exists — its rendition
@@ -1327,6 +1386,75 @@ mod line_narrow_tests {
         let resolved = serde_json::json!({"id": "x", "lang": "中文"});
         let out = narrow_versions_to_line(&versions(), &resolved, "zh", "");
         assert_eq!(ids(&out), vec!["zh2", "bare", "zh1"]);
+    }
+
+    fn base_entries() -> Vec<Value> {
+        vec![
+            serde_json::json!({
+                "unit_id": "u_zh", "rendition_id": "r_zh", "lang": "zh",
+                "policy": {"locked": {"version_id": "zh1"}},
+                "locked_semver": "1.0.0", "excerpt_slots": null,
+            }),
+            serde_json::json!({
+                "unit_id": "u_b", "rendition_id": "r_b", "lang": "zh",
+                "policy": "follow_latest",
+                "locked_semver": null, "excerpt_slots": null,
+            }),
+            serde_json::json!({
+                "unit_id": "u_c", "rendition_id": "r_c", "lang": "zh",
+                "policy": {"locked": {"version_id": "c2"}},
+                "locked_semver": "2.0.0", "excerpt_slots": null,
+            }),
+        ]
+    }
+
+    #[test]
+    fn follow_latest_commit_lands_on_the_base_row() {
+        // Switched-view 保持最新 (user ruling 2026-12-05
+        // 12:43): the commit set is built from the
+        // ORIGINAL entries — the mutation touches only
+        // the base row's policy; its unit / rendition
+        // (its identity) never moves to the presented
+        // counterpart's, and the sibling rows are
+        // verbatim.
+        let es = entry_follow_latest(&base_entries(), 0).expect("in range");
+        assert_eq!(es[0]["policy"], serde_json::json!("follow_latest"));
+        assert_eq!(es[0]["locked_semver"], Value::Null);
+        assert_eq!(es[0]["unit_id"], serde_json::json!("u_zh"));
+        assert_eq!(es[0]["rendition_id"], serde_json::json!("r_zh"));
+        assert_eq!(es[1], base_entries()[1]);
+        assert_eq!(es[2], base_entries()[2]);
+        assert!(entry_follow_latest(&base_entries(), 3).is_none());
+    }
+
+    #[test]
+    fn remove_commit_drops_exactly_the_base_row() {
+        // Switched-view 删除 (same ruling): the row that
+        // leaves the index is the base row at the
+        // position — positions are 1:1 between the
+        // original and switched views — and the rest
+        // keep their order and shape.
+        let es = entry_removed(&base_entries(), 1).expect("in range");
+        assert_eq!(es.len(), 2);
+        assert_eq!(es[0]["unit_id"], serde_json::json!("u_zh"));
+        assert_eq!(es[1]["unit_id"], serde_json::json!("u_c"));
+        assert!(entry_removed(&base_entries(), 3).is_none());
+    }
+
+    #[test]
+    fn switched_strip_pick_landing_rules() {
+        // The presented line's latest always lands (it
+        // is follow-latest on the base entry); a
+        // historical pick lands only on the entry's own
+        // line; a historical pick from the presented
+        // (counterpart) line is refused — pinning it
+        // would cross renditions and silently
+        // substitute at resolution.
+        let own = versions();
+        assert!(switched_strip_pick_lands(&own, "en3", true));
+        assert!(switched_strip_pick_lands(&own, "zh1", false));
+        assert!(!switched_strip_pick_lands(&own, "en3", false));
+        assert!(!switched_strip_pick_lands(&own, "gone", false));
     }
 
     #[test]

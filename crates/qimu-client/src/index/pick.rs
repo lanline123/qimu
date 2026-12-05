@@ -1165,7 +1165,11 @@ impl App {
         es[entry_pos] = pick_entry_json(&pick, None);
         self.pick = None;
         self.page = Page::Index;
-        self.commit_entries(es, "模块更换");
+        // An entry op (user ruling 2026-12-05 12:43): the
+        // set is built from the original entries
+        // (current_entries), so the commit passes while a
+        // switched view stands and re-applies the switch.
+        self.commit_entries_entry_op(es, "模块更换");
     }
 
     /// The swap dive's 确定 (the pick bar in the
@@ -1213,7 +1217,9 @@ impl App {
         self.pick_version_for = None;
         self.close_unit_detail();
         self.page = Page::Index;
-        self.commit_entries(es, "模块更换");
+        // An entry op, like the wall confirm's (user
+        // ruling 2026-12-05 12:43).
+        self.commit_entries_entry_op(es, "模块更换");
     }
 
     pub(crate) fn insert_pick_selected(&self, unit_id: &str) -> bool {

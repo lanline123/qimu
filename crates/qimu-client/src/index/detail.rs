@@ -1152,20 +1152,43 @@ impl App {
         self.commit_entries_gated(entries, message, true);
     }
 
+    /// Entry-op commits (user ruling 2026-12-05 12:43):
+    /// the third standing opening in the switched view —
+    /// 保持最新 / 删除 / 模块更换 / 更换版本 (含版本快捷条)
+    /// act on the language-neutral entry sequence itself,
+    /// so they commit while switched, and on success they
+    /// owe the same switch re-application the insert and
+    /// re-pick classes owe (see `lang_reapply`), so the
+    /// wall stays in its language on the new entry set.
+    /// Every caller builds its entry set from the
+    /// ORIGINAL entries (`current_entries`, the wall's
+    /// commit base), so the write lands on the base rows,
+    /// never on a switched row's presentation entry.
+    pub(super) fn commit_entries_entry_op(
+        &mut self,
+        entries: Vec<Value>,
+        message: &str,
+    ) {
+        self.commit_entries_gated(entries, message, true);
+    }
+
     fn commit_entries_gated(
         &mut self,
         entries: Vec<Value>,
         message: &str,
         pass_switched: bool,
     ) {
-        // The switched language view is read-only
-        // (langswitch line B): every entry commit — from
-        // whichever surface produced it — stands down
-        // until the user switches back to the original.
-        // Two commit classes are ruled exceptions (they
-        // pass while switched): the insert class (user
-        // ruling 2026-12-04 01:43, 乙) and the re-pick
-        // (user ruling 2026-12-04 02:16).
+        // The switched language view's commit gate
+        // (langswitch line B): a plain entry commit —
+        // from whichever surface produced it — stands
+        // down until the user switches back to the
+        // original. Three commit classes are ruled
+        // exceptions (they pass while switched): the
+        // insert class (user ruling 2026-12-04 01:43, 乙),
+        // the re-pick (user ruling 2026-12-04 02:16) and
+        // the entry ops (user ruling 2026-12-05 12:43 —
+        // 保持最新 / 删除 / 模块更换 / 更换版本, all built
+        // over the original entries).
         if !pass_switched && self.idx_view_switched() {
             self.say("语言切换查看中：请先切回原文再修改");
             return;
@@ -1200,7 +1223,8 @@ impl App {
                     // A commit of a class ruled to pass
                     // while switched (insert: user ruling
                     // 2026-12-04 01:43, 乙; re-pick: user
-                    // ruling 2026-12-04 02:16) that landed
+                    // ruling 2026-12-04 02:16; entry ops:
+                    // user ruling 2026-12-05 12:43) that landed
                     // while switched owes the wall a switch
                     // re-application on the reloaded detail
                     // (consumed at the tail of
@@ -1265,7 +1289,14 @@ impl App {
             es[pos]["policy"] = json!({ "locked": { "version_id": version_id } });
             es[pos]["locked_semver"] = json!(semver);
         }
-        self.commit_entries(es, "切换版本");
+        // An entry op (user ruling 2026-12-05 12:43): the
+        // base is `current_entries` — the original rows —
+        // in both views, and the commit passes while
+        // switched. The quick strip's dispatch arbitrates
+        // which picks may reach this seat while switched
+        // (see switched_strip_pick_lands); the #31 swap
+        // session only ever names the entry's own line.
+        self.commit_entries_entry_op(es, "切换版本");
     }
 
     /// Export the open index to a user-chosen file. kind: personal|company
@@ -1617,10 +1648,13 @@ impl App {
                                     // The click enters the #30
                                     // pick in single-select swap
                                     // mode for this entry. It
-                                    // writes the entry, so the
-                                    // switched view greys it
-                                    // with the other entry
-                                    // writes (更换版本's rule).
+                                    // writes the entry — on the
+                                    // base row, in both views
+                                    // (user ruling 2026-12-05
+                                    // 12:43: the swap handlers
+                                    // read the detail's own
+                                    // resolved rows, never the
+                                    // switched presentation).
                                     let maint_resp = ui
                                         .add_enabled(
                                             !read_only && !uid.is_empty(),
@@ -1643,11 +1677,24 @@ impl App {
                                         );
                                         blocked_rects.push(follow_resp.rect);
                                         if follow_resp.clicked() {
-                                            let mut es = live.entries.to_vec();
-                                            es[pos]["policy"] = json!("follow_latest");
-                                            es[pos]["locked_semver"] = Value::Null;
-                                            *action =
-                                                Some(IndexDetailAction::Commit(es, "保持最新"));
+                                            // The commit set is
+                                            // built from the
+                                            // ORIGINAL entries
+                                            // in both views
+                                            // (user ruling
+                                            // 2026-12-05 12:43):
+                                            // `live.entries` is
+                                            // the wall's base
+                                            // set, never a
+                                            // switched row's
+                                            // presentation entry.
+                                            if let Some(es) =
+                                                entry_follow_latest(live.entries, pos)
+                                            {
+                                                *action = Some(IndexDetailAction::Commit(
+                                                    es, "保持最新",
+                                                ));
+                                            }
                                             return;
                                         }
                                     } else {
@@ -1915,9 +1962,13 @@ impl App {
                     st.confirm_remove_entry = None;
                 }
                 if pop.confirmed {
-                    let mut es = l.entries.to_vec();
-                    es.remove(pos);
-                    *action = Some(IndexDetailAction::Commit(es, "删除条目"));
+                    // The base-row removal, over the
+                    // original entries in both views (user
+                    // ruling 2026-12-05 12:43 — see
+                    // entry_follow_latest's note).
+                    if let Some(es) = entry_removed(l.entries, pos) {
+                        *action = Some(IndexDetailAction::Commit(es, "删除条目"));
+                    }
                     st.confirm_remove_entry = None;
                 }
             }
@@ -1941,17 +1992,24 @@ impl App {
         // Language switch (langswitch line B): while a
         // switched view stands, the wall renders the
         // synthetic rows apply_lang_switch built — the
-        // detail payload itself is never touched. Write
-        // affordances below key off `read_only`, with
-        // named exceptions: the insert strips belong to
-        // the language-neutral entry sequence itself, so
-        // they render and work while switched (user ruling
-        // 2026-12-04 01:43, 乙), and 重选页面 is excepted
-        // by name (user ruling 2026-12-04 02:16 — always
-        // live, and its commit passes while switched and
-        // re-applies the switch, see
-        // commit_entries_repick); everything else in the
-        // switched view is for looking, not editing.
+        // detail payload itself is never touched. The
+        // entry-level writes are LIVE in the switched
+        // view (user ruling 2026-12-05 12:43, superseding
+        // this wall's switched read-only discipline):
+        // 保持最新 / 模块更换 / 删除 / 更换版本 (and the
+        // version quick strip) act on the language-neutral
+        // entry sequence itself — every commit base below
+        // is the ORIGINAL entry set (see `entries`), never
+        // a switched row's presentation entry, and a landed
+        // commit re-applies the switch (see
+        // commit_entries_entry_op). The insert strips and
+        // 重选页面 keep their standing openings (user
+        // rulings 2026-12-04 01:43 乙 / 02:16). What stays
+        // read-only while switched is the drag reorder:
+        // its press never arms (below), so no reorder
+        // commit can be produced in this view. `read_only`
+        // now names only that remaining discipline — the
+        // switched row source and the drag gate.
         let read_only = st.view_lang.is_some();
         let resolved = if read_only {
             st.switched_rows.clone().unwrap_or_else(|| {
@@ -2028,9 +2086,10 @@ impl App {
                             // 2026-12-04): a name edited while
                             // switched writes only that
                             // language's slot (idx_edit_commit
-                            // carries st.view_lang); every
-                            // other write affordance below
-                            // keeps keying off `read_only`.
+                            // carries st.view_lang); the entry
+                            // writes below are live in both
+                            // views (user ruling 2026-12-05
+                            // 12:43 — see the wall's head note).
                             let name = self.obj_name(&index, "name", st.view_lang.as_deref());
                             let resp = ui
                                 .add(
@@ -2172,11 +2231,20 @@ impl App {
             self.index_history_view(ui, st, action);
             return;
         }
-        // entry tile wall: horizontal cards, one per row
-        let entries: Vec<Value> = resolved
-            .iter()
-            .filter_map(|row| row.get("entry").cloned())
-            .collect();
+        // entry tile wall: horizontal cards, one per row.
+        // The commit base for every entry write is the
+        // ORIGINAL entry set, in both views (user ruling
+        // 2026-12-05 12:43): a switched row's `entry` is a
+        // presentation shape — a bound row's names its
+        // counterpart (locked to the counterpart version,
+        // the counterpart's pages as its excerpt) — and
+        // committing it would re-point the entry at the
+        // presentation. Positions are 1:1 between the
+        // original and switched views (the switch never
+        // reorders), so the original entries address the
+        // same rows the wall paints; `current_entries` is
+        // the same read the pick settles commit over.
+        let entries: Vec<Value> = self.current_entries();
         if let Some(p) = st.confirm_remove_entry {
             if p >= entries.len() {
                 st.confirm_remove_entry = None;
@@ -2447,7 +2515,17 @@ impl App {
                     column_gap,
                     thumb_gap,
                     Some(EntryCardLive {
-                        read_only,
+                        // Entry writes are live in both
+                        // views (user ruling 2026-12-05
+                        // 12:43): the buttons speak, the
+                        // strip speaks, and their commits
+                        // land on the original entries
+                        // above. The strip's one unsafe
+                        // pick while switched (a historical
+                        // version of the PRESENTED line) is
+                        // arbitrated at the SwitchVersion
+                        // dispatch, not by greying the card.
+                        read_only: false,
                         versions: &versions,
                         entries: &entries,
                     }),

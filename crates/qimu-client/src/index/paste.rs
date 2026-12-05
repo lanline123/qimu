@@ -36,7 +36,12 @@ impl App {
             d.entry_sel.clear();
             d.confirm_remove_entry = None;
         }
-        self.commit_entries(es, "删除条目");
+        // The card 删除's sibling seat (user ruling
+        // 2026-12-05 12:43): the set is the original
+        // entries (current_entries), so this removal is
+        // an entry op — it passes while a switched view
+        // stands and re-applies the switch.
+        self.commit_entries_entry_op(es, "删除条目");
     }
 
     /// Copy / cut index entries through the PPT clipboard
