@@ -686,6 +686,55 @@ pub fn commit_index_entries(
     Ok(commit_id)
 }
 
+
+/// Read the current branch head. A branch without a commit returns None.
+pub fn get_index_branch_head(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+) -> rusqlite::Result<Option<String>> {
+    let head: Option<Option<String>> = conn.query_row(
+        "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
+        params![index_id,branch],
+        |r| r.get(0),
+    ).optional()?;
+    head.ok_or(rusqlite::Error::QueryReturnedNoRows).map(|value| value)
+}
+
+/// Read immutable commit metadata.
+pub fn get_index_commit(
+    conn: &Connection,
+    commit_id: &str,
+) -> rusqlite::Result<Option<ModuleIndexCommit>> {
+    conn.query_row(
+        "SELECT id,index_id,branch,parent_commit_id,author,message,created_ms
+         FROM module_index_commits WHERE id=?1",
+        params![commit_id],
+        |r| Ok(ModuleIndexCommit {
+            id: r.get(0)?,
+            index_id: r.get(1)?,
+            branch: r.get(2)?,
+            parent_commit_id: r.get(3)?,
+            author: r.get(4)?,
+            message: r.get(5)?,
+            created_ms: r.get(6)?,
+        }),
+    ).optional()
+}
+
+/// List branch names and their current heads for an index.
+pub fn list_index_branches(
+    conn: &Connection,
+    index_id: &str,
+) -> rusqlite::Result<Vec<(String,Option<String>)>> {
+    let mut stmt = conn.prepare(
+        "SELECT name,head_commit_id FROM module_index_branches
+         WHERE index_id=?1 ORDER BY name"
+    )?;
+    let rows = stmt.query_map(params![index_id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    rows.collect()
+}
+
 /// Read the exact entry sequence stored in an immutable commit.
 pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
     let mut stmt = conn.prepare(
@@ -1370,6 +1419,18 @@ impl crate::store::Store {
 
     pub fn read_module_index_entries(&self, commit_id: &str) -> Result<Vec<ModuleIndexEntry>, String> {
         read_index_entries(&self.conn, commit_id).map_err(|e| e.to_string())
+    }
+
+    pub fn get_module_index_branch_head(&self, index_id: &str, branch: &str) -> Result<Option<String>, String> {
+        get_index_branch_head(&self.conn, index_id, branch).map_err(|e| e.to_string())
+    }
+
+    pub fn get_module_index_commit(&self, commit_id: &str) -> Result<Option<ModuleIndexCommit>, String> {
+        get_index_commit(&self.conn, commit_id).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_index_branches(&self, index_id: &str) -> Result<Vec<(String,Option<String>)>, String> {
+        list_index_branches(&self.conn, index_id).map_err(|e| e.to_string())
     }
 
     pub fn commit_module_index_entries(
