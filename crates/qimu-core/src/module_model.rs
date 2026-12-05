@@ -714,6 +714,86 @@ pub fn get_resolved_version(conn: &Connection, version_id: &str) -> rusqlite::Re
     get_version(conn, &resolved)
 }
 
+/// Lenient version-number parse used only for read-time resolution. Missing
+/// trailing segments count as zero ("2.0" == 2.0.0, "3" == 3.0.0); a number
+/// that cannot be understood at all yields None, so one malformed stored
+/// number can never fail an entire resolution pass (ruling 2026-12-05
+/// 23:26). Number *generation* keeps using the strict parser in
+/// `next_module_number`.
+fn parse_version_number_lenient(number: &str) -> Option<SemVer> {
+    let trimmed = number.trim();
+    let body = trimmed
+        .strip_prefix('V')
+        .or_else(|| trimmed.strip_prefix('v'))
+        .unwrap_or(trimmed);
+    let mut parts = [0u64; 3];
+    let mut count = 0usize;
+    for segment in body.split('.') {
+        if count >= 3 { return None; }
+        parts[count] = segment.trim().parse::<u64>().ok()?;
+        count += 1;
+    }
+    if count == 0 { return None; }
+    Some(SemVer::new(parts[0], parts[1], parts[2]))
+}
+
+/// The follow-latest target for an index entry (handover §8.2; ruling
+/// 2026-12-05 23:26): the module's active formal version with the greatest
+/// version number. Consumed (tombstoned) versions never participate, and
+/// versions whose stored number cannot be parsed are skipped rather than
+/// failing the lookup. Ties on the parsed number break by creation time,
+/// then id, so the answer is deterministic.
+pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,module_id,kind,number,created_ms,position FROM module_versions
+         WHERE module_id=?1 AND kind='formal'
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)"
+    )?;
+    let rows = stmt.query_map(params![module_id], |r| {
+        let kind: String = r.get(2)?;
+        Ok(ModuleVersion {
+            id: r.get(0)?,
+            module_id: r.get(1)?,
+            kind: if kind == "draft" { VersionKind::Draft } else { VersionKind::Formal },
+            number: r.get(3)?,
+            created_ms: r.get(4)?,
+            position: r.get(5)?,
+        })
+    })?;
+    let mut best: Option<(SemVer, ModuleVersion)> = None;
+    for row in rows {
+        let version = row?;
+        let Some(parsed) = version.number.as_deref().and_then(parse_version_number_lenient) else { continue };
+        let replace = match &best {
+            None => true,
+            Some((best_number, best_version)) => {
+                parsed > *best_number
+                    || (parsed == *best_number
+                        && (version.created_ms, version.id.as_str())
+                            > (best_version.created_ms, best_version.id.as_str()))
+            }
+        };
+        if replace { best = Some((parsed, version)); }
+    }
+    Ok(best.map(|(_, version)| version))
+}
+
+/// Interpret an index entry's stored policy. Only an explicit latest policy
+/// ({"mode":"latest"}) follows the module's latest formal version; every
+/// other shape ({"mode":"locked"}, a missing mode, malformed JSON) is a
+/// fixed reference resolved by stable version ID (handover §8.1/§8.2).
+fn entry_policy_is_latest(policy_json: &str) -> bool {
+    if policy_json.trim() == "latest" { return true; }
+    serde_json::from_str::<serde_json::Value>(policy_json)
+        .ok()
+        .and_then(|value| {
+            value.get("mode")
+                .and_then(|mode| mode.as_str())
+                .map(|mode| mode.trim().eq_ignore_ascii_case("latest"))
+        })
+        .unwrap_or(false)
+}
+
 /// Build and validate a merge plan without writing anything. The subject
 /// determines the resulting identity, kind and (when formal) version number.
 pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite::Result<VersionMergePlan> {
@@ -1080,6 +1160,71 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
         entry_json: r.get(3)?,
     }))?;
     rows.collect()
+}
+
+/// Read a commit's entries with every version reference resolved to the
+/// version that is live *now* (handover §8), for both branch-head reads and
+/// historical-commit reads:
+/// - fixed entries resolve their stored version ID through the consumption
+///   tombstone chain (`resolve_version_id`), so a historical commit stays
+///   fully resolvable after merges without rewriting stored history;
+/// - follow-latest entries resolve to the module's current latest active
+///   formal version (`latest_active_formal_version`). If the module
+///   currently has no active formal version, they fall back to the stored
+///   ID's tombstone chain, so the reference still lands on a live version
+///   instead of dangling.
+/// The returned payload mirrors the stored entry_json with its embedded
+/// module_id/version_id updated to the resolved identity — the same shape
+/// the re-anchored head commits written by `merge_versions` carry. The
+/// stored commit is never modified; `read_index_entries` keeps returning
+/// it exactly as written.
+pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT module_id,version_id,language,policy_json,entry_json FROM module_index_entries
+         WHERE commit_id=?1 ORDER BY position"
+    )?;
+    let rows = stmt.query_map(params![commit_id], |r| Ok((
+        r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?,
+        r.get::<_,String>(3)?, r.get::<_,String>(4)?,
+    )))?.collect::<Result<Vec<_>,_>>()?;
+    drop(stmt);
+
+    let mut resolved_entries = Vec::with_capacity(rows.len());
+    for (module_id, version_id, language, policy_json, entry_json) in rows {
+        let resolved_id = if entry_policy_is_latest(&policy_json) {
+            match latest_active_formal_version(conn, &module_id)? {
+                Some(version) => version.id,
+                None => resolve_version_id(conn, &version_id)?,
+            }
+        } else {
+            resolve_version_id(conn, &version_id)?
+        };
+        let resolved_entry_json = if resolved_id == version_id {
+            entry_json
+        } else {
+            let resolved_module_id = get_version(conn, &resolved_id)?
+                .map(|version| version.module_id)
+                .unwrap_or(module_id);
+            match serde_json::from_str::<serde_json::Value>(&entry_json) {
+                Ok(mut payload) if payload.is_object() => {
+                    let object = payload.as_object_mut().expect("payload checked as object");
+                    object.insert("module_id".into(), serde_json::Value::String(resolved_module_id));
+                    object.insert("version_id".into(), serde_json::Value::String(resolved_id.clone()));
+                    payload.to_string()
+                }
+                // Non-object payloads carry no embedded identity; the
+                // entry's own version_id field above is authoritative.
+                _ => entry_json,
+            }
+        };
+        resolved_entries.push(ModuleIndexEntry {
+            version_id: resolved_id,
+            language,
+            policy_json,
+            entry_json: resolved_entry_json,
+        });
+    }
+    Ok(resolved_entries)
 }
 
 /// For every active branch head containing a consumed version, create a
@@ -1970,6 +2115,175 @@ mod tests {
             assert_eq!(list_versions(&conn,"m").unwrap().len(),1,"{case}");
         }
     }
+
+    fn insert_formal_version(conn: &Connection, module_id: &str, version_id: &str, number: &str, created_ms: i64, position: i64) {
+        conn.execute(
+            "INSERT INTO module_versions VALUES(?1,?2,'formal',?3,?4,?5)",
+            params![version_id, module_id, number, created_ms, position],
+        ).unwrap();
+    }
+
+    fn add_language_group(conn: &Connection, version_id: &str, language: &str) {
+        conn.execute(
+            "INSERT INTO module_language_contents VALUES(?1,?2,?3)",
+            params![format!("{version_id}-{language}"), version_id, language],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO module_page_groups VALUES(?1,?2)",
+            params![format!("{version_id}-{language}-group"), format!("{version_id}-{language}")],
+        ).unwrap();
+    }
+
+    #[test]
+    fn latest_entries_resolve_to_greatest_active_formal_number() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        add_language_group(&conn, "v200", "zh");
+        insert_formal_version(&conn, "m", "v150", "1.5.0", 3, 2);
+        add_language_group(&conn, "v150", "zh");
+        // A malformed stored number is skipped, never fatal to resolution.
+        insert_formal_version(&conn, "m", "vbad", "not-a-version", 4, 3);
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "v200");
+
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "v100".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"latest"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
+        assert_eq!(resolved[0].version_id, "v200");
+        let payload: serde_json::Value = serde_json::from_str(&resolved[0].entry_json).unwrap();
+        assert_eq!(payload["version_id"], "v200");
+        // The stored commit itself is never rewritten.
+        assert_eq!(read_index_entries(&conn, &commit).unwrap()[0].version_id, "v100");
+
+        // Consume 2.0.0 into the 1.5.0 subject: the greatest *active* formal
+        // number is now 1.5.0, for the current head and the old commit alike.
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: "v150".into(),
+            consumed_version_ids: vec!["v200".into()],
+        }).unwrap();
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "v150");
+        let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+        assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id, "v150");
+        assert_eq!(read_index_entries_resolved(&conn, &commit).unwrap()[0].version_id, "v150");
+        assert_eq!(read_index_entries(&conn, &commit).unwrap()[0].version_id, "v100");
+    }
+
+    #[test]
+    fn resolved_reads_follow_consumption_chains_for_fixed_entries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "va", "1.0.0", 1, 0);
+        add_language_group(&conn, "va", "zh");
+        insert_formal_version(&conn, "m", "vb", "2.0.0", 2, 1);
+        add_language_group(&conn, "vb", "zh");
+        insert_formal_version(&conn, "m", "vc", "3.0.0", 3, 2);
+        add_language_group(&conn, "vc", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "va".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"locked"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: "vb".into(),
+            consumed_version_ids: vec!["va".into()],
+        }).unwrap();
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: "vc".into(),
+            consumed_version_ids: vec!["vb".into()],
+        }).unwrap();
+        // Two consumption hops: va -> vb -> vc.
+        assert_eq!(resolve_version_id(&conn, "va").unwrap(), "vc");
+        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
+        assert_eq!(resolved[0].version_id, "vc");
+        let payload: serde_json::Value = serde_json::from_str(&resolved[0].entry_json).unwrap();
+        assert_eq!(payload["version_id"], "vc");
+        assert_eq!(payload["module_id"], "m");
+        // Stored history is immutable: the raw read still returns the original ID.
+        assert_eq!(read_index_entries(&conn, &commit).unwrap()[0].version_id, "va");
+    }
+
+    #[test]
+    fn fixed_entries_keep_resolving_by_id_after_a_formal_move_renumbers() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "vx", "1.0.0", 1, 0);
+        add_language_group(&conn, "vx", "zh");
+        insert_formal_version(&conn, "m", "vy", "2.0.0", 2, 1);
+        add_language_group(&conn, "vy", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "vx".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"locked"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        // A formal move renumbers the version but keeps its stable ID.
+        let moved = reorder_versions(&mut conn, "m", "vx",
+            &["vy".to_string(), "vx".to_string()], Some(Increment::Patch)).unwrap();
+        assert_eq!(moved.id, "vx");
+        assert_ne!(moved.number.as_deref(), Some("1.0.0"));
+        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
+        assert_eq!(resolved[0].version_id, "vx");
+        assert_eq!(
+            get_resolved_version(&conn, "vx").unwrap().unwrap().number,
+            moved.number,
+        );
+    }
+
+    #[test]
+    fn latest_resolution_selects_language_groups_inside_the_resolved_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        add_language_group(&conn, "v200", "zh");
+        add_language_group(&conn, "v200", "en");
+        append_page(&mut conn, "v100", "zh", "h-zh-100", "ZH 1.0", "").unwrap();
+        append_page(&mut conn, "v200", "zh", "h-zh-200", "ZH 2.0", "").unwrap();
+        append_page(&mut conn, "v200", "en", "h-en-1", "EN 1", "").unwrap();
+        append_page(&mut conn, "v200", "en", "h-en-2", "EN 2", "").unwrap();
+
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "v200".into(),
+                language: "en".into(),
+                policy_json: r#"{"mode":"latest"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
+        assert_eq!(resolved[0].version_id, "v200");
+        // Language groups are taken from inside the resolved version:
+        // its own English group has two pages, its Chinese group one.
+        let resolved_id = resolved[0].version_id.clone();
+        assert_eq!(list_pages(&conn, &resolved_id, "en").unwrap().len(), 2);
+        assert_eq!(list_pages(&conn, &resolved_id, "zh").unwrap().len(), 1);
+        // A missing requested language falls back within the same version.
+        let fallback = resolve_language(&conn, &resolved_id, "fr", &["zh".to_string()]).unwrap().unwrap();
+        assert_eq!(fallback.language, "zh");
+        assert_eq!(fallback.version_id, "v200");
+    }
 }
 
 
@@ -2212,6 +2526,14 @@ impl crate::store::Store {
 
     pub fn read_module_index_entries(&self, commit_id: &str) -> Result<Vec<ModuleIndexEntry>, String> {
         read_index_entries(&self.conn, commit_id).map_err(|e| e.to_string())
+    }
+
+    pub fn read_module_index_entries_resolved(&self, commit_id: &str) -> Result<Vec<ModuleIndexEntry>, String> {
+        read_index_entries_resolved(&self.conn, commit_id).map_err(|e| e.to_string())
+    }
+
+    pub fn latest_active_formal_module_version(&self, module_id: &str) -> Result<Option<ModuleVersion>, String> {
+        latest_active_formal_version(&self.conn, module_id).map_err(|e| e.to_string())
     }
 
     pub fn get_module_index_branch_head(&self, index_id: &str, branch: &str) -> Result<Option<String>, String> {
