@@ -117,6 +117,14 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_versions_v2(module_id, number) WHERE kind='formal';
          CREATE INDEX IF NOT EXISTS module_versions_v2_module
             ON module_versions_v2(module_id, created_ms);
+         CREATE TABLE IF NOT EXISTS module_version_consumptions_v2 (
+            version_id TEXT PRIMARY KEY REFERENCES module_versions_v2(id) ON DELETE RESTRICT,
+            survivor_version_id TEXT NOT NULL REFERENCES module_versions_v2(id) ON DELETE RESTRICT,
+            consumed_ms INTEGER NOT NULL,
+            CHECK(version_id<>survivor_version_id)
+         );
+         CREATE INDEX IF NOT EXISTS module_version_consumptions_v2_survivor
+            ON module_version_consumptions_v2(survivor_version_id);
          CREATE TABLE IF NOT EXISTS module_language_contents_v2 (
             id TEXT PRIMARY KEY,
             version_id TEXT NOT NULL REFERENCES module_versions_v2(id) ON DELETE CASCADE,
@@ -419,6 +427,34 @@ pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<Modul
     ).optional()
 }
 
+
+/// Resolve a consumed historical version identity to its surviving version.
+/// Consumption rows are tombstones, not independently manageable versions:
+/// they keep immutable historical index commits resolvable without retaining
+/// the consumed object as an active module version.
+pub fn resolve_version_id(conn: &Connection, version_id: &str) -> rusqlite::Result<String> {
+    let mut current = version_id.to_string();
+    for _ in 0..64 {
+        let next: Option<String> = conn.query_row(
+            "SELECT survivor_version_id FROM module_version_consumptions_v2 WHERE version_id=?1",
+            params![current],
+            |r| r.get(0),
+        ).optional()?;
+        match next {
+            Some(id) if id != current => current = id,
+            Some(_) => return Err(rusqlite::Error::InvalidParameterName("version consumption cycle detected".into())),
+            None => return Ok(current),
+        }
+    }
+    Err(rusqlite::Error::InvalidParameterName("version consumption chain is too deep".into()))
+}
+
+/// Load the active version reached by a possibly historical version identity.
+pub fn get_resolved_version(conn: &Connection, version_id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
+    let resolved = resolve_version_id(conn, version_id)?;
+    get_version(conn, &resolved)
+}
+
 /// Build and validate a merge plan without writing anything. The subject
 /// determines the resulting identity, kind and (when formal) version number.
 pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite::Result<VersionMergePlan> {
@@ -433,6 +469,9 @@ pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite:
             return Err(rusqlite::Error::InvalidParameterName("duplicate or self merge source".into()));
         }
         let source = get_version(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if resolve_version_id(conn, &source.id)? != source.id {
+            return Err(rusqlite::Error::InvalidParameterName("a consumed version cannot be merged again".into()));
+        }
         consumed.push(id.clone());
     }
     Ok(VersionMergePlan {
@@ -551,7 +590,11 @@ pub fn merge_versions(
         )?;
     }
     for source_id in &plan.consumed_version_ids {
-        tx.execute("DELETE FROM module_versions_v2 WHERE id=?1",params![source_id])?;
+        tx.execute(
+            "INSERT INTO module_version_consumptions_v2(version_id,survivor_version_id,consumed_ms)
+             VALUES(?1,?2,?3)",
+            params![source_id,plan.survivor_version_id,crate::auth::now_ms()],
+        )?;
     }
     tx.commit()?;
     Ok(VersionMergeOutcome {
@@ -738,6 +781,7 @@ pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec
     let mut stmt = conn.prepare(
         "SELECT id,module_id,kind,number,created_ms
          FROM module_versions_v2 WHERE module_id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions_v2 c WHERE c.version_id=module_versions_v2.id)
          ORDER BY created_ms,id"
     )?;
     let rows = stmt.query_map(params![module_id], |r| {
@@ -1032,7 +1076,9 @@ mod tests {
         let subject=get_version(&conn,"subject").unwrap().unwrap();
         assert_eq!(subject.kind,VersionKind::Formal);
         assert_eq!(subject.number.as_deref(),Some("2.4"));
-        assert!(get_version(&conn,"source").unwrap().is_none());
+        assert!(get_version(&conn,"source").unwrap().is_some());
+        assert_eq!(resolve_version_id(&conn,"source").unwrap(),"subject");
+        assert!(!list_versions(&conn,"module-b").unwrap().iter().any(|v| v.id=="source"));
         let zh: i64=conn.query_row(
             "SELECT COUNT(*) FROM module_pages_v2 p JOIN module_page_groups_v2 g ON g.id=p.group_id
              JOIN module_language_contents_v2 l ON l.id=g.language_content_id
