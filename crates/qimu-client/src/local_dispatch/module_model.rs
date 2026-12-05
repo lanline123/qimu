@@ -277,6 +277,80 @@ mod tests {
     }
 
     #[test]
+    fn local_version_routes_formalize_move_without_changing_identity_and_merge_by_subject() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Lifecycle module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+
+        let draft_a = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_b = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        assert_ne!(draft_a["id"], draft_b["id"], "each new draft must be an independent version object");
+        assert_eq!(draft_a["number"], Value::Null);
+        assert_eq!(draft_b["number"], Value::Null);
+
+        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        assert_eq!(formal_a["id"], draft_a["id"], "formalization must preserve the draft identity");
+        assert_eq!(formal_b["id"], draft_b["id"]);
+        assert_eq!(formal_a["kind"], "formal");
+
+        // A drop that does not change the order is a no-op, not a new
+        // formal release. A real move keeps the ID and obtains a new number.
+        let before = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
+        let unchanged_order = before.iter().map(|v| v["id"].clone()).collect::<Vec<_>>();
+        let no_op = call(&local, "POST", &["v1","modules",module_id,"versions","reorder"], "", json!({
+            "moved_version_id":formal_a["id"],"ordered_version_ids":unchanged_order
+        }))["version"].clone();
+        assert_eq!(no_op["number"], formal_a["number"]);
+        let moved_order = vec![formal_b["id"].clone(), formal_a["id"].clone()];
+        let moved = call(&local, "POST", &["v1","modules",module_id,"versions","reorder"], "", json!({
+            "moved_version_id":formal_a["id"],"ordered_version_ids":moved_order,"increment":"minor"
+        }))["version"].clone();
+        assert_eq!(moved["id"], formal_a["id"]);
+        assert_ne!(moved["number"], formal_a["number"]);
+
+        // Draft as merge subject consumes a formal source but remains a
+        // draft and keeps the subject ID.
+        let draft_subject = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
+            "subject_version_id":draft_subject["id"],"consumed_version_ids":[moved["id"]]
+        }))["outcome"].clone();
+        assert_eq!(draft_merge["survivor_version_id"], draft_subject["id"]);
+        let active_after_draft_merge = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
+        let survivor = active_after_draft_merge.iter().find(|v| v["id"] == draft_subject["id"]).unwrap();
+        assert_eq!(survivor["kind"], "draft");
+        assert_eq!(survivor["number"], Value::Null);
+        assert!(!active_after_draft_merge.iter().any(|v| v["id"] == moved["id"]));
+
+        // Formal as merge subject consumes a draft source but retains its
+        // formal number and identity.
+        let formal_subject_draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_subject = call(&local, "POST", &["v1","module-versions",formal_subject_draft["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"major"
+        }))["version"].clone();
+        let draft_source = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_number = formal_subject["number"].clone();
+        let formal_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
+            "subject_version_id":formal_subject["id"],"consumed_version_ids":[draft_source["id"]]
+        }))["outcome"].clone();
+        assert_eq!(formal_merge["survivor_version_id"], formal_subject["id"]);
+        let active_after_formal_merge = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
+        let formal_survivor = active_after_formal_merge.iter().find(|v| v["id"] == formal_subject["id"]).unwrap();
+        assert_eq!(formal_survivor["kind"], "formal");
+        assert_eq!(formal_survivor["number"], formal_number);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn local_module_and_index_routes_use_the_canonical_model() {
         let root = root();
         let local = LocalStore::open(&root).unwrap();
