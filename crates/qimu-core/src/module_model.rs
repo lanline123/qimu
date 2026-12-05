@@ -1175,7 +1175,7 @@ mod tests {
     fn failed_merge_rolls_back_without_consuming_any_source() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('subject','m','draft',NULL,1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('source','m','formal','1.0',2)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh')",[]).unwrap();
@@ -1205,7 +1205,7 @@ mod tests {
     fn draft_formalization_is_explicit_and_numbers_remain_unique() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
         let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
         assert_eq!(draft.kind, VersionKind::Draft);
         let formal = formalize_version(&mut conn, &draft.id, " 1.2 ").unwrap();
@@ -1220,7 +1220,7 @@ mod tests {
     fn page_order_is_a_complete_permutation_and_delete_compacts_positions() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lang_id, group_id) in [("lc","pg")] {
             conn.execute("INSERT INTO module_language_contents VALUES(?1,'v','zh')", [lang_id]).unwrap();
@@ -1245,7 +1245,7 @@ mod tests {
     fn deleting_one_language_removes_its_correspondence_only() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lc, group, lang) in [("zh-lc","zh-pg","zh"),("ja-lc","ja-pg","ja"),("en-lc","en-pg","en")] {
             conn.execute("INSERT INTO module_language_contents VALUES(?1,'v',?2)", params![lc,lang]).unwrap();
@@ -1336,7 +1336,7 @@ mod tests {
         ] {
             let mut conn=Connection::open_in_memory().unwrap();
             install(&conn).unwrap();
-            conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
+            conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
             let subject_number = if subject_kind == VersionKind::Formal { Some("3.7") } else { None };
             let source_number = if source_kind == VersionKind::Formal { Some("8.2") } else { None };
             let subject=create_version(&conn,"m",subject_kind,subject_number).unwrap().id;
