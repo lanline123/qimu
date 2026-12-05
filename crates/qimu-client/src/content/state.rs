@@ -48,6 +48,7 @@ pub(crate) struct ContentState {
     pub(crate) module_pending_formalize: Option<String>,
     pub(crate) module_pending_move: Option<(String, String, Vec<String>)>,
     pub(crate) module_merge_source: Option<String>,
+    pub(crate) module_drag_payload: Option<(String, String)>,
     /// Deferred host-frame restore of the bind session
     /// (user ruling 2026-12-03): the wall entry pops the
     /// unit frame the #105 light was floating over, and the
@@ -76,6 +77,7 @@ impl Default for ContentState {
             module_pending_formalize: None,
             module_pending_move: None,
             module_merge_source: None,
+            module_drag_payload: None,
             bind_host_restore: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
