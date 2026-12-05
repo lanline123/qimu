@@ -1369,6 +1369,37 @@ mod tests {
 
 
     #[test]
+    fn deleting_versions_never_removes_the_last_active_formal_version() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",
+            []
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position)
+             VALUES('formal-a','m','formal','1.0.0',1,0),
+                   ('draft-a','m','draft',NULL,2,1)",
+            []
+        ).unwrap();
+
+        assert!(delete_version(&mut conn,"formal-a").is_err());
+        assert!(get_version(&conn,"formal-a").unwrap().is_some());
+
+        delete_version(&mut conn,"draft-a").unwrap();
+        assert!(get_version(&conn,"draft-a").unwrap().is_none());
+
+        conn.execute(
+            "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position)
+             VALUES('formal-b','m','formal','1.1.0',3,1)",
+            []
+        ).unwrap();
+        delete_version(&mut conn,"formal-a").unwrap();
+        assert!(get_version(&conn,"formal-a").unwrap().is_none());
+        assert!(get_version(&conn,"formal-b").unwrap().is_some());
+    }
+
+    #[test]
     fn disposable_schema_version_change_rebuilds_canonical_tables() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
