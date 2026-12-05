@@ -66,7 +66,13 @@ fn module_for_access(st: &St, user: &UserRec, module_id: &str, cap: &str) -> Res
         let store = st.store.lock().unwrap();
         store.get_module_record(module_id).map_err(bad)?.ok_or_else(not_found)?
     };
-    need_cap(st, user, &module.group_id, cap)?;
+    if cap == "read" {
+        let visible = st.store.lock().unwrap()
+            .can_see_group(user, &module.group_id).map_err(bad)?;
+        if !visible { return Err(forbidden()); }
+    } else {
+        need_cap(st, user, &module.group_id, cap)?;
+    }
     Ok(module)
 }
 
@@ -74,10 +80,13 @@ pub(crate) async fn list_modules_v2(State(st): State<St>, headers: HeaderMap) ->
     let user = auth(&st, &headers)?;
     let modules = {
         let store = st.store.lock().unwrap();
-        store.list_module_records().map_err(bad)?
-            .into_iter()
-            .filter(|m| !m.group_id.is_empty() && store.can_see_group(&user, &m.group_id).unwrap_or(false))
-            .collect::<Vec<_>>()
+        let mut visible = Vec::new();
+        for module in store.list_module_records().map_err(bad)? {
+            if !module.group_id.is_empty() && store.can_see_group(&user, &module.group_id).map_err(bad)? {
+                visible.push(module);
+            }
+        }
+        visible
     };
     Ok(Json(json!({ "modules": modules })))
 }
