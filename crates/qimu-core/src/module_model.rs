@@ -7,7 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -152,7 +152,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             CHECK((kind='draft' AND number IS NULL) OR
                   (kind='formal' AND number IS NOT NULL AND length(number)>0))
          );
-         CREATE UNIQUE INDEX IF NOT EXISTS module_versions_formal_number
+         CREATE INDEX IF NOT EXISTS module_versions_formal_number
             ON module_versions(module_id, number) WHERE kind='formal';
          CREATE INDEX IF NOT EXISTS module_versions_module
             ON module_versions(module_id, created_ms);
@@ -164,6 +164,32 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_version_consumptions_survivor
             ON module_version_consumptions(survivor_version_id);
+         CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_insert
+         BEFORE INSERT ON module_versions
+         WHEN NEW.kind='formal'
+           AND EXISTS (
+             SELECT 1 FROM module_versions v
+             WHERE v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
+               AND NOT EXISTS (
+                 SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id
+               )
+           )
+         BEGIN
+           SELECT RAISE(ABORT,'formal version number already in use');
+         END;
+         CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_update
+         BEFORE UPDATE OF module_id,kind,number ON module_versions
+         WHEN NEW.kind='formal'
+           AND EXISTS (
+             SELECT 1 FROM module_versions v
+             WHERE v.id<>NEW.id AND v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
+               AND NOT EXISTS (
+                 SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id
+               )
+           )
+         BEGIN
+           SELECT RAISE(ABORT,'formal version number already in use');
+         END;
          CREATE TABLE IF NOT EXISTS module_language_contents (
             id TEXT PRIMARY KEY,
             version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE CASCADE,
@@ -1093,6 +1119,18 @@ pub fn formalize_version(
     if current.kind != VersionKind::Draft || resolve_version_id(&tx, version_id)? != version_id {
         return Err(rusqlite::Error::InvalidParameterName("only an active draft can be formalized".into()));
     }
+    let number_in_use: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM module_versions v
+            WHERE v.module_id=?1 AND v.number=?2 AND v.kind='formal'
+              AND NOT EXISTS(SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+        )",
+        params![current.module_id,number],
+        |r| r.get(0),
+    )?;
+    if number_in_use {
+        return Err(rusqlite::Error::InvalidParameterName("formal version number already in use".into()));
+    }
     tx.execute(
         "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
         params![version_id, number],
@@ -1391,6 +1429,29 @@ mod tests {
         let second = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
         assert!(formalize_version(&mut conn, &second.id, "1.2").is_err());
         assert_eq!(get_version(&conn, &second.id).unwrap().unwrap().kind, VersionKind::Draft);
+    }
+
+    #[test]
+    fn consumed_formal_version_releases_number_for_reuse() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','m','formal','2.0',1),('source','m','formal','1.2',2)",[]).unwrap();
+        let duplicate=conn.execute(
+            "INSERT INTO module_versions VALUES('duplicate','m','formal','1.2',3)",[]
+        );
+        assert!(duplicate.is_err(),"an active formal number cannot be duplicated");
+        conn.execute(
+            "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms) VALUES('source','subject',4)",[]
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO module_versions VALUES('replacement','m','formal','1.2',5)",[]
+        ).unwrap();
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM module_versions WHERE module_id='m' AND number='1.2'",[],|r|r.get::<_,i64>(0)).unwrap(),
+            2,
+            "consumed tombstone and active replacement may retain the same business number"
+        );
     }
 
     #[test]
