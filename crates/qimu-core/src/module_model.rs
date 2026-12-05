@@ -548,6 +548,41 @@ pub fn append_page(
     Ok(page)
 }
 
+/// Import an existing shared page entity into a module language group.
+/// The page id is supplied by the shared page store, so its binary package
+/// and identity remain the same across legacy and canonical references.
+pub fn append_imported_page(
+    conn: &mut Connection,
+    version_id: &str,
+    language: &str,
+    page_id: &str,
+    content_hash: &str,
+    title: &str,
+    description: &str,
+) -> rusqlite::Result<Page> {
+    let tx = conn.transaction()?;
+    let (_, group) = ensure_language_group(&tx, version_id, language)?;
+    let now = crate::auth::now_ms();
+    tx.execute(
+        "INSERT OR IGNORE INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?5)",
+        params![page_id,content_hash,title,description,now],
+    )?;
+    let position: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
+        params![group.id], |r| r.get(0),
+    )?;
+    let reference_id = crate::auth::new_id("pref");
+    tx.execute(
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![reference_id,group.id,page_id,position,now],
+    )?;
+    let page = page_by_reference(&tx,&reference_id)?;
+    tx.commit()?;
+    Ok(page)
+}
+
 /// Add another use of an existing global page entity. Ordinary drag/drop and
 /// module-version copying use this path; the source page is never cloned.
 pub fn reference_page(
@@ -1963,6 +1998,20 @@ impl crate::store::Store {
     ) -> Result<ModuleVersion, String> {
         reorder_versions(&mut self.conn, module_id, moved_version_id, ordered_version_ids, increment)
             .map_err(|e| e.to_string())
+    }
+
+    pub fn append_imported_module_page(
+        &mut self,
+        version_id: &str,
+        language: &str,
+        page_id: &str,
+        content_hash: &str,
+        title: &str,
+        description: &str,
+    ) -> Result<Page, String> {
+        module_model::append_imported_page(
+            &mut self.conn, version_id, language, page_id, content_hash, title, description
+        ).map_err(db_err)
     }
 
     pub fn append_module_page(
