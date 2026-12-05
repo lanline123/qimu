@@ -708,10 +708,10 @@ impl App {
         }
     }
 
-    /// The binding-collapse set of the version wall (user
-    /// ruling 2026-12-03): versions joined by page bindings
-    /// — either direction, version-level connected
-    /// components over the same edges bound_langs_of reads
+    /// The binding-collapse set of the version wall:
+    /// versions joined by REAL page binding rows — either
+    /// direction, version-level connected components over
+    /// the same edges bound_langs_of reads
     /// (missing-translation marks are not bindings) — form
     /// a group, and inside a group only the versions of the
     /// group's highest-priority language stay on the wall;
@@ -720,26 +720,40 @@ impl App {
     /// back). Versions bound only to versions of OTHER
     /// blocks keep all their local cards: an outside end
     /// cannot collapse a card it does not share the wall
-    /// with. Since the fold-consistency ruling of the same
-    /// day (17:01), the components also take the
-    /// block-level counterpart edges: published versions of
-    /// THIS block carrying the same number in different
-    /// languages are counterparts by the binding
-    /// same-number rule, so a line the dual-route absorb
-    /// landed without page binding rows folds with its
-    /// same-number siblings exactly as if its pages were
-    /// bound. And since the block-pair display line (user
-    /// ruling 2026-12-03), the components take the wider
-    /// block-level edge as well: ANY two published versions
-    /// of this block in different languages are
-    /// counterparts, number or no number — the absorb
-    /// keeps the SOURCE block's number, which usually
-    /// differs from this block's, so the same-number layer
-    /// alone left its line unfolded. Returns the version
-    /// ids to hide.
+    /// with.
+    ///
+    /// NOTHING else folds a card (user ruling 2026-12-05,
+    /// the rows-only follow-up to the positional
+    /// derivation's removal): the block-level counterpart
+    /// edges the 2026-12-03 rulings once added to this
+    /// set — published siblings carrying the same number,
+    /// then any two published versions of the block in
+    /// different languages — are retired with the rest of
+    /// the block-pair display model. A shared number is
+    /// not a binding: bound counterparts share a number,
+    /// but stock versions can carry the same number
+    /// unbound, and an unbound foreign version (a
+    /// formalized translation draft, say) stands on its
+    /// own card, taking its seat in the flat wall by
+    /// number and language priority like any other
+    /// version. Returns the version ids to hide.
     fn hist_collapsed_versions(
         &self,
         st: &UnitState,
+        rows: &[RendRow],
+        priority_order: &[String],
+    ) -> std::collections::HashSet<String> {
+        Self::collapsed_version_ids(&st.bindings, rows, priority_order)
+    }
+
+    /// The pure fold computation behind
+    /// `hist_collapsed_versions`, split out so the wall's
+    /// regression tests can drive it without an App: the
+    /// union-find over the real binding rows, then the
+    /// keeper rule (inside a component, only the
+    /// highest-priority language's versions stay).
+    fn collapsed_version_ids(
+        bindings: &[Value],
         rows: &[RendRow],
         priority_order: &[String],
     ) -> std::collections::HashSet<String> {
@@ -790,7 +804,7 @@ impl App {
         }
         let mut joined: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for b in &st.bindings {
+        for b in bindings {
             if s(b, "kind") == "missing" || i(b, "to_slot") < 0 {
                 continue;
             }
@@ -808,106 +822,6 @@ impl App {
             let (rf, rt) = (uf_find(&mut parent, &f), uf_find(&mut parent, &t));
             if rf != rt {
                 parent.insert(rf, rt);
-            }
-        }
-        // Block-level counterpart edges (user ruling
-        // 2026-12-03 17:01): published versions of this
-        // block with the same number in different languages
-        // are counterparts — the same same-number-first
-        // pairing block_positional_counterpart resolves by
-        // (the number IS the pairing key here, so no second
-        // selection rule is needed). Only published,
-        // parseably numbered versions take part: drafts
-        // carry no number since the 2026-12-03 ruling and
-        // never fold on this layer, and an unparseable
-        // number string proves nothing (no 0.0.0 fallback —
-        // a real 0.0.0 parses and still counts). Versions
-        // of one number in the SAME language get no edge:
-        // they are one line's parallel renditions, not
-        // counterparts.
-        let mut by_number: std::collections::HashMap<
-            qimu_core::semver::SemVer,
-            Vec<(String, String)>,
-        > = std::collections::HashMap::new();
-        for row in rows {
-            for v in &row.versions {
-                if s(v, "status") != "normal" {
-                    continue;
-                }
-                let Ok(num) =
-                    qimu_core::semver::SemVer::parse(&s(v, "semver"))
-                else {
-                    continue;
-                };
-                let code = lang_code_of(&hist_version_lang(v, &row.lang));
-                by_number
-                    .entry(num)
-                    .or_default()
-                    .push((s(v, "id"), code));
-            }
-        }
-        for group in by_number.values() {
-            for (i, (id_a, code_a)) in group.iter().enumerate() {
-                for (id_b, code_b) in &group[i + 1..] {
-                    if code_a == code_b {
-                        continue;
-                    }
-                    joined.insert(id_a.clone());
-                    joined.insert(id_b.clone());
-                    let (ra, rb) =
-                        (uf_find(&mut parent, id_a), uf_find(&mut parent, id_b));
-                    if ra != rb {
-                        parent.insert(ra, rb);
-                    }
-                }
-            }
-        }
-        // Block-level language-line edges (block-pair
-        // display line, user ruling 2026-12-03): the
-        // same-number layer above pairs only versions
-        // that share a number, but under the
-        // block-counterpart model any two published
-        // lines of one block are counterparts — a line
-        // the dual-route absorb landed carries the
-        // source block's number, usually not this
-        // block's, so it folded with nothing. Published
-        // versions of this block in different languages
-        // therefore join one component here, number or
-        // no number; the keeper rule below (the
-        // highest-priority language of the component
-        // stays) is unchanged. Only published versions
-        // take part: drafts carry no number since the
-        // 2026-12-03 ruling and are no line's published
-        // head, so they never fold on this layer. A
-        // version whose language cannot be read defaults
-        // to Chinese — the core's `binding_lang_of`
-        // caliber — so an unstamped Chinese line never
-        // folds against itself.
-        let mut published: Vec<(String, String)> = Vec::new();
-        for row in rows {
-            for v in &row.versions {
-                if s(v, "status") != "normal" {
-                    continue;
-                }
-                let mut code = lang_code_of(&hist_version_lang(v, &row.lang));
-                if code.is_empty() {
-                    code = "zh".to_string();
-                }
-                published.push((s(v, "id"), code));
-            }
-        }
-        for (i, (id_a, code_a)) in published.iter().enumerate() {
-            for (id_b, code_b) in &published[i + 1..] {
-                if code_a == code_b {
-                    continue;
-                }
-                joined.insert(id_a.clone());
-                joined.insert(id_b.clone());
-                let (ra, rb) =
-                    (uf_find(&mut parent, id_a), uf_find(&mut parent, id_b));
-                if ra != rb {
-                    parent.insert(ra, rb);
-                }
             }
         }
         let mut group_min: std::collections::HashMap<String, usize> =
@@ -3730,6 +3644,114 @@ mod tests {
         assert!(
             thumbs_rect.max.y < caption_rect.min.y,
             "thumbs={thumbs_rect:?}, caption={caption_rect:?}"
+        );
+    }
+
+    // The fold set under the rows-only caliber (user
+    // ruling 2026-12-05): only REAL page binding rows join
+    // versions into a fold group — a shared number is not
+    // a binding, and neither is sharing a block.
+    fn fold_rows() -> Vec<RendRow> {
+        rendition_rows(&json!({"renditions": [
+            {"rendition": {"id": "r-zh", "form": "deck", "lang": "zh"}, "versions": [
+                {"id": "zh3", "status": "normal", "semver": "3.0.0", "lang": "zh"},
+                {"id": "zh2", "status": "normal", "semver": "2.0.0", "lang": "zh"},
+                {"id": "zh1", "status": "normal", "semver": "1.0.0", "lang": "zh"}
+            ]},
+            {"rendition": {"id": "r-en", "form": "deck", "lang": "en"}, "versions": [
+                {"id": "en2", "status": "normal", "semver": "2.0.0", "lang": "en"},
+                {"id": "en1", "status": "normal", "semver": "1.0.0", "lang": "en"}
+            ]}
+        ]}))
+    }
+
+    fn fold_hidden(
+        bindings: &[Value],
+        rows: &[RendRow],
+    ) -> std::collections::HashSet<String> {
+        let priority = vec!["zh".to_string(), "en".to_string()];
+        App::collapsed_version_ids(bindings, rows, &priority)
+    }
+
+    #[test]
+    fn formalized_foreign_version_without_binding_rows_keeps_its_card() {
+        // The user's shape: a multi-version Chinese block,
+        // an English version formalized into it, and not
+        // one binding row — nothing folds, so the English
+        // versions stand on the wall in their own
+        // language-priority seats.
+        let rows = fold_rows();
+        let hidden = fold_hidden(&[], &rows);
+        assert!(
+            hidden.is_empty(),
+            "nothing is bound, nothing folds: {hidden:?}"
+        );
+    }
+
+    #[test]
+    fn collapse_folds_only_the_really_bound_pair() {
+        // One real row binds zh2 <-> en1: exactly that pair
+        // folds (the lower-priority end leaves the wall);
+        // the Chinese siblings and the unbound English
+        // sibling keep their cards.
+        let rows = fold_rows();
+        let bindings = vec![json!({
+            "id": "b1",
+            "from_version_id": "zh2",
+            "from_slot": 0,
+            "to_version_id": "en1",
+            "to_slot": 0,
+            "lang": "en"
+        })];
+        let hidden = fold_hidden(&bindings, &rows);
+        assert_eq!(
+            hidden,
+            std::collections::HashSet::from(["en1".to_string()]),
+            "only the bound pair folds: {hidden:?}"
+        );
+    }
+
+    #[test]
+    fn same_number_without_a_binding_row_does_not_fold() {
+        // zh and en both carry 1.0.0 and nothing binds
+        // them: a shared number is not a binding (bound
+        // counterparts share a number, but stock versions
+        // can carry the same number unbound), so neither
+        // version folds into the other.
+        let rows = rendition_rows(&json!({"renditions": [
+            {"rendition": {"id": "r-zh", "form": "deck", "lang": "zh"}, "versions": [
+                {"id": "zh1", "status": "normal", "semver": "1.0.0", "lang": "zh"}
+            ]},
+            {"rendition": {"id": "r-en", "form": "deck", "lang": "en"}, "versions": [
+                {"id": "en1", "status": "normal", "semver": "1.0.0", "lang": "en"}
+            ]}
+        ]}));
+        let hidden = fold_hidden(&[], &rows);
+        assert!(
+            hidden.is_empty(),
+            "same number, no row, no fold: {hidden:?}"
+        );
+    }
+
+    #[test]
+    fn missing_translation_mark_does_not_fold() {
+        // A missing-translation mark names a counterpart
+        // the version does NOT have; it is not a binding
+        // row and folds nothing.
+        let rows = fold_rows();
+        let bindings = vec![json!({
+            "id": "m1",
+            "from_version_id": "zh2",
+            "from_slot": 0,
+            "to_version_id": "en1",
+            "to_slot": -1,
+            "kind": "missing",
+            "lang": "en"
+        })];
+        let hidden = fold_hidden(&bindings, &rows);
+        assert!(
+            hidden.is_empty(),
+            "a missing mark is not a binding: {hidden:?}"
         );
     }
 }
