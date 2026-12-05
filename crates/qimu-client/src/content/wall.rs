@@ -349,11 +349,23 @@ impl App {
         }
     }
 
-    /// PR11 canonical #30/#31 workspace. The legacy wall remains
-    /// available behind the back action while the new module/page-group
-    /// migration proceeds. All writes use canonical module-model routes.
+    /// PR11 canonical #30/#31 workspace — since the phase-4
+    /// switch (line Q) the #30 wall's default face. The legacy
+    /// wall remains available behind the back action while the
+    /// new module/page-group migration proceeds. All writes use
+    /// canonical module-model routes.
     fn module_workspace_ui(&mut self, ui: &mut egui::Ui) {
-        let modules = self.call_work("GET", "/v1/modules", None)
+        // The list read carries each module's follow-latest card
+        // presentation, resolved per language (line A2): the
+        // requested language is the content-language priority's
+        // head — the same first choice the legacy wall's cover
+        // walk takes.
+        let requested_language = self
+            .lang_priority_codes()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "zh".to_string());
+        let modules = self.call_work("GET", &format!("/v1/modules?language={requested_language}"), None)
             .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
             .unwrap_or_default();
 
@@ -362,6 +374,7 @@ impl App {
                 self.content.module_workspace = false;
                 self.content.module_selected_id = None;
                 self.content.module_merge_source = None;
+                self.content.module_merge_module_source = None;
             }
             ui.add_space(12.0);
             ui.heading("模块与版本（新基座）");
@@ -400,17 +413,88 @@ impl App {
         ui.columns(2, |cols| {
             cols[0].set_min_width(260.0);
             cols[0].heading(format!("模块列表（{}）", modules.len()));
+            if let Some(source) = self.content.module_merge_module_source.clone() {
+                let source_name = modules.iter().find(|m| s(m, "id") == source)
+                    .map(|m| s(m, "name")).filter(|n| !n.is_empty())
+                    .unwrap_or(source);
+                cols[0].horizontal(|ui| {
+                    ui.label(format!("模块合并来源：{source_name}（点目标模块的「合并到此模块」完成合并）"));
+                    if ui.small_button("取消").clicked() { self.content.module_merge_module_source = None; }
+                });
+            }
             egui::ScrollArea::vertical().id_salt("canonical-module-list").show(&mut cols[0], |ui| {
                 for module in &modules {
                     let id = s(module, "id");
                     let selected = self.content.module_selected_id.as_deref() == Some(id.as_str());
-                    let label = if selected {
-                        egui::RichText::new(s(module, "name")).strong().color(palette_color(ACCENT_DEEP))
-                    } else { egui::RichText::new(s(module, "name")) };
-                    if ui.selectable_label(selected, label).clicked() {
-                        self.content.module_selected_id = Some(id);
-                        self.content.module_merge_source = None;
-                    }
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        let label = if selected {
+                            egui::RichText::new(s(module, "name")).strong().color(palette_color(ACCENT_DEEP))
+                        } else { egui::RichText::new(s(module, "name")) };
+                        if ui.selectable_label(selected, label).clicked() {
+                            self.content.module_selected_id = Some(id.clone());
+                            self.content.module_merge_source = None;
+                        }
+                        // Card face (line Q): the module's
+                        // follow-latest presentation, resolved
+                        // per language by the list read (line A2
+                        // semantics). A fallback presentation
+                        // wears the shared fallback mark (ruling
+                        // 2026-12-06 00:19: one mark for both
+                        // fallback kinds).
+                        let res = module.get("latest_resolution").cloned().unwrap_or(Value::Null);
+                        if res.is_object() {
+                            let number = res.get("number").and_then(Value::as_str).unwrap_or("—");
+                            let language = s(&res, "language");
+                            let pages = res.get("page_count").and_then(Value::as_u64).unwrap_or(0);
+                            let fell_back = res.get("fell_back").and_then(Value::as_bool).unwrap_or(false);
+                            ui.label(if fell_back {
+                                format!("最新正式版 v{number} · {language} · {pages} 页（缺译）")
+                            } else {
+                                format!("最新正式版 v{number} · {language} · {pages} 页")
+                            });
+                        } else {
+                            let drafts = module.get("draft_count").and_then(Value::as_u64).unwrap_or(0);
+                            ui.label(if drafts > 0 {
+                                format!("暂无正式版 · 草稿 {drafts}")
+                            } else {
+                                "暂无正式版".to_string()
+                            });
+                        }
+                        // Module-level merge (line M route): the
+                        // source module's versions all transfer
+                        // into the target as drafts and the source
+                        // dissolves. No renumber prompt — a module
+                        // merge never asks (ruling 2026-12-05
+                        // 23:52).
+                        ui.horizontal(|ui| {
+                            if self.content.module_merge_module_source.as_deref() == Some(id.as_str()) {
+                                ui.label("待合并来源");
+                            } else if self.content.module_merge_module_source.is_some() {
+                                if ui.small_button("合并到此模块").clicked() {
+                                    let source = self.content.module_merge_module_source.clone().unwrap_or_default();
+                                    match self.call_work("POST", "/v1/modules/merge", Some(json!({
+                                        "source_module_id": source, "target_module_id": id
+                                    }))) {
+                                        Ok(v) => {
+                                            let outcome = v.get("outcome").cloned().unwrap_or(Value::Null);
+                                            let moved = outcome.get("transferred_version_ids")
+                                                .and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+                                            let demoted = outcome.get("demoted_formal_count")
+                                                .and_then(Value::as_u64).unwrap_or(0);
+                                            if self.content.module_selected_id.as_deref() == Some(source.as_str()) {
+                                                self.content.module_selected_id = Some(id.clone());
+                                            }
+                                            self.content.module_merge_module_source = None;
+                                            self.msg = format!("模块已合并：{moved} 个版本过户为草稿（{demoted} 个正式版脱号），来源模块已消解");
+                                        }
+                                        Err(e) => self.msg = format!("模块合并失败：{e}"),
+                                    }
+                                }
+                            } else if modules.len() > 1 && ui.small_button("设为合并来源").clicked() {
+                                self.content.module_merge_module_source = Some(id.clone());
+                            }
+                        });
+                    });
                 }
             });
 
@@ -640,7 +724,12 @@ impl App {
     }
 
     pub(crate) fn content_wall(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
-        if self.content.module_workspace {
+        // The canonical workspace is the wall's default face
+        // (line Q), but a pick or version-swap session always
+        // renders the legacy wall it was built on — those
+        // sessions switch with line E, never under the user's
+        // feet mid-session.
+        if self.content.module_workspace && self.pick.is_none() && self.version_swap.is_none() {
             self.module_workspace_ui(ui);
             return;
         }
@@ -762,6 +851,7 @@ impl App {
                         self.content.module_workspace = true;
                         self.content.module_selected_id = None;
                         self.content.module_merge_source = None;
+                        self.content.module_merge_module_source = None;
                     }
                     if self.deep_source == Some(Page::Home)
                         && text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0)

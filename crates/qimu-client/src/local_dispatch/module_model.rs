@@ -15,7 +15,46 @@ pub(super) fn dispatch(
         match (method, seg) {
             ("GET", ["v1", "modules"]) => {
                 let store = local.store.lock().unwrap();
-                Ok(json!({ "modules": store.list_module_records()? }))
+                let modules = store.list_module_records()?;
+                // The #30 module wall reads this list with a display
+                // language (`?language=`): each module then carries
+                // its version counts and its follow-latest card
+                // presentation, resolved per language (line A2
+                // semantics — the greatest number inside the
+                // requested language, the persisted base-language
+                // order walked only when no formal version carries
+                // it). Without the parameter the payload stays
+                // exactly the bare module records.
+                let requested = query_value(query, "language").unwrap_or_default();
+                if requested.trim().is_empty() {
+                    return Ok(json!({ "modules": modules }));
+                }
+                let mut enriched = Vec::with_capacity(modules.len());
+                for module in &modules {
+                    let mut value = serde_json::to_value(module)
+                        .map_err(|e| format!("模块序列化失败：{e}"))?;
+                    let versions = store.list_module_versions(&module.id)?;
+                    let formal_count = versions.iter().filter(|v| v.kind == VersionKind::Formal).count();
+                    let draft_count = versions.iter().filter(|v| v.kind == VersionKind::Draft).count();
+                    let resolution = match store.latest_active_formal_module_version_for_language(&module.id, &requested)? {
+                        Some(res) => {
+                            let page_count = store.list_module_pages(&res.version.id, &res.language)?.len();
+                            json!({
+                                "version_id": res.version.id,
+                                "number": res.version.number,
+                                "language": res.language,
+                                "fell_back": res.fell_back,
+                                "page_count": page_count
+                            })
+                        }
+                        None => Value::Null,
+                    };
+                    value["formal_count"] = json!(formal_count);
+                    value["draft_count"] = json!(draft_count);
+                    value["latest_resolution"] = resolution;
+                    enriched.push(value);
+                }
+                Ok(json!({ "modules": enriched }))
             }
             ("POST", ["v1", "modules"]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
@@ -842,5 +881,276 @@ mod tests {
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_wall_list_reads_canonical_modules_with_per_language_latest() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        // One module whose formal version carries a Chinese page
+        // group with one page, and a second module holding only a
+        // draft: the #30 wall list must present the first by its
+        // per-language latest formal and the second as draft-only.
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Wall module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let draft = call(&local, "POST", &["v1","modules",&module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_id = draft["id"].as_str().unwrap().to_string();
+        call(&local, "POST", &["v1","module-versions",&draft_id,"languages"], "", json!({"language":"zh"}));
+        call(&local, "POST", &["v1","module-versions",&draft_id,"pages"], "", json!({
+            "language":"zh","content_hash":"wall-hash","title":"Wall page","description":""
+        }));
+        let formal = call(&local, "POST", &["v1","module-versions",&draft_id,"formalize"], "", json!({"increment":"patch"}))["version"].clone();
+        assert_eq!(formal["number"], "1.0.0");
+
+        let other = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Draft only","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let other_id = other["id"].as_str().unwrap().to_string();
+        call(&local, "POST", &["v1","modules",&other_id,"versions"], "", json!({"kind":"draft"}));
+
+        // Without a language the payload stays the bare records.
+        let bare = call(&local, "GET", &["v1","modules"], "", json!({}));
+        let bare_row = bare["modules"].as_array().unwrap().iter()
+            .find(|m| m["id"] == module["id"]).unwrap();
+        assert!(bare_row.get("latest_resolution").is_none());
+
+        let list = call(&local, "GET", &["v1","modules"], "language=zh", json!({}));
+        let modules = list["modules"].as_array().unwrap();
+        assert_eq!(modules.len(), 2);
+        let row = modules.iter().find(|m| m["id"] == module["id"]).unwrap();
+        assert_eq!(row["formal_count"], 1);
+        assert_eq!(row["draft_count"], 0);
+        let res = &row["latest_resolution"];
+        assert_eq!(res["version_id"], formal["id"]);
+        assert_eq!(res["number"], "1.0.0");
+        assert_eq!(res["language"], "zh");
+        assert_eq!(res["fell_back"], false);
+        assert_eq!(res["page_count"], 1);
+        let other_row = modules.iter().find(|m| m["id"] == other["id"]).unwrap();
+        assert_eq!(other_row["latest_resolution"], Value::Null);
+        assert_eq!(other_row["formal_count"], 0);
+        assert_eq!(other_row["draft_count"], 1);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_wall_drop_in_creates_a_fresh_module_and_draft_every_time() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        // The #30 wall's drop-in path (line Q): one new module per
+        // dropped file, then one canonical import per module.
+        // Neither step deduplicates — the same module name and the
+        // same deck bytes land twice as two independent modules,
+        // and a second import into one module is a second
+        // independent draft (handover section 10, T24/T25 shape at
+        // the route the drop handler drives).
+        let deck = deck_bytes_multi(&["第一页", "第二页"]);
+        let encoded = b64_encode(&deck);
+        let mut module_ids = Vec::new();
+        for _ in 0..2 {
+            let module = call(&local, "POST", &["v1","modules"], "", json!({
+                "name":"季度汇报","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+            }))["module"].clone();
+            module_ids.push(module["id"].as_str().unwrap().to_string());
+        }
+        assert_ne!(module_ids[0], module_ids[1]);
+        for module_id in &module_ids {
+            let imported = call(&local, "POST", &["v1","modules",module_id,"import-pptx"], "", json!({
+                "filename":"季度汇报.pptx","data_base64":encoded
+            }));
+            assert_eq!(imported["page_count"], 2);
+            assert_eq!(imported["version"]["kind"], "draft");
+        }
+        let first = module_ids[0].as_str();
+        let again = call(&local, "POST", &["v1","modules",first,"import-pptx"], "", json!({
+            "filename":"季度汇报.pptx","data_base64":encoded
+        }));
+        assert_eq!(again["version"]["kind"], "draft");
+        let detail = call(&local, "GET", &["v1","modules",first], "", json!({}));
+        let drafts = detail["versions"].as_array().unwrap().iter()
+            .filter(|v| v["kind"] == "draft").count();
+        assert_eq!(drafts, 2);
+        let second = module_ids[1].as_str();
+        let detail_b = call(&local, "GET", &["v1","modules",second], "", json!({}));
+        assert_eq!(detail_b["versions"].as_array().unwrap().len(), 1);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Standard-alphabet base64 for the import route's
+    /// `data_base64` field (the dispatch face only decodes).
+    fn b64_encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+            out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
+            out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+        }
+        out
+    }
+
+    // Minimal multi-slide deck, generated in-file (the stored-zip
+    // scaffold copied from qimu-core's import tests): one slide
+    // part per text, hand-written parts throughout.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            let name = name.as_bytes();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x21u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_T: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+        let mut s = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{RELS_NS}\">"
+        );
+        for (id, ty, target) in rels {
+            s.push_str(&format!(
+                "<Relationship Id=\"{id}\" Type=\"{REL_T}/{ty}\" Target=\"{target}\"/>"
+            ));
+        }
+        s.push_str("</Relationships>");
+        s
+    }
+
+    fn deck_bytes_multi(texts: &[&str]) -> Vec<u8> {
+        let n = texts.len();
+        let mut ct = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>             <Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+        );
+        ct.push_str(
+            "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>"
+        );
+        for i in 1..=n {
+            ct.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+            ));
+        }
+        ct.push_str(
+            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>             <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>             <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>             </Types>"
+        );
+        let mut sld_ids = String::new();
+        let mut pres_rels: Vec<(String, String, String)> = vec![(
+            "rId1".into(),
+            "slideMaster".into(),
+            "slideMasters/slideMaster1.xml".into(),
+        )];
+        for i in 1..=n {
+            sld_ids.push_str(&format!("<p:sldId id=\"{}\" r:id=\"rId{}\"/>", 255 + i, i + 1));
+            pres_rels.push((format!("rId{}", i + 1), "slide".into(), format!("slides/slide{i}.xml")));
+        }
+        let pres = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n             <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"              xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">             <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>             <p:sldIdLst>{sld_ids}</p:sldIdLst>             <p:sldSz cx=\"9144000\" cy=\"5143500\"/></p:presentation>"
+        );
+        let pres_rels_refs: Vec<(&str, &str, &str)> = pres_rels
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.into_bytes()),
+            ("_rels/.rels".into(), rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")]).into_bytes()),
+            ("ppt/presentation.xml".into(), pres.into_bytes()),
+            ("ppt/_rels/presentation.xml.rels".into(), rels_xml(&pres_rels_refs).into_bytes()),
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            let slide = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n                 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"                  xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>                 <p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>                 </p:spTree></p:cSld></p:sld>"
+            );
+            parts.push((format!("ppt/slides/slide{}.xml", i + 1), slide.into_bytes()));
+            parts.push((
+                format!("ppt/slides/_rels/slide{}.xml.rels", i + 1),
+                rels_xml(&[("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")]).into_bytes(),
+            ));
+        }
+        parts.push((
+            "ppt/slideLayouts/slideLayout1.xml".into(),
+            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>".as_bytes().to_vec(),
+        ));
+        parts.push((
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/slideMasters/slideMaster1.xml".into(),
+            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>".as_bytes().to_vec(),
+        ));
+        parts.push((
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/theme/theme1.xml".into(),
+            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>".as_bytes().to_vec(),
+        ));
+        build_zip(&parts)
     }
 }

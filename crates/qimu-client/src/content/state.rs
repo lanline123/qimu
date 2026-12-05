@@ -39,8 +39,12 @@ pub(crate) struct ContentState {
     /// (prototype #6b) replaces the wall while this is set.
     pub(crate) cache_open: bool,
     /// Canonical module/version workspace (PR11 foundation rollout).
-    /// It is deliberately separate from the legacy content-wall frame
-    /// until the module and page-group UI migration is complete.
+    /// Since the phase-4 switch (line Q) this is the #30 wall's
+    /// default face: the wall opens on the canonical module list,
+    /// and the legacy content-wall frame remains reachable behind
+    /// the workspace's back action until phase 6 removes it. Pick
+    /// and version-swap sessions still render the legacy wall (the
+    /// guard in content_wall) — their switch is line E's.
     pub(crate) module_workspace: bool,
     pub(crate) module_selected_id: Option<String>,
     pub(crate) module_new_name: String,
@@ -48,6 +52,12 @@ pub(crate) struct ContentState {
     pub(crate) module_pending_formalize: Option<String>,
     pub(crate) module_pending_move: Option<(String, String, Vec<String>)>,
     pub(crate) module_merge_source: Option<String>,
+    /// Module-level merge source on the canonical wall (line Q):
+    /// the module whose versions will transfer into the target
+    /// module the user picks next (POST /v1/modules/merge, line
+    /// M). Separate from `module_merge_source`, which arms a
+    /// VERSION merge inside one module.
+    pub(crate) module_merge_module_source: Option<String>,
     pub(crate) module_drag_payload: Option<(String, String)>,
     /// Deferred host-frame restore of the bind session
     /// (user ruling 2026-12-03): the wall entry pops the
@@ -70,13 +80,14 @@ impl Default for ContentState {
             scroll_intent: None,
             import_group: String::new(),
             cache_open: false,
-            module_workspace: false,
+            module_workspace: true,
             module_selected_id: None,
             module_new_name: String::new(),
             module_increment: "patch".to_string(),
             module_pending_formalize: None,
             module_pending_move: None,
             module_merge_source: None,
+            module_merge_module_source: None,
             module_drag_payload: None,
             bind_host_restore: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
