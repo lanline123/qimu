@@ -977,7 +977,6 @@ async fn main() {
         .route("/v1/module-versions/:version_id", get(get_module_version_v2).delete(delete_module_version_v2))
         .route("/v1/module-versions/:version_id/languages", get(list_module_languages_v2).post(ensure_module_language_v2))
         .route("/v1/module-versions/:version_id/languages/:language", delete(delete_module_language_v2))
-        .route("/v1/module-versions/:version_id/correspondences", post(add_module_correspondence_v2))
         .route("/v1/module-versions/:version_id/pages", get(list_module_pages_v2).post(append_module_page_v2))
         .route("/v1/module-versions/:version_id/pages/reorder", post(reorder_module_pages_v2))
         .route("/v1/module-pages/:page_id", axum::routing::put(update_module_page_v2).delete(delete_module_page_v2))
