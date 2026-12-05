@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -177,7 +177,9 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
         // compatibility migration: discard the previous canonical schema
         // and rebuild it at the current version.
         conn.execute_batch(
-            "DROP TABLE IF EXISTS module_import_index_failures;
+            "DROP TABLE IF EXISTS module_pending_import_pages;
+             DROP TABLE IF EXISTS module_pending_imports;
+             DROP TABLE IF EXISTS module_import_index_failures;
              DROP TABLE IF EXISTS module_index_pins;
              DROP TABLE IF EXISTS module_index_entries;
              DROP TABLE IF EXISTS module_index_commits;
@@ -425,6 +427,61 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             error TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL,
             updated_ms INTEGER NOT NULL
+         );
+         -- Lazy import pending records (fingerprint port design
+         -- §4.2, line P5-4): a deck opened the lazy way creates
+         -- its placeholder modules/drafts and this record in ONE
+         -- transaction, then lands its pages one transaction at
+         -- a time (entity/reference + the page row's landed mark
+         -- commit or roll back together), so a crash anywhere in
+         -- the pipeline resumes from exactly the recorded state.
+         -- The main row is deleted when the import completes --
+         -- EXCEPT that its index_failed state lives on in
+         -- module_import_index_failures, which the completion
+         -- step writes first and whose id is mirrored into
+         -- index_failure_id here, so a crash between the failed
+         -- build and this row's deletion never builds (or
+         -- records) twice. blocks_json carries one object per
+         -- plan block: the module and placeholder draft it
+         -- created, whether the module itself is this import's
+         -- creation, and the language its first page actually
+         -- landed in (filled as pages land; the auto-index's
+         -- entry language).
+         CREATE TABLE IF NOT EXISTS module_pending_imports (
+            id TEXT PRIMARY KEY,
+            filename TEXT NOT NULL DEFAULT '',
+            stem TEXT NOT NULL DEFAULT '',
+            deck_hash TEXT NOT NULL DEFAULT '',
+            target_module_id TEXT NOT NULL DEFAULT '',
+            group_id TEXT NOT NULL DEFAULT '',
+            folder_id TEXT NOT NULL DEFAULT '',
+            index_folder_id TEXT NOT NULL DEFAULT '',
+            plan_json TEXT NOT NULL DEFAULT '[]',
+            opened_json TEXT NOT NULL DEFAULT '',
+            blocks_json TEXT NOT NULL DEFAULT '[]',
+            duplicate_json TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'splitting'
+                CHECK(state IN ('splitting','dup_hold','failed')),
+            error TEXT NOT NULL DEFAULT '',
+            index_id TEXT NOT NULL DEFAULT '',
+            index_failure_id TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS module_pending_import_pages (
+            pending_id TEXT NOT NULL,
+            slide_index INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            description TEXT NOT NULL DEFAULT '',
+            language TEXT NOT NULL DEFAULT '',
+            block_ordinal INTEGER NOT NULL DEFAULT 0,
+            target_position INTEGER NOT NULL DEFAULT 0,
+            version_id TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'pending'
+                CHECK(state IN ('pending','landed','failed','gone')),
+            page_id TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(pending_id, slide_index)
          );
          "
     )?;
@@ -2700,6 +2757,549 @@ pub fn delete_import_index_failure(conn: &Connection, failure_id: &str) -> rusql
         return Err(rusqlite::Error::QueryReturnedNoRows);
     }
     Ok(())
+}
+
+/// Insert one reference row into a group at a planned position
+/// (the lazy import's landing, design §4.2): the row is born
+/// above the current maximum and the group's positions are then
+/// rewritten to the merged order — the new reference spliced in
+/// at `position`, clamped to the group's current length —
+/// using the same shift-above-then-rewrite trick as the page
+/// reference operation service, so the UNIQUE(group_id,
+/// position) constraint is never violated mid-rewrite. Runs on
+/// the caller's transaction: the reference and the position
+/// rewrite commit or roll back with everything else in it.
+fn insert_reference_row_at(
+    conn: &Connection,
+    group_id: &str,
+    reference_id: &str,
+    page_id: &str,
+    position: i64,
+    provenance: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position,id",
+    )?;
+    let order: Vec<String> = stmt
+        .query_map(params![group_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    drop(stmt);
+    let above: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
+        params![group_id],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            reference_id,
+            group_id,
+            page_id,
+            above,
+            crate::auth::now_ms(),
+            provenance
+        ],
+    )?;
+    let splice = (position.max(0) as usize).min(order.len());
+    let mut merged: Vec<&str> = Vec::with_capacity(order.len() + 1);
+    merged.extend(order[..splice].iter().map(|s| s.as_str()));
+    merged.push(reference_id);
+    merged.extend(order[splice..].iter().map(|s| s.as_str()));
+    let offset = merged.len() as i64 + 1;
+    conn.execute(
+        "UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",
+        params![group_id, offset],
+    )?;
+    for (position, id) in merged.iter().enumerate() {
+        conn.execute(
+            "UPDATE module_page_references SET position=?2 WHERE id=?1 AND group_id=?3",
+            params![id, position as i64, group_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// [`append_reference_prov_tx`] at a planned group position:
+/// the lazy import lands a page where the open phase planned
+/// it (design §4.2's target_position), not wherever the group
+/// happens to end — pages may land out of deck order (a resume
+/// picking up mid-deck, a caller choosing its own order) and
+/// the group's final order must still be the deck's.
+pub fn insert_reference_at_prov_tx(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+    page_id: &str,
+    position: i64,
+    provenance: &str,
+) -> rusqlite::Result<Page> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
+        params![page_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let (_, group) = ensure_language_group(conn, version_id, language)?;
+    let reference_id = crate::auth::new_id("pref");
+    insert_reference_row_at(conn, &group.id, &reference_id, page_id, position, provenance)?;
+    page_by_reference(conn, &reference_id)
+}
+
+/// [`append_page_with_content_prov_tx`] at a planned group
+/// position (the lazy import's new-entity landing): the entity,
+/// its content record and its reference are created on the
+/// caller's transaction, the reference spliced into the group
+/// at `position`.
+pub fn insert_page_with_content_at_prov_tx(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    text_fp: &str,
+    loose_fp: &str,
+    title: &str,
+    description: &str,
+    notes_text: &str,
+    position: i64,
+    provenance: &str,
+) -> rusqlite::Result<Page> {
+    let (_, group) = ensure_language_group(conn, version_id, language)?;
+    let page_id = crate::auth::new_id("page");
+    let reference_id = crate::auth::new_id("pref");
+    let now = crate::auth::now_ms();
+    conn.execute(
+        "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?5)",
+        params![page_id, content_hash, title, description, now],
+    )?;
+    conn.execute(
+        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![page_id, content_hash, fingerprint, text_fp, loose_fp, notes_text, now],
+    )?;
+    insert_reference_row_at(conn, &group.id, &reference_id, &page_id, position, provenance)?;
+    page_by_reference(conn, &reference_id)
+}
+
+/// One plan block of a lazy pending import: the module and the
+/// placeholder draft the open created for it, whether the
+/// module itself is the import's own creation (a duplicate
+/// abandon deletes only what the import created), and the
+/// language the block's first page actually landed in — None
+/// until a page lands; the completion step's auto-index entry
+/// language (design §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulePendingImportBlock {
+    pub module_id: String,
+    pub version_id: String,
+    #[serde(default)]
+    pub created_module: bool,
+    #[serde(default)]
+    pub first_language: Option<String>,
+}
+
+/// One page of a lazy pending import (design §4.2): what the
+/// open phase planned for the slide — its fingerprint, its
+/// planned landing (block, group position, placeholder draft)
+/// — and where the split pipeline stands with it. `page_id` is
+/// filled when the page lands: the entity the landing created
+/// or reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulePendingImportPage {
+    pub slide_index: i64,
+    pub fingerprint: String,
+    pub title: String,
+    pub description: String,
+    /// The language the open phase planned this page to land
+    /// in. The split re-decides the actual landing through the
+    /// standing landing logic (recheck included); this is the
+    /// plan the target position was computed from.
+    pub language: String,
+    pub block_ordinal: i64,
+    /// The position this page's reference takes in its
+    /// (block, planned language) group, counted in plan order
+    /// at open: out-of-order landings splice in here so the
+    /// group's final order is the deck's.
+    pub target_position: i64,
+    /// The placeholder draft this page lands into.
+    pub version_id: String,
+    /// pending / landed / failed / gone.
+    pub state: String,
+    pub page_id: String,
+}
+
+/// A lazy import's durable record (design §4.2): the deck in
+/// the file store (deck_hash), the plan it executes, the
+/// placeholder blocks it created, and its state machine —
+/// splitting (pages landing), dup_hold (the whole-deck
+/// duplicate gate holds it before any page lands), failed
+/// (terminal; the record and everything landed stay until the
+/// user dismisses it). Completion deletes the row; see the
+/// table's comment for how the index outcome survives that.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulePendingImport {
+    pub id: String,
+    pub filename: String,
+    pub stem: String,
+    pub deck_hash: String,
+    /// The module the import lands into, for the
+    /// into-existing-module carrier; empty when the import
+    /// creates one module per block.
+    pub target_module_id: String,
+    pub group_id: String,
+    pub folder_id: String,
+    pub index_folder_id: String,
+    /// The confirmed plan, serialized (the record must be able
+    /// to re-derive everything a resume needs after the
+    /// process that opened it is gone).
+    pub plan_json: String,
+    /// The opened state, serialized: a resume re-derives each
+    /// page's landing (title, notes, language standing) from
+    /// it, exactly as the process that opened the deck saw it.
+    pub opened_json: String,
+    pub blocks: Vec<ModulePendingImportBlock>,
+    /// The whole-deck duplicate match (serialized
+    /// ModuleIndexSeqMatch), when the open hit one.
+    pub duplicate_json: String,
+    pub state: String,
+    pub error: String,
+    pub index_id: String,
+    pub index_failure_id: String,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub pages: Vec<ModulePendingImportPage>,
+}
+
+fn pending_import_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ModulePendingImport> {
+    let blocks_json: String = row.get(11)?;
+    let blocks: Vec<ModulePendingImportBlock> = serde_json::from_str(&blocks_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(ModulePendingImport {
+        id: row.get(0)?,
+        filename: row.get(1)?,
+        stem: row.get(2)?,
+        deck_hash: row.get(3)?,
+        target_module_id: row.get(4)?,
+        group_id: row.get(5)?,
+        folder_id: row.get(6)?,
+        index_folder_id: row.get(7)?,
+        plan_json: row.get(8)?,
+        opened_json: row.get(9)?,
+        blocks,
+        duplicate_json: row.get(12)?,
+        state: row.get(10)?,
+        error: row.get(13)?,
+        index_id: row.get(14)?,
+        index_failure_id: row.get(15)?,
+        created_ms: row.get(16)?,
+        updated_ms: row.get(17)?,
+        pages: Vec::new(),
+    })
+}
+
+const PENDING_IMPORT_COLUMNS: &str = "id,filename,stem,deck_hash,target_module_id,group_id,\
+    folder_id,index_folder_id,plan_json,opened_json,state,blocks_json,duplicate_json,error,\
+    index_id,index_failure_id,created_ms,updated_ms";
+
+fn load_pending_import_pages(
+    conn: &Connection,
+    pending_id: &str,
+) -> rusqlite::Result<Vec<ModulePendingImportPage>> {
+    let mut stmt = conn.prepare(
+        "SELECT slide_index,fingerprint,title,description,language,block_ordinal,\
+         target_position,version_id,state,page_id FROM module_pending_import_pages \
+         WHERE pending_id=?1 ORDER BY slide_index",
+    )?;
+    let rows = stmt.query_map(params![pending_id], |r| {
+        Ok(ModulePendingImportPage {
+            slide_index: r.get(0)?,
+            fingerprint: r.get(1)?,
+            title: r.get(2)?,
+            description: r.get(3)?,
+            language: r.get(4)?,
+            block_ordinal: r.get(5)?,
+            target_position: r.get(6)?,
+            version_id: r.get(7)?,
+            state: r.get(8)?,
+            page_id: r.get(9)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn get_pending_import(
+    conn: &Connection,
+    pending_id: &str,
+) -> rusqlite::Result<Option<ModulePendingImport>> {
+    let found = conn
+        .query_row(
+            &format!("SELECT {PENDING_IMPORT_COLUMNS} FROM module_pending_imports WHERE id=?1"),
+            params![pending_id],
+            pending_import_from_row,
+        )
+        .optional()?;
+    match found {
+        None => Ok(None),
+        Some(mut rec) => {
+            rec.pages = load_pending_import_pages(conn, pending_id)?;
+            Ok(Some(rec))
+        }
+    }
+}
+
+pub fn list_pending_imports(conn: &Connection) -> rusqlite::Result<Vec<ModulePendingImport>> {
+    let mut stmt =
+        conn.prepare(&format!("SELECT {PENDING_IMPORT_COLUMNS} FROM module_pending_imports ORDER BY created_ms,id"))?;
+    let rows = stmt.query_map([], pending_import_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let mut rec = row?;
+        rec.pages = load_pending_import_pages(conn, &rec.id)?;
+        out.push(rec);
+    }
+    Ok(out)
+}
+
+/// Insert a pending import record with its page rows, on the
+/// caller's transaction (the lazy open creates the placeholder
+/// modules/drafts and this record atomically — design V2
+/// §4.2: no placeholder without a record, no record without
+/// its placeholders).
+pub fn insert_pending_import(
+    conn: &Connection,
+    rec: &ModulePendingImport,
+) -> rusqlite::Result<()> {
+    let blocks_json = serde_json::to_string(&rec.blocks).map_err(|e| {
+        rusqlite::Error::InvalidParameterName(format!("pending import blocks: {e}"))
+    })?;
+    conn.execute(
+        "INSERT INTO module_pending_imports
+         (id,filename,stem,deck_hash,target_module_id,group_id,folder_id,index_folder_id,\
+          plan_json,opened_json,blocks_json,duplicate_json,state,error,index_id,\
+          index_failure_id,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+        params![
+            rec.id,
+            rec.filename,
+            rec.stem,
+            rec.deck_hash,
+            rec.target_module_id,
+            rec.group_id,
+            rec.folder_id,
+            rec.index_folder_id,
+            rec.plan_json,
+            rec.opened_json,
+            blocks_json,
+            rec.duplicate_json,
+            rec.state,
+            rec.error,
+            rec.index_id,
+            rec.index_failure_id,
+            rec.created_ms,
+            rec.updated_ms
+        ],
+    )?;
+    for page in &rec.pages {
+        conn.execute(
+            "INSERT INTO module_pending_import_pages
+             (pending_id,slide_index,fingerprint,title,description,language,block_ordinal,\
+              target_position,version_id,state,page_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                rec.id,
+                page.slide_index,
+                page.fingerprint,
+                page.title,
+                page.description,
+                page.language,
+                page.block_ordinal,
+                page.target_position,
+                page.version_id,
+                page.state,
+                page.page_id
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Mark one pending page landed, with the entity it landed as
+/// — called INSIDE the landing transaction (design V2 §4.1:
+/// the entity, the reference and this mark commit or roll back
+/// together, so a landed mark never exists without the landing
+/// and a landing never exists without its mark).
+pub fn mark_pending_page_landed(
+    conn: &Connection,
+    pending_id: &str,
+    slide_index: i64,
+    page_id: &str,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE module_pending_import_pages SET state='landed',page_id=?3 \
+         WHERE pending_id=?1 AND slide_index=?2",
+        params![pending_id, slide_index, page_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// Set one pending page's state (failed / gone), outside any
+/// landing: these marks record that a landing will NOT happen
+/// for the page, so they carry no atomicity duty toward one.
+pub fn set_pending_page_state(
+    conn: &Connection,
+    pending_id: &str,
+    slide_index: i64,
+    state: &str,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE module_pending_import_pages SET state=?3 \
+         WHERE pending_id=?1 AND slide_index=?2",
+        params![pending_id, slide_index, state],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// Move the main record's state machine (splitting / dup_hold
+/// / failed) and its error text.
+pub fn set_pending_import_state(
+    conn: &Connection,
+    pending_id: &str,
+    state: &str,
+    error: &str,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE module_pending_imports SET state=?2,error=?3,updated_ms=?4 WHERE id=?1",
+        params![pending_id, state, error, crate::auth::now_ms()],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// Record the language a block's first page actually landed
+/// in (the completion step's auto-index entry language).
+pub fn set_pending_import_block_language(
+    conn: &Connection,
+    pending_id: &str,
+    block_ordinal: usize,
+    language: &str,
+) -> rusqlite::Result<()> {
+    let mut rec = get_pending_import(conn, pending_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let block = rec
+        .blocks
+        .get_mut(block_ordinal)
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if block.first_language.is_some() {
+        return Ok(());
+    }
+    block.first_language = Some(language.to_string());
+    let blocks_json = serde_json::to_string(&rec.blocks).map_err(|e| {
+        rusqlite::Error::InvalidParameterName(format!("pending import blocks: {e}"))
+    })?;
+    conn.execute(
+        "UPDATE module_pending_imports SET blocks_json=?2,updated_ms=?3 WHERE id=?1",
+        params![pending_id, blocks_json, crate::auth::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// Record the completion step's index outcome on the pending
+/// record BEFORE the record is deleted (legacy discipline:
+/// the id is durable the moment the index exists, so a crash
+/// between the build and the deletion cannot build twice).
+pub fn set_pending_import_index_outcome(
+    conn: &Connection,
+    pending_id: &str,
+    index_id: &str,
+    index_failure_id: &str,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE module_pending_imports SET index_id=?2,index_failure_id=?3,updated_ms=?4 \
+         WHERE id=?1",
+        params![pending_id, index_id, index_failure_id, crate::auth::now_ms()],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// Delete a pending import record and its page rows (the
+/// import completed, or the user dismissed it — dismissal
+/// touches nothing else: placeholders and landed pages are the
+/// user's content by then).
+pub fn delete_pending_import(conn: &mut Connection, pending_id: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM module_pending_import_pages WHERE pending_id=?1",
+        params![pending_id],
+    )?;
+    let changed = tx.execute(
+        "DELETE FROM module_pending_imports WHERE id=?1",
+        params![pending_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.commit()
+}
+
+/// Delete a pending import's PLACEHOLDER drafts (and the
+/// modules the import itself created, once their only version
+/// is gone): the duplicate-abandon path of design §4.4. The
+/// placeholders are guaranteed empty — the dup_hold gate holds
+/// the import before any page lands, so no reference can exist
+/// in them yet. A module the import did not create (the
+/// into-existing-module carrier's target) is never deleted;
+/// only its placeholder draft is.
+pub fn delete_pending_import_placeholders(
+    conn: &mut Connection,
+    rec: &ModulePendingImport,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for block in &rec.blocks {
+        tx.execute(
+            "DELETE FROM module_page_references WHERE group_id IN \
+             (SELECT g.id FROM module_page_groups g \
+              JOIN module_language_contents l ON l.id=g.language_content_id \
+              WHERE l.version_id=?1)",
+            params![block.version_id],
+        )?;
+        tx.execute(
+            "DELETE FROM module_page_groups WHERE language_content_id IN \
+             (SELECT id FROM module_language_contents WHERE version_id=?1)",
+            params![block.version_id],
+        )?;
+        tx.execute(
+            "DELETE FROM module_language_contents WHERE version_id=?1",
+            params![block.version_id],
+        )?;
+        tx.execute(
+            "DELETE FROM module_versions WHERE id=?1",
+            params![block.version_id],
+        )?;
+        if block.created_module {
+            tx.execute(
+                "DELETE FROM modules WHERE id=?1 AND NOT EXISTS \
+                 (SELECT 1 FROM module_versions WHERE module_id=?1)",
+                params![block.module_id],
+            )?;
+        }
+    }
+    tx.commit()
 }
 
 /// Read the current branch head. A branch without a commit returns None.

@@ -28,6 +28,12 @@ pub(super) enum ImportEvent {
     /// the open was feeding (plan prompt or direct commit),
     /// the other two choices clear `importing` directly.
     ModuleDuplicate(u64, Box<ModuleImportDup>),
+    /// A canonical lazy import resumed at startup finished
+    /// landing (line P5-4): no generation — the resume runs
+    /// outside any import generation, like the legacy lazy
+    /// pipeline — and the drain only refreshes the walls so
+    /// the landed pages show.
+    ModuleLazyResumed,
     /// Lazy import (2026-11-25): a deck finished opening — its
     /// pages are on the wall as wrappers and the durable split
     /// state exists under this pending id. Carries no generation:
@@ -990,6 +996,144 @@ fn module_import_commit_call(
     }
 }
 
+/// Decks at or above this size take the lazy road in the
+/// canonical import flow (line P5-4, design §4.3): the
+/// one-shot commit splits the whole deck and lands it in a
+/// single transaction — the right shape for ordinary decks —
+/// while a deck of this size would sit in that one
+/// transaction for a long stretch with nothing on the wall.
+/// The lazy road puts the placeholder modules/drafts on the
+/// wall at once and lands the pages behind them one
+/// transaction at a time, resumable across restarts.
+const LAZY_MIN_SLIDES: usize = 50;
+
+fn module_import_uses_lazy(page_count: usize) -> bool {
+    page_count >= LAZY_MIN_SLIDES
+}
+
+/// Drive an opened canonical import down the lazy road from
+/// a worker thread (line P5-4): open-lazy creates the
+/// placeholders and the durable pending record, then split
+/// steps land the pages in deck order until the completing
+/// step reports done (its auto-index outcome rides along,
+/// worded exactly like the one-shot commit's). The duplicate
+/// question was already decided by the caller's flow — the
+/// open's prompt runs before this call — so the lazy open
+/// acknowledges it and never holds. A terminally failed
+/// import surfaces as the step's error; its record and
+/// landed pages stay in the library for the user.
+fn module_import_lazy_call(
+    local: &Option<std::sync::Arc<local_store::LocalStore>>,
+    server: &str,
+    token: Option<&str>,
+    target: &ModulePlanTarget,
+    name: &str,
+    bytes: &[u8],
+    opened_value: &Value,
+    plan_json: Option<Value>,
+) -> Result<String, String> {
+    let plan = plan_json.unwrap_or_else(|| {
+        opened_value
+            .get("plan")
+            .cloned()
+            .unwrap_or(Value::Null)
+    });
+    let mut body = json!({
+        "filename": name,
+        "data_base64": b64e(bytes),
+        "opened": opened_value
+            .get("opened")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "plan": plan,
+        "acknowledge_duplicate": true,
+    });
+    match target {
+        ModulePlanTarget::ExistingModule(module_id) => {
+            body["target_module_id"] = json!(module_id);
+        }
+        ModulePlanTarget::NewModules { group_id, folder_id } => {
+            body["group_id"] = json!(group_id);
+            body["folder_id"] = json!(folder_id);
+        }
+    }
+    let state = work_call_thread(
+        local,
+        server,
+        token,
+        "POST",
+        "/v1/module-imports/open-lazy",
+        Some(body),
+    )?;
+    if s(&state, "state") == "failed" {
+        return Err(s(&state, "error"));
+    }
+    let pending_id = s(&state, "pending_id");
+    if pending_id.is_empty() {
+        return Err("懒拆打开未返回待拆分记录".to_string());
+    }
+    let slide_count = state
+        .get("slide_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    // One split step per page, plus slack for re-driven
+    // completion jumps; the loop's real exits are the
+    // outcome's done/failed flags.
+    let split_path = format!("/v1/module-imports/{pending_id}/split");
+    let mut last = Value::Null;
+    for _ in 0..(slide_count + 16) {
+        let outcome = work_call_thread(
+            local,
+            server,
+            token,
+            "POST",
+            &split_path,
+            Some(json!({})),
+        )?;
+        last = outcome;
+        if last.get("failed").and_then(Value::as_bool).unwrap_or(false) {
+            let error = s(&last, "error");
+            return Err(if error.is_empty() {
+                "懒拆导入失败".to_string()
+            } else {
+                error
+            });
+        }
+        if last.get("done").and_then(Value::as_bool).unwrap_or(false) {
+            break;
+        }
+    }
+    if !last.get("done").and_then(Value::as_bool).unwrap_or(false) {
+        return Err("懒拆导入未在预期步数内完成".to_string());
+    }
+    let landed = last
+        .get("split_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut message = format!("导入完成：已新建导入并落地 {landed} 页");
+    if let ModulePlanTarget::ExistingModule(_) = target {
+        message = format!("导入完成：已在模块中新建草稿并落地 {landed} 页");
+    }
+    let failed_pages = last
+        .get("failed_pages")
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if failed_pages > 0 {
+        message.push_str(&format!("（{failed_pages} 页拆分失败，已跳过）"));
+    }
+    if let Some(warning) = last.get("index_warning").and_then(Value::as_str) {
+        if !warning.is_empty() {
+            message.push_str(&format!("；{warning}"));
+        }
+    } else if let Some(index_name) = last.get("index_name").and_then(Value::as_str) {
+        if !index_name.is_empty() {
+            message.push_str(&format!("，已自动创建索引「{index_name}」"));
+        }
+    }
+    Ok(message)
+}
+
 impl App {
     /// The org sweep's tail side effect: a default import group
     /// from the first local group, when none was ever chosen.
@@ -1225,6 +1369,95 @@ impl App {
             self.lazy_ensure_worker();
             self.lazy_send(LazyCmd::Kick);
         }
+    }
+
+    /// Canonical lazy import resume (line P5-4): a deck that
+    /// was still splitting when the client last closed picks
+    /// up where it stopped — its pending record is durable in
+    /// the local library, so this launch re-drives its split
+    /// steps on a worker thread until the completing step.
+    /// Records held by the duplicate gate or marked failed
+    /// are NOT driven: they wait for the user's decision /
+    /// dismissal on the pending surface. When at least one
+    /// record completes, the drain refreshes the walls.
+    pub(super) fn module_lazy_resume(&mut self) {
+        let Some(local) = self.local.clone() else {
+            return;
+        };
+        let (server, token, tx) = (
+            self.server.clone(),
+            self.token.clone(),
+            self.import_tx.clone(),
+        );
+        let wake = self.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let local_opt = Some(local);
+            let mut completed_any = false;
+            if let Ok(v) = work_call_thread(
+                &local_opt,
+                &server,
+                token.as_deref(),
+                "GET",
+                "/v1/module-imports/pending",
+                None,
+            ) {
+                let states = v
+                    .get("states")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                for st in &states {
+                    if s(st, "state") != "splitting" {
+                        continue;
+                    }
+                    let pending_id = s(st, "pending_id");
+                    if pending_id.is_empty() {
+                        continue;
+                    }
+                    let slide_count = st
+                        .get("slide_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let split_path =
+                        format!("/v1/module-imports/{pending_id}/split");
+                    for _ in 0..(slide_count + 16) {
+                        match work_call_thread(
+                            &local_opt,
+                            &server,
+                            token.as_deref(),
+                            "POST",
+                            &split_path,
+                            Some(json!({})),
+                        ) {
+                            Ok(outcome) => {
+                                if outcome
+                                    .get("failed")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    break;
+                                }
+                                if outcome
+                                    .get("done")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    completed_any = true;
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+            if completed_any {
+                let _ = tx.send(ImportEvent::ModuleLazyResumed);
+            }
+            if let Some(ctx) = &wake {
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Clicking an unsplit page card: the page jumps to the
@@ -1543,16 +1776,39 @@ impl App {
                             None => Some(Err("导入计划无效".to_string())),
                         }
                     } else {
-                        Some(module_import_commit_call(
-                            &local,
-                            &server,
-                            token.as_deref(),
-                            &target,
-                            &name,
-                            &bytes,
-                            &value,
-                            None,
-                        ))
+                        // Large decks take the lazy road
+                        // (line P5-4): placeholders on the
+                        // wall at once, pages landing behind
+                        // them; ordinary decks commit one-shot.
+                        let page_count = value
+                            .get("opened")
+                            .and_then(|o| o.get("pages"))
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        if module_import_uses_lazy(page_count) {
+                            Some(module_import_lazy_call(
+                                &local,
+                                &server,
+                                token.as_deref(),
+                                &target,
+                                &name,
+                                &bytes,
+                                &value,
+                                None,
+                            ))
+                        } else {
+                            Some(module_import_commit_call(
+                                &local,
+                                &server,
+                                token.as_deref(),
+                                &target,
+                                &name,
+                                &bytes,
+                                &value,
+                                None,
+                            ))
+                        }
                     }
                 }
                 Err(error) => Some(Err(error)),
@@ -1598,19 +1854,33 @@ impl App {
         let gen = self.import_gen;
         let wake = self.egui_ctx.clone();
         let plan_json = prompt.plan_json();
+        let page_count: usize = prompt.blocks.iter().map(|b| b.pages.len()).sum();
         let opened_value = json!({ "opened": prompt.opened });
         self.msg = format!("正在按计划导入「{}」…", prompt.filename);
         std::thread::spawn(move || {
-            let done = module_import_commit_call(
-                &Some(local),
-                &server,
-                token.as_deref(),
-                &prompt.target,
-                &prompt.filename,
-                &bytes,
-                &opened_value,
-                Some(plan_json),
-            );
+            let done = if module_import_uses_lazy(page_count) {
+                module_import_lazy_call(
+                    &Some(local),
+                    &server,
+                    token.as_deref(),
+                    &prompt.target,
+                    &prompt.filename,
+                    &bytes,
+                    &opened_value,
+                    Some(plan_json),
+                )
+            } else {
+                module_import_commit_call(
+                    &Some(local),
+                    &server,
+                    token.as_deref(),
+                    &prompt.target,
+                    &prompt.filename,
+                    &bytes,
+                    &opened_value,
+                    Some(plan_json),
+                )
+            };
             let _ = tx.send(ImportEvent::Done(
                 gen,
                 done.map_err(|e| format!("导入失败：{e}")),
@@ -2426,16 +2696,40 @@ impl App {
                 let wake = self.egui_ctx.clone();
                 self.msg = format!("正在导入「{}」…", d.filename);
                 std::thread::spawn(move || {
-                    let done = module_import_commit_call(
-                        &Some(local),
-                        &server,
-                        token.as_deref(),
-                        &d.target,
-                        &d.filename,
-                        &d.bytes,
-                        &d.open_value,
-                        None,
-                    );
+                    // The duplicate decision is made (this is
+                    // the import-anyway resume), so the lazy
+                    // road — taken for large decks as in the
+                    // direct flow — acknowledges it.
+                    let page_count = d
+                        .open_value
+                        .get("opened")
+                        .and_then(|o| o.get("pages"))
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let done = if module_import_uses_lazy(page_count) {
+                        module_import_lazy_call(
+                            &Some(local),
+                            &server,
+                            token.as_deref(),
+                            &d.target,
+                            &d.filename,
+                            &d.bytes,
+                            &d.open_value,
+                            None,
+                        )
+                    } else {
+                        module_import_commit_call(
+                            &Some(local),
+                            &server,
+                            token.as_deref(),
+                            &d.target,
+                            &d.filename,
+                            &d.bytes,
+                            &d.open_value,
+                            None,
+                        )
+                    };
                     let _ = tx.send(ImportEvent::Done(
                         gen,
                         done.map_err(|e| format!("导入失败：{e}")),

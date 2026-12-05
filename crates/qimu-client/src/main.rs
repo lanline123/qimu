@@ -1843,6 +1843,11 @@ impl App {
         // the local library, so this launch re-adopts them and
         // restarts the split worker.
         app.lazy_resume();
+        // Canonical lazy import resume (line P5-4): the same
+        // discipline for the canonical model's pending
+        // records — a deck left mid-split by the last session
+        // finishes landing in the background.
+        app.module_lazy_resume();
         // Plaza wall backfill (2026-11-25): seed the showroom
         // wall from the local cache index before any refresh
         // runs, so a cold start with no reachable server still
@@ -2808,6 +2813,13 @@ impl eframe::App for App {
                 }
                 ImportEvent::LazyProgress(info) => {
                     self.lazy_on_progress(info);
+                }
+                ImportEvent::ModuleLazyResumed => {
+                    // A canonical lazy import resumed at
+                    // startup finished landing (line P5-4):
+                    // refresh the walls so its pages show.
+                    self.changed(Change::Units);
+                    self.changed(Change::Indexes);
                 }
             }
             ctx.request_repaint();

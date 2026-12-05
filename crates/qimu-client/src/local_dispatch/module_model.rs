@@ -242,6 +242,148 @@ pub(super) fn dispatch(
                 store.dismiss_import_index_failure(failure_id)?;
                 Ok(json!({ "ok": true }))
             }
+            ("POST", ["v1", "module-imports", "open-lazy"]) => {
+                // Open a deck the lazy way (line P5-4, design
+                // §4): the placeholder modules/drafts and the
+                // durable pending record are created in one
+                // transaction — the import is on the wall at
+                // once, its pages still to land — and the
+                // split steps below drive it to completion.
+                // With `target_module_id` the blocks land in
+                // that module as drafts (and no auto-index is
+                // built); without it each block becomes a new
+                // module and completion builds the auto-index.
+                // Unless the caller already decided the
+                // whole-deck duplicate question
+                // (`acknowledge_duplicate`), a matching deck
+                // is held in state "dup_hold" for the decision
+                // route below. Local dispatch only; the server
+                // routes of the same shape belong to line P5-8.
+                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
+                let bytes = b64_field(body, "data_base64")?;
+                let opened: ModuleImportOpened = serde_json::from_value(
+                    body.get("opened").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|e| format!("导入打开状态无效：{e}"))?;
+                let plan: Vec<ImportBlockSpec> = serde_json::from_value(
+                    body.get("plan").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|e| format!("导入计划无效：{e}"))?;
+                let acknowledge = body
+                    .get("acknowledge_duplicate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let stem = std::path::Path::new(filename)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "未命名".to_string());
+                let mut store = local.store.lock().unwrap();
+                let opened_lazy = match body
+                    .get("target_module_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(module_id) => store.open_module_import_lazy_into_module(
+                        module_id,
+                        &opened,
+                        &plan,
+                        &bytes,
+                        filename,
+                        &stem,
+                        acknowledge,
+                    )?,
+                    None => {
+                        let group = body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                            .unwrap_or(&local.default_group_id);
+                        let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                        let index_folder = body.get("index_folder_id").and_then(Value::as_str).unwrap_or_default();
+                        store.open_module_import_lazy_new_modules(
+                            &opened,
+                            &plan,
+                            &bytes,
+                            filename,
+                            &stem,
+                            group,
+                            folder,
+                            index_folder,
+                            acknowledge,
+                        )?
+                    }
+                };
+                let state = store
+                    .get_module_lazy_import(&opened_lazy.pending_id)?
+                    .ok_or_else(|| "待拆分记录不存在".to_string())?;
+                Ok(serde_json::to_value(state).map_err(|e| format!("懒拆状态序列化失败：{e}"))?)
+            }
+            ("GET", ["v1", "module-imports", "pending"]) => {
+                // Every lazy import still in flight (line
+                // P5-4): the resume path's work list — a
+                // restarted client re-drives the "splitting"
+                // records from here; "dup_hold" records wait
+                // for their decision, "failed" ones for
+                // dismissal.
+                let store = local.store.lock().unwrap();
+                let states = store.list_module_lazy_imports()?;
+                Ok(json!({ "states": states }))
+            }
+            ("POST", ["v1", "module-imports", pending_id, "split"]) => {
+                // Land one page of a lazy import (or re-drive
+                // its completion jump): with `index`, that
+                // page; without, the first page still pending.
+                // Each landing is its own transaction; the
+                // completing step builds the auto-index and
+                // deletes the record.
+                let index = body
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|i| i as usize);
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.split_module_import_page(
+                    pending_id,
+                    index,
+                    &local.owner.display_name,
+                )?;
+                Ok(serde_json::to_value(outcome).map_err(|e| format!("懒拆结果序列化失败：{e}"))?)
+            }
+            ("POST", ["v1", "module-imports", pending_id, "dup-decision"]) => {
+                // The whole-deck duplicate decision for a held
+                // lazy import: proceed releases it to
+                // splitting; abandon deletes the record and
+                // its still-empty placeholders.
+                let proceed = body
+                    .get("proceed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut store = local.store.lock().unwrap();
+                let state = store.resolve_module_lazy_duplicate(pending_id, proceed)?;
+                Ok(serde_json::to_value(state).map_err(|e| format!("懒拆状态序列化失败：{e}"))?)
+            }
+            ("POST", ["v1", "module-imports", pending_id, "fail"]) => {
+                // A split worker whose step errored past its
+                // retry cap marks the import failed here
+                // instead of spinning on it; the record and
+                // everything landed stay for the user.
+                let error = body.get("error").and_then(Value::as_str).unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let state = store.fail_module_lazy_import(pending_id, error)?;
+                Ok(serde_json::to_value(state).map_err(|e| format!("懒拆状态序列化失败：{e}"))?)
+            }
+            ("POST", ["v1", "module-imports", pending_id, "dismiss"]) => {
+                // Dismiss a lazy import: only its pending
+                // record is deleted — placeholders and landed
+                // pages are the user's content by then.
+                let mut store = local.store.lock().unwrap();
+                store.dismiss_module_lazy_import(pending_id)?;
+                Ok(json!({ "ok": true }))
+            }
+            ("DELETE", ["v1", "module-imports", pending_id]) => {
+                // The design §8.1 spelling of the dismissal
+                // above; same handler semantics.
+                let mut store = local.store.lock().unwrap();
+                store.dismiss_module_lazy_import(pending_id)?;
+                Ok(json!({ "ok": true }))
+            }
             ("POST", ["v1", "modules", module_id, "versions"]) => {
                 let kind: VersionKind = serde_json::from_value(body.get("kind").cloned().unwrap_or(Value::Null))
                     .map_err(|e| format!("版本类型无效：{e}"))?;

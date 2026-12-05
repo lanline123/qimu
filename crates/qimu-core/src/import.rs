@@ -247,14 +247,145 @@ fn validate_import_plan(
     Ok(())
 }
 
+/// Land ONE page of an opened import inside the caller's
+/// transaction: the shared per-page step of every import
+/// carrier (design §1.3). The reuse decision is re-taken here
+/// for every page -- an entity created earlier in this same
+/// transaction (a duplicate slide inside one deck, or an
+/// earlier block's page) is seen and reused, and only a page
+/// with no fingerprint hit anywhere is created, with its
+/// canonical content record and speaker notes. Returns the
+/// language the page actually landed in (post-recheck, not
+/// the plan's guess) and the entity it landed as.
+///
+/// `position` selects the reference's place in its group:
+/// None appends (the one-shot commit, whose pages land in
+/// deck order), Some(target) splices the reference in at
+/// that position (the lazy split, whose pages may land out
+/// of order into a group other pages already stand in —
+/// design §4.2's target_position).
+///
+/// `lazy_faults` arms the lazy pipeline's intra-transaction
+/// crash points (design V2 §4.4 points 3/4) inside this
+/// landing; the one-shot commit passes false — and the
+/// points can only be armed by a test process in the first
+/// place (see LAZY_FAULT_ENV).
+#[allow(clippy::too_many_arguments)]
+fn land_one_page_tx(
+    conn: &Connection,
+    version_id: &str,
+    opened: &ModuleImportOpened,
+    index: usize,
+    fragment: &(String, String, String),
+    lang_override: Option<&str>,
+    position: Option<i64>,
+    lazy_faults: bool,
+) -> Result<(String, String), String> {
+    let plan = &opened.pages[index];
+    let (hash, text_fp, loose_fp) = fragment;
+    // A language named on the block is an explicit landing
+    // decision for the whole block (the legacy chain's
+    // deck-language fill); without one, the page plan's own
+    // standing decides, exactly as the one-shot commit
+    // reads it (line P5-6).
+    let (planned_language, language_explicit) = match lang_override {
+        Some(language) if !language.trim().is_empty() => (language.trim(), true),
+        _ => (plan.language.as_str(), plan.language_explicit),
+    };
+    // The new reference's landing provenance (design V2
+    // §5): the caller named the language, or this import
+    // decided the landing itself.
+    let provenance = if language_explicit { "explicit" } else { "auto" };
+    let known = crate::module_model::find_page_id_by_fingerprint(conn, &plan.fingerprint)
+        .map_err(|e| e.to_string())?;
+    // Crash point 3 (design V2 §4.4): the process dies
+    // inside the landing, before the entity is created. The
+    // surrounding transaction rolls everything back, which
+    // is exactly the recovery invariant under test.
+    if lazy_faults && lazy_fault_armed(LAZY_FAULT_DURING_ENTITY) {
+        return Err("懒拆注入故障：页面实体创建前崩溃".to_string());
+    }
+    match known {
+        Some(page_id) => {
+            // Language recheck (fingerprint port design
+            // §6.2): a fingerprint-known page's landing is
+            // re-decided against the facts the library
+            // already holds for the entity -- never against
+            // this deck's text alone. An explicit language
+            // stands as planned; no existing reference is
+            // ever moved by the recheck.
+            let landing = if language_explicit {
+                planned_language.to_string()
+            } else {
+                let existing =
+                    crate::module_model::reference_group_languages(conn, &page_id)
+                        .map_err(|e| e.to_string())?;
+                recheck_landing_language(planned_language, &existing)
+            };
+            // Crash point 4: the process dies before the
+            // reference is created (same rollback invariant).
+            if lazy_faults && lazy_fault_armed(LAZY_FAULT_DURING_REFERENCE) {
+                return Err("懒拆注入故障：页面引用创建前崩溃".to_string());
+            }
+            let page = match position {
+                Some(target) => crate::module_model::insert_reference_at_prov_tx(
+                    conn, version_id, &landing, &page_id, target, provenance,
+                ),
+                None => crate::module_model::append_reference_prov_tx(
+                    conn, version_id, &landing, &page_id, provenance,
+                ),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok((landing, page.id))
+        }
+        None => {
+            // Crash point 4 on the creation branch: the
+            // entity, its content record and its reference
+            // are one primitive inside this transaction, so
+            // the point stands at the primitive's door (the
+            // rollback invariant is the same).
+            if lazy_faults && lazy_fault_armed(LAZY_FAULT_DURING_REFERENCE) {
+                return Err("懒拆注入故障：页面引用创建前崩溃".to_string());
+            }
+            let page = match position {
+                Some(target) => crate::module_model::insert_page_with_content_at_prov_tx(
+                    conn,
+                    version_id,
+                    planned_language,
+                    hash,
+                    &plan.fingerprint,
+                    text_fp,
+                    loose_fp,
+                    &plan.title,
+                    &plan.description,
+                    &plan.notes_text,
+                    target,
+                    provenance,
+                ),
+                None => crate::module_model::append_page_with_content_prov_tx(
+                    conn,
+                    version_id,
+                    planned_language,
+                    hash,
+                    &plan.fingerprint,
+                    text_fp,
+                    loose_fp,
+                    &plan.title,
+                    &plan.description,
+                    &plan.notes_text,
+                    provenance,
+                ),
+            }
+            .map_err(|e| e.to_string())?;
+            Ok((planned_language.to_string(), page.id))
+        }
+    }
+}
+
 /// Land one block's pages into a fresh draft inside the
 /// commit transaction (design §1.3's per-page step, shared
-/// by every planned-commit carrier): the reuse decision is
-/// re-taken here for every page -- an entity created earlier
-/// in this same transaction (a duplicate slide inside one
-/// deck, or an earlier block's page) is seen and reused, and
-/// only a page with no fingerprint hit anywhere is created,
-/// with its canonical content record and speaker notes.
+/// by every planned-commit carrier): each page goes through
+/// [`land_one_page_tx`] in block order.
 fn land_pages_tx(
     conn: &Connection,
     version_id: &str,
@@ -270,71 +401,18 @@ fn land_pages_tx(
     // language as its first page's landing language).
     let mut first_language: Option<String> = None;
     for &index in indices {
-        let plan = &opened.pages[index];
-        let (hash, text_fp, loose_fp) = &fragments[index];
-        // A language named on the block is an explicit landing
-        // decision for the whole block (the legacy chain's
-        // deck-language fill); without one, the page plan's own
-        // standing decides, exactly as the one-shot commit
-        // reads it (line P5-6).
-        let (planned_language, language_explicit) = match lang_override {
-            Some(language) if !language.trim().is_empty() => (language.trim(), true),
-            _ => (plan.language.as_str(), plan.language_explicit),
-        };
-        // The new reference's landing provenance (design V2
-        // §5): the caller named the language, or this import
-        // decided the landing itself.
-        let provenance = if language_explicit { "explicit" } else { "auto" };
-        let known = crate::module_model::find_page_id_by_fingerprint(conn, &plan.fingerprint)
-            .map_err(|e| e.to_string())?;
-        match known {
-            Some(page_id) => {
-                // Language recheck (fingerprint port design
-                // §6.2): a fingerprint-known page's landing is
-                // re-decided against the facts the library
-                // already holds for the entity -- never against
-                // this deck's text alone. An explicit language
-                // stands as planned; no existing reference is
-                // ever moved by the recheck.
-                let landing = if language_explicit {
-                    planned_language.to_string()
-                } else {
-                    let existing =
-                        crate::module_model::reference_group_languages(conn, &page_id)
-                            .map_err(|e| e.to_string())?;
-                    recheck_landing_language(planned_language, &existing)
-                };
-                crate::module_model::append_reference_prov_tx(
-                    conn,
-                    version_id,
-                    &landing,
-                    &page_id,
-                    provenance,
-                )
-                .map_err(|e| e.to_string())?;
-                if first_language.is_none() {
-                    first_language = Some(landing);
-                }
-            }
-            None => {
-                crate::module_model::append_page_with_content_prov_tx(
-                    conn,
-                    version_id,
-                    planned_language,
-                    hash,
-                    &plan.fingerprint,
-                    text_fp,
-                    loose_fp,
-                    &plan.title,
-                    &plan.description,
-                    &plan.notes_text,
-                    provenance,
-                )
-                .map_err(|e| e.to_string())?;
-                if first_language.is_none() {
-                    first_language = Some(planned_language.to_string());
-                }
-            }
+        let (landing, _page_id) = land_one_page_tx(
+            conn,
+            version_id,
+            opened,
+            index,
+            &fragments[index],
+            lang_override,
+            None,
+            false,
+        )?;
+        if first_language.is_none() {
+            first_language = Some(landing);
         }
         landed += 1;
     }
@@ -678,6 +756,140 @@ pub struct ImportAutoIndexOutcome {
     pub index_name: Option<String>,
     pub warning: Option<String>,
     pub failure_id: Option<String>,
+}
+
+/// Crash-point fault injection for the lazy split pipeline
+/// (design V2 §4.4): the eight points at which a process can
+/// die mid-import, numbered as the design lists them. A test
+/// arms one point through the QIMU_LAZY_FAULT_POINT
+/// environment variable (never set in production, where the
+/// check therefore never fires); a split/open call reaching
+/// an armed point returns an error WITHOUT committing
+/// anything the point guards, simulating the crash — the
+/// recovery the test then drives is the ordinary resume
+/// path, so what is verified is the pipeline's real
+/// idempotency, not a test double's.
+pub const LAZY_FAULT_ENV: &str = "QIMU_LAZY_FAULT_POINT";
+
+/// Before the pending record exists (lazy open, entry).
+pub const LAZY_FAULT_BEFORE_RECORD: u8 = 1;
+/// Inside the placeholder/record creation transaction.
+pub const LAZY_FAULT_DURING_PLACEHOLDERS: u8 = 2;
+/// Inside a page landing, before the entity is created.
+pub const LAZY_FAULT_DURING_ENTITY: u8 = 3;
+/// Inside a page landing, before the reference is created.
+pub const LAZY_FAULT_DURING_REFERENCE: u8 = 4;
+/// Inside a page landing, before the pending page's landed
+/// mark is written.
+pub const LAZY_FAULT_BEFORE_PAGE_MARK: u8 = 5;
+/// After a page landing's transaction committed, before the
+/// worker sees the result.
+pub const LAZY_FAULT_AFTER_PAGE_COMMIT: u8 = 6;
+/// After the last page landed, before the auto-index build.
+pub const LAZY_FAULT_BEFORE_AUTO_INDEX: u8 = 7;
+/// After the auto-index build (success or recorded failure),
+/// before the pending record is deleted.
+pub const LAZY_FAULT_AFTER_AUTO_INDEX: u8 = 8;
+
+fn lazy_fault_armed(point: u8) -> bool {
+    match std::env::var(LAZY_FAULT_ENV) {
+        Ok(raw) => raw.trim().parse::<u8>().ok() == Some(point),
+        Err(_) => false,
+    }
+}
+
+/// The result of opening a deck the lazy way (design §4):
+/// the deck's placeholder modules/drafts and its durable
+/// pending record exist; no page has landed yet. `state` is
+/// "dup_hold" when the whole-deck duplicate gate holds the
+/// import (and `duplicate` names the match) — nothing splits
+/// until the decision releases it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleLazyOpened {
+    pub pending_id: String,
+    pub slide_count: usize,
+    pub state: String,
+    #[serde(default)]
+    pub duplicate: Option<crate::store::IndexSeqMatch>,
+}
+
+/// One pending page's standing in a lazy import state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleLazyPageState {
+    pub slide_index: usize,
+    /// pending / landed / failed / gone.
+    pub state: String,
+    pub page_id: Option<String>,
+}
+
+/// One lazy import's current state, as the resume path, the
+/// status surface and the duplicate decision consume it.
+/// Only in-flight imports appear (completion deletes the
+/// record); a failed import stays listed until dismissed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleLazyState {
+    pub pending_id: String,
+    pub filename: String,
+    pub stem: String,
+    pub slide_count: usize,
+    pub split_count: usize,
+    /// splitting / dup_hold / failed.
+    pub state: String,
+    pub error: String,
+    #[serde(default)]
+    pub duplicate: Option<crate::store::IndexSeqMatch>,
+    pub pages: Vec<ModuleLazyPageState>,
+    /// The auto-index this import's completion built, once
+    /// built (mirrored onto the record before its deletion).
+    #[serde(default)]
+    pub index_id: Option<String>,
+    #[serde(default)]
+    pub index_failure_id: Option<String>,
+}
+
+/// Where a lazy import's blocks land (the two carriers of
+/// design §3.2, lazy form).
+enum LazyTarget {
+    NewModules { group_id: String, folder_id: String },
+    ExistingModule(String),
+}
+
+/// One page's fragment, ready to land — or the fingerprint
+/// gate's verdict that it must not.
+enum LazyFragment {
+    Ready((String, String, String)),
+    GateFailed,
+}
+
+/// The outcome of one lazy split step: the running progress,
+/// whether the import finished with this step (its record is
+/// deleted; the auto-index outcome rides along) or failed
+/// terminally (the record stays, marked, until dismissed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleLazySplitOutcome {
+    pub pending_id: String,
+    /// The page this step worked on, when it worked on one.
+    pub index: Option<usize>,
+    pub split_count: usize,
+    pub slide_count: usize,
+    /// splitting / dup_hold / failed.
+    pub state: String,
+    pub done: bool,
+    pub failed: bool,
+    pub error: String,
+    /// Pages whose individual split failed (the import still
+    /// completes without them — design §7.2's widening);
+    /// reported on the completing step.
+    #[serde(default)]
+    pub failed_pages: Vec<usize>,
+    #[serde(default)]
+    pub index_id: Option<String>,
+    #[serde(default)]
+    pub index_name: Option<String>,
+    #[serde(default)]
+    pub index_warning: Option<String>,
+    #[serde(default)]
+    pub index_failure_id: Option<String>,
 }
 
 impl Store {
@@ -1196,6 +1408,849 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
+    /// Open a deck the lazy way, creating NEW modules (design
+    /// §4, line P5-4): the placeholder modules and drafts —
+    /// one per plan block — and the durable pending record
+    /// are created in ONE transaction, so the wall shows the
+    /// import immediately while no page has landed yet; the
+    /// split steps (`split_module_import_page`) then land the
+    /// pages one transaction at a time, and the completing
+    /// step builds the auto-index through the same completion
+    /// step the one-shot path uses (`build_import_auto_index`).
+    ///
+    /// Unless the caller already decided the whole-deck
+    /// duplicate question (the interactive flow's prompt runs
+    /// between open and this call), a deck whose page sequence
+    /// matches an existing index is HELD in state "dup_hold"
+    /// — placeholders exist, nothing splits — until
+    /// `resolve_module_lazy_duplicate` records the decision:
+    /// proceed releases it to splitting; abandon deletes the
+    /// record AND the still-empty placeholders (design §4.4's
+    /// stated divergence from the legacy chain, whose wrappers
+    /// carried content and stayed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_module_import_lazy_new_modules(
+        &mut self,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+        bytes: &[u8],
+        filename: &str,
+        stem: &str,
+        group_id: &str,
+        folder_id: &str,
+        index_folder_id: &str,
+        acknowledge_duplicate: bool,
+    ) -> Result<ModuleLazyOpened, String> {
+        self.lazy_open_canonical(
+            opened,
+            plan,
+            bytes,
+            filename,
+            stem,
+            LazyTarget::NewModules {
+                group_id: group_id.to_string(),
+                folder_id: folder_id.to_string(),
+            },
+            index_folder_id,
+            acknowledge_duplicate,
+        )
+    }
+
+    /// Open a deck the lazy way INTO an existing module (one
+    /// placeholder draft per plan block; no auto-index is ever
+    /// built for this carrier — design §5.2's stated
+    /// divergence, shared with its one-shot twin).
+    pub fn open_module_import_lazy_into_module(
+        &mut self,
+        module_id: &str,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+        bytes: &[u8],
+        filename: &str,
+        stem: &str,
+        acknowledge_duplicate: bool,
+    ) -> Result<ModuleLazyOpened, String> {
+        self.lazy_open_canonical(
+            opened,
+            plan,
+            bytes,
+            filename,
+            stem,
+            LazyTarget::ExistingModule(module_id.to_string()),
+            "",
+            acknowledge_duplicate,
+        )
+    }
+
+    fn lazy_open_canonical(
+        &mut self,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+        bytes: &[u8],
+        filename: &str,
+        stem: &str,
+        target: LazyTarget,
+        index_folder_id: &str,
+        acknowledge_duplicate: bool,
+    ) -> Result<ModuleLazyOpened, String> {
+        validate_import_plan(opened, plan)?;
+        // The bytes must be the deck that was opened (the
+        // commit carriers' standing guard): the pending
+        // record points at these bytes in the file store,
+        // and every split re-reads them from there.
+        let package = Package::load(bytes)?;
+        let slide_refs = pptx::slides(&package)?;
+        if slide_refs.len() != opened.pages.len() {
+            return Err("提交的页面数与打开时不一致".to_string());
+        }
+        for (slide, page) in slide_refs.iter().zip(&opened.pages) {
+            if slide.fingerprint != page.fingerprint {
+                return Err("提交的页面指纹与打开时不一致".to_string());
+            }
+        }
+        // Landing facts under the caller's (possibly
+        // adjusted) plan: each page's block and the language
+        // it will land in — the target positions below are
+        // counted in exactly these terms.
+        let facts = self.deck_landing_facts(opened, plan)?;
+        // The whole-deck duplicate gate (design §2.4's lazy
+        // form): computed against the same facts, before
+        // anything is created.
+        let duplicate = if acknowledge_duplicate {
+            None
+        } else {
+            let sequence = opened
+                .pages
+                .iter()
+                .zip(&facts)
+                .map(|(page, (block, language))| {
+                    crate::module_model::DeckSequencePage {
+                        fingerprint: page.fingerprint.clone(),
+                        language: language.clone(),
+                        block: *block,
+                    }
+                })
+                .collect::<Vec<_>>();
+            crate::module_model::find_duplicate_index_for_deck(&self.conn, &sequence)
+                .map_err(|e| e.to_string())?
+                .matched
+        };
+        // Crash point 1: the process dies before the pending
+        // record exists — nothing was written, a retry starts
+        // from the pre-open state.
+        if lazy_fault_armed(LAZY_FAULT_BEFORE_RECORD) {
+            return Err("懒拆注入故障：pending 记录创建前崩溃".to_string());
+        }
+        let pending_id = new_id("lzi");
+        let now = now_ms();
+        let state = if duplicate.is_some() {
+            "dup_hold"
+        } else {
+            "splitting"
+        };
+        let duplicate_json = match &duplicate {
+            Some(matched) => {
+                serde_json::to_string(matched).map_err(|e| format!("判重结果序列化失败：{e}"))?
+            }
+            None => String::new(),
+        };
+        let plan_json =
+            serde_json::to_string(&plan).map_err(|e| format!("导入计划序列化失败：{e}"))?;
+        let opened_json =
+            serde_json::to_string(opened).map_err(|e| format!("导入打开状态序列化失败：{e}"))?;
+        // Placeholders + record, one transaction (design V2
+        // §4.2): a crash inside leaves neither behind, so a
+        // retry can never double-create the placeholders.
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut blocks: Vec<crate::module_model::ModulePendingImportBlock> = Vec::new();
+        let mut pages: Vec<crate::module_model::ModulePendingImportPage> = Vec::new();
+        for (ordinal, block) in plan.iter().enumerate() {
+            let (module_id, created_module) = match &target {
+                LazyTarget::NewModules { group_id, folder_id } => {
+                    let name = if block.name.trim().is_empty() {
+                        stem.trim()
+                    } else {
+                        block.name.trim()
+                    };
+                    if name.is_empty() {
+                        return Err("模块名不能为空，导入未执行".to_string());
+                    }
+                    let module = if group_id.trim().is_empty() {
+                        crate::module_model::create_module(&tx, name, "")
+                    } else {
+                        crate::module_model::create_module_in_group(
+                            &tx, name, "", group_id, folder_id,
+                        )
+                    }
+                    .map_err(|e| e.to_string())?;
+                    (module.id, true)
+                }
+                LazyTarget::ExistingModule(module_id) => {
+                    if crate::module_model::get_module(&tx, module_id)
+                        .map_err(|e| e.to_string())?
+                        .is_none()
+                    {
+                        return Err("模块不存在".to_string());
+                    }
+                    (module_id.clone(), false)
+                }
+            };
+            let version = crate::module_model::create_version(
+                &tx,
+                &module_id,
+                crate::module_model::VersionKind::Draft,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            blocks.push(crate::module_model::ModulePendingImportBlock {
+                module_id: module_id.clone(),
+                version_id: version.id.clone(),
+                created_module,
+                first_language: None,
+            });
+            // Target positions: within this block, pages
+            // sharing a planned landing language are numbered
+            // in plan order — the group order the landings
+            // must reproduce however they interleave.
+            let mut counters: Vec<(String, i64)> = Vec::new();
+            for &index in &block.pages {
+                let language = facts[index].1.clone();
+                let position = match counters.iter_mut().find(|(l, _)| *l == language) {
+                    Some((_, next)) => {
+                        let position = *next;
+                        *next += 1;
+                        position
+                    }
+                    None => {
+                        counters.push((language.clone(), 1));
+                        0
+                    }
+                };
+                let page = &opened.pages[index];
+                pages.push(crate::module_model::ModulePendingImportPage {
+                    slide_index: index as i64,
+                    fingerprint: page.fingerprint.clone(),
+                    title: page.title.clone(),
+                    description: page.description.clone(),
+                    language,
+                    block_ordinal: ordinal as i64,
+                    target_position: position,
+                    version_id: version.id.clone(),
+                    state: "pending".to_string(),
+                    page_id: String::new(),
+                });
+            }
+        }
+        let (target_module_id, group_id, folder_id) = match &target {
+            LazyTarget::NewModules { group_id, folder_id } => {
+                (String::new(), group_id.clone(), folder_id.clone())
+            }
+            LazyTarget::ExistingModule(module_id) => {
+                (module_id.clone(), String::new(), String::new())
+            }
+        };
+        let rec = crate::module_model::ModulePendingImport {
+            id: pending_id.clone(),
+            filename: filename.to_string(),
+            stem: stem.to_string(),
+            deck_hash: opened.deck_hash.clone(),
+            target_module_id,
+            group_id,
+            folder_id,
+            index_folder_id: index_folder_id.to_string(),
+            plan_json,
+            opened_json,
+            blocks,
+            duplicate_json,
+            state: state.to_string(),
+            error: String::new(),
+            index_id: String::new(),
+            index_failure_id: String::new(),
+            created_ms: now,
+            updated_ms: now,
+            pages,
+        };
+        crate::module_model::insert_pending_import(&tx, &rec).map_err(|e| e.to_string())?;
+        // Crash point 2: the process dies inside the creation
+        // transaction — it rolls back whole (same invariant).
+        if lazy_fault_armed(LAZY_FAULT_DURING_PLACEHOLDERS) {
+            return Err("懒拆注入故障：占位创建过程中崩溃".to_string());
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(ModuleLazyOpened {
+            pending_id,
+            slide_count: opened.pages.len(),
+            state: state.to_string(),
+            duplicate,
+        })
+    }
+
+    /// Land ONE page of a lazy import (the split worker's
+    /// unit of work): with `index`, that page; without, the
+    /// first page still pending. The page's fragment is built
+    /// from the deck in the file store (`split_one` — no other
+    /// page is touched), the per-page fingerprint gate runs
+    /// (a fragment whose fingerprint is not the one the open
+    /// recorded fails the WHOLE import terminally, like the
+    /// legacy chain: an identity problem is never a per-page
+    /// matter), and the landing itself — entity reuse or
+    /// creation, the reference spliced in at the page's
+    /// planned target position, and the pending page's landed
+    /// mark — commits as ONE transaction (design V2 §4.1).
+    /// Any other per-page failure marks just that page failed
+    /// and the import continues (design §7.2's widening).
+    ///
+    /// Idempotent at every seam: an already-landed page is a
+    /// no-op, a step after completion finds no record and
+    /// errors (the record's absence IS the completed state),
+    /// and a crash anywhere leaves the recorded state exactly
+    /// as it was before the step, so re-driving the same page
+    /// lands it exactly once. When the step resolves the last
+    /// outstanding page, the completion jump runs in the same
+    /// call: the auto-index build for the new-modules
+    /// carrier, then the record's deletion.
+    pub fn split_module_import_page(
+        &mut self,
+        pending_id: &str,
+        index: Option<usize>,
+        author: &str,
+    ) -> Result<ModuleLazySplitOutcome, String> {
+        let rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "待拆分记录不存在".to_string())?;
+        let mut outcome = ModuleLazySplitOutcome {
+            pending_id: rec.id.clone(),
+            index: None,
+            split_count: rec
+                .pages
+                .iter()
+                .filter(|p| p.state != "pending")
+                .count(),
+            slide_count: rec.pages.len(),
+            state: rec.state.clone(),
+            done: false,
+            failed: false,
+            error: String::new(),
+            failed_pages: Vec::new(),
+            index_id: None,
+            index_name: None,
+            index_warning: None,
+            index_failure_id: None,
+        };
+        if rec.state == "failed" {
+            outcome.failed = true;
+            outcome.error = rec.error.clone();
+            return Ok(outcome);
+        }
+        if rec.state == "dup_hold" {
+            // Held by the duplicate gate: no page advances
+            // until the decision releases or discards the
+            // deck. A stray split call is a harmless no-op.
+            return Ok(outcome);
+        }
+        let target = match index {
+            Some(i) => rec
+                .pages
+                .iter()
+                .find(|p| p.slide_index == i as i64)
+                .cloned()
+                .ok_or_else(|| "页位越界".to_string())?,
+            None => match rec.pages.iter().find(|p| p.state == "pending") {
+                Some(page) => page.clone(),
+                None => return self.lazy_complete(&rec, author),
+            },
+        };
+        outcome.index = Some(target.slide_index as usize);
+        if target.state != "pending" {
+            // Already resolved (landed / failed / gone): the
+            // step is a no-op — but completion may still be
+            // outstanding (a crash between the last landing
+            // and the completion jump), so it is re-driven.
+            return self.lazy_complete(&rec, author);
+        }
+        // Gone: the placeholder draft the page was to land
+        // in was deleted or trashed mid-split — the page is
+        // resolved as gone and never resurrected (the legacy
+        // chain's rule for a vanished wrapper).
+        let version_alive = match crate::module_model::get_version(&self.conn, &target.version_id)
+            .map_err(|e| e.to_string())?
+        {
+            Some(version) => version.trashed_ms.is_none(),
+            None => false,
+        };
+        if !version_alive {
+            crate::module_model::set_pending_page_state(
+                &self.conn,
+                pending_id,
+                target.slide_index,
+                "gone",
+            )
+            .map_err(|e| e.to_string())?;
+            let rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "待拆分记录不存在".to_string())?;
+            let mut outcome = self.lazy_complete(&rec, author)?;
+            outcome.index = Some(target.slide_index as usize);
+            return Ok(outcome);
+        }
+        // The per-page work. Errors before the landing
+        // transaction are this page's alone (see the method
+        // doc): the page is marked failed and the import
+        // moves on — except the fingerprint gate, which is
+        // terminal for the whole import.
+        let deck_bytes = match self.file_get(&rec.deck_hash) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return self.lazy_fail_page(&rec, &target, &error, author);
+            }
+        };
+        let fragment = match self.lazy_page_fragment(&deck_bytes, &target) {
+            Ok(LazyFragment::Ready(fragment)) => fragment,
+            Ok(LazyFragment::GateFailed) => {
+                let error = "拆分校验未通过：单页片段与源页不一致".to_string();
+                crate::module_model::set_pending_import_state(
+                    &self.conn,
+                    pending_id,
+                    "failed",
+                    &error,
+                )
+                .map_err(|e| e.to_string())?;
+                outcome.state = "failed".to_string();
+                outcome.failed = true;
+                outcome.error = error;
+                return Ok(outcome);
+            }
+            Err(error) => {
+                return self.lazy_fail_page(&rec, &target, &error, author);
+            }
+        };
+        let opened: ModuleImportOpened = serde_json::from_str(&rec.opened_json)
+            .map_err(|e| format!("导入打开状态无效：{e}"))?;
+        let plan: Vec<ImportBlockSpec> = serde_json::from_str(&rec.plan_json)
+            .map_err(|e| format!("导入计划无效：{e}"))?;
+        let block_lang = plan
+            .get(target.block_ordinal as usize)
+            .and_then(|block| block.lang.as_deref());
+        // THE landing transaction (design V2 §4.1): entity
+        // reuse/creation, the reference at its target
+        // position, and the pending page's landed mark —
+        // commit together or roll back together.
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let (landing_language, page_id) = land_one_page_tx(
+            &tx,
+            &target.version_id,
+            &opened,
+            target.slide_index as usize,
+            &fragment,
+            block_lang,
+            Some(target.target_position),
+            true,
+        )?;
+        // Crash point 5: the process dies after the landing
+        // is built but before the pending page's mark is
+        // written — the transaction rolls back whole, so the
+        // page is still pending and unlanded (same invariant).
+        if lazy_fault_armed(LAZY_FAULT_BEFORE_PAGE_MARK) {
+            return Err("懒拆注入故障：pending 状态更新前崩溃".to_string());
+        }
+        crate::module_model::mark_pending_page_landed(
+            &tx,
+            pending_id,
+            target.slide_index,
+            &page_id,
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        // Crash point 6: the process dies after the landing
+        // committed but before the worker sees the result —
+        // the page stands landed AND marked, so the resumed
+        // step for it is a no-op, never a second landing.
+        if lazy_fault_armed(LAZY_FAULT_AFTER_PAGE_COMMIT) {
+            return Err("懒拆注入故障：页面事务提交后崩溃".to_string());
+        }
+        // The block's first landed language (the completion
+        // step's entry language) is recorded once, from the
+        // first page that lands in the block.
+        let mut rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "待拆分记录不存在".to_string())?;
+        if rec
+            .blocks
+            .get(target.block_ordinal as usize)
+            .is_some_and(|block| block.first_language.is_none())
+        {
+            crate::module_model::set_pending_import_block_language(
+                &self.conn,
+                pending_id,
+                target.block_ordinal as usize,
+                &landing_language,
+            )
+            .map_err(|e| e.to_string())?;
+            rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "待拆分记录不存在".to_string())?;
+        }
+        let mut outcome = self.lazy_complete(&rec, author)?;
+        outcome.index = Some(target.slide_index as usize);
+        Ok(outcome)
+    }
+
+    /// Build one page's fragment from the deck bytes (the
+    /// split side of the per-page gate): `split_one` isolates
+    /// the slide, and the fragment is admitted only if it is
+    /// a one-slide package whose slide fingerprint is exactly
+    /// the one the open recorded for this position. The
+    /// fragment bytes are stored content-addressed BEFORE the
+    /// landing transaction (idempotent; a rolled-back landing
+    /// leaves only a blob for the file GC — design V2 §4.5).
+    fn lazy_page_fragment(
+        &mut self,
+        deck_bytes: &[u8],
+        target: &crate::module_model::ModulePendingImportPage,
+    ) -> Result<LazyFragment, String> {
+        let package = Package::load(deck_bytes)?;
+        let single = pptx::split_one(&package, target.slide_index as usize)?;
+        let singles = pptx::slides(&single)?;
+        if singles.len() != 1 || singles[0].fingerprint != target.fingerprint {
+            return Ok(LazyFragment::GateFailed);
+        }
+        let fragment_bytes = single.to_bytes()?;
+        let hash = self.file_put(&fragment_bytes)?;
+        let text_fp = crate::store::page_text_fp(&fragment_bytes);
+        let loose_fp = crate::store::page_loose_fp(&fragment_bytes);
+        Ok(LazyFragment::Ready((hash, text_fp, loose_fp)))
+    }
+
+    /// Mark one page failed for a per-page (non-gate) reason
+    /// and move the import on: the page stays visible in the
+    /// record as failed, the rest of the deck still lands,
+    /// and the completion jump reports it (design §7.2).
+    fn lazy_fail_page(
+        &mut self,
+        rec: &crate::module_model::ModulePendingImport,
+        target: &crate::module_model::ModulePendingImportPage,
+        error: &str,
+        author: &str,
+    ) -> Result<ModuleLazySplitOutcome, String> {
+        crate::module_model::set_pending_page_state(
+            &self.conn,
+            &rec.id,
+            target.slide_index,
+            "failed",
+        )
+        .map_err(|e| e.to_string())?;
+        let rec = crate::module_model::get_pending_import(&self.conn, &rec.id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "待拆分记录不存在".to_string())?;
+        let mut outcome = self.lazy_complete(&rec, author)?;
+        outcome.index = Some(target.slide_index as usize);
+        // The step's own report carries the page's failure
+        // (the import itself has not failed — `failed` stays
+        // false and completion still reports the page in
+        // failed_pages).
+        outcome.error = format!("第 {} 页拆分失败：{error}", target.slide_index + 1);
+        Ok(outcome)
+    }
+
+    /// The completion jump (design V2 §4.3): when no page is
+    /// outstanding, a new-modules import builds its auto-index
+    /// through the standing completion step — OUTSIDE the
+    /// landing transactions, best-effort, its failure kept as
+    /// the durable index_failed record — and the pending
+    /// record is deleted. The index outcome is mirrored onto
+    /// the record BEFORE the deletion, so a crash in between
+    /// resumes here, sees the recorded outcome, and never
+    /// builds (or records) twice. Pages that failed
+    /// individually do not block completion; they are
+    /// reported in the outcome (design §7.2).
+    fn lazy_complete(
+        &mut self,
+        rec: &crate::module_model::ModulePendingImport,
+        author: &str,
+    ) -> Result<ModuleLazySplitOutcome, String> {
+        let mut outcome = ModuleLazySplitOutcome {
+            pending_id: rec.id.clone(),
+            index: None,
+            split_count: rec
+                .pages
+                .iter()
+                .filter(|p| p.state != "pending")
+                .count(),
+            slide_count: rec.pages.len(),
+            state: rec.state.clone(),
+            done: false,
+            failed: false,
+            error: String::new(),
+            failed_pages: rec
+                .pages
+                .iter()
+                .filter(|p| p.state == "failed")
+                .map(|p| p.slide_index as usize)
+                .collect(),
+            index_id: None,
+            index_name: None,
+            index_warning: None,
+            index_failure_id: None,
+        };
+        if rec.state != "splitting" {
+            return Ok(outcome);
+        }
+        if rec.pages.iter().any(|p| p.state == "pending") {
+            return Ok(outcome);
+        }
+        // Crash point 7: every page landed, the process dies
+        // before the auto-index build — the record still
+        // stands with all pages resolved, and the resumed
+        // step re-drives exactly this jump.
+        if lazy_fault_armed(LAZY_FAULT_BEFORE_AUTO_INDEX) {
+            return Err("懒拆注入故障：自动建索引前崩溃".to_string());
+        }
+        if rec.index_id.is_empty() && rec.index_failure_id.is_empty() {
+            // No outcome recorded yet: run the build (the
+            // into-existing-module carrier never builds).
+            if rec.target_module_id.is_empty() {
+                let mut landed = Vec::with_capacity(rec.blocks.len());
+                for (ordinal, block) in rec.blocks.iter().enumerate() {
+                    let count = rec
+                        .pages
+                        .iter()
+                        .filter(|p| {
+                            p.block_ordinal == ordinal as i64 && p.state == "landed"
+                        })
+                        .count();
+                    if count == 0 {
+                        continue;
+                    }
+                    let module = crate::module_model::get_module(&self.conn, &block.module_id)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "模块不存在".to_string())?;
+                    let version =
+                        crate::module_model::get_version(&self.conn, &block.version_id)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| "版本不存在".to_string())?;
+                    let language = block
+                        .first_language
+                        .clone()
+                        .unwrap_or_else(|| "zh".to_string());
+                    landed.push((module, version, count, language));
+                }
+                if !landed.is_empty() {
+                    let built = self.build_import_auto_index(
+                        &landed,
+                        &rec.filename,
+                        &rec.stem,
+                        author,
+                        &rec.group_id,
+                        &rec.index_folder_id,
+                    );
+                    crate::module_model::set_pending_import_index_outcome(
+                        &self.conn,
+                        &rec.id,
+                        built.index_id.as_deref().unwrap_or_default(),
+                        built.failure_id.as_deref().unwrap_or_default(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    outcome.index_id = built.index_id;
+                    outcome.index_name = built.index_name;
+                    outcome.index_warning = built.warning;
+                    outcome.index_failure_id = built.failure_id;
+                }
+            }
+        } else {
+            // The build already ran (a crash between it and
+            // the record's deletion): report the recorded
+            // outcome, never build again.
+            outcome.index_id = if rec.index_id.is_empty() {
+                None
+            } else {
+                Some(rec.index_id.clone())
+            };
+            outcome.index_name = match &outcome.index_id {
+                Some(index_id) => crate::module_model::get_index(&self.conn, index_id)
+                    .ok()
+                    .flatten()
+                    .map(|index| index.name),
+                None => None,
+            };
+            outcome.index_failure_id = if rec.index_failure_id.is_empty() {
+                None
+            } else {
+                Some(rec.index_failure_id.clone())
+            };
+            if outcome.index_failure_id.is_some() {
+                if let Ok(Some(failure)) =
+                    crate::module_model::get_import_index_failure(&self.conn, &rec.index_failure_id)
+                {
+                    outcome.index_warning =
+                        Some(format!("自动索引创建失败：{}", failure.error));
+                }
+            }
+        }
+        // Crash point 8: the build is done (and its outcome
+        // recorded — or, on failure, kept as the durable
+        // index_failed record) and the process dies before
+        // the pending record is deleted: the resume lands
+        // here, reads the recorded outcome above, and only
+        // the deletion remains.
+        if lazy_fault_armed(LAZY_FAULT_AFTER_AUTO_INDEX) {
+            return Err("懒拆注入故障：自动建索引后崩溃".to_string());
+        }
+        crate::module_model::delete_pending_import(&mut self.conn, &rec.id)
+            .map_err(|e| e.to_string())?;
+        outcome.done = true;
+        outcome.state = "done".to_string();
+        Ok(outcome)
+    }
+
+    /// Every lazy import still in flight (the resume path's
+    /// work list and the status surface's source): splitting
+    /// and dup_hold records, plus failed ones awaiting
+    /// dismissal.
+    pub fn list_module_lazy_imports(&self) -> Result<Vec<ModuleLazyState>, String> {
+        let recs = crate::module_model::list_pending_imports(&self.conn)
+            .map_err(|e| e.to_string())?;
+        recs.iter().map(|rec| self.lazy_state_of(rec)).collect()
+    }
+
+    /// One lazy import's current state, when it is still in
+    /// flight.
+    pub fn get_module_lazy_import(
+        &self,
+        pending_id: &str,
+    ) -> Result<Option<ModuleLazyState>, String> {
+        match crate::module_model::get_pending_import(&self.conn, pending_id)
+            .map_err(|e| e.to_string())?
+        {
+            None => Ok(None),
+            Some(rec) => Ok(Some(self.lazy_state_of(&rec)?)),
+        }
+    }
+
+    fn lazy_state_of(
+        &self,
+        rec: &crate::module_model::ModulePendingImport,
+    ) -> Result<ModuleLazyState, String> {
+        let duplicate = if rec.duplicate_json.trim().is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::from_str(&rec.duplicate_json)
+                    .map_err(|e| format!("判重结果无效：{e}"))?,
+            )
+        };
+        Ok(ModuleLazyState {
+            pending_id: rec.id.clone(),
+            filename: rec.filename.clone(),
+            stem: rec.stem.clone(),
+            slide_count: rec.pages.len(),
+            split_count: rec
+                .pages
+                .iter()
+                .filter(|p| p.state != "pending")
+                .count(),
+            state: rec.state.clone(),
+            error: rec.error.clone(),
+            duplicate,
+            pages: rec
+                .pages
+                .iter()
+                .map(|p| ModuleLazyPageState {
+                    slide_index: p.slide_index as usize,
+                    state: p.state.clone(),
+                    page_id: if p.page_id.is_empty() {
+                        None
+                    } else {
+                        Some(p.page_id.clone())
+                    },
+                })
+                .collect(),
+            index_id: if rec.index_id.is_empty() {
+                None
+            } else {
+                Some(rec.index_id.clone())
+            },
+            index_failure_id: if rec.index_failure_id.is_empty() {
+                None
+            } else {
+                Some(rec.index_failure_id.clone())
+            },
+        })
+    }
+
+    /// The whole-deck duplicate decision for a held lazy
+    /// import (design §2.4): `proceed = true` releases the
+    /// hold — the record returns to "splitting" and the split
+    /// steps drive it to completion; `proceed = false`
+    /// abandons the import — the record is deleted AND its
+    /// still-empty placeholder drafts (and any modules the
+    /// import itself created) are removed with it, since an
+    /// empty scaffold is not content (design §4.4). Calling
+    /// it on a record that is not held is a no-op reporting
+    /// the record's current state.
+    pub fn resolve_module_lazy_duplicate(
+        &mut self,
+        pending_id: &str,
+        proceed: bool,
+    ) -> Result<ModuleLazyState, String> {
+        let rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "待拆分记录不存在".to_string())?;
+        if rec.state != "dup_hold" {
+            return self.lazy_state_of(&rec);
+        }
+        if !proceed {
+            crate::module_model::delete_pending_import_placeholders(&mut self.conn, &rec)
+                .map_err(|e| e.to_string())?;
+            crate::module_model::delete_pending_import(&mut self.conn, pending_id)
+                .map_err(|e| e.to_string())?;
+            let mut state = self.lazy_state_of(&rec)?;
+            state.state = "discarded".to_string();
+            return Ok(state);
+        }
+        crate::module_model::set_pending_import_state(&self.conn, pending_id, "splitting", "")
+            .map_err(|e| e.to_string())?;
+        let rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "待拆分记录不存在".to_string())?;
+        self.lazy_state_of(&rec)
+    }
+
+    /// Mark a lazy import failed from OUTSIDE the split step:
+    /// a worker whose step errored repeatedly (its retry cap)
+    /// reports the failure here instead of spinning on a
+    /// deterministically failing deck forever (the legacy
+    /// chain's lazy_fail, same reasoning). The record stays,
+    /// marked, with everything landed untouched; the user
+    /// dismisses it and may re-import to heal. A record
+    /// already failed keeps its original error.
+    pub fn fail_module_lazy_import(
+        &mut self,
+        pending_id: &str,
+        error: &str,
+    ) -> Result<ModuleLazyState, String> {
+        let rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "待拆分记录不存在".to_string())?;
+        if rec.state != "failed" {
+            crate::module_model::set_pending_import_state(&self.conn, pending_id, "failed", error)
+                .map_err(|e| e.to_string())?;
+            let rec = crate::module_model::get_pending_import(&self.conn, pending_id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "待拆分记录不存在".to_string())?;
+            return self.lazy_state_of(&rec);
+        }
+        self.lazy_state_of(&rec)
+    }
+
+    /// Dismiss a lazy import: delete its pending record (and
+    /// only the record — placeholder drafts and landed pages
+    /// are the user's content by then; their disposition is
+    /// the user's, exactly like a failed legacy import's).
+    pub fn dismiss_module_lazy_import(&mut self, pending_id: &str) -> Result<(), String> {
+        crate::module_model::delete_pending_import(&mut self.conn, pending_id)
+            .map_err(|e| e.to_string())
+    }
+
     /// Whole-deck duplicate check for an opened canonical
     /// import (fingerprint port design V2 §3): the deck's page
     /// sequence against every canonical index's resolved page
@@ -1223,37 +2278,66 @@ impl Store {
         &self,
         opened: &ModuleImportOpened,
     ) -> Result<crate::module_model::DeckDuplicateReport, String> {
-        let mut pages = Vec::with_capacity(opened.pages.len());
-        for plan in &opened.pages {
-            let (block, block_lang) = opened
-                .plan
+        let facts = self.deck_landing_facts(opened, &opened.plan)?;
+        let pages = opened
+            .pages
+            .iter()
+            .zip(&facts)
+            .map(|(plan, (block, language))| crate::module_model::DeckSequencePage {
+                fingerprint: plan.fingerprint.clone(),
+                language: language.clone(),
+                block: *block,
+            })
+            .collect::<Vec<_>>();
+        crate::module_model::find_duplicate_index_for_deck(&self.conn, &pages)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Per-page landing facts for an opened deck under a
+    /// given plan, indexed by slide position: the ordinal of
+    /// the plan block the page belongs to and the language it
+    /// will actually land in. One computation for every
+    /// consumer that must predict a landing before it happens
+    /// — the duplicate check above and the lazy open's
+    /// per-page target positions (design §4.2) — so the two
+    /// can never disagree about where a page goes. A block's
+    /// own language override wins, exactly as in the commit's
+    /// landing; an explicit import language stands as
+    /// planned; a fingerprint-known page goes through the
+    /// same language recheck landing rule the commit applies
+    /// (design §6.2, line P5-6) against the entity's standing
+    /// references; an unseen page lands as planned. A page
+    /// the plan does not mention keeps block 0 — the default
+    /// plan covers every page, so this is only a defensive
+    /// default.
+    fn deck_landing_facts(
+        &self,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+    ) -> Result<Vec<(usize, String)>, String> {
+        let mut facts = Vec::with_capacity(opened.pages.len());
+        for page in &opened.pages {
+            let (block, block_lang) = plan
                 .iter()
                 .enumerate()
-                .find(|(_, spec)| spec.pages.contains(&plan.index))
+                .find(|(_, spec)| spec.pages.contains(&page.index))
                 .map(|(ordinal, spec)| (ordinal, spec.lang.clone()))
                 .unwrap_or((0, None));
             let language = if let Some(language) = block_lang {
                 language
-            } else if plan.language_explicit {
-                plan.language.clone()
-            } else if let Some(page_id) = &plan.known_page_id {
-                let existing = crate::module_model::reference_group_languages(
-                    &self.conn,
-                    page_id,
-                )
-                .map_err(|e| e.to_string())?;
-                recheck_landing_language(&plan.language, &existing)
+            } else if page.language_explicit {
+                page.language.clone()
+            } else if let Some(page_id) = &page.known_page_id {
+                let existing =
+                    crate::module_model::reference_group_languages(&self.conn, page_id)
+                        .map_err(|e| e.to_string())?;
+                recheck_landing_language(&page.language, &existing)
             } else {
-                plan.language.clone()
+                page.language.clone()
             };
-            pages.push(crate::module_model::DeckSequencePage {
-                fingerprint: plan.fingerprint.clone(),
-                language,
-                block,
-            });
+            facts.push((block, language));
         }
-        crate::module_model::find_duplicate_index_for_deck(&self.conn, &pages)
-            .map_err(|e| e.to_string())
+        Ok(facts)
     }
 
     /// Import stage 1 — "open" the deck (staged import, user
