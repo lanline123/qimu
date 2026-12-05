@@ -288,29 +288,38 @@ pub(crate) async fn update_module_page_v2(
     Json(req): Json<ModulePageUpdateReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let page_version = {
+    let page_versions = {
         let store = st.store.lock().unwrap();
-        store.get_module_version_for_page(&page_id).map_err(bad)?.ok_or_else(not_found)?
+        store.get_module_versions_for_page(&page_id).map_err(bad)?
     };
-    module_for_access(&st, &user, &page_version.module_id, "publish")?;
+    if page_versions.is_empty() {
+        return Err(not_found());
+    }
+    // A shared page edit mutates one global entity. The caller must be
+    // authorized to publish in every module that currently references it.
+    for version in &page_versions {
+        module_for_access(&st, &user, &version.module_id, "publish")?;
+    }
     st.store.lock().unwrap()
         .update_module_page(&page_id, &req.content_hash, &req.title, &req.description)
         .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
-pub(crate) async fn delete_module_page_v2(
+pub(crate) async fn delete_module_page_reference_v2(
     State(st): State<St>,
     headers: HeaderMap,
-    Path(page_id): Path<String>,
+    Path(reference_id): Path<String>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let version = {
         let store = st.store.lock().unwrap();
-        store.get_module_version_for_page(&page_id).map_err(bad)?.ok_or_else(not_found)?
+        store.get_module_version_for_page_reference(&reference_id).map_err(bad)?.ok_or_else(not_found)?
     };
     module_for_access(&st, &user, &version.module_id, "publish")?;
-    st.store.lock().unwrap().delete_module_page(&page_id).map_err(bad)?;
+    // Delete only this placement in its page group. The shared page entity
+    // is collected by the core model only after its final reference is gone.
+    st.store.lock().unwrap().delete_module_page_reference(&reference_id).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
 
