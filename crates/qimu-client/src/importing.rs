@@ -146,7 +146,7 @@ pub(super) struct PlanBlockUi {
 #[derive(Clone)]
 pub(super) struct ModuleImportPlanPrompt {
     path: std::path::PathBuf,
-    filename: String,
+    pub(super) filename: String,
     target: ModulePlanTarget,
     opened: Value,
     blocks: Vec<PlanBlockUi>,
