@@ -8,6 +8,10 @@ on:
       - "crates/qimu-client/**"
       - ".github/workflows/module-model.yml"
 
+concurrency:
+  group: module-model-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   module-model:
     runs-on: ubuntu-latest
