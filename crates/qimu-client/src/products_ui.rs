@@ -1672,33 +1672,35 @@ impl App {
         let pid = st.product_id.clone();
         let mut close = false;
 
-        page_title_bar(ui, |ui| {
-            ui.horizontal(|ui| {
+        // The std_title row (user ruling 2026-12-05: the
+        // four detail pages' titles are the one std_title
+        // form — 18px strong on the page's left line, no
+        // framed bar): the name leads at the left edge in
+        // the component's own text shape, and the back
+        // button moves to the row's right cluster with the
+        // updated stamp, so the name carries no indent from
+        // either the bar or the button. The gap below is
+        // the B segment (standing item_spacing 5 + 15).
+        ui.horizontal(|ui| {
+            ui.label(std_title_text(&s(&product, "name")));
+            if s(&product, "origin") == "admin" {
+                pd_cloud_tag(ui);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let updated = i(&product, "updated_ms");
+                if updated > 0 {
+                    ui.label(
+                        egui::RichText::new(format!("更新于 {}", fmt_time(updated)))
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
                 if btn_default(ui, tr("‹ 返回")).clicked() {
                     close = true;
                 }
-                ui.label(
-                    egui::RichText::new(s(&product, "name"))
-                        .size(15.0)
-                        .strong()
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                if s(&product, "origin") == "admin" {
-                    pd_cloud_tag(ui);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let updated = i(&product, "updated_ms");
-                    if updated > 0 {
-                        ui.label(
-                            egui::RichText::new(format!("更新于 {}", fmt_time(updated)))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
-                        );
-                    }
-                });
             });
         });
-        ui.add_space(12.0);
+        ui.add_space(15.0);
 
         egui::ScrollArea::vertical()
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).

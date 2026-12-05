@@ -1974,16 +1974,24 @@ impl App {
         // 2026-11-27 prototype-render audit — their prototype
         // renderers are dead code that never paints.)
 
+        // The title row's A segment (the std_title
+        // definition's 20px top): the shared mount gives
+        // this page a 12px top, so the detail adds 8 of its
+        // own and the title sits at the standard 20 like
+        // every other detail page — the overview sharing
+        // the mount keeps its 12 (user ruling 2026-12-05).
+        ui.add_space(8.0);
+
         // ── 1. idx-backbar：索引名称 | flex:1 | 5标签切换 ──────────
         // 对应原型 HTML line 1729–1733，backbar 里不放分支/发布控件，这些在全局工具栏
         let mut edit_commit = false;
         let mut edit_cancel = false;
-        // The backbar rides the page's right line (its tab
+        // The title row rides the page's right line (its tab
         // cluster and the repick button are laid out
         // right-to-left against the full width): hand the
         // detail mount's 10pt scroll reserve back — the
         // content wall pick bar's compensation form (user
-        // ruling 2026-11-30) — so the bar's right edge stays
+        // ruling 2026-11-30) — so the row's right edge stays
         // on the 22px line under the narrowed mount.
         egui::Frame::NONE
             .inner_margin(egui::Margin {
@@ -1993,155 +2001,122 @@ impl App {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                page_title_bar(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            // 索引名称（双击就地编辑，用户口径
-                            // 2026-11-27，与页面文件夹流的 flow_edit 同
-                            // 一套：双击进入、Enter/失焦提交、Esc 取消、
-                            // 文字垂直居中）。标题栏不再带备注（用户
-                            // 2026-12-01 裁定：备注从标题栏删掉——只动
-                            // 本栏呈现，备注数据与端点一概不动）。
-                            if matches!(st.idx_edit, Some((IdxEditKind::Name, _))) {
-                                let (c, x) = self.idx_edit_field(ui, st);
-                                edit_commit = c;
-                                edit_cancel = x;
-                            } else {
-                                // Hand-painted name: the galley is
-                                // laid out through the Label's own job
-                                // path — the strong face survives
-                                // verbatim — allocated the full 28px row
-                                // height, and painted at the slot's
-                                // exact vertical centre (chip()'s
-                                // construction; user ruling 2026-12-01:
-                                // the title sits vertically centred in
-                                // the bar at the area's standard title
-                                // size 13.5 — the 2026-11-30
-                                // TITLE_NAME_INK_DY eyeball shift, an
-                                // estimate made at 17px for the old
-                                // 14.5 face, is dropped).
-                                // Declared difference from the Label: the
-                                // text no longer wraps (chip()'s
-                                // no-wrap measure); an over-long name
-                                // overflows instead of growing the bar.
-                                let name = self.obj_name(&index, "name", st.view_lang.as_deref());
-                                let mut job = std::sync::Arc::unwrap_or_clone(
-                                    egui::WidgetText::from(
-                                        egui::RichText::new(&name)
-                                            .strong()
-                                            .size(13.5)
-                                            .color(palette_color(TEXT_MAIN)),
+                    ui.horizontal(|ui| {
+                        // 索引名称（双击就地编辑，用户口径
+                        // 2026-11-27，与页面文件夹流的 flow_edit 同
+                        // 一套：双击进入、Enter/失焦提交、Esc 取消、
+                        // 文字垂直居中）。标题栏不再带备注（用户
+                        // 2026-12-01 裁定：备注从标题栏删掉——只动
+                        // 本栏呈现，备注数据与端点一概不动）。
+                        if matches!(st.idx_edit, Some((IdxEditKind::Name, _))) {
+                            let (c, x) = self.idx_edit_field(ui, st);
+                            edit_commit = c;
+                            edit_cancel = x;
+                        } else {
+                            // The name at the std_title caliber
+                            // (user ruling 2026-12-05: the four
+                            // detail pages' titles are the one
+                            // std_title form — 18px strong on
+                            // the page's left line, no framed
+                            // bar): a plain Label in the
+                            // component's own shape, its
+                            // double-click opening the same
+                            // idx_edit editor as before. The
+                            // rename channel is unchanged, and
+                            // so is its switched-view exception
+                            // (names-by-language, user ruling
+                            // 2026-12-04): a name edited while
+                            // switched writes only that
+                            // language's slot (idx_edit_commit
+                            // carries st.view_lang); every
+                            // other write affordance below
+                            // keeps keying off `read_only`.
+                            let name = self.obj_name(&index, "name", st.view_lang.as_deref());
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(std_title_text(&name))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("双击重命名");
+                            if resp.double_clicked() {
+                                st.idx_edit = Some((IdxEditKind::Name, name));
+                                st.idx_edit_focus = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                        // flex:1 — 把右边的标签推到最右
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // 「重选页面」（原型 #idxRePickBtn，渲染于
+                            // 标签行之后 = 本簇最右）：恒可点（用户
+                            // 2026-12-04 02:16 亲述口径——原型
+                            // updateBarAvail 的「选中一条才启用」门
+                            // 与切换态置灰一并作废）。操作对象是
+                            // 用户点选/锚定的条目（锚点即最后点过
+                            // 的卡）；从未点过任何条目时落第一条，
+                            // 空索引点击只报话不开选页。点击经
+                            // PickState::Insert 的 replace 通道为
+                            // 该条目重选页面（进入时全索引条目
+                            // 解析到的模块一并回显为激活态——
+                            // 2026-12-04 用户实测修正，此前只回
+                            // 显出发条目一张；替换目标仍只是该
+                            // 条目，confirm_insert_pick 替换
+                            // 语义，取消则原样不变）；切换态同样
+                            // 放行，提交走 commit_entries_repick、
+                            // 落地后对新条目集重跑切换应用（与
+                            // 插入缝同一机制）。
+                            let entry_n = st.entry_count();
+                            let repick = st
+                                .entry_anchor
+                                .filter(|p| *p < entry_n)
+                                .or_else(|| st.entry_targets().first().copied())
+                                .or(if entry_n > 0 { Some(0) } else { None });
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("重选页面").size(12.5),
                                     )
-                                    .into_layout_job(
-                                        ui.style(),
-                                        egui::FontSelection::Default,
-                                        ui.text_valign(),
-                                    ),
-                                );
-                                job.wrap.max_width = f32::INFINITY;
-                                let galley = ui.fonts_mut(|f| f.layout_job(job));
-                                let (rect, resp) = ui.allocate_exact_size(
-                                    egui::vec2(galley.size().x, 28.0),
-                                    egui::Sense::click(),
-                                );
-                                ui.painter().galley(
-                                    egui::pos2(
-                                        rect.min.x,
-                                        rect.center().y - galley.size().y / 2.0,
-                                    ),
-                                    galley,
-                                    palette_color(TEXT_MAIN),
-                                );
-                                // The rename alone is
-                                // excepted from the switched
-                                // view's read-only rule
-                                // (names-by-language, user
-                                // ruling 2026-12-04): a name
-                                // edited while switched writes
-                                // only that language's slot
-                                // (idx_edit_commit carries
-                                // st.view_lang); every other
-                                // write affordance below keeps
-                                // keying off `read_only`.
-                                if resp.double_clicked() {
-                                    st.idx_edit = Some((IdxEditKind::Name, name));
-                                    st.idx_edit_focus = true;
+                                    .corner_radius(5)
+                                    .min_size(egui::vec2(0.0, 26.0)),
+                                )
+                                .clicked()
+                            {
+                                match repick {
+                                    Some(pos) => {
+                                        *action = Some(IndexDetailAction::RePick(pos));
+                                        return;
+                                    }
+                                    None => self.say("暂无条目可重选"),
                                 }
                             }
-                            ui.add_space(8.0);
-                            // flex:1 — 把右边的标签推到最右
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                // 「重选页面」（原型 #idxRePickBtn，渲染于
-                                // 标签行之后 = 本簇最右）：恒可点（用户
-                                // 2026-12-04 02:16 亲述口径——原型
-                                // updateBarAvail 的「选中一条才启用」门
-                                // 与切换态置灰一并作废）。操作对象是
-                                // 用户点选/锚定的条目（锚点即最后点过
-                                // 的卡）；从未点过任何条目时落第一条，
-                                // 空索引点击只报话不开选页。点击经
-                                // PickState::Insert 的 replace 通道为
-                                // 该条目重选页面（进入时全索引条目
-                                // 解析到的模块一并回显为激活态——
-                                // 2026-12-04 用户实测修正，此前只回
-                                // 显出发条目一张；替换目标仍只是该
-                                // 条目，confirm_insert_pick 替换
-                                // 语义，取消则原样不变）；切换态同样
-                                // 放行，提交走 commit_entries_repick、
-                                // 落地后对新条目集重跑切换应用（与
-                                // 插入缝同一机制）。
-                                let entry_n = st.entry_count();
-                                let repick = st
-                                    .entry_anchor
-                                    .filter(|p| *p < entry_n)
-                                    .or_else(|| st.entry_targets().first().copied())
-                                    .or(if entry_n > 0 { Some(0) } else { None });
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("重选页面").size(12.5),
-                                        )
-                                        .corner_radius(5)
-                                        .min_size(egui::vec2(0.0, 26.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    match repick {
-                                        Some(pos) => {
-                                            *action = Some(IndexDetailAction::RePick(pos));
-                                            return;
-                                        }
-                                        None => self.say("暂无条目可重选"),
-                                    }
+                            // 5 标签切换（inline，不另起一行）
+                            // 注意：这里只渲染标签按钮行，不调用 index_detail_tabs
+                            // 以便与 backbar 在同一行内水平排列
+                            let tabs = [
+                                (IndexDetailView::Wall,     "条目图墙"),
+                                (IndexDetailView::Commits,  "提交图"),
+                                (IndexDetailView::Versions, "历史版本"),
+                                (IndexDetailView::Exports,  "导出记录"),
+                                (IndexDetailView::Lineage,  "派生关系"),
+                            ];
+                            // 右→左渲染，所以逆序
+                            for (view, label) in tabs.iter().rev() {
+                                let active = st.view == *view;
+                                let btn = egui::Button::new(
+                                    egui::RichText::new(*label)
+                                        .size(12.5)
+                                        .color(if active {
+                                            egui::Color32::WHITE
+                                        } else {
+                                            palette_color(TEXT_WEAK)
+                                        }),
+                                )
+                                .fill(if active { ACCENT } else { egui::Color32::TRANSPARENT })
+                                .corner_radius(5)
+                                .min_size(egui::vec2(0.0, 26.0));
+                                if ui.add(btn).clicked() {
+                                    st.view = *view;
                                 }
-                                // 5 标签切换（inline，不另起一行）
-                                // 注意：这里只渲染标签按钮行，不调用 index_detail_tabs
-                                // 以便与 backbar 在同一行内水平排列
-                                let tabs = [
-                                    (IndexDetailView::Wall,     "条目图墙"),
-                                    (IndexDetailView::Commits,  "提交图"),
-                                    (IndexDetailView::Versions, "历史版本"),
-                                    (IndexDetailView::Exports,  "导出记录"),
-                                    (IndexDetailView::Lineage,  "派生关系"),
-                                ];
-                                // 右→左渲染，所以逆序
-                                for (view, label) in tabs.iter().rev() {
-                                    let active = st.view == *view;
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(*label)
-                                            .size(12.5)
-                                            .color(if active {
-                                                egui::Color32::WHITE
-                                            } else {
-                                                palette_color(TEXT_WEAK)
-                                            }),
-                                    )
-                                    .fill(if active { ACCENT } else { egui::Color32::TRANSPARENT })
-                                    .corner_radius(5)
-                                    .min_size(egui::vec2(0.0, 26.0));
-                                    if ui.add(btn).clicked() {
-                                        st.view = *view;
-                                    }
-                                }
-                            });
+                            }
                         });
                     });
             });
@@ -2172,12 +2147,12 @@ impl App {
         // every other section. The backbar above stays; the
         // face's own 返回当前版 is the way back.
         if st.snapshot.is_some() || st.compare.is_some() {
-            ui.add_space(10.0);
+            ui.add_space(15.0);
             self.index_snapshot_ui(ui, st, action);
             return;
         }
         // (The backbar's trailing spacers are merged into the
-        // single add_space(10) below — top-height unification,
+        // single add_space(15) below — top-height unification,
         // user ruling 2026-11-28.)
 
         // (Removed 2026-11-27, prototype-render audit: the
@@ -2192,7 +2167,7 @@ impl App {
         // stays — the export path still consumes it.)
 
         // ── 5. 标签页内容区（标签按钮已内联在 backbar 中，这里只渲染内容）───────────────
-        ui.add_space(10.0);
+        ui.add_space(15.0);
         if st.view != IndexDetailView::Wall {
             self.index_history_view(ui, st, action);
             return;
