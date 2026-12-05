@@ -1755,7 +1755,8 @@ pub(super) struct IndexFolderSection {
     /// the bare name with depth indentation, never the full
     /// path); the pseudo sections keep their standing names
     /// (「根目录」 for the folder-less bucket, 「未分类」 for a
-    /// bucket whose folder is gone).
+    /// bucket whose folder is gone) in the data — the
+    /// overview no longer paints them (see `headless`).
     pub(super) label: String,
     /// The folder's note for the group header's note slot;
     /// `None` for the pseudo sections (no folder behind
@@ -1764,6 +1765,15 @@ pub(super) struct IndexFolderSection {
     /// The folder's tree depth (header name size /
     /// indentation); 0 for the pseudo sections.
     pub(super) depth: usize,
+    /// Whether the section paints WITHOUT a group header:
+    /// the two pseudo sections (the folder-less bucket and
+    /// a bucket whose folder is gone). The #30 wall and
+    /// the org face give their folder-less tail groups no
+    /// header — cards only — and the index wall's tail
+    /// groups follow (user ruling 2026-12-05). Real-folder
+    /// sections always carry their header, header-only
+    /// empty folders included.
+    pub(super) headless: bool,
     pub(super) active_count: usize,
     pub(super) history_count: usize,
     pub(super) cards: Vec<Value>,
@@ -1949,6 +1959,10 @@ pub(super) fn partition_overview_indexes(
     let mut sections = Vec::new();
     for (key, label, mut list) in buckets {
         sort_main_first(&mut list);
+        // The pseudo sections: the folder-less bucket and
+        // a bucket whose folder is gone from the table.
+        let headless =
+            key == "__root__" || !folders.iter().any(|f| s(f, "id") == key);
         if controls.is_active_only() {
             let mut active = Vec::new();
             let mut hist = Vec::new();
@@ -1974,6 +1988,7 @@ pub(super) fn partition_overview_indexes(
                 label,
                 note,
                 depth,
+                headless,
                 active_count,
                 history_count,
                 cards,
@@ -1993,6 +2008,7 @@ pub(super) fn partition_overview_indexes(
                 label,
                 note,
                 depth,
+                headless,
                 active_count,
                 history_count: 0,
                 cards,
@@ -2022,6 +2038,7 @@ pub(super) fn partition_overview_indexes(
             label: crate::content_light::obj_name_resolved(f, "name", None, priority),
             note: Some(s(f, "note")),
             depth: folder_tree_depth(folders, &id),
+            headless: false,
             active_count: 0,
             history_count: 0,
             cards: Vec::new(),
@@ -2176,6 +2193,37 @@ mod tests {
         );
         let keys: Vec<&str> = narrowed.iter().map(|sec| sec.key.as_str()).collect();
         assert_eq!(keys, ["f1", "f2"]);
+    }
+
+    #[test]
+    fn overview_partition_tail_buckets_are_headless() {
+        // The folder-less bucket and a bucket whose folder
+        // is gone paint no group header (user ruling
+        // 2026-12-05: the tail groups take the #30 form —
+        // cards only); their cards and the section order
+        // (real folders, then dangling buckets, the root
+        // bucket last) are unchanged, and a real folder's
+        // section keeps its header.
+        let folders = vec![
+            json!({"id": "f1", "name": "公司介绍", "scope": "index"}),
+        ];
+        let items = vec![
+            json!({"id": "idx1", "name": "在册", "folder_id": "f1", "scope": "company", "lifecycle": "active", "maintainer": "Bob"}),
+            json!({"id": "idx2", "name": "无夹", "folder_id": "", "scope": "company", "lifecycle": "active", "maintainer": "Bob"}),
+            json!({"id": "idx3", "name": "悬空", "folder_id": "gone", "scope": "company", "lifecycle": "active", "maintainer": "Bob"}),
+        ];
+        let controls = IndexOverviewControls::default();
+        let closed = HashSet::new();
+        let (sections, _) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[], None);
+        let keys: Vec<&str> = sections.iter().map(|sec| sec.key.as_str()).collect();
+        assert_eq!(keys, ["f1", "gone", "__root__"]);
+        assert!(!sections[0].headless);
+        assert!(sections[1].headless);
+        assert!(sections[2].headless);
+        assert_eq!(sections[1].cards.len(), 1);
+        assert_eq!(s(&sections[1].cards[0], "id"), "idx3");
+        assert_eq!(sections[2].cards.len(), 1);
+        assert_eq!(s(&sections[2].cards[0], "id"), "idx2");
     }
 
     #[test]

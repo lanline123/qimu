@@ -1422,67 +1422,105 @@ impl App {
                     // totals the #30 wall's 12px block gap.
                     ui.add_space(8.0);
                 }
-                // The shared group header (user ruling
-                // 2026-12-05: every wall's group headers
-                // take the #30 form — the folder's bare
-                // name at its depth size, its note beside
-                // it, the full-width rule; the old
-                // 「· N 份」 count goes with the old form).
-                // The history fold chip is a functional
-                // control, not part of the form: it rides
-                // in the header row through the extra slot.
-                let sec_hdr = group_header(ui, &sec.label, sec.note.as_deref(), sec.depth, |ui| {
-                    if active_only && sec.history_count > 0 {
-                        let expanded = ov.hist_open.contains(&sec.key);
-                        let label = if expanded {
-                            format!("历史（{}）· 收起", sec.history_count)
-                        } else {
-                            format!("历史（{}）", sec.history_count)
-                        };
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(label)
-                                        .size(11.5)
-                                        .color(palette_color(if expanded {
-                                            ACCENT_DEEP
-                                        } else {
-                                            TEXT_WEAK
-                                        })),
-                                )
-                                .fill(if expanded {
-                                    CHIP_BLUE_BG
-                                } else {
-                                    palette_color(CHIP_GRAY_BG)
-                                })
-                                .corner_radius(4),
-                            )
-                            .clicked()
-                        {
-                            if expanded {
-                                ov.hist_open.remove(&sec.key);
+                // The section's header anchor: a headed
+                // section resolves it in this block; a
+                // headless tail section resolves its own
+                // after the rows (its first content row).
+                // The chip closure lives only inside this
+                // block, so its borrow of the history set
+                // never reaches the card rows.
+                let mut sec_anchor: Option<egui::Rect> = None;
+                {
+                    // The history fold chip is a functional
+                    // control, not part of the header form:
+                    // it rides in the header row of a headed
+                    // section through the extra slot, and
+                    // keeps a bare row of its own in a
+                    // headless one, so the tail buckets'
+                    // history stays reachable in the
+                    // active-only face.
+                    let mut hist_chip = |ui: &mut egui::Ui| {
+                        if active_only && sec.history_count > 0 {
+                            let expanded = ov.hist_open.contains(&sec.key);
+                            let label = if expanded {
+                                format!("历史（{}）· 收起", sec.history_count)
                             } else {
-                                ov.hist_open.insert(sec.key.clone());
+                                format!("历史（{}）", sec.history_count)
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(label)
+                                            .size(11.5)
+                                            .color(palette_color(if expanded {
+                                                ACCENT_DEEP
+                                            } else {
+                                                TEXT_WEAK
+                                            })),
+                                    )
+                                    .fill(if expanded {
+                                        CHIP_BLUE_BG
+                                    } else {
+                                        palette_color(CHIP_GRAY_BG)
+                                    })
+                                    .corner_radius(4),
+                                )
+                                .clicked()
+                            {
+                                if expanded {
+                                    ov.hist_open.remove(&sec.key);
+                                } else {
+                                    ov.hist_open.insert(sec.key.clone());
+                                }
                             }
                         }
-                    }
-                });
-                ov.card_rects.push(sec_hdr);
-                // The click's scroll landing (see the take
-                // at the top): the section whose folder the
-                // sidebar click named — the folder-less
-                // bucket's section answers to the 未分类
-                // sentinel. Section headers always build
-                // (only card rows virtualize), so the rect
-                // is real even in a long wall.
-                if let Some(Some(want)) = &overview_scroll {
-                    let hit = if want.is_empty() {
-                        sec.key == "__root__"
-                    } else {
-                        sec.key == *want
                     };
-                    if hit {
-                        ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
+                    if sec.headless {
+                        // No group header (user ruling
+                        // 2026-12-05: the folder-less tail
+                        // groups take the #30 form — cards
+                        // only, like the content wall's and
+                        // the org face's tail groups).
+                        if active_only && sec.history_count > 0 {
+                            let chip_row = ui.horizontal(|ui| hist_chip(ui));
+                            ov.card_rects.push(chip_row.response.rect);
+                            sec_anchor = Some(chip_row.response.rect);
+                        }
+                    } else {
+                        // The shared group header (user ruling
+                        // 2026-12-05: every wall's group headers
+                        // take the #30 form — the folder's bare
+                        // name at its depth size, its note beside
+                        // it, the full-width rule; the old
+                        // 「· N 份」 count goes with the old form).
+                        let sec_hdr = group_header(
+                            ui,
+                            &sec.label,
+                            sec.note.as_deref(),
+                            sec.depth,
+                            |ui| hist_chip(ui),
+                        );
+                        ov.card_rects.push(sec_hdr);
+                        sec_anchor = Some(sec_hdr);
+                        // The click's scroll landing (see the
+                        // take at the top): the section whose
+                        // folder the sidebar click named.
+                        // Section headers always build (only
+                        // card rows virtualize), so the rect
+                        // is real even in a long wall. (The
+                        // folder-less bucket is headless now;
+                        // its landing resolves after its rows
+                        // below.)
+                        if let Some(Some(want)) = &overview_scroll {
+                            let hit = if want.is_empty() {
+                                sec.key == "__root__"
+                            } else {
+                                sec.key == *want
+                            };
+                            if hit {
+                                ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
+                            }
+                        }
                     }
                 }
                 let drag_mark = ov.drag_rects.len();
@@ -1491,7 +1529,13 @@ impl App {
                 // its top plus the calibrated height), so the
                 // block region below spans the whole grid
                 // even where virtualization skipped the cards.
-                let mut grid_bottom = sec_hdr.bottom();
+                let mut grid_bottom = sec_anchor
+                    .map(|r| r.bottom())
+                    .unwrap_or_else(|| ui.cursor().min.y);
+                // A headless section's first card row,
+                // captured for its scroll landing and its
+                // block region's top.
+                let mut first_row_rect: Option<egui::Rect> = None;
                 for row in sec.cards.chunks(per_row_n) {
                     let top = ui.cursor().min.y;
                     let known_h = ov.row_h_cal.get(&card_h.to_bits()).copied();
@@ -1503,10 +1547,13 @@ impl App {
                     });
                     if spacer {
                         let h = known_h.expect("spacer implies a measured height");
-                        ui.allocate_exact_size(
+                        let placed = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), h),
                             egui::Sense::hover(),
                         );
+                        if sec.headless && first_row_rect.is_none() {
+                            first_row_rect = Some(placed.0);
+                        }
                         grid_bottom = grid_bottom.max(top + h);
                     } else {
                         ui.horizontal_top(|ui| {
@@ -1532,6 +1579,12 @@ impl App {
                         if measured > 0.0 {
                             ov.row_h_cal.insert(card_h.to_bits(), measured);
                             grid_bottom = grid_bottom.max(top + measured);
+                            if sec.headless && first_row_rect.is_none() {
+                                first_row_rect = Some(egui::Rect::from_min_size(
+                                    egui::pos2(wall_clip.min.x, top),
+                                    egui::vec2(wall_clip.width(), measured),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1549,10 +1602,40 @@ impl App {
                 for (_, _, r) in &ov.drag_rects[drag_mark..] {
                     block_bottom = block_bottom.max(r.bottom());
                 }
+                // The block region's top: the header's top
+                // for a headed section; a headless section's
+                // first content row's top (its chip row when
+                // that rendered, else its first card row).
+                let sec_top = sec_anchor
+                    .map(|r| r.top())
+                    .or_else(|| first_row_rect.map(|r| r.top()))
+                    .unwrap_or(grid_bottom);
+                if sec.headless {
+                    // The click's scroll landing for a
+                    // headless section (a headed section
+                    // lands on its header above): the
+                    // folder-less bucket's section answers
+                    // to the 未分类 sentinel, a dangling
+                    // bucket to its folder id; land on the
+                    // section's first content row — built or
+                    // spacer-placed, its rect is real.
+                    if let Some(Some(want)) = &overview_scroll {
+                        let hit = if want.is_empty() {
+                            sec.key == "__root__"
+                        } else {
+                            sec.key == *want
+                        };
+                        if hit {
+                            if let Some(target) = sec_anchor.or(first_row_rect) {
+                                ui.scroll_to_rect(target, Some(egui::Align::TOP));
+                            }
+                        }
+                    }
+                }
                 ov.block_rects.push((
                     sec_folder,
                     egui::Rect::from_min_max(
-                        egui::pos2(wall_clip.left(), sec_hdr.top()),
+                        egui::pos2(wall_clip.left(), sec_top),
                         egui::pos2(wall_clip.right(), block_bottom),
                     ),
                 ));
