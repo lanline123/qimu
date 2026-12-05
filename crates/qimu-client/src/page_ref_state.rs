@@ -901,4 +901,31 @@ mod tests {
         assert!(s.clipboard.is_empty());
         assert!(matches!(s.target.current(), ActivationTarget::Card(_)));
     }
+
+    // ---- 交叉点：语言偏好重建（L3）× 激活目标 / 剪贴板 ----
+
+    #[test]
+    fn language_rebuild_clears_the_target_and_keeps_the_clipboard() {
+        // 语言规范 §五（线 L3 落地）：偏好变更＝展示上下文全量
+        // 重建——App 的 rebuild 对本状态只做一个动作
+        // `page_ref.target.clear()`（缝与卡片目标全清），而剪贴板
+        // 是应用级操作上下文、不属于展示上下文，必须原样保留
+        // （L3 口径：清缝不清剪贴板）。
+        let mut s = PageRefState::new();
+        s.clipboard
+            .set_cut(items(&["r1", "r2"]), list(WorkspaceKind::UnitDetail, "unit:1"));
+        s.target.activate_seam(seam(Some("r0"), Some("r3")));
+        s.target.clear();
+        assert_eq!(s.target.current(), &ActivationTarget::None);
+        // 缝清掉后粘贴无目标必失败——不回落成末尾追加（§五）。
+        assert_eq!(s.paste_plan(WorkspaceKind::UnitDetail), PasteTargetPlan::NoTarget);
+        // 待剪切状态逐字保留：仍是剪切、选择序不变、来源验证
+        // 快照不变，重建后仍可继续粘贴/移动。
+        let st = s.clipboard.current().expect("clipboard survives a language rebuild");
+        assert_eq!(st.op, ClipOp::Cut);
+        assert_eq!(st.page_items().len(), 2);
+        assert_eq!(st.page_items()[0].reference_id, "r1");
+        assert_eq!(st.page_items()[1].reference_id, "r2");
+        assert_eq!(st.verify_refs, ids(&["r1", "r2"]));
+    }
 }
