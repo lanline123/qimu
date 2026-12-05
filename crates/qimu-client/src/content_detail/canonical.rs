@@ -122,6 +122,11 @@ pub(crate) enum CanonicalDialog {
     /// canonical content channel (GET/PUT
     /// /v1/module-pages/{id}[/content]).
     EditPage { page_id: String },
+    /// Pick the survivor of a manual page merge between the
+    /// two selected page entities (line P5-7, design V2 §2):
+    /// merging never auto-picks a winner -- the user names
+    /// the entity that survives.
+    PageMergePick { first_id: String, second_id: String },
 }
 
 /// Deferred outcomes of one canonical body draw, executed
@@ -173,6 +178,11 @@ pub(crate) enum CanonicalAct {
         page_id: String,
     },
     RemoveReference(String),
+    /// Merge one page entity into another (line P5-7, design
+    /// V2 §2): every reference to the loser repoints to the
+    /// winner through POST /v1/module-pages/merge; the loser
+    /// entity itself is kept as the merged variant.
+    MergePages { winner_id: String, loser_id: String },
     AddLanguage {
         version_id: String,
         language: String,
@@ -343,6 +353,21 @@ impl CanonicalUnit {
                 if self.versions.iter().any(|v| &v.id == consumed_id) {
                     Some(CanonicalDialog::MergePick {
                         consumed_id: consumed_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(CanonicalDialog::PageMergePick {
+                first_id,
+                second_id,
+            }) => {
+                let keep = self.pages.iter().any(|p| &p.id == first_id)
+                    && self.pages.iter().any(|p| &p.id == second_id);
+                if keep {
+                    Some(CanonicalDialog::PageMergePick {
+                        first_id: first_id.clone(),
+                        second_id: second_id.clone(),
                     })
                 } else {
                     None
@@ -895,6 +920,21 @@ impl App {
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(Some(tr("已合并，被合并版本已消耗").to_string()))
+                }
+                CanonicalAct::MergePages {
+                    winner_id,
+                    loser_id,
+                } => {
+                    self.call_work(
+                        "POST",
+                        "/v1/module-pages/merge",
+                        Some(json!({
+                            "winner_id": winner_id,
+                            "loser_id": loser_id,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已合并页面：被合并页面的引用已全部改指保留页").to_string()))
                 }
                 CanonicalAct::CopyVersion { source_id } => {
                     self.call_work(
@@ -2055,6 +2095,55 @@ impl App {
                     });
                 });
             }
+            Some(CanonicalDialog::PageMergePick {
+                first_id,
+                second_id,
+            }) => {
+                let (first, second) = (first_id.clone(), second_id.clone());
+                let title_of = |id: &str| {
+                    cu.pages
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| {
+                            if p.title.is_empty() {
+                                tr("（无标题）").to_string()
+                            } else {
+                                p.title.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| id.to_string())
+                };
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(tr("合并页面：选择保留的页面（另一页在各处的引用全部改指到它，另一页实体保留）"))
+                            .strong(),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!("{} {}", tr("保留"), title_of(&first)))
+                            .clicked()
+                        {
+                            acts.push(CanonicalAct::MergePages {
+                                winner_id: first.clone(),
+                                loser_id: second.clone(),
+                            });
+                        }
+                        if ui
+                            .button(format!("{} {}", tr("保留"), title_of(&second)))
+                            .clicked()
+                        {
+                            acts.push(CanonicalAct::MergePages {
+                                winner_id: second.clone(),
+                                loser_id: first.clone(),
+                            });
+                        }
+                        if ui.button(tr("取消")).clicked() {
+                            dialog_clear = true;
+                        }
+                    });
+                });
+            }
             _ => {}
         }
 
@@ -2266,6 +2355,32 @@ impl App {
                     {
                         ref_acts.push(CanonicalRefAct::DeleteSelection {
                             reference_ids: cu.selected_refs.clone(),
+                        });
+                    }
+                    // Manual page merge (line P5-7, design V2
+                    // §2): the gesture arms only when the
+                    // selection names exactly two DISTINCT
+                    // entities -- the same entity referenced
+                    // twice is one page, not a merge pair.
+                    let distinct_sel: Vec<String> = {
+                        let mut ids: Vec<String> = Vec::new();
+                        for item in &sel_items {
+                            if !ids.contains(&item.page_id) {
+                                ids.push(item.page_id.clone());
+                            }
+                        }
+                        ids
+                    };
+                    if ui
+                        .add_enabled(
+                            distinct_sel.len() == 2,
+                            egui::Button::new(tr("合并所选两页")),
+                        )
+                        .clicked()
+                    {
+                        dialog_set = Some(CanonicalDialog::PageMergePick {
+                            first_id: distinct_sel[0].clone(),
+                            second_id: distinct_sel[1].clone(),
                         });
                     }
                     if ui

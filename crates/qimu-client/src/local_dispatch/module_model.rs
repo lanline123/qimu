@@ -294,6 +294,30 @@ pub(super) fn dispatch(
                 let outcome = store.reorder_page_refs(&group_id, &ids)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
+            // Manual page merge and its undo (fingerprint port
+            // design V2 §2, line P5-7): the same core service
+            // and outcome shape as the server route. Local mode
+            // is the operator's own library -- there is no
+            // module_for_access identity context here, so the
+            // publish-permission evaluation the server performs
+            // on every affected module has no local counterpart
+            // (V2 §2.3, main-chat amendment note 2: one decision
+            // logic; permission is evaluated where an identity
+            // exists).
+            ("POST", ["v1", "module-pages", "merge"]) => {
+                let winner_id = body.get("winner_id").and_then(Value::as_str).unwrap_or_default();
+                let loser_id = body.get("loser_id").and_then(Value::as_str).unwrap_or_default();
+                let author = body.get("author").and_then(Value::as_str).unwrap_or("local");
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.merge_module_pages(winner_id, loser_id, author)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
+            ("POST", ["v1", "module-pages", "unmerge"]) => {
+                let merge_id = body.get("merge_id").and_then(Value::as_str).unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.unmerge_module_pages(merge_id)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
             ("POST", ["v1", "modules", module_id, "versions", "delete-batch"]) => {
                 let ids = body.as_array().into_iter().flatten()
                     .filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
@@ -1240,6 +1264,52 @@ mod tests {
         })).expect("page-ref-ops route is claimed");
         assert!(failed.is_err(), "a missing source reference must fail the whole copy");
 
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+
+    #[test]
+    fn local_page_merge_routes_merge_and_unmerge() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Merge module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let v1 = call(&local, "POST", &["v1","modules",module_id.as_str(),"versions"], "", json!({"kind":"draft"}))["version"]["id"].as_str().unwrap().to_string();
+        let add = |title: &str| -> Value {
+            call(&local, "POST", &["v1","module-versions",v1.as_str(),"pages"], "", json!({
+                "language":"en","content_hash":format!("hash-{title}"),"title":title,"description":""
+            }))["page"].clone()
+        };
+        let page_ids = |local: &LocalStore| -> Vec<String> {
+            let listed = call(local, "GET", &["v1","module-versions",v1.as_str(),"pages"], "language=en", json!({}));
+            listed["pages"].as_array().unwrap().iter()
+                .map(|p| p["id"].as_str().unwrap().to_string()).collect()
+        };
+        let w = add("W");
+        let l = add("L");
+        // Merging a page into itself is refused by the route.
+        let failed = dispatch(&local, "POST", &["v1","module-pages","merge"], "", &json!({
+            "winner_id": w["id"].clone(), "loser_id": w["id"].clone()
+        })).expect("merge route is claimed");
+        assert!(failed.is_err());
+        let merged = call(&local, "POST", &["v1","module-pages","merge"], "", json!({
+            "winner_id": w["id"].clone(), "loser_id": l["id"].clone(), "author": "tester"
+        }));
+        assert_eq!(merged["record"]["winner_id"], w["id"].clone());
+        assert_eq!(merged["record"]["loser_id"], l["id"].clone());
+        assert_eq!(merged["record"]["reference_ids"][0], l["reference_id"].clone());
+        assert_eq!(merged["affected_module_ids"][0], module_id.clone());
+        // Both rows now present the winner entity.
+        assert_eq!(page_ids(&local), vec![w["id"].as_str().unwrap(), w["id"].as_str().unwrap()]);
+        let merge_id = merged["record"]["id"].as_str().unwrap().to_string();
+        let undone = call(&local, "POST", &["v1","module-pages","unmerge"], "", json!({
+            "merge_id": merge_id
+        }));
+        assert_eq!(undone["restored_reference_ids"][0], l["reference_id"].clone());
+        assert_eq!(page_ids(&local), vec![w["id"].as_str().unwrap(), l["id"].as_str().unwrap()]);
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }

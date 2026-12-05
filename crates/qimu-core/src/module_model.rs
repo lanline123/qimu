@@ -911,6 +911,279 @@ pub fn find_page_id_by_fingerprint(conn: &Connection, fingerprint: &str) -> rusq
     }
 }
 
+/// One recorded page-entity merge: the row of
+/// `module_page_merges` written by [`merge_pages`] (fingerprint
+/// port design V2 §2.2). The record is the undo and audit
+/// handle: it names the survivor, the consumed entity and the
+/// exact references the merge repointed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageMergeRecord {
+    pub id: String,
+    pub winner_id: String,
+    pub loser_id: String,
+    /// The references the merge repointed from the loser to
+    /// the winner, in (group, position) order at merge time.
+    pub reference_ids: Vec<String>,
+    pub author: String,
+    pub created_ms: i64,
+}
+
+/// The result of [`merge_pages`]: the recorded merge plus the
+/// modules the merge touched (every module with a version
+/// referencing the winner or the loser) -- the set the
+/// caller's publish-permission check must cover (design V2
+/// §2.3, ruling 2026-12-05 23:31 §15.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageMergeOutcome {
+    pub record: PageMergeRecord,
+    pub affected_module_ids: Vec<String>,
+}
+
+/// The result of [`unmerge_pages`]: the references the undo
+/// actually restored to the loser.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageUnmergeOutcome {
+    pub merge_id: String,
+    pub winner_id: String,
+    pub loser_id: String,
+    pub restored_reference_ids: Vec<String>,
+}
+
+fn page_entity_exists(conn: &Connection, page_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
+        params![page_id], |r| r.get(0),
+    )
+}
+
+/// Every module that has at least one version referencing the
+/// winner or the loser page entity -- the affected set of a
+/// page merge (design V2 §2.3). Sorted for a stable report.
+pub fn page_merge_affected_module_ids(
+    conn: &Connection,
+    winner_id: &str,
+    loser_id: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
+    for page_id in [winner_id, loser_id] {
+        for version in get_module_versions_for_page(conn, page_id)? {
+            if !ids.contains(&version.module_id) {
+                ids.push(version.module_id);
+            }
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// The page entities a published face can present: every page
+/// referenced by the versions the indexes' pin boards resolve
+/// to, resolved through the same unified chain the pin board
+/// read uses (design V2 §2.4 -- the guard must be based on the
+/// actually resolved pin page set, not on the page's current
+/// group). Any page of a resolved pinned version counts, in
+/// any of its language groups: the published face presents the
+/// version, not one group.
+pub fn pinned_page_ids(
+    conn: &Connection,
+    base_languages: &[String],
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let index_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM module_indexes ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut version_ids: Vec<String> = Vec::new();
+    for index_id in &index_ids {
+        for entry in read_index_pins_resolved_for_language(conn, index_id, None, base_languages)? {
+            if !version_ids.contains(&entry.version_id) {
+                version_ids.push(entry.version_id);
+            }
+        }
+    }
+    let mut pages = std::collections::HashSet::new();
+    for version_id in &version_ids {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT r.page_id FROM module_page_references r
+             JOIN module_page_groups g ON g.id=r.group_id
+             JOIN module_language_contents l ON l.id=g.language_content_id
+             WHERE l.version_id=?1",
+        )?;
+        let rows = stmt.query_map(params![version_id], |r| r.get::<_, String>(0))?;
+        for page_id in rows {
+            pages.insert(page_id?);
+        }
+    }
+    Ok(pages)
+}
+
+/// Read one recorded page merge by its record ID.
+pub fn get_page_merge(conn: &Connection, merge_id: &str) -> rusqlite::Result<Option<PageMergeRecord>> {
+    conn.query_row(
+        "SELECT id,winner_id,loser_id,reference_ids_json,author,created_ms
+         FROM module_page_merges WHERE id=?1",
+        params![merge_id], |r| {
+            let ids_json: String = r.get(3)?;
+            let reference_ids: Vec<String> =
+                serde_json::from_str(&ids_json).map_err(|e| rusqlite::Error::FromSqlConversionFailure(
+                    3, rusqlite::types::Type::Text, Box::new(e),
+                ))?;
+            Ok(PageMergeRecord {
+                id: r.get(0)?, winner_id: r.get(1)?, loser_id: r.get(2)?,
+                reference_ids, author: r.get(4)?, created_ms: r.get(5)?,
+            })
+        },
+    ).optional()
+}
+
+/// Manually merge one page entity into another (fingerprint
+/// port design V2 §2): the loser's every reference is
+/// repointed to the winner -- reference IDs and positions do
+/// not move -- and a merge record is written, all in one
+/// transaction. The loser entity and its content record stay
+/// as the traceable merged variant; nothing is deleted.
+///
+/// Admission (V2 §2.1): the two page IDs must differ -- the
+/// same ID is already the same entity, and fingerprint is a
+/// hint, never a gate: equal fingerprints do not merge on
+/// their own and different ones do not block a manual merge.
+/// A winner that is itself a merge loser is first resolved
+/// through the merge chain, so records always name a live
+/// survivor; a loser that has already been merged is refused
+/// (undo that merge first). If either entity sits on a
+/// published pin board (the actually resolved pin page set,
+/// §2.4) the merge is refused: published faces must not be
+/// rewritten through a page-level repoint.
+///
+/// Permission (§2.3 / §15.9) is the caller's layer: the
+/// routes check publish on every module in
+/// [`page_merge_affected_module_ids`] before calling here;
+/// the outcome reports the same set.
+pub fn merge_pages(
+    conn: &mut Connection,
+    winner_id: &str,
+    loser_id: &str,
+    author: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<PageMergeOutcome> {
+    if winner_id == loser_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a page cannot be merged into itself: identical page_id is already the same entity".into(),
+        ));
+    }
+    let tx = conn.transaction()?;
+    let winner = resolve_page_merge_winner(&tx, winner_id)?;
+    if winner == loser_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "the winner already resolves to the loser through an earlier merge".into(),
+        ));
+    }
+    if !page_entity_exists(&tx, &winner)? || !page_entity_exists(&tx, loser_id)? {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    let loser_consumed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_page_merges WHERE loser_id=?1)",
+        params![loser_id], |r| r.get(0),
+    )?;
+    if loser_consumed {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "page {loser_id} has already been merged; undo that merge before merging it again"
+        )));
+    }
+    let pinned = pinned_page_ids(&tx, base_languages)?;
+    if pinned.contains(&winner) || pinned.contains(loser_id) {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a page on a published pin board cannot be merged".into(),
+        ));
+    }
+    let affected_module_ids = page_merge_affected_module_ids(&tx, &winner, loser_id)?;
+    let reference_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM module_page_references WHERE page_id=?1 ORDER BY group_id, position, id",
+        )?;
+        let rows = stmt.query_map(params![loser_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    tx.execute(
+        "UPDATE module_page_references SET page_id=?1 WHERE page_id=?2",
+        params![winner, loser_id],
+    )?;
+    let record = PageMergeRecord {
+        id: crate::auth::new_id("pmerge"),
+        winner_id: winner,
+        loser_id: loser_id.to_string(),
+        reference_ids,
+        author: author.to_string(),
+        created_ms: crate::auth::now_ms(),
+    };
+    tx.execute(
+        "INSERT INTO module_page_merges(id,winner_id,loser_id,reference_ids_json,author,created_ms)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            record.id, record.winner_id, record.loser_id,
+            serde_json::to_string(&record.reference_ids).unwrap_or_else(|_| "[]".to_string()),
+            record.author, record.created_ms,
+        ],
+    )?;
+    tx.commit()?;
+    Ok(PageMergeOutcome { record, affected_module_ids })
+}
+
+/// Undo one recorded page merge (design V2 §2.5): a recorded
+/// reference is restored to the loser ONLY where it still
+/// points at this merge's winner. A recorded reference that a
+/// later user operation repointed to another entity is a
+/// conflict: the whole undo is refused with the conflicting
+/// reference IDs named, and nothing is partially restored --
+/// the undo never overrides a later change. A recorded
+/// reference that has since been deleted is simply not
+/// restored (the deletion is itself the later user decision;
+/// the undo leaves it deleted). The winner entity itself is
+/// never written, so edits made to the winner after the
+/// merge are never rolled back by an undo. On success the
+/// merge record is deleted in the same transaction; the
+/// loser entity, which the merge kept, becomes referenced
+/// again wherever its references were restored.
+pub fn unmerge_pages(conn: &mut Connection, merge_id: &str) -> rusqlite::Result<PageUnmergeOutcome> {
+    let tx = conn.transaction()?;
+    let record = get_page_merge(&tx, merge_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let mut conflicts: Vec<String> = Vec::new();
+    let mut restorable: Vec<String> = Vec::new();
+    for reference_id in &record.reference_ids {
+        let current: Option<String> = tx.query_row(
+            "SELECT page_id FROM module_page_references WHERE id=?1",
+            params![reference_id], |r| r.get(0),
+        ).optional()?;
+        match current {
+            Some(page_id) if page_id == record.winner_id => restorable.push(reference_id.clone()),
+            Some(_) => conflicts.push(reference_id.clone()),
+            None => {}
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "undo merge conflicts: {} recorded reference(s) no longer point at the winner: {}",
+            conflicts.len(),
+            conflicts.join(", ")
+        )));
+    }
+    for reference_id in &restorable {
+        tx.execute(
+            "UPDATE module_page_references SET page_id=?1 WHERE id=?2",
+            params![record.loser_id, reference_id],
+        )?;
+    }
+    tx.execute("DELETE FROM module_page_merges WHERE id=?1", params![record.id])?;
+    let outcome = PageUnmergeOutcome {
+        merge_id: record.id.clone(),
+        winner_id: record.winner_id.clone(),
+        loser_id: record.loser_id.clone(),
+        restored_reference_ids: restorable,
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
 /// The speaker notes (讲稿) recorded on a page entity's canonical
 /// content record. `None` when the entity has no canonical content
 /// record at all (legacy-bridged stock); `Some("")` when a record
@@ -2885,11 +3158,33 @@ pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Re
 ///   group's positions are then rewritten compactly.
 /// - A snapshot whose page group no longer exists aborts the whole
 ///   restore; nothing is partially applied.
+/// - A snapshot naming a page entity a merge has since consumed
+///   is rewritten through the merge mapping to the winner before
+///   any check (fingerprint port design §8): the restore
+///   lands on the winner and never resurrects a reference to
+///   the loser. Undoing the merge first (which deletes the
+///   record) is the only way a snapshot restores to the loser.
 pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSnapshot])->rusqlite::Result<()>{
     if snapshots.is_empty(){return Ok(());}
     let tx=conn.transaction()?;
+    // Merge mapping first (fingerprint port design §8, review
+    // item 3-4): a snapshot naming a merge loser is rewritten
+    // to the merge's winner BEFORE any identity comparison or
+    // entity resurrection below. After a merge, the live
+    // reference with the snapshot's ID points at the winner --
+    // without this rewrite the identity check would abort the
+    // whole restore, and the resurrection inserts would
+    // rebuild a reference to the consumed loser. When the
+    // merge has been undone first, no record remains and the
+    // snapshot restores to the loser exactly as captured.
+    let effective:Vec<PageReferenceSnapshot>=snapshots.iter().map(|snap|{
+        let winner=resolve_page_merge_winner(&tx,&snap.page_id)?;
+        if winner==snap.page_id {Ok(snap.clone())} else {
+            Ok(PageReferenceSnapshot{page_id:winner,..snap.clone()})
+        }
+    }).collect::<rusqlite::Result<Vec<_>>>()?;
     let mut groups:Vec<(String,Vec<&PageReferenceSnapshot>)>=Vec::new();
-    for snap in snapshots{
+    for snap in &effective{
         match groups.iter_mut().find(|(g,_)|*g==snap.group_id){
             Some((_,v))=>v.push(snap),
             None=>groups.push((snap.group_id.clone(),vec![snap])),
@@ -3204,7 +3499,8 @@ fn collect_unreferenced_pages(
     for page_id in candidate_page_ids {
         collected += tx.execute(
             "DELETE FROM module_pages WHERE id=?1
-             AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",
+             AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)
+             AND NOT EXISTS(SELECT 1 FROM module_page_merges WHERE loser_id=?1)",
             params![page_id],
         )?;
     }
@@ -3218,14 +3514,19 @@ fn collect_unreferenced_pages(
 /// until this entry runs. It reclaims every entity with zero
 /// references anywhere (references held by trashed versions count),
 /// together with its canonical content record, in one transaction,
-/// and returns how many entities were reclaimed. Nothing else in the
+/// and returns how many entities were reclaimed. A merge loser is
+/// not an orphan while its merge record stands (design V2 §2.2):
+/// the merge kept it as the traceable variant, and undoing the
+/// merge must be able to point its references back at it, so
+/// collection skips recorded losers. Nothing else in the
 /// canonical model calls this implicitly; the recycle-bin purge runs
 /// the same reclamation step scoped to its own affected entities.
 pub fn collect_orphaned_pages(conn: &mut Connection) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
     let collected = tx.execute(
         "DELETE FROM module_pages
-         WHERE NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=module_pages.id)",
+         WHERE NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=module_pages.id)
+           AND NOT EXISTS(SELECT 1 FROM module_page_merges WHERE loser_id=module_pages.id)",
         [],
     )?;
     tx.commit()?;
@@ -5684,6 +5985,260 @@ mod tests {
         commit_index_entries(&mut conn, &index_id, "main", "tester", "c4", &[latest]).unwrap();
     }
 
+
+    #[test]
+    fn page_merge_repoints_every_loser_reference_keeping_ids_and_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "M", "").unwrap();
+        let other = create_module(&conn, "N", "").unwrap();
+        let v1 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let v2 = create_version(&conn, &other.id, VersionKind::Draft, None).unwrap();
+        // Winner W in v1; loser L in v1 (twice -- duplicate
+        // references are legal, §15.4) and once in v2 of a
+        // second module: a merge crosses modules and groups.
+        let w = append_page(&mut conn, &v1.id, "zh", "hash-w", "W", "").unwrap();
+        let l = append_page(&mut conn, &v1.id, "zh", "hash-l", "L", "").unwrap();
+        let l_again = reference_page(&mut conn, &v1.id, "zh", &l.id).unwrap();
+        let l_other = reference_page(&mut conn, &v2.id, "zh", &l.id).unwrap();
+        let w_other = reference_page(&mut conn, &v2.id, "zh", &w.id).unwrap();
+
+        let affected = page_merge_affected_module_ids(&conn, &w.id, &l.id).unwrap();
+        let mut expected_modules = vec![module.id.clone(), other.id.clone()];
+        expected_modules.sort();
+        assert_eq!(affected, expected_modules);
+
+        let outcome = merge_pages(&mut conn, &w.id, &l.id, "tester", &[]).unwrap();
+        assert_eq!(outcome.record.winner_id, w.id);
+        assert_eq!(outcome.record.loser_id, l.id);
+        assert_eq!(outcome.affected_module_ids, affected);
+        let mut recorded = outcome.record.reference_ids.clone();
+        recorded.sort();
+        let mut expected = vec![l.reference_id.clone(), l_again.reference_id.clone(), l_other.reference_id.clone()];
+        expected.sort();
+        assert_eq!(recorded, expected);
+
+        // Final DB state: every former loser reference now
+        // points at the winner, with its own ID and position
+        // untouched; the winner's own references never moved.
+        let pages1 = list_pages(&conn, &v1.id, "zh").unwrap();
+        assert_eq!(
+            pages1.iter().map(|p| (p.reference_id.clone(), p.id.clone(), p.position)).collect::<Vec<_>>(),
+            vec![
+                (w.reference_id.clone(), w.id.clone(), 0),
+                (l.reference_id.clone(), w.id.clone(), 1),
+                (l_again.reference_id.clone(), w.id.clone(), 2),
+            ]
+        );
+        let pages2 = list_pages(&conn, &v2.id, "zh").unwrap();
+        assert_eq!(
+            pages2.iter().map(|p| (p.reference_id.clone(), p.id.clone(), p.position)).collect::<Vec<_>>(),
+            vec![
+                (l_other.reference_id.clone(), w.id.clone(), 0),
+                (w_other.reference_id.clone(), w.id.clone(), 1),
+            ]
+        );
+        // The loser entity and its content record survive as
+        // the traceable variant; the merge record reads back.
+        let loser_rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM module_pages WHERE id=?1", params![l.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(loser_rows, 1);
+        let stored = get_page_merge(&conn, &outcome.record.id).unwrap().unwrap();
+        assert_eq!(stored, outcome.record);
+        // The fingerprint lookup follows the loser to the
+        // winner (P5-1's embedded following, end to end at the
+        // core layer).
+        set_page_content(&conn, &l.id, "hash-l", "fp-loser").unwrap();
+        assert_eq!(find_page_id_by_fingerprint(&conn, "fp-loser").unwrap(), Some(w.id.clone()));
+    }
+
+    #[test]
+    fn page_merge_admission_rules() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "M", "").unwrap();
+        let v1 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let a = append_page_with_content(&mut conn, &v1.id, "zh", "hash-a", "fp-same", "A", "", "").unwrap();
+        let b = append_page_with_content(&mut conn, &v1.id, "zh", "hash-b", "fp-same", "B", "", "").unwrap();
+        let c = append_page_with_content(&mut conn, &v1.id, "zh", "hash-c", "fp-other", "C", "", "").unwrap();
+        // Same page_id: already the same entity, refused.
+        assert!(merge_pages(&mut conn, &a.id, &a.id, "tester", &[]).is_err());
+        // Missing entity: refused.
+        assert!(merge_pages(&mut conn, &a.id, "no-such-page", "tester", &[]).is_err());
+        // Equal fingerprints do NOT auto-merge (no record, no
+        // repoint until a human calls it) -- and do not block
+        // the manual merge either; different fingerprints do
+        // not block it (V2 §2.1: fingerprint is a hint,
+        // never a gate).
+        let merges: i64 = conn.query_row("SELECT COUNT(*) FROM module_page_merges", [], |r| r.get(0)).unwrap();
+        assert_eq!(merges, 0);
+        let first = merge_pages(&mut conn, &a.id, &b.id, "tester", &[]).unwrap();
+        assert_eq!(first.record.winner_id, a.id);
+        let second = merge_pages(&mut conn, &a.id, &c.id, "tester", &[]).unwrap();
+        assert_eq!(second.record.winner_id, a.id);
+        // An already-consumed loser cannot be merged again.
+        assert!(merge_pages(&mut conn, &a.id, &b.id, "tester", &[]).is_err());
+        // A winner named through a loser resolves to the live
+        // survivor: merging D into B (a loser of A) lands on A.
+        let d = append_page(&mut conn, &v1.id, "zh", "hash-d", "D", "").unwrap();
+        let third = merge_pages(&mut conn, &b.id, &d.id, "tester", &[]).unwrap();
+        assert_eq!(third.record.winner_id, a.id);
+        assert_eq!(third.record.loser_id, d.id);
+    }
+
+    #[test]
+    fn page_merge_refused_for_pinned_pages() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        let winner = append_page(&mut conn, "f1", "zh", "hash-w", "W", "").unwrap();
+        let loser = append_page(&mut conn, "f1", "zh", "hash-l", "L", "").unwrap();
+        let free = append_page(&mut conn, "f1", "zh", "hash-f", "F", "").unwrap();
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "f1".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"locked"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        set_index_pins(&mut conn, &index_id, &commit, &["zh".to_string()]).unwrap();
+        // Both directions are refused while either side is on
+        // the published board (V2 §2.4): the guard reads the
+        // resolved pin page set, which covers every page of
+        // the pinned version.
+        assert!(merge_pages(&mut conn, &winner.id, &loser.id, "tester", &["zh".to_string()]).is_err());
+        assert!(merge_pages(&mut conn, &free.id, &loser.id, "tester", &["zh".to_string()]).is_err());
+        let merges: i64 = conn.query_row("SELECT COUNT(*) FROM module_page_merges", [], |r| r.get(0)).unwrap();
+        assert_eq!(merges, 0);
+        // Unpublishing frees the same merge.
+        clear_index_pins(&mut conn, &index_id).unwrap();
+        merge_pages(&mut conn, &winner.id, &loser.id, "tester", &["zh".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn page_unmerge_restores_references_and_spares_winner_edits() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "M", "").unwrap();
+        let v1 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let w = append_page(&mut conn, &v1.id, "zh", "hash-w", "W", "").unwrap();
+        let l = append_page(&mut conn, &v1.id, "zh", "hash-l", "L", "").unwrap();
+        let outcome = merge_pages(&mut conn, &w.id, &l.id, "tester", &[]).unwrap();
+        // The user edits the winner AFTER the merge.
+        update_page(&conn, &w.id, "hash-w2", "W edited", "after").unwrap();
+        let undone = unmerge_pages(&mut conn, &outcome.record.id).unwrap();
+        assert_eq!(undone.restored_reference_ids, outcome.record.reference_ids);
+        let pages = list_pages(&conn, &v1.id, "zh").unwrap();
+        assert_eq!(
+            pages.iter().map(|p| (p.reference_id.clone(), p.id.clone())).collect::<Vec<_>>(),
+            vec![(w.reference_id.clone(), w.id.clone()), (l.reference_id.clone(), l.id.clone())]
+        );
+        // The winner's post-merge edit is NOT rolled back
+        // (V2 §2.5): the undo touches references and the
+        // merge record only.
+        assert_eq!(pages[0].title, "W edited");
+        assert_eq!(pages[0].content_hash, "hash-w2");
+        // The record is gone; a second undo finds nothing.
+        assert!(get_page_merge(&conn, &outcome.record.id).unwrap().is_none());
+        assert!(unmerge_pages(&mut conn, &outcome.record.id).is_err());
+    }
+
+    #[test]
+    fn page_unmerge_conflict_refuses_the_whole_undo() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "M", "").unwrap();
+        let v1 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let w = append_page(&mut conn, &v1.id, "zh", "hash-w", "W", "").unwrap();
+        let l = append_page(&mut conn, &v1.id, "zh", "hash-l", "L", "").unwrap();
+        let l2 = reference_page(&mut conn, &v1.id, "zh", &l.id).unwrap();
+        let third = append_page(&mut conn, &v1.id, "zh", "hash-t", "T", "").unwrap();
+        let outcome = merge_pages(&mut conn, &w.id, &l.id, "tester", &[]).unwrap();
+        // A later user operation repoints ONE recorded
+        // reference to a third entity (the page_ref_ops move
+        // shape: the reference row itself changes target).
+        conn.execute(
+            "UPDATE module_page_references SET page_id=?1 WHERE id=?2",
+            params![third.id, l2.reference_id],
+        ).unwrap();
+        let err = unmerge_pages(&mut conn, &outcome.record.id).unwrap_err();
+        assert!(err.to_string().contains("conflict"), "unexpected error: {err}");
+        // Nothing was partially undone: the untouched recorded
+        // reference still points at the winner and the record
+        // still stands.
+        let pages = list_pages(&conn, &v1.id, "zh").unwrap();
+        let by_ref: std::collections::HashMap<String, String> =
+            pages.iter().map(|p| (p.reference_id.clone(), p.id.clone())).collect();
+        assert_eq!(by_ref[&l.reference_id], w.id);
+        assert_eq!(by_ref[&l2.reference_id], third.id);
+        assert!(get_page_merge(&conn, &outcome.record.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_follows_the_merge_mapping_to_the_winner() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "M", "").unwrap();
+        let v1 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let w = append_page(&mut conn, &v1.id, "zh", "hash-w", "W", "").unwrap();
+        let l = append_page(&mut conn, &v1.id, "zh", "hash-l", "L", "").unwrap();
+        // Snapshot the loser reference BEFORE the merge, then
+        // merge, then delete the (now winner-pointing)
+        // reference: restoring the stale snapshot must land
+        // on the winner through the mapping (design §8),
+        // not abort on the identity check and not resurrect
+        // a reference to the loser.
+        let snap = snapshot_page_reference(&conn, &l.reference_id).unwrap().unwrap();
+        assert_eq!(snap.page_id, l.id);
+        let outcome = merge_pages(&mut conn, &w.id, &l.id, "tester", &[]).unwrap();
+        delete_page(&mut conn, &l.reference_id).unwrap();
+        restore_page_references(&mut conn, &[snap.clone()]).unwrap();
+        let pages = list_pages(&conn, &v1.id, "zh").unwrap();
+        let restored = pages.iter().find(|p| p.reference_id == l.reference_id).unwrap();
+        assert_eq!(restored.id, w.id);
+        // Undo the merge first and the same snapshot restores
+        // to the loser again (§8: only an explicit undo
+        // reopens the loser).
+        delete_page(&mut conn, &l.reference_id).unwrap();
+        unmerge_pages(&mut conn, &outcome.record.id).unwrap();
+        restore_page_references(&mut conn, &[snap]).unwrap();
+        let pages = list_pages(&conn, &v1.id, "zh").unwrap();
+        let restored = pages.iter().find(|p| p.reference_id == l.reference_id).unwrap();
+        assert_eq!(restored.id, l.id);
+    }
+
+    #[test]
+    fn orphan_collection_spares_merge_losers() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "M", "").unwrap();
+        let v1 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let w = append_page(&mut conn, &v1.id, "zh", "hash-w", "W", "").unwrap();
+        let l = append_page(&mut conn, &v1.id, "zh", "hash-l", "L", "").unwrap();
+        let orphan = append_page(&mut conn, &v1.id, "zh", "hash-o", "O", "").unwrap();
+        merge_pages(&mut conn, &w.id, &l.id, "tester", &[]).unwrap();
+        delete_page(&mut conn, &orphan.reference_id).unwrap();
+        // The loser now has zero references, exactly like the
+        // plain orphan -- but the merge record protects it
+        // (V2 §2.2), while the true orphan is collected.
+        let collected = collect_orphaned_pages(&mut conn).unwrap();
+        assert_eq!(collected, 1);
+        let rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM module_pages WHERE id IN (?1,?2)",
+            params![l.id, orphan.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(rows, 1);
+        let loser_alive: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM module_pages WHERE id=?1", params![l.id], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(loser_alive, 1);
+    }
+
     #[test]
     fn restore_page_references_round_trips_a_deleted_reference_with_its_identity() {
         let mut conn=Connection::open_in_memory().unwrap();
@@ -6431,6 +6986,37 @@ impl crate::store::Store {
     /// anywhere. Reference deletion itself never collects entities.
     pub fn collect_orphaned_module_pages(&mut self) -> Result<usize, String> {
         collect_orphaned_pages(&mut self.conn).map_err(|e| e.to_string())
+    }
+
+    /// The modules a manual page merge touches: every module
+    /// with a version referencing the winner or the loser
+    /// (design V2 §2.3). The server route checks publish on
+    /// each of these before calling `merge_module_pages`; the
+    /// local dispatch is the operator's own library and calls
+    /// the merge directly (main-chat amendment note 2 on V2
+    /// §2.3: one decision logic, permission evaluated where
+    /// an identity exists).
+    pub fn page_merge_affected_module_ids(&self, winner_id: &str, loser_id: &str) -> Result<Vec<String>, String> {
+        page_merge_affected_module_ids(&self.conn, winner_id, loser_id).map_err(|e| e.to_string())
+    }
+
+    /// Manually merge one page entity into another (design V2
+    /// §2): references repoint, a merge record is written,
+    /// the loser entity is kept. See `merge_pages`.
+    pub fn merge_module_pages(&mut self, winner_id: &str, loser_id: &str, author: &str) -> Result<PageMergeOutcome, String> {
+        let order = self.base_lang_order();
+        merge_pages(&mut self.conn, winner_id, loser_id, author, &order).map_err(|e| e.to_string())
+    }
+
+    /// Undo one recorded page merge (design V2 §2.5). See
+    /// `unmerge_pages`.
+    pub fn unmerge_module_pages(&mut self, merge_id: &str) -> Result<PageUnmergeOutcome, String> {
+        unmerge_pages(&mut self.conn, merge_id).map_err(|e| e.to_string())
+    }
+
+    /// Read one recorded page merge by its record ID.
+    pub fn get_module_page_merge(&self, merge_id: &str) -> Result<Option<PageMergeRecord>, String> {
+        get_page_merge(&self.conn, merge_id).map_err(|e| e.to_string())
     }
 
     pub fn create_module_index_branch(

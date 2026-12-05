@@ -997,6 +997,8 @@ async fn main() {
         .route("/v1/module-page-references/:reference_id", axum::routing::delete(delete_module_page_reference_v2))
         .route("/v1/module-versions/merge", post(merge_module_versions_v2))
         .route("/v1/modules/merge", post(merge_modules_v2))
+        .route("/v1/module-pages/merge", post(merge_module_pages_v2))
+        .route("/v1/module-pages/unmerge", post(unmerge_module_pages_v2))
         .route("/v1/units/:id/translate", post(translate_unit))
         .route("/v1/units/:id/translate-jobs", post(start_translate_job))
         .route("/v1/translate-jobs/:job_id", get(get_translate_job))

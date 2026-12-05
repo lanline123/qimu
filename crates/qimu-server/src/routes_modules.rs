@@ -117,6 +117,17 @@ pub(crate) struct ModuleMergeReq {
     target_module_id: String,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ModulePageMergeReq {
+    winner_id: String,
+    loser_id: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModulePageUnmergeReq {
+    merge_id: String,
+}
+
 pub(crate) fn module_for_access(st: &St, user: &UserRec, module_id: &str, cap: &str) -> Result<qimu_core::module_model::Module, (StatusCode, Json<Value>)> {
     let module = {
         let store = st.store.lock().unwrap();
@@ -657,6 +668,60 @@ pub(crate) async fn merge_module_versions_v2(
             subject_version_id: req.subject_version_id,
             consumed_version_ids: req.consumed_version_ids,
         })
+        .map_err(bad)?;
+    Ok(Json(json!({ "outcome": outcome })))
+}
+
+pub(crate) async fn merge_module_pages_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModulePageMergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    // A manual page merge rewrites references in every module
+    // that references either entity. Per ruling 2026-12-05
+    // 23:31 (§15.9) and design V2 §2.3, the caller must be
+    // authorized to publish in ALL of those modules, and the
+    // checks run before any write: one module without publish
+    // refuses the whole merge.
+    let affected = {
+        let store = st.store.lock().unwrap();
+        store.page_merge_affected_module_ids(&req.winner_id, &req.loser_id).map_err(bad)?
+    };
+    if affected.is_empty() {
+        return Err(not_found());
+    }
+    for module_id in &affected {
+        module_for_access(&st, &user, module_id, "publish")?;
+    }
+    let outcome = st.store.lock().unwrap()
+        .merge_module_pages(&req.winner_id, &req.loser_id, &user.display_name)
+        .map_err(bad)?;
+    Ok(Json(json!({ "outcome": outcome })))
+}
+
+pub(crate) async fn unmerge_module_pages_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModulePageUnmergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    // Undoing a merge restores references in the same affected
+    // set the merge touched, so it carries the same publish
+    // requirement on every one of those modules.
+    let record = {
+        let store = st.store.lock().unwrap();
+        store.get_module_page_merge(&req.merge_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    let affected = {
+        let store = st.store.lock().unwrap();
+        store.page_merge_affected_module_ids(&record.winner_id, &record.loser_id).map_err(bad)?
+    };
+    for module_id in &affected {
+        module_for_access(&st, &user, module_id, "publish")?;
+    }
+    let outcome = st.store.lock().unwrap()
+        .unmerge_module_pages(&req.merge_id)
         .map_err(bad)?;
     Ok(Json(json!({ "outcome": outcome })))
 }
