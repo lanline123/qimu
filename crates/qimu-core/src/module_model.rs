@@ -1341,11 +1341,11 @@ pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Re
         if !unique.insert(id.as_str()) {
             return Err(rusqlite::Error::InvalidParameterName("duplicate version in deletion request".into()));
         }
-        if resolve_version_id(&tx,id)?!=*id {
+        if resolve_version_id(&tx,id)?!=id.as_str() {
             return Err(rusqlite::Error::InvalidParameterName("consumed versions cannot be deleted independently".into()));
         }
         let version=get_version(&tx,id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        if module_id.as_deref().is_some_and(|module|module!=version.module_id) {
+        if module_id.as_deref().is_some_and(|module|module!=version.module_id.as_str()) {
             return Err(rusqlite::Error::InvalidParameterName("versions from different modules cannot be deleted together".into()));
         }
         module_id=Some(version.module_id.clone());
