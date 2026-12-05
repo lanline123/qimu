@@ -439,8 +439,22 @@ impl App {
                             let version_id = s(version, "id");
                             let kind = s(version, "kind");
                             let number = version.get("number").and_then(Value::as_str).unwrap_or("草稿");
-                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                            let card_response = egui::Frame::group(ui.style()).show(ui, |ui| {
                                 ui.horizontal(|ui| {
+                                    let drag_handle = ui.add(
+                                        egui::Label::new("⠿").sense(egui::Sense::drag())
+                                    );
+                                    if drag_handle.drag_started() || drag_handle.dragged() {
+                                        self.content.module_drag_payload = Some((module_id.clone(), version_id.clone()));
+                                    }
+                                    if let Some((source_module, source_version)) = self.content.module_drag_payload.clone() {
+                                        if ui.input(|i| i.pointer.primary_down()) {
+                                            egui::DragAndDrop::set_payload(ui.ctx(), ModuleVersionDrag {
+                                                module_id: source_module,
+                                                version_id: source_version,
+                                            });
+                                        }
+                                    }
                                     ui.label(egui::RichText::new(if kind == "draft" { "草稿" } else { number }).strong());
                                     ui.label(format!("位置 {}", index + 1));
                                     if kind == "draft" && ui.button("正式化").clicked() {
@@ -507,8 +521,32 @@ impl App {
                                 }
                                 ui.label(egui::RichText::new(format!("ID：{version_id}")).small().weak());
                             });
+                            let drop_target = ui.interact(
+                                card_response.response.rect,
+                                ui.id().with(("canonical-version-drop", version_id.as_str())),
+                                egui::Sense::hover(),
+                            );
+                            if drop_target.hovered() && ui.input(|i| i.pointer.any_released()) {
+                                if let Some((source_module, source_version)) = self.content.module_drag_payload.take() {
+                                    if source_module == module_id && source_version != version_id {
+                                        match self.call_work("POST", "/v1/module-versions/merge", Some(json!({
+                                            "subject_version_id": version_id,
+                                            "consumed_version_ids": [source_version]
+                                        }))) {
+                                            Ok(_) => {
+                                                self.content.module_merge_source = None;
+                                                self.msg = "拖拽合并完成：目标版本保留身份与版本号".to_string();
+                                            }
+                                            Err(e) => self.msg = format!("拖拽合并失败：{e}"),
+                                        }
+                                    }
+                                }
+                            }
                         }
                     });
+                    if ui.input(|i| i.pointer.any_released()) {
+                        self.content.module_drag_payload = None;
+                    }
                 } else {
                     cols[1].label("读取模块版本失败，请重试");
                 }
