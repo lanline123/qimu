@@ -1224,6 +1224,19 @@ mod tests {
 
 
     #[test]
+    fn canonical_indexes_are_group_scoped_and_have_main_branch() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let index = create_index_in_group(&mut conn, "Roadmap", "group-a", "folder-a").unwrap();
+        assert_eq!(index.group_id, "group-a");
+        assert_eq!(index.folder_id, "folder-a");
+        assert_eq!(get_index(&conn, &index.id).unwrap().unwrap(), index);
+        assert_eq!(list_indexes(&conn).unwrap().len(), 1);
+        assert_eq!(list_index_branches(&conn, &index.id).unwrap(), vec![("main".to_string(), None)]);
+        assert!(create_index_in_group(&mut conn, "No group", "", "").is_err());
+    }
+
+    #[test]
     fn modules_keep_group_and_folder_ownership() {
         let conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
