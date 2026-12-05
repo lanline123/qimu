@@ -241,6 +241,51 @@ pub(super) fn dispatch(
                 store.reorder_module_pages(version_id, language, &ids)?;
                 Ok(json!({ "ok": true }))
             }
+            // Unified page-reference operations (page-reference spec
+            // 2026-12-06, line S2): every entry point that copies,
+            // moves, deletes or reorders page references goes through
+            // the one core service, so the rules (logical anchors,
+            // selection order, single-transaction atomicity) live
+            // exactly once.
+            ("POST", ["v1", "page-ref-ops", "copy"]) => {
+                let ids = body.get("source_reference_ids").and_then(Value::as_array).into_iter()
+                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let mut store = local.store.lock().unwrap();
+                let anchor = page_ref_anchor(&store, body)?;
+                let outcome = store.copy_page_refs(&ids, &anchor)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
+            ("POST", ["v1", "page-ref-ops", "move"]) => {
+                let ids = body.get("source_reference_ids").and_then(Value::as_array).into_iter()
+                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let mut store = local.store.lock().unwrap();
+                let anchor = page_ref_anchor(&store, body)?;
+                let outcome = store.move_page_refs(&ids, &anchor)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
+            ("POST", ["v1", "page-ref-ops", "delete"]) => {
+                let ids = body.get("reference_ids").and_then(Value::as_array).into_iter()
+                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.delete_page_refs(&ids)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
+            ("POST", ["v1", "page-ref-ops", "reorder"]) => {
+                let ids = body.get("ordered_reference_ids").and_then(Value::as_array).into_iter()
+                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let mut store = local.store.lock().unwrap();
+                let group_id = match body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(group_id) => group_id.to_string(),
+                    None => {
+                        let version_id = body.get("version_id").and_then(Value::as_str).unwrap_or_default();
+                        let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
+                        store.page_ref_group_id(version_id, language)?
+                            .ok_or_else(|| "页面组不存在".to_string())?
+                    }
+                };
+                let outcome = store.reorder_page_refs(&group_id, &ids)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
             ("POST", ["v1", "modules", module_id, "versions", "delete-batch"]) => {
                 let ids = body.as_array().into_iter().flatten()
                     .filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
@@ -377,6 +422,35 @@ pub(super) fn dispatch(
         }
     })();
     if matches!(&result, Err(e) if e == "__NO_ROUTE__") { None } else { Some(result) }
+}
+
+/// Build the core service's logical anchor from a request body
+/// (page-reference spec §3.3). The target group is named either
+/// directly (`anchor.group_id`) or by the version language that owns
+/// it (`anchor.version_id` + `anchor.language`); the seam neighbours
+/// are reference IDs, never indexes.
+fn page_ref_anchor(
+    store: &qimu_core::store::Store,
+    body: &Value,
+) -> Result<qimu_core::page_ref_ops::PageRefAnchor, String> {
+    let anchor = body.get("anchor").cloned().unwrap_or(Value::Null);
+    let group_id = match anchor.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some(group_id) => group_id.to_string(),
+        None => {
+            let version_id = anchor.get("version_id").and_then(Value::as_str).unwrap_or_default();
+            let language = anchor.get("language").and_then(Value::as_str).unwrap_or_default();
+            store.page_ref_group_id(version_id, language)?
+                .ok_or_else(|| "页面组不存在".to_string())?
+        }
+    };
+    let side = |key: &str| {
+        anchor.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    Ok(qimu_core::page_ref_ops::PageRefAnchor {
+        group_id,
+        before_ref_id: side("before_reference_id"),
+        after_ref_id: side("after_reference_id"),
+    })
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
@@ -977,6 +1051,75 @@ mod tests {
         let second = module_ids[1].as_str();
         let detail_b = call(&local, "GET", &["v1","modules",second], "", json!({}));
         assert_eq!(detail_b["versions"].as_array().unwrap().len(), 1);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_page_ref_ops_routes_copy_move_delete_and_reorder() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Ref ops module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let v1 = call(&local, "POST", &["v1","modules",module_id.as_str(),"versions"], "", json!({"kind":"draft"}))["version"]["id"].as_str().unwrap().to_string();
+        let v2 = call(&local, "POST", &["v1","modules",module_id.as_str(),"versions"], "", json!({"kind":"draft"}))["version"]["id"].as_str().unwrap().to_string();
+        let add = |version: &str, title: &str| -> Value {
+            call(&local, "POST", &["v1","module-versions",version,"pages"], "", json!({
+                "language":"en","content_hash":format!("hash-{title}"),"title":title,"description":""
+            }))["page"].clone()
+        };
+        let page_titles = |version: &str| -> Vec<String> {
+            let listed = call(&local, "GET", &["v1","module-versions",version,"pages"], "language=en", json!({}));
+            listed["pages"].as_array().unwrap().iter()
+                .map(|p| p["title"].as_str().unwrap().to_string()).collect()
+        };
+        let a = add(&v1, "A");
+        let b = add(&v1, "B");
+        let x = add(&v2, "X");
+
+        // Copy A into v2 behind X through the unified service.
+        let copied = call(&local, "POST", &["v1","page-ref-ops","copy"], "", json!({
+            "source_reference_ids":[a["reference_id"].clone()],
+            "anchor":{"group_id":x["group_id"].clone(),"before_reference_id":x["reference_id"].clone(),"after_reference_id":null}
+        }));
+        let copied_ref = copied["inserted"][0]["reference_id"].as_str().unwrap().to_string();
+        assert_ne!(copied_ref, a["reference_id"].as_str().unwrap());
+        assert_eq!(page_titles(&v2), vec!["X", "A"]);
+        assert_eq!(page_titles(&v1), vec!["A", "B"], "copy leaves the source in place");
+
+        // Move B from v1 to the tail of v2 (anchor named by the
+        // version language instead of a raw group ID).
+        let moved = call(&local, "POST", &["v1","page-ref-ops","move"], "", json!({
+            "source_reference_ids":[b["reference_id"].clone()],
+            "anchor":{"version_id":v2.clone(),"language":"en","before_reference_id":copied_ref.clone(),"after_reference_id":null}
+        }));
+        assert_eq!(moved["removed"][0]["reference_id"], b["reference_id"].clone());
+        assert_eq!(page_titles(&v1), vec!["A"]);
+        assert_eq!(page_titles(&v2), vec!["X", "A", "B"]);
+
+        // Reorder v2 wholesale through the service.
+        let listed = call(&local, "GET", &["v1","module-versions",v2.as_str(),"pages"], "language=en", json!({}));
+        let mut ids: Vec<Value> = listed["pages"].as_array().unwrap().iter()
+            .map(|p| p["reference_id"].clone()).collect();
+        ids.reverse();
+        call(&local, "POST", &["v1","page-ref-ops","reorder"], "", json!({
+            "group_id":x["group_id"].clone(),"ordered_reference_ids":ids
+        }));
+        assert_eq!(page_titles(&v2), vec!["B", "A", "X"]);
+
+        // Delete the copied reference; a missing source fails cleanly.
+        call(&local, "POST", &["v1","page-ref-ops","delete"], "", json!({
+            "reference_ids":[copied_ref.clone()]
+        }));
+        assert_eq!(page_titles(&v2), vec!["B", "X"]);
+        let failed = dispatch(&local, "POST", &["v1","page-ref-ops","copy"], "", &json!({
+            "source_reference_ids":["pref-missing"],
+            "anchor":{"group_id":x["group_id"].clone(),"before_reference_id":null,"after_reference_id":null}
+        })).expect("page-ref-ops route is claimed");
+        assert!(failed.is_err(), "a missing source reference must fail the whole copy");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

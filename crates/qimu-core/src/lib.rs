@@ -15,6 +15,7 @@ pub mod langdetect;
 pub mod manifest;
 pub mod module_model;
 pub mod model;
+pub mod page_ref_ops;
 pub mod personalize;
 pub mod pptx;
 pub mod propose;
