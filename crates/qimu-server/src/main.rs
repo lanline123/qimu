@@ -541,6 +541,7 @@ mod routes_discovery;
 mod routes_index;
 mod routes_library;
 mod routes_modules;
+mod routes_module_indexes;
 mod routes_products;
 mod routes_showroom;
 mod routes_social;
@@ -553,6 +554,7 @@ pub(crate) use routes_discovery::*;
 pub(crate) use routes_index::*;
 pub(crate) use routes_library::*;
 pub(crate) use routes_modules::*;
+pub(crate) use routes_module_indexes::*;
 pub(crate) use routes_products::*;
 pub(crate) use routes_showroom::*;
 pub(crate) use routes_social::*;
@@ -962,6 +964,12 @@ async fn main() {
             "/v1/settings/storage/migration",
             get(get_storage_migration).post(post_storage_migration),
         )
+        .route("/v1/module-indexes", get(list_module_indexes_v2).post(create_module_index_v2))
+        .route("/v1/module-indexes/:index_id", get(get_module_index_v2).put(update_module_index_v2))
+        .route("/v1/module-indexes/:index_id/branches", get(list_module_index_branches_v2).post(create_module_index_branch_v2))
+        .route("/v1/module-indexes/:index_id/branches/:branch", get(get_module_index_branch_v2))
+        .route("/v1/module-indexes/:index_id/branches/:branch/commits", post(commit_module_index_branch_v2))
+        .route("/v1/module-indexes/:index_id/commits/:commit_id", get(get_module_index_commit_v2))
         .route("/v1/modules", get(list_modules_v2).post(create_module_v2))
         .route("/v1/modules/:id", get(get_module_v2).put(update_module_v2))
         .route("/v1/modules/:module_id/versions", post(create_module_version_v2))
