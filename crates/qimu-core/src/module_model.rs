@@ -1464,8 +1464,8 @@ mod tests {
     #[test]
     fn merge_uses_subject_identity_combines_languages_without_language_links() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1,0),('source','module-b','formal','8.1',2,0)",[]).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('module-a','A','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1,0),('source','module-a','formal','8.1',2,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('subject-zh','subject','zh'),('source-zh','source','zh'),('source-ja','source','ja')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('subject-zh-group','subject-zh'),('source-zh-group','source-zh'),('source-ja-group','source-ja')",[]).unwrap();
         conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES('page-a','hash-a','A'),('page-b','hash-b','B'),('page-c','hash-c','C')",[]).unwrap();
@@ -1478,7 +1478,7 @@ mod tests {
         let subject=get_version(&conn,"subject").unwrap().unwrap();
         assert_eq!(subject.kind,VersionKind::Formal); assert_eq!(subject.number.as_deref(),Some("2.4"));
         assert_eq!(resolve_version_id(&conn,"source").unwrap(),"subject");
-        assert!(!list_versions(&conn,"module-b").unwrap().iter().any(|v|v.id=="source"));
+        assert!(!list_versions(&conn,"module-a").unwrap().iter().any(|v|v.id=="source"));
         let zh=list_pages(&conn,"subject","zh").unwrap();
         let ja=list_pages(&conn,"subject","ja").unwrap();
         assert_eq!(zh.iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),vec!["page-a","page-b"]);
