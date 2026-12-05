@@ -2417,8 +2417,10 @@ pub fn delete_page(conn:&mut Connection,reference_id:&str)->rusqlite::Result<()>
 /// (§9.4) stores: reference identity, owning page group, original
 /// position, and the entity's content pointer and titles at capture
 /// time. Restoring never rolls the shared entity's content back
-/// (§2.2); these fields only resurrect an entity row that the
-/// delete-side garbage collection already removed.
+/// (§2.2); these fields only resurrect an entity row after the
+/// storage layer has reclaimed it (`collect_orphaned_pages` or the
+/// recycle-bin purge's reclamation step) - reference deletion
+/// itself never collects an entity (§2.6).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageReferenceSnapshot {
     pub reference_id: String,
@@ -2451,10 +2453,14 @@ pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Re
 /// - A snapshot whose reference is already live with the same group
 ///   and page is a no-op; a live reference reusing the ID for a
 ///   different target aborts the whole restore.
-/// - A page entity the delete-side collection already removed is
-///   resurrected from the snapshot (row plus its canonical content
-///   record, fingerprint unknown and left empty); an entity that
-///   still exists is never modified.
+/// - A page entity the storage layer has since reclaimed
+///   (`collect_orphaned_pages` or the purge reclamation step -
+///   reference deletion itself never collects, §2.6) is resurrected
+///   from the snapshot: row plus its canonical content record,
+///   fingerprint unknown and left empty. An entity that still
+///   exists is never modified, including its content-record state:
+///   an entity without a canonical content record (legacy-bridged,
+///   or created by plain `append_page`) keeps having none.
 /// - Restored references are spliced into their group's current
 ///   order at their original positions, clamped to the group's
 ///   current length, keeping their snapshot relative order; the
@@ -2482,16 +2488,25 @@ pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSna
             return Err(rusqlite::Error::InvalidParameterName(format!("page group {group_id} no longer exists")));
         }
         for snap in &snaps{
-            tx.execute(
+            let entity_inserted=tx.execute(
                 "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
                  VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(id) DO NOTHING",
                 params![snap.page_id,snap.content_hash,snap.title,snap.description,now]
             )?;
-            tx.execute(
-                "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,updated_ms)
-                 VALUES(?1,?2,'',?3) ON CONFLICT(page_id) DO NOTHING",
-                params![snap.page_id,snap.content_hash,now]
-            )?;
+            // The canonical content record is recreated only when
+            // this restore actually resurrects the entity row. A
+            // surviving entity keeps its content-record state
+            // exactly as it was: one without a record (legacy-
+            // bridged, or created by plain append_page) reads
+            // through the legacy fallback and must not gain a
+            // fabricated record as a side effect of an undo.
+            if entity_inserted>0{
+                tx.execute(
+                    "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,updated_ms)
+                     VALUES(?1,?2,'',?3) ON CONFLICT(page_id) DO NOTHING",
+                    params![snap.page_id,snap.content_hash,now]
+                )?;
+            }
             let existing:Option<(String,String)>=tx.query_row(
                 "SELECT group_id,page_id FROM module_page_references WHERE id=?1",
                 params![snap.reference_id],|r|Ok((r.get(0)?,r.get(1)?))
@@ -5003,6 +5018,151 @@ mod tests {
         let pages=list_pages(&conn,&version.id,"zh").unwrap();
         assert_eq!(pages.iter().map(|p|p.id.clone()).collect::<Vec<_>>(),vec![a.id.clone(),b.id.clone(),c.id.clone(),d.id.clone()]);
         assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1,2,3]);
+    }
+
+    #[test]
+    fn restore_page_references_restores_the_head_with_many_references_remaining() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
+        let c=append_page(&mut conn,&version.id,"zh","hash-c","C","").unwrap();
+        let d=append_page(&mut conn,&version.id,"zh","hash-d","D","").unwrap();
+        let snap_a=snapshot_page_reference(&conn,&a.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&a.reference_id).unwrap();
+        assert_eq!(list_pages(&conn,&version.id,"zh").unwrap().len(),3);
+
+        restore_page_references(&mut conn,&[snap_a]).unwrap();
+        let pages=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(pages.iter().map(|p|p.reference_id.clone()).collect::<Vec<_>>(),
+            vec![a.reference_id.clone(),b.reference_id.clone(),c.reference_id.clone(),d.reference_id.clone()]);
+        assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1,2,3]);
+    }
+
+    #[test]
+    fn restore_page_references_restores_the_tail_with_many_references_remaining() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
+        let c=append_page(&mut conn,&version.id,"zh","hash-c","C","").unwrap();
+        let d=append_page(&mut conn,&version.id,"zh","hash-d","D","").unwrap();
+        let e=append_page(&mut conn,&version.id,"zh","hash-e","E","").unwrap();
+        let snap_e=snapshot_page_reference(&conn,&e.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&e.reference_id).unwrap();
+        assert_eq!(list_pages(&conn,&version.id,"zh").unwrap().len(),4);
+
+        restore_page_references(&mut conn,&[snap_e]).unwrap();
+        let pages=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(pages.iter().map(|p|p.reference_id.clone()).collect::<Vec<_>>(),
+            vec![a.reference_id.clone(),b.reference_id.clone(),c.reference_id.clone(),d.reference_id.clone(),e.reference_id.clone()]);
+        assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1,2,3,4]);
+    }
+
+    #[test]
+    fn restore_page_references_restores_a_batch_with_one_reference_remaining() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
+        let c=append_page(&mut conn,&version.id,"zh","hash-c","C","").unwrap();
+        let snap_a=snapshot_page_reference(&conn,&a.reference_id).unwrap().unwrap();
+        let snap_c=snapshot_page_reference(&conn,&c.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&a.reference_id).unwrap();
+        delete_page(&mut conn,&c.reference_id).unwrap();
+        let remaining=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(remaining.len(),1);
+        assert_eq!(remaining[0].reference_id,b.reference_id);
+
+        restore_page_references(&mut conn,&[snap_a,snap_c]).unwrap();
+        let pages=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(pages.iter().map(|p|p.reference_id.clone()).collect::<Vec<_>>(),
+            vec![a.reference_id.clone(),b.reference_id.clone(),c.reference_id.clone()]);
+        assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1,2]);
+    }
+
+    #[test]
+    fn restore_page_references_interleaves_a_batch_into_references_remaining() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
+        let c=append_page(&mut conn,&version.id,"zh","hash-c","C","").unwrap();
+        let d=append_page(&mut conn,&version.id,"zh","hash-d","D","").unwrap();
+        let e=append_page(&mut conn,&version.id,"zh","hash-e","E","").unwrap();
+        let snap_b=snapshot_page_reference(&conn,&b.reference_id).unwrap().unwrap();
+        let snap_d=snapshot_page_reference(&conn,&d.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&b.reference_id).unwrap();
+        delete_page(&mut conn,&d.reference_id).unwrap();
+        assert_eq!(list_pages(&conn,&version.id,"zh").unwrap().len(),3);
+
+        restore_page_references(&mut conn,&[snap_b,snap_d]).unwrap();
+        let pages=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(pages.iter().map(|p|p.reference_id.clone()).collect::<Vec<_>>(),
+            vec![a.reference_id.clone(),b.reference_id.clone(),c.reference_id.clone(),d.reference_id.clone(),e.reference_id.clone()]);
+        assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1,2,3,4]);
+    }
+
+    #[test]
+    fn restore_page_references_keeps_a_surviving_entity_recordless_when_it_had_no_content_record() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        // Plain append_page creates an entity with no canonical
+        // content record (the legacy-bridge shape); an undo must not
+        // fabricate one for it.
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        assert!(page_content_hash(&conn,&a.id).unwrap().is_none());
+        let snap=snapshot_page_reference(&conn,&a.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&a.reference_id).unwrap();
+
+        restore_page_references(&mut conn,&[snap]).unwrap();
+        assert!(page_content_hash(&conn,&a.id).unwrap().is_none());
+        let pages=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(pages.len(),1);
+        assert_eq!(pages[0].reference_id,a.reference_id);
+        assert_eq!(pages[0].position,0);
+    }
+
+    #[test]
+    fn restore_page_references_resurrects_an_entity_reclaimed_by_the_storage_layer() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page_with_content(&mut conn,&version.id,"zh","hash-a","fp-a","A","").unwrap();
+        let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
+        let snap=snapshot_page_reference(&conn,&a.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&a.reference_id).unwrap();
+        // Reference deletion leaves the entity orphaned; only the
+        // storage layer's explicit reclamation removes it (and, by
+        // cascade, its content record).
+        assert_eq!(collect_orphaned_pages(&mut conn).unwrap(),1);
+        assert!(page_content_hash(&conn,&a.id).unwrap().is_none());
+        let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![a.id],|r|r.get(0)).unwrap();
+        assert_eq!(entity_rows,0);
+
+        restore_page_references(&mut conn,&[snap]).unwrap();
+        let pages=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(pages.iter().map(|p|p.reference_id.clone()).collect::<Vec<_>>(),
+            vec![a.reference_id.clone(),b.reference_id.clone()]);
+        assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1]);
+        assert_eq!(pages[0].content_hash,"hash-a");
+        // The resurrected entity regains a canonical content record
+        // carrying the snapshot's hash; the fingerprint is unknown
+        // after reclamation and stays empty.
+        assert_eq!(page_content_hash(&conn,&a.id).unwrap().as_deref(),Some("hash-a"));
+        let fingerprint:String=conn.query_row("SELECT fingerprint FROM module_page_contents WHERE page_id=?1",params![a.id],|r|r.get(0)).unwrap();
+        assert_eq!(fingerprint,"");
     }
 
     #[test]
