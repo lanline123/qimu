@@ -87,6 +87,15 @@ pub(crate) struct CanonicalPage {
     /// Speaker notes (讲稿) on the entity's canonical content
     /// record, as the pages read carried them (line N1).
     pub notes_text: String,
+    /// The entity's content fingerprints, as the pages read
+    /// carried them from its canonical content record (line
+    /// P5-1): the §9.2 snapshot enrichment below passes them
+    /// through, so a history restore that resurrects the
+    /// entity writes them back and the entity re-enters exact
+    /// fingerprint reuse.
+    pub fingerprint: String,
+    pub text_fp: String,
+    pub loose_fp: String,
     /// Live references across all modules and versions —
     /// the §6.3 shared-edit notice reads this.
     pub reference_count: i64,
@@ -470,6 +479,9 @@ pub(crate) fn canonical_pages_from(
             title: s(p, "title"),
             description: s(p, "description"),
             notes_text: s(p, "notes_text"),
+            fingerprint: s(p, "fingerprint"),
+            text_fp: s(p, "text_fp"),
+            loose_fp: s(p, "loose_fp"),
             reference_count: i(p, "reference_count"),
         })
         .collect();
@@ -1119,7 +1131,7 @@ impl App {
 /// undo resurrects it, so assembly takes them best-effort
 /// from the face's rows / a fresh group read.
 pub(crate) type RefEnrichment =
-    HashMap<String, (String, String, String, String)>;
+    HashMap<String, (String, String, String, String, String, String, String)>;
 
 pub(crate) fn enrichment_from_pages(pages: &[CanonicalPage]) -> RefEnrichment {
     pages
@@ -1132,6 +1144,9 @@ pub(crate) fn enrichment_from_pages(pages: &[CanonicalPage]) -> RefEnrichment {
                     p.title.clone(),
                     p.description.clone(),
                     p.notes_text.clone(),
+                    p.fingerprint.clone(),
+                    p.text_fp.clone(),
+                    p.loose_fp.clone(),
                 ),
             )
         })
@@ -1143,10 +1158,8 @@ fn snapshot_from_outcome_ref(
     enrich: &RefEnrichment,
 ) -> PageReferenceSnapshot {
     let reference_id = s(v, "reference_id");
-    let (content_hash, title, description, notes_text) = enrich
-        .get(&reference_id)
-        .cloned()
-        .unwrap_or_default();
+    let (content_hash, title, description, notes_text, fingerprint, text_fp, loose_fp) =
+        enrich.get(&reference_id).cloned().unwrap_or_default();
     PageReferenceSnapshot {
         reference_id,
         group_id: s(v, "group_id"),
@@ -1156,6 +1169,9 @@ fn snapshot_from_outcome_ref(
         title,
         description,
         notes_text,
+        fingerprint,
+        text_fp,
+        loose_fp,
     }
 }
 
@@ -2599,6 +2615,9 @@ mod tests {
                 "甲".to_string(),
                 "d".to_string(),
                 "讲稿甲".to_string(),
+                "fp-a".to_string(),
+                "tfp-a".to_string(),
+                "lfp-a".to_string(),
             ),
         );
         let copy = copy_record_from_outcome(
