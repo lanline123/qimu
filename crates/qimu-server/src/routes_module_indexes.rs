@@ -28,6 +28,11 @@ pub(crate) struct ModuleIndexCommitReq {
     #[serde(default)]
     message: String,
     entries: Vec<ModuleIndexEntry>,
+    /// Caller's display language for resolved reads of the new
+    /// commit (ruling 2026-12-06 00:09); a `language` query value
+    /// takes precedence when both are present.
+    #[serde(default)]
+    language: Option<String>,
 }
 
 fn module_index_for_access(
@@ -129,6 +134,7 @@ pub(crate) async fn get_module_index_branch_v2(
     State(st): State<St>,
     headers: HeaderMap,
     Path((index_id, branch)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String,String>>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "read")?;
@@ -142,7 +148,7 @@ pub(crate) async fn get_module_index_branch_v2(
         return Ok(Json(json!({ "branch": branch, "head": null, "entries": [] })));
     };
     let commit = store.get_module_index_commit(&commit_id).map_err(bad)?.ok_or_else(not_found)?;
-    let entries = store.read_module_index_entries_resolved(&commit_id).map_err(bad)?;
+    let entries = store.read_module_index_entries_resolved_for_language(&commit_id, query.get("language").map(String::as_str)).map_err(bad)?;
     Ok(Json(json!({ "branch": branch, "head": commit, "entries": entries })))
 }
 
@@ -166,6 +172,7 @@ pub(crate) async fn commit_module_index_branch_v2(
     State(st): State<St>,
     headers: HeaderMap,
     Path((index_id, branch)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String,String>>,
     Json(req): Json<ModuleIndexCommitReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
@@ -180,7 +187,8 @@ pub(crate) async fn commit_module_index_branch_v2(
         .map_err(bad)?;
     let store = st.store.lock().unwrap();
     let commit = store.get_module_index_commit(&commit_id).map_err(bad)?.ok_or_else(not_found)?;
-    let entries = store.read_module_index_entries_resolved(&commit_id).map_err(bad)?;
+    let requested_language = query.get("language").map(String::as_str).or(req.language.as_deref());
+    let entries = store.read_module_index_entries_resolved_for_language(&commit_id, requested_language).map_err(bad)?;
     Ok(Json(json!({ "commit": commit, "entries": entries })))
 }
 
@@ -188,12 +196,13 @@ pub(crate) async fn get_module_index_commit_v2(
     State(st): State<St>,
     headers: HeaderMap,
     Path((index_id, commit_id)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String,String>>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "read")?;
     let store = st.store.lock().unwrap();
     let commit = store.get_module_index_commit(&commit_id).map_err(bad)?.ok_or_else(not_found)?;
     if commit.index_id != index_id { return Err(not_found()); }
-    let entries = store.read_module_index_entries_resolved(&commit_id).map_err(bad)?;
+    let entries = store.read_module_index_entries_resolved_for_language(&commit_id, query.get("language").map(String::as_str)).map_err(bad)?;
     Ok(Json(json!({ "commit": commit, "entries": entries })))
 }

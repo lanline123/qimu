@@ -292,7 +292,8 @@ pub(super) fn dispatch(
                     None => Ok(json!({ "branch": branch, "head": null, "entries": [] })),
                     Some(commit_id) => {
                         let commit = store.get_module_index_commit(&commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
-                        let entries = store.read_module_index_entries_resolved(&commit_id)?;
+                        let requested_language = query_value(query, "language");
+                        let entries = store.read_module_index_entries_resolved_for_language(&commit_id, requested_language.as_deref())?;
                         Ok(json!({ "branch": branch, "head": commit, "entries": entries }))
                     }
                 }
@@ -313,14 +314,17 @@ pub(super) fn dispatch(
                 let mut store = local.store.lock().unwrap();
                 let commit_id = store.commit_module_index_entries(index_id, branch, &local.owner.display_name, message, &entries)?;
                 let commit = store.get_module_index_commit(&commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
-                let entries = store.read_module_index_entries_resolved(&commit_id)?;
+                let requested_language = query_value(query, "language")
+                    .or_else(|| body.get("language").and_then(Value::as_str).map(str::to_string));
+                let entries = store.read_module_index_entries_resolved_for_language(&commit_id, requested_language.as_deref())?;
                 Ok(json!({ "commit": commit, "entries": entries }))
             }
             ("GET", ["v1", "module-indexes", index_id, "commits", commit_id]) => {
                 let store = local.store.lock().unwrap();
                 let commit = store.get_module_index_commit(commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
                 if commit.index_id != *index_id { return Err("提交不存在".into()); }
-                let entries = store.read_module_index_entries_resolved(commit_id)?;
+                let requested_language = query_value(query, "language");
+                let entries = store.read_module_index_entries_resolved_for_language(commit_id, requested_language.as_deref())?;
                 Ok(json!({ "commit": commit, "entries": entries }))
             }
             _ => Err("__NO_ROUTE__".into()),
@@ -651,6 +655,57 @@ mod tests {
         let historical = call(&local, "GET", &["v1","module-indexes",index_id,"commits",&commit_id], "", json!({}));
         assert_eq!(historical["entries"][0]["version_id"], formal_a["id"]);
         assert_eq!(historical["entries"][1]["version_id"], formal_a["id"]);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_index_reads_resolve_latest_per_requested_language() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Per-language module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+
+        let draft_a = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_b = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        assert_eq!(formal_a["number"], "1.0.0");
+        assert_eq!(formal_b["number"], "1.0.1");
+        // 1.0.0 carries Chinese and English; the newer 1.0.1 is
+        // Chinese only.
+        for language in ["zh", "en"] {
+            call(&local, "POST", &["v1","module-versions",formal_a["id"].as_str().unwrap(),"languages"], "", json!({"language":language}));
+        }
+        call(&local, "POST", &["v1","module-versions",formal_b["id"].as_str().unwrap(),"languages"], "", json!({"language":"zh"}));
+
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Per-language index","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap();
+        call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
+            "message":"first","entries":[
+                {"version_id":formal_a["id"],"language":"zh","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
+            ]
+        }));
+
+        // No requested language: the entry's stored language (zh)
+        // rules, and the Chinese latest is the newer 1.0.1.
+        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+        assert_eq!(head["entries"][0]["version_id"], formal_b["id"]);
+        assert_eq!(head["entries"][0]["language"], "zh");
+        // An explicit English read resolves per language instead:
+        // the English latest is still 1.0.0, its only carrier.
+        let head_en = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "language=en", json!({}));
+        assert_eq!(head_en["entries"][0]["version_id"], formal_a["id"]);
+        assert_eq!(head_en["entries"][0]["language"], "en");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

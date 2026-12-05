@@ -916,14 +916,10 @@ fn parse_version_number_lenient(number: &str) -> Option<SemVer> {
     Some(SemVer::new(parts[0], parts[1], parts[2]))
 }
 
-/// The follow-latest target for an index entry (handover §8.2; ruling
-/// 2026-12-05 23:26): the module's active formal version with the greatest
-/// version number. Consumed (tombstoned) versions never participate, and
-/// neither do versions in the recycle bin (ruling 2026-12-05 23:47);
-/// versions whose stored number cannot be parsed are skipped rather than
-/// failing the lookup. Ties on the parsed number break by creation time,
-/// then id, so the answer is deterministic.
-pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
+/// All active formal versions of a module: formal, not consumed
+/// (tombstoned), and not in the recycle bin (rulings 2026-12-05
+/// 23:26/23:47).
+fn active_formal_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<ModuleVersion>> {
     let mut stmt = conn.prepare(
         "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms
          FROM module_versions v
@@ -944,9 +940,16 @@ pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusql
             trashed_ms: r.get(6)?,
         })
     })?;
-    let mut best: Option<(SemVer, ModuleVersion)> = None;
-    for row in rows {
-        let version = row?;
+    rows.collect()
+}
+
+/// The greatest-numbered version in a set under the lenient parse:
+/// versions whose stored number cannot be parsed are skipped rather
+/// than failing the lookup, and ties break by creation time, then
+/// id, so the answer is deterministic (ruling 2026-12-05 23:26).
+fn greatest_numbered_version(versions: &[ModuleVersion]) -> Option<ModuleVersion> {
+    let mut best: Option<(SemVer, &ModuleVersion)> = None;
+    for version in versions {
         let Some(parsed) = version.number.as_deref().and_then(parse_version_number_lenient) else { continue };
         let replace = match &best {
             None => true,
@@ -959,7 +962,89 @@ pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusql
         };
         if replace { best = Some((parsed, version)); }
     }
-    Ok(best.map(|(_, version)| version))
+    best.map(|(_, version)| version.clone())
+}
+
+/// The module's active formal version with the greatest version
+/// number, language aside. Index follow-latest entries no longer
+/// use this global form \— they resolve per language
+/// (`latest_active_formal_version_for_language`, ruling 2026-12-06
+/// 00:09). This remains for language-free callers such as
+/// trash-time re-anchoring of live index heads (K line).
+pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
+    let versions = active_formal_versions(conn, module_id)?;
+    Ok(greatest_numbered_version(&versions))
+}
+
+/// The outcome of resolving follow-latest for one display language:
+/// the winning version, the language it was actually resolved in,
+/// and whether that language is a fallback rather than the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageLatestResolution {
+    pub version: ModuleVersion,
+    pub language: String,
+    pub fell_back: bool,
+}
+
+/// Follow-latest resolved per language (ruling 2026-12-06 00:09,
+/// superseding the \§15.6 "globally greatest number first" reading
+/// for index entries): among the module's active formal versions
+/// that carry a page group in the requested language, the greatest
+/// version number wins \— the greatest-number rule applies *inside*
+/// each language. Only when no active formal version carries the
+/// requested language is the base-language order walked, one
+/// language at a time, repeating the same rule; the first language
+/// with any candidate wins and is reported with `fell_back` set.
+/// Drafts never participate (they carry no number), and neither do
+/// consumed or trashed versions. Different languages may land on
+/// different versions of the same module.
+pub fn latest_active_formal_version_for_language(
+    conn: &Connection,
+    module_id: &str,
+    requested_language: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<Option<LanguageLatestResolution>> {
+    let requested = requested_language.trim().to_ascii_lowercase();
+    let mut candidates: Vec<String> = Vec::new();
+    if !requested.is_empty() {
+        candidates.push(requested.clone());
+    }
+    for base in base_languages {
+        let code = base.trim().to_ascii_lowercase();
+        if !code.is_empty() && !candidates.contains(&code) {
+            candidates.push(code);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let versions = active_formal_versions(conn, module_id)?;
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    for candidate in &candidates {
+        let mut carriers: Vec<ModuleVersion> = Vec::new();
+        for version in &versions {
+            let carries: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM module_language_contents l
+                 JOIN module_page_groups g ON g.language_content_id=l.id
+                 WHERE l.version_id=?1 AND l.language=?2)",
+                params![version.id, candidate],
+                |r| r.get(0),
+            )?;
+            if carries {
+                carriers.push(version.clone());
+            }
+        }
+        if let Some(version) = greatest_numbered_version(&carriers) {
+            return Ok(Some(LanguageLatestResolution {
+                version,
+                language: candidate.clone(),
+                fell_back: *candidate != requested,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Interpret an index entry's stored policy. Only an explicit latest policy
@@ -1367,30 +1452,52 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
     rows.collect()
 }
 
-/// Read a commit's entries with every version reference resolved to the
-/// version that is live *now* (handover §8), for both branch-head reads and
-/// historical-commit reads:
-/// - fixed entries resolve their stored version ID through the consumption
-///   tombstone chain (`resolve_version_id`), so a historical commit stays
-///   fully resolvable after merges without rewriting stored history;
-/// - follow-latest entries resolve to the module's current latest active
-///   formal version (`latest_active_formal_version`). If the module
-///   currently has no active formal version, they fall back to the stored
-///   ID's tombstone chain, so the reference still lands on a live version
-///   instead of dangling.
-/// - a chain that ends on a version in the recycle bin (or one already
-///   purged from it) lands on the module's latest active formal version:
-///   trashed versions count as gone for resolution (rulings 2026-12-05
-///   23:43/23:47). Fixed entries in live branch heads are additionally
-///   converted to follow-latest in storage at trash time (ruling
-///   2026-12-06 00:11), so this read-time fallback is what serves
-///   historical commits and any head written before the trash existed.
-/// The returned payload mirrors the stored entry_json with its embedded
-/// module_id/version_id updated to the resolved identity — the same shape
-/// the re-anchored head commits written by `merge_versions` carry. The
-/// stored commit is never modified; `read_index_entries` keeps returning
-/// it exactly as written.
+/// Read a commit's entries with every version reference resolved to
+/// the version that is live *now* (handover \§8), for both branch-head
+/// reads and historical-commit reads. This form requests no display
+/// language and walks no base-language order: each follow-latest
+/// entry resolves in its own stored language. Callers reading for a
+/// specific display language use
+/// `read_index_entries_resolved_for_language`.
 pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
+    read_index_entries_resolved_for_language(conn, commit_id, None, &[])
+}
+
+/// Language-parameterized resolved read:
+/// - fixed entries resolve their stored version ID through the
+///   consumption tombstone chain (`resolve_version_id`), so a
+///   historical commit stays fully resolvable after merges without
+///   rewriting stored history;
+/// - follow-latest entries resolve per language
+///   (`latest_active_formal_version_for_language`, ruling 2026-12-06
+///   00:09). The language a read is for is the caller's
+///   `requested_language` when given, else the entry's stored
+///   language, else the head of `base_languages`; the returned
+///   entry's language reports the language the resolution actually
+///   landed in. If no active formal version carries any candidate
+///   language, the entry falls back to the stored ID's tombstone
+///   chain, so the reference still lands on a live version instead
+///   of dangling;
+/// - a chain that ends on a version in the recycle bin (or one
+///   already purged from it) lands on the module's latest active
+///   formal version: trashed versions count as gone for resolution
+///   (rulings 2026-12-05 23:43/23:47). Fixed entries in live branch
+///   heads are additionally converted to follow-latest in storage
+///   at trash time (ruling 2026-12-06 00:11), so this read-time
+///   fallback is what serves historical commits and any head
+///   written before the trash existed.
+/// The returned payload mirrors the stored entry_json with its
+/// embedded identity (module_id/version_id, and language when the
+/// payload carries one) updated to the resolved identity \— the same
+/// shape the re-anchored head commits written by `merge_versions`
+/// carry. The stored commit is never modified; `read_index_entries`
+/// keeps returning it exactly as written.
+pub fn read_index_entries_resolved_for_language(
+    conn: &Connection,
+    commit_id: &str,
+    requested_language: Option<&str>,
+    base_languages: &[String],
+) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
     let mut stmt = conn.prepare(
         "SELECT module_id,version_id,language,policy_json,entry_json FROM module_index_entries
          WHERE commit_id=?1 ORDER BY position"
@@ -1403,9 +1510,30 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
 
     let mut resolved_entries = Vec::with_capacity(rows.len());
     for (module_id, version_id, language, policy_json, entry_json) in rows {
-        let chained_id = if entry_policy_is_latest(&policy_json) {
-            match latest_active_formal_version(conn, &module_id)? {
-                Some(version) => version.id,
+        let is_latest = entry_policy_is_latest(&policy_json);
+        // The language this read is for: the caller's request first,
+        // then the entry's stored language, then the head of the
+        // base-language order.
+        let effective_language = requested_language
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let stored = language.trim().to_ascii_lowercase();
+                if stored.is_empty() { None } else { Some(stored) }
+            })
+            .or_else(|| {
+                base_languages.first()
+                    .map(|value| value.trim().to_ascii_lowercase())
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or_default();
+        let mut resolved_language: Option<String> = None;
+        let chained_id = if is_latest {
+            match latest_active_formal_version_for_language(conn, &module_id, &effective_language, base_languages)? {
+                Some(resolution) => {
+                    resolved_language = Some(resolution.language);
+                    resolution.version.id
+                }
                 None => resolve_version_id(conn, &version_id)?,
             }
         } else {
@@ -1419,7 +1547,21 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
                 None => chained_id,
             },
         };
-        let resolved_entry_json = if resolved_id == version_id {
+        // A per-language winner is an active formal version, so the
+        // trash fallback above can only override the chain path,
+        // never a per-language hit; `resolved_language` is still
+        // exact whenever it is set.
+        let out_language = if is_latest {
+            match resolved_language {
+                Some(actual) => actual,
+                None => resolve_language(conn, &resolved_id, &effective_language, base_languages)?
+                    .map(|content| content.language)
+                    .unwrap_or_else(|| language.clone()),
+            }
+        } else {
+            language.clone()
+        };
+        let resolved_entry_json = if resolved_id == version_id && out_language == language {
             entry_json
         } else {
             let resolved_module_id = get_version(conn, &resolved_id)?
@@ -1430,6 +1572,9 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
                     let object = payload.as_object_mut().expect("payload checked as object");
                     object.insert("module_id".into(), serde_json::Value::String(resolved_module_id));
                     object.insert("version_id".into(), serde_json::Value::String(resolved_id.clone()));
+                    if object.contains_key("language") {
+                        object.insert("language".into(), serde_json::Value::String(out_language.clone()));
+                    }
                     payload.to_string()
                 }
                 // Non-object payloads carry no embedded identity; the
@@ -1439,7 +1584,7 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
         };
         resolved_entries.push(ModuleIndexEntry {
             version_id: resolved_id,
-            language,
+            language: out_language,
             policy_json,
             entry_json: resolved_entry_json,
         });
@@ -2912,7 +3057,12 @@ mod tests {
     }
 
     #[test]
-    fn latest_entries_resolve_to_greatest_active_formal_number() {
+    fn latest_entries_resolve_to_the_greatest_number_in_their_language() {
+        // Renamed under ruling 2026-12-06 00:09: every version here
+        // carries only Chinese, so the per-language greatest number
+        // and the old global reading coincide. Divergence between
+        // languages is covered by
+        // `latest_resolution_picks_the_latest_version_per_language`.
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
@@ -3026,7 +3176,112 @@ mod tests {
     }
 
     #[test]
-    fn latest_resolution_selects_language_groups_inside_the_resolved_version() {
+    fn latest_resolution_picks_the_latest_version_per_language() {
+        // Rewritten under ruling 2026-12-06 00:09. The A-line original
+        // (`latest_resolution_selects_language_groups_inside_the_resolved_version`)
+        // asserted the handover \§8.2 / \§15.6 reading: pick the globally
+        // greatest version first, then take language groups from
+        // inside it. That reading is superseded \— latest is picked
+        // per language, so a newer Chinese-only version must not
+        // shadow the newest English-carrying version for an English
+        // read.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v210", "2.1.0", 1, 0);
+        add_language_group(&conn, "v210", "zh");
+        add_language_group(&conn, "v210", "en");
+        insert_formal_version(&conn, "m", "v300", "3.0.0", 2, 1);
+        add_language_group(&conn, "v300", "zh");
+        append_page(&mut conn, "v210", "zh", "h-zh-210", "ZH 2.1", "").unwrap();
+        append_page(&mut conn, "v210", "en", "h-en-1", "EN 1", "").unwrap();
+        append_page(&mut conn, "v210", "en", "h-en-2", "EN 2", "").unwrap();
+        append_page(&mut conn, "v300", "zh", "h-zh-300", "ZH 3.0", "").unwrap();
+
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "v210".into(),
+                language: "en".into(),
+                policy_json: r#"{"mode":"latest"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        // Stored-language read: English latest is 2.1.0, the newest
+        // English carrier \— not the globally greatest 3.0.0.
+        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
+        assert_eq!(resolved[0].version_id, "v210");
+        assert_eq!(resolved[0].language, "en");
+        // A Chinese read of the same entry lands on 3.0.0 instead:
+        // different languages resolve to different versions.
+        let resolved = read_index_entries_resolved_for_language(&conn, &commit, Some("zh"), &[]).unwrap();
+        assert_eq!(resolved[0].version_id, "v300");
+        assert_eq!(resolved[0].language, "zh");
+        // The pages served for the English entry come from v210's own
+        // English group (two pages), not from the Chinese winner.
+        assert_eq!(list_pages(&conn, "v210", "en").unwrap().len(), 2);
+        assert_eq!(list_pages(&conn, "v210", "zh").unwrap().len(), 1);
+        // Within one already-chosen version, display-language
+        // fallback still applies (F-line semantics, unchanged).
+        let fallback = resolve_language(&conn, "v210", "fr", &["zh".to_string()]).unwrap().unwrap();
+        assert_eq!(fallback.language, "zh");
+        assert_eq!(fallback.version_id, "v210");
+    }
+
+    #[test]
+    fn latest_for_language_falls_back_through_the_base_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        add_language_group(&conn, "v200", "ja");
+
+        // Japanese has its own latest and never falls back.
+        let direct = latest_active_formal_version_for_language(&conn, "m", "ja", &["zh".to_string(), "ja".to_string()]).unwrap().unwrap();
+        assert_eq!(direct.version.id, "v200");
+        assert_eq!(direct.language, "ja");
+        assert!(!direct.fell_back);
+
+        // English exists in no formal version: the base order
+        // decides which language's latest wins, and the resolution
+        // reports itself as a fallback.
+        let fell = latest_active_formal_version_for_language(&conn, "m", "en", &["zh".to_string(), "ja".to_string()]).unwrap().unwrap();
+        assert_eq!(fell.version.id, "v100");
+        assert_eq!(fell.language, "zh");
+        assert!(fell.fell_back);
+        // Reordering the base order retargets the fallback.
+        let reordered = latest_active_formal_version_for_language(&conn, "m", "en", &["ja".to_string(), "zh".to_string()]).unwrap().unwrap();
+        assert_eq!(reordered.version.id, "v200");
+        assert_eq!(reordered.language, "ja");
+        assert!(reordered.fell_back);
+
+        // The same walk drives resolved index reads end to end. The
+        // entry is stored against a draft carrying English (commit
+        // validation requires the stored pair to exist); its latest
+        // policy still resolves among formal versions only.
+        let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
+        add_language_group(&conn, &draft.id, "en");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: draft.id.clone(),
+                language: "en".into(),
+                policy_json: r#"{"mode":"latest"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        let resolved = read_index_entries_resolved_for_language(&conn, &commit, None, &["zh".to_string(), "ja".to_string()]).unwrap();
+        assert_eq!(resolved[0].version_id, "v100");
+        assert_eq!(resolved[0].language, "zh");
+        let resolved = read_index_entries_resolved_for_language(&conn, &commit, None, &["ja".to_string(), "zh".to_string()]).unwrap();
+        assert_eq!(resolved[0].version_id, "v200");
+        assert_eq!(resolved[0].language, "ja");
+    }
+
+    #[test]
+    fn latest_for_language_ignores_drafts_and_trashed_versions() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
@@ -3034,32 +3289,70 @@ mod tests {
         add_language_group(&conn, "v100", "zh");
         insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
         add_language_group(&conn, "v200", "zh");
-        add_language_group(&conn, "v200", "en");
-        append_page(&mut conn, "v100", "zh", "h-zh-100", "ZH 1.0", "").unwrap();
-        append_page(&mut conn, "v200", "zh", "h-zh-200", "ZH 2.0", "").unwrap();
-        append_page(&mut conn, "v200", "en", "h-en-1", "EN 1", "").unwrap();
-        append_page(&mut conn, "v200", "en", "h-en-2", "EN 2", "").unwrap();
+        // A draft carrying the language never participates: drafts
+        // have no number and are not formal stock.
+        let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
+        add_language_group(&conn, &draft.id, "zh");
+        let before = latest_active_formal_version_for_language(&conn, "m", "zh", &[]).unwrap().unwrap();
+        assert_eq!(before.version.id, "v200");
+        assert!(!before.fell_back);
+        // A trashed formal leaves the candidate set entirely.
+        delete_version(&mut conn, "v200").unwrap();
+        let after = latest_active_formal_version_for_language(&conn, "m", "zh", &[]).unwrap().unwrap();
+        assert_eq!(after.version.id, "v100");
+    }
 
-        let index_id = create_index(&mut conn, "Idx").unwrap();
-        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+    #[test]
+    fn latest_for_language_follows_new_formals_per_language() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v210", "2.1.0", 1, 0);
+        add_language_group(&conn, "v210", "zh");
+        add_language_group(&conn, "v210", "en");
+        insert_formal_version(&conn, "m", "v300", "3.0.0", 2, 1);
+        add_language_group(&conn, "v300", "zh");
+
+        let latest_index = create_index(&mut conn, "Latest").unwrap();
+        let latest_commit = commit_index_entries(&mut conn, &latest_index, "main", "tester", "c1", &[
             ModuleIndexEntry {
-                version_id: "v200".into(),
+                version_id: "v210".into(),
                 language: "en".into(),
                 policy_json: r#"{"mode":"latest"}"#.into(),
                 entry_json: "{}".into(),
             },
         ]).unwrap();
-        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
-        assert_eq!(resolved[0].version_id, "v200");
-        // Language groups are taken from inside the resolved version:
-        // its own English group has two pages, its Chinese group one.
-        let resolved_id = resolved[0].version_id.clone();
-        assert_eq!(list_pages(&conn, &resolved_id, "en").unwrap().len(), 2);
-        assert_eq!(list_pages(&conn, &resolved_id, "zh").unwrap().len(), 1);
-        // A missing requested language falls back within the same version.
-        let fallback = resolve_language(&conn, &resolved_id, "fr", &["zh".to_string()]).unwrap().unwrap();
-        assert_eq!(fallback.language, "zh");
-        assert_eq!(fallback.version_id, "v200");
+        let fixed_index = create_index(&mut conn, "Fixed").unwrap();
+        let fixed_commit = commit_index_entries(&mut conn, &fixed_index, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "v210".into(),
+                language: "en".into(),
+                policy_json: r#"{"mode":"locked"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+
+        // Before the new formal: English latest is 2.1.0, Chinese
+        // latest is 3.0.0.
+        assert_eq!(read_index_entries_resolved_for_language(&conn, &latest_commit, Some("en"), &[]).unwrap()[0].version_id, "v210");
+        assert_eq!(read_index_entries_resolved_for_language(&conn, &latest_commit, Some("zh"), &[]).unwrap()[0].version_id, "v300");
+
+        // Publish a new formal carrying English only: the patch rule
+        // over the greatest active number (3.0.0) makes it 3.0.1.
+        let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
+        add_language_group(&conn, &draft.id, "en");
+        let published = formalize_version(&mut conn, &draft.id, Increment::Patch).unwrap();
+        assert_eq!(published.number.as_deref(), Some("3.0.1"));
+
+        // English latest follows the new formal automatically;
+        // Chinese latest is untouched because the new version
+        // carries no Chinese group.
+        assert_eq!(read_index_entries_resolved_for_language(&conn, &latest_commit, Some("en"), &[]).unwrap()[0].version_id, published.id);
+        assert_eq!(read_index_entries_resolved_for_language(&conn, &latest_commit, Some("zh"), &[]).unwrap()[0].version_id, "v300");
+        // Regression: a fixed entry pinned to 2.1.0 does not move
+        // when new formals appear.
+        assert_eq!(read_index_entries_resolved_for_language(&conn, &fixed_commit, Some("en"), &[]).unwrap()[0].version_id, "v210");
+        assert_eq!(read_index_entries_resolved(&conn, &fixed_commit).unwrap()[0].version_id, "v210");
     }
 }
 
@@ -3377,11 +3670,37 @@ impl crate::store::Store {
     }
 
     pub fn read_module_index_entries_resolved(&self, commit_id: &str) -> Result<Vec<ModuleIndexEntry>, String> {
-        read_index_entries_resolved(&self.conn, commit_id).map_err(|e| e.to_string())
+        self.read_module_index_entries_resolved_for_language(commit_id, None)
+    }
+
+    /// Resolved index read for one display language (ruling
+    /// 2026-12-06 00:09): follow-latest entries pick the latest
+    /// formal version per language, falling back through the
+    /// persisted global base-language order \— `base_lang_order`, the
+    /// same setting the settings card writes and the unified page
+    /// read (`resolve_module_language_with_fallback`) reads.
+    pub fn read_module_index_entries_resolved_for_language(
+        &self,
+        commit_id: &str,
+        requested_language: Option<&str>,
+    ) -> Result<Vec<ModuleIndexEntry>, String> {
+        let order = self.base_lang_order();
+        read_index_entries_resolved_for_language(&self.conn, commit_id, requested_language, &order)
+            .map_err(|e| e.to_string())
     }
 
     pub fn latest_active_formal_module_version(&self, module_id: &str) -> Result<Option<ModuleVersion>, String> {
         latest_active_formal_version(&self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    pub fn latest_active_formal_module_version_for_language(
+        &self,
+        module_id: &str,
+        requested_language: &str,
+    ) -> Result<Option<LanguageLatestResolution>, String> {
+        let order = self.base_lang_order();
+        latest_active_formal_version_for_language(&self.conn, module_id, requested_language, &order)
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_module_index_branch_head(&self, index_id: &str, branch: &str) -> Result<Option<String>, String> {
