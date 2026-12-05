@@ -40,6 +40,7 @@ mod menu_bar;
 mod messages;
 mod migration;
 mod full_editor;
+mod page_ref_state;
 mod palette;
 mod present;
 mod produce;
