@@ -1,5 +1,6 @@
 //! Local-first dispatch for the canonical module/version/page/index model.
 use super::*;
+use super::payload::b64_field;
 use qimu_core::module_model::{ModuleIndexEntry, VersionKind, VersionMergeRequest};
 use qimu_core::semver::Increment;
 
