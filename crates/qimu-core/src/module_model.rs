@@ -1330,6 +1330,24 @@ pub fn delete_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()
         return Err(rusqlite::Error::InvalidParameterName("consumed versions cannot be deleted independently".into()));
     }
     let tx=conn.transaction()?;
+    let version=get_version(&tx,version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if version.kind==VersionKind::Formal {
+        let formal_count:i64=tx.query_row(
+            "SELECT COUNT(*) FROM module_versions
+             WHERE module_id=?1 AND kind='formal'
+               AND NOT EXISTS (
+                 SELECT 1 FROM module_version_consumptions c
+                 WHERE c.version_id=module_versions.id
+               )",
+            params![version.module_id],
+            |r|r.get(0),
+        )?;
+        if formal_count<=1 {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "cannot delete the last formal version of a module".into()
+            ));
+        }
+    }
     let page_ids={
         let mut stmt=tx.prepare(
             "SELECT DISTINCT r.page_id FROM module_page_references r
