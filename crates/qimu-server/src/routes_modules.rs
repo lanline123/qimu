@@ -306,6 +306,78 @@ pub(crate) async fn delete_module_versions_batch_v2(
     Ok(Json(json!({ "ok": true, "deleted_count": version_ids.len() })))
 }
 
+pub(crate) async fn list_trashed_module_versions_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(module_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &module_id, "read")?;
+    let versions = st.store.lock().unwrap().list_trashed_module_versions(&module_id).map_err(bad)?;
+    Ok(Json(json!({ "versions": versions })))
+}
+
+pub(crate) async fn restore_module_version_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let version = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    module_for_access(&st, &user, &version.module_id, "publish")?;
+    // The outcome reports whether the restored formal version had to be
+    // renumbered because its original number was reused meanwhile.
+    let outcome = st.store.lock().unwrap()
+        .restore_module_version(&version_id)
+        .map_err(bad)?;
+    Ok(Json(json!({
+        "version": outcome.version,
+        "renumbered": outcome.renumbered,
+        "original_number": outcome.original_number
+    })))
+}
+
+pub(crate) async fn purge_module_version_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let version = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    module_for_access(&st, &user, &version.module_id, "publish")?;
+    st.store.lock().unwrap().purge_module_version(&version_id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn purge_module_versions_batch_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(module_id): Path<String>,
+    Json(version_ids): Json<Vec<String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &module_id, "publish")?;
+    {
+        let store = st.store.lock().unwrap();
+        for version_id in &version_ids {
+            let version = store.get_module_version(version_id).map_err(bad)?.ok_or_else(not_found)?;
+            if version.module_id != module_id {
+                return Err(bad("批量彻底删除只能包含同一模块的版本"));
+            }
+        }
+    }
+    st.store.lock().unwrap()
+        .purge_module_versions(&version_ids)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "purged_count": version_ids.len() })))
+}
+
 pub(crate) async fn list_module_pages_v2(
     State(st): State<St>,
     headers: HeaderMap,

@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 5;
+pub const SCHEMA_VERSION: i64 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -44,6 +44,11 @@ pub struct ModuleVersion {
     pub created_ms: i64,
     /// User-managed ordering within this module.
     pub position: i64,
+    /// Set while the version sits in the recycle bin (rulings 2026-12-05
+    /// 23:46-23:48). A trashed version keeps its content, but it is not
+    /// active stock: it leaves version listings, releases its formal
+    /// number, and index resolution treats it as gone.
+    pub trashed_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +105,17 @@ pub struct VersionMergeOutcome {
     pub merged_page_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionRestoreOutcome {
+    pub version: ModuleVersion,
+    /// True when the original number had been taken by another active
+    /// formal version while this version sat in the recycle bin, so a
+    /// fresh number was generated on restore.
+    pub renumbered: bool,
+    /// The number the version carried before the restore.
+    pub original_number: Option<String>,
+}
+
 /// Install the canonical normalized model. Idempotent and safe to run on every open.
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -125,10 +141,12 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              DROP TABLE IF EXISTS module_indexes;
              DROP TABLE IF EXISTS module_page_group_correspondences;
              DROP TABLE IF EXISTS module_page_references;
+             DROP TABLE IF EXISTS module_page_contents;
              DROP TABLE IF EXISTS module_pages;
              DROP TABLE IF EXISTS module_page_groups;
              DROP TABLE IF EXISTS module_language_contents;
              DROP TABLE IF EXISTS module_version_consumptions;
+             DROP TABLE IF EXISTS module_version_trash;
              DROP TABLE IF EXISTS module_versions;
              DROP TABLE IF EXISTS modules;"
         )?;
@@ -160,14 +178,24 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              ON module_versions(module_id, number) WHERE kind='formal';
          CREATE INDEX IF NOT EXISTS module_versions_module
             ON module_versions(module_id, position, created_ms);
+         -- No foreign keys on either column: consumption rows are the
+         -- historical record of a merge and must keep their stored IDs
+         -- even after the survivor (or the consumed row's version) is
+         -- purged from the recycle bin. Read-time resolution falls back
+         -- to the module's latest active formal version when a chain end
+         -- no longer exists (rulings 2026-12-05 23:43/23:47).
          CREATE TABLE IF NOT EXISTS module_version_consumptions (
-            version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE RESTRICT,
-            survivor_version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE RESTRICT,
+            version_id TEXT PRIMARY KEY,
+            survivor_version_id TEXT NOT NULL,
             consumed_ms INTEGER NOT NULL,
             CHECK(version_id<>survivor_version_id)
          );
          CREATE INDEX IF NOT EXISTS module_version_consumptions_survivor
             ON module_version_consumptions(survivor_version_id);
+         CREATE TABLE IF NOT EXISTS module_version_trash (
+            version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE CASCADE,
+            trashed_ms INTEGER NOT NULL
+         );
          CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_insert
          BEFORE INSERT ON module_versions
          WHEN NEW.kind='formal'
@@ -175,6 +203,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              SELECT 1 FROM module_versions v
              WHERE v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
                AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+               AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=v.id)
            )
          BEGIN
            SELECT RAISE(ABORT,'formal version number already in use');
@@ -186,6 +215,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              SELECT 1 FROM module_versions v
              WHERE v.id<>NEW.id AND v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
                AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+               AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=v.id)
            )
          BEGIN
            SELECT RAISE(ABORT,'formal version number already in use');
@@ -256,7 +286,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             commit_id TEXT NOT NULL REFERENCES module_index_commits(id) ON DELETE CASCADE,
             position INTEGER NOT NULL CHECK(position>=0),
             module_id TEXT NOT NULL,
-            version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE RESTRICT,
+            version_id TEXT NOT NULL,
             language TEXT NOT NULL DEFAULT '',
             policy_json TEXT NOT NULL DEFAULT '{}',
             entry_json TEXT NOT NULL DEFAULT '{}',
@@ -430,7 +460,7 @@ pub fn create_version(
         "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position) VALUES(?1,?2,'draft',NULL,?3,?4)",
         params![id,module_id,created_ms,position]
     )?;
-    Ok(ModuleVersion { id,module_id:module_id.to_string(),kind:VersionKind::Draft,number:None,created_ms,position })
+    Ok(ModuleVersion { id,module_id:module_id.to_string(),kind:VersionKind::Draft,number:None,created_ms,position,trashed_ms:None })
 }
 
 /// List the independent language contents owned by a module version.
@@ -744,6 +774,9 @@ pub fn copy_version(
         return Err(rusqlite::Error::InvalidParameterName("cannot copy a consumed version".into()));
     }
     let source=get_version(&tx,source_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if source.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName("cannot copy a version in the recycle bin".into()));
+    }
     let copied=create_version(&tx,target_module_id,kind,number)?;
     for language in list_languages(&tx,&source.id)? {
         let (_,target_group)=ensure_language_group(&tx,&copied.id,&language.language)?;
@@ -770,7 +803,10 @@ pub fn copy_version(
 /// Load a module version and reject malformed legacy-style combinations.
 pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     conn.query_row(
-        "SELECT id,module_id,kind,number,created_ms,position FROM module_versions WHERE id=?1",
+        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms
+         FROM module_versions v
+         LEFT JOIN module_version_trash t ON t.version_id=v.id
+         WHERE v.id=?1",
         params![id],
         |r| {
             let kind: String = r.get(2)?;
@@ -781,9 +817,45 @@ pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<Modul
                 number: r.get(3)?,
                 created_ms: r.get(4)?,
                 position: r.get(5)?,
+                trashed_ms: r.get(6)?,
             })
         },
     ).optional()
+}
+
+/// Whether a version currently sits in the recycle bin. Trashed versions
+/// keep their content but are not active stock (rulings 2026-12-05
+/// 23:46-23:48).
+pub fn is_version_trashed(conn: &Connection, version_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_version_trash WHERE version_id=?1)",
+        params![version_id],
+        |r| r.get(0),
+    )
+}
+
+/// Count a module's active formal versions: formal kind, not consumed by
+/// a merge, and not in the recycle bin.
+fn active_formal_count(conn: &Connection, module_id: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM module_versions
+         WHERE module_id=?1 AND kind='formal'
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
+           AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=module_versions.id)",
+        params![module_id],
+        |r| r.get(0),
+    )
+}
+
+fn active_formal_ids(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT id FROM module_versions
+         WHERE module_id=?1 AND kind='formal'
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
+           AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=module_versions.id)"
+    )?;
+    let rows = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?;
+    rows.collect()
 }
 
 
@@ -809,9 +881,16 @@ pub fn resolve_version_id(conn: &Connection, version_id: &str) -> rusqlite::Resu
 }
 
 /// Load the active version reached by a possibly historical version identity.
+/// A chain that ends on a trashed version lands on the module's latest
+/// active formal version instead: trashed versions count as gone for
+/// resolution (rulings 2026-12-05 23:43/23:47).
 pub fn get_resolved_version(conn: &Connection, version_id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     let resolved = resolve_version_id(conn, version_id)?;
-    get_version(conn, &resolved)
+    match get_version(conn, &resolved)? {
+        Some(version) if version.trashed_ms.is_none() => Ok(Some(version)),
+        Some(version) => latest_active_formal_version(conn, &version.module_id),
+        None => Ok(None),
+    }
 }
 
 /// Lenient version-number parse used only for read-time resolution. Missing
@@ -840,14 +919,18 @@ fn parse_version_number_lenient(number: &str) -> Option<SemVer> {
 /// The follow-latest target for an index entry (handover §8.2; ruling
 /// 2026-12-05 23:26): the module's active formal version with the greatest
 /// version number. Consumed (tombstoned) versions never participate, and
+/// neither do versions in the recycle bin (ruling 2026-12-05 23:47);
 /// versions whose stored number cannot be parsed are skipped rather than
 /// failing the lookup. Ties on the parsed number break by creation time,
 /// then id, so the answer is deterministic.
 pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     let mut stmt = conn.prepare(
-        "SELECT id,module_id,kind,number,created_ms,position FROM module_versions
-         WHERE module_id=?1 AND kind='formal'
-           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)"
+        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms
+         FROM module_versions v
+         LEFT JOIN module_version_trash t ON t.version_id=v.id
+         WHERE v.module_id=?1 AND v.kind='formal'
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+           AND t.version_id IS NULL"
     )?;
     let rows = stmt.query_map(params![module_id], |r| {
         let kind: String = r.get(2)?;
@@ -858,6 +941,7 @@ pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusql
             number: r.get(3)?,
             created_ms: r.get(4)?,
             position: r.get(5)?,
+            trashed_ms: r.get(6)?,
         })
     })?;
     let mut best: Option<(SemVer, ModuleVersion)> = None;
@@ -918,6 +1002,27 @@ pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite:
             return Err(rusqlite::Error::InvalidParameterName("a consumed version cannot be merged again".into()));
         }
         consumed.push(id.clone());
+    }
+    if subject.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName("a version in the recycle bin cannot be a merge subject".into()));
+    }
+    for id in &consumed {
+        if is_version_trashed(conn, id)? {
+            return Err(rusqlite::Error::InvalidParameterName("a version in the recycle bin cannot be merged".into()));
+        }
+    }
+    if subject.kind == VersionKind::Draft {
+        // Invariant (ruling 2026-12-05 23:40/23:41): a merge must not
+        // leave a module with zero active formal versions. Only a draft
+        // subject can do that, by consuming every active formal version
+        // (a formal subject keeps the module stocked by surviving).
+        let active_formals = active_formal_ids(conn, &subject.module_id)?;
+        if !active_formals.is_empty()
+            && active_formals.iter().all(|id| consumed.contains(id)) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "merge would leave the module without an active formal version".into()
+            ));
+        }
     }
     Ok(VersionMergePlan {
         module_id: subject.module_id,
@@ -1273,6 +1378,12 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
 ///   currently has no active formal version, they fall back to the stored
 ///   ID's tombstone chain, so the reference still lands on a live version
 ///   instead of dangling.
+/// - a chain that ends on a version in the recycle bin (or one already
+///   purged from it) lands on the module's latest active formal version:
+///   trashed versions count as gone for resolution (rulings 2026-12-05
+///   23:43/23:47). Live branch heads are additionally re-anchored in
+///   storage at trash time, so this read-time fallback is what serves
+///   historical commits and any head written before the trash existed.
 /// The returned payload mirrors the stored entry_json with its embedded
 /// module_id/version_id updated to the resolved identity — the same shape
 /// the re-anchored head commits written by `merge_versions` carry. The
@@ -1291,13 +1402,21 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
 
     let mut resolved_entries = Vec::with_capacity(rows.len());
     for (module_id, version_id, language, policy_json, entry_json) in rows {
-        let resolved_id = if entry_policy_is_latest(&policy_json) {
+        let chained_id = if entry_policy_is_latest(&policy_json) {
             match latest_active_formal_version(conn, &module_id)? {
                 Some(version) => version.id,
                 None => resolve_version_id(conn, &version_id)?,
             }
         } else {
             resolve_version_id(conn, &version_id)?
+        };
+        let chained_version = get_version(conn, &chained_id)?;
+        let resolved_id = match &chained_version {
+            Some(version) if version.trashed_ms.is_none() => chained_id,
+            _ => match latest_active_formal_version(conn, &module_id)? {
+                Some(version) => version.id,
+                None => chained_id,
+            },
         };
         let resolved_entry_json = if resolved_id == version_id {
             entry_json
@@ -1388,15 +1507,21 @@ fn reanchor_index_branch_heads(
     Ok(changed_branches)
 }
 
-/// Return all versions for a module, with drafts and formal versions kept
-/// together as peers. Formal versions sort by their creation time only for
-/// presentation; callers must not infer merge-subject identity from this order.
+/// Return all active versions for a module, with drafts and formal
+/// versions kept together as peers. Consumed versions and versions in
+/// the recycle bin are not active stock and are excluded (the bin has
+/// its own listing, `list_trashed_versions`). Formal versions sort by
+/// their creation time only for presentation; callers must not infer
+/// merge-subject identity from this order.
 pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<ModuleVersion>> {
     let mut stmt = conn.prepare(
-        "SELECT id,module_id,kind,number,created_ms,position
-         FROM module_versions WHERE module_id=?1
-           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
-         ORDER BY position,created_ms,id"
+        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms
+         FROM module_versions v
+         LEFT JOIN module_version_trash t ON t.version_id=v.id
+         WHERE v.module_id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+           AND t.version_id IS NULL
+         ORDER BY v.position,v.created_ms,v.id"
     )?;
     let rows = stmt.query_map(params![module_id], |r| {
         let kind: String = r.get(2)?;
@@ -1407,6 +1532,7 @@ pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec
             number: r.get(3)?,
             created_ms: r.get(4)?,
             position: r.get(5)?,
+            trashed_ms: r.get(6)?,
         })
     })?;
     rows.collect()
@@ -1418,7 +1544,8 @@ pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec
 fn next_module_number(conn: &Connection, module_id: &str, increment: Increment) -> rusqlite::Result<String> {
     let mut stmt = conn.prepare(
         "SELECT number FROM module_versions WHERE module_id=?1 AND kind='formal'
-         AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)"
+         AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
+         AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=module_versions.id)"
     )?;
     let rows = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?;
     let mut highest: Option<SemVer> = None;
@@ -1435,6 +1562,9 @@ pub fn formalize_version(conn: &mut Connection, version_id: &str, increment: Inc
     let current = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if current.kind != VersionKind::Draft || resolve_version_id(&tx, version_id)? != version_id {
         return Err(rusqlite::Error::InvalidParameterName("only an active draft can be formalized".into()));
+    }
+    if current.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName("a draft in the recycle bin cannot be formalized; restore it first".into()));
     }
     let number = next_module_number(&tx, &current.module_id, increment)?;
     tx.execute("UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1", params![version_id, number])?;
@@ -1523,8 +1653,9 @@ pub fn list_pages(conn:&Connection,version_id:&str,language:&str)->rusqlite::Res
 /// for a global edit must cover every returned module, not merely one location.
 pub fn get_module_versions_for_page(conn:&Connection,page_id:&str)->rusqlite::Result<Vec<ModuleVersion>>{
     let mut stmt=conn.prepare(
-        "SELECT DISTINCT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position
+        "SELECT DISTINCT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms
          FROM module_versions v
+         LEFT JOIN module_version_trash t ON t.version_id=v.id
          JOIN module_language_contents l ON l.version_id=v.id
          JOIN module_page_groups g ON g.language_content_id=l.id
          JOIN module_page_references r ON r.group_id=g.id
@@ -1532,7 +1663,7 @@ pub fn get_module_versions_for_page(conn:&Connection,page_id:&str)->rusqlite::Re
     )?;
     let rows=stmt.query_map(params![page_id],|r|{
         let kind:String=r.get(2)?;
-        Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?,position:r.get(5)?})
+        Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?,position:r.get(5)?,trashed_ms:r.get(6)?})
     })?;
     rows.collect()
 }
@@ -1543,14 +1674,15 @@ pub fn get_module_version_for_page(conn:&Connection,page_id:&str)->rusqlite::Res
 
 pub fn get_module_version_for_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Option<ModuleVersion>>{
     conn.query_row(
-        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position
+        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms
          FROM module_page_references r
          JOIN module_page_groups g ON g.id=r.group_id
          JOIN module_language_contents l ON l.id=g.language_content_id
-         JOIN module_versions v ON v.id=l.version_id WHERE r.id=?1",
+         JOIN module_versions v ON v.id=l.version_id
+         LEFT JOIN module_version_trash t ON t.version_id=v.id WHERE r.id=?1",
         params![reference_id],|r|{
             let kind:String=r.get(2)?;
-            Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?,position:r.get(5)?})
+            Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?,position:r.get(5)?,trashed_ms:r.get(6)?})
         }
     ).optional()
 }
@@ -1628,14 +1760,80 @@ pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusq
     tx.commit()
 }
 
-/// Delete a version only when no live index reference points to it.
-/// Cascades remove its language groups and pages.
-/// Delete an active version and collect page entities whose final reference
-/// disappears. Index foreign keys intentionally reject deleting referenced versions.
-/// Delete a set of active versions as one atomic operation. The request must
-/// belong to one module, contain no duplicate IDs, and leave at least one
-/// active formal version. Page entities are reclaimed only after all of the
-/// selected versions' references have been removed.
+/// For every active branch head containing one of `from_version_ids`,
+/// create a replacement commit whose matching entries point at `target`
+/// instead. Mirrors the merge re-anchoring: old commits stay intact, and
+/// the replacement commit's message records that a version deletion (a
+/// move into the recycle bin) moved the head.
+fn repoint_index_branch_heads(
+    tx: &rusqlite::Transaction<'_>,
+    from_version_ids: &[String],
+    target: &ModuleVersion,
+) -> rusqlite::Result<usize> {
+    let mut stmt = tx.prepare(
+        "SELECT index_id,name,head_commit_id FROM module_index_branches
+         WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
+    )?;
+    let branches = stmt.query_map([], |r| Ok((
+        r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?
+    )))?.collect::<Result<Vec<_>,_>>()?;
+    drop(stmt);
+
+    let mut changed_branches = 0usize;
+    for (index_id, branch, head_id) in branches {
+        let mut entry_stmt = tx.prepare(
+            "SELECT position,module_id,version_id,language,policy_json,entry_json
+             FROM module_index_entries WHERE commit_id=?1 ORDER BY position"
+        )?;
+        let rows = entry_stmt.query_map(params![head_id], |r| Ok((
+            r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?
+        )))?.collect::<Result<Vec<_>,_>>()?;
+        drop(entry_stmt);
+
+        if !rows.iter().any(|row| from_version_ids.contains(&row.2)) { continue; }
+        let commit_id = crate::auth::new_id("ic");
+        tx.execute(
+            "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
+             VALUES(?1,?2,?3,?4,'system','版本移入回收站：引用改指最新正式版',?5)",
+            params![commit_id,index_id,branch,head_id,crate::auth::now_ms()],
+        )?;
+        for (position,module_id,version_id,language,policy_json,entry_json) in rows {
+            let (new_module,new_version,new_payload) = if from_version_ids.contains(&version_id) {
+                let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
+                    .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;
+                let object = payload.as_object_mut()
+                    .ok_or_else(|| rusqlite::Error::InvalidParameterName("stored index entry must be an object".into()))?;
+                object.insert("module_id".into(),serde_json::Value::String(target.module_id.clone()));
+                object.insert("version_id".into(),serde_json::Value::String(target.id.clone()));
+                (target.module_id.clone(),target.id.clone(),payload.to_string())
+            } else { (module_id,version_id,entry_json) };
+            tx.execute(
+                "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![commit_id,position,new_module,new_version,language,policy_json,new_payload],
+            )?;
+        }
+        tx.execute(
+            "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+            params![index_id,branch,commit_id],
+        )?;
+        changed_branches += 1;
+    }
+    Ok(changed_branches)
+}
+
+/// Move a set of active versions into the recycle bin as one atomic
+/// operation (rulings 2026-12-05 23:37-23:48). Deletion is a state
+/// change, not physical removal: the version rows, their language
+/// groups and page references all stay intact so the versions can be
+/// restored later. The request must belong to one module, contain no
+/// duplicate IDs, and must not remove the module's last active formal
+/// version (versions in the bin do not count as active stock). Live
+/// index branch heads pointing at a trashed version are re-anchored to
+/// the module's latest remaining active formal version in the same
+/// transaction, with a system commit as the trace; stored history
+/// commits are never rewritten.
 pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Result<()>{
     if version_ids.is_empty(){
         return Err(rusqlite::Error::InvalidParameterName("version deletion requires at least one version".into()));
@@ -1652,6 +1850,9 @@ pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Re
             return Err(rusqlite::Error::InvalidParameterName("consumed versions cannot be deleted independently".into()));
         }
         let version=get_version(&tx,id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if version.trashed_ms.is_some() {
+            return Err(rusqlite::Error::InvalidParameterName("version is already in the recycle bin".into()));
+        }
         if module_id.as_deref().is_some_and(|module|module!=version.module_id.as_str()) {
             return Err(rusqlite::Error::InvalidParameterName("versions from different modules cannot be deleted together".into()));
         }
@@ -1661,21 +1862,130 @@ pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Re
     let module_id=module_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let deleting_formal=versions.iter().filter(|v|v.kind==VersionKind::Formal).count() as i64;
     if deleting_formal>0 {
-        let active_formal:i64=tx.query_row(
-            "SELECT COUNT(*) FROM module_versions
-             WHERE module_id=?1 AND kind='formal'
-               AND NOT EXISTS (
-                 SELECT 1 FROM module_version_consumptions c
-                 WHERE c.version_id=module_versions.id
-               )",
-            params![module_id],
-            |r|r.get(0),
-        )?;
+        let active_formal=active_formal_count(&tx,&module_id)?;
         if active_formal-deleting_formal<1 {
             return Err(rusqlite::Error::InvalidParameterName(
                 "cannot delete the last formal version of a module".into()
             ));
         }
+    }
+    let trashed_ms=crate::auth::now_ms();
+    for version in &versions {
+        tx.execute(
+            "INSERT INTO module_version_trash(version_id,trashed_ms) VALUES(?1,?2)",
+            params![version.id,trashed_ms]
+        )?;
+    }
+    if let Some(target)=latest_active_formal_version(&tx,&module_id)? {
+        let from=versions.iter().map(|v|v.id.clone()).collect::<Vec<_>>();
+        repoint_index_branch_heads(&tx,&from,&target)?;
+    }
+    tx.commit()
+}
+
+/// Single-version deletion shares the exact same invariants and
+/// transaction path as batch deletion.
+pub fn delete_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()>{
+    delete_versions(conn,&[version_id.to_string()])
+}
+
+/// List a module's versions currently in the recycle bin, most recently
+/// trashed first. The bin is a separate listing from `list_versions`
+/// (ruling 2026-12-05 23:46).
+pub fn list_trashed_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<ModuleVersion>> {
+    let mut stmt = conn.prepare(
+        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position,t.trashed_ms
+         FROM module_versions v
+         JOIN module_version_trash t ON t.version_id=v.id
+         WHERE v.module_id=?1
+         ORDER BY t.trashed_ms DESC,v.created_ms,v.id"
+    )?;
+    let rows = stmt.query_map(params![module_id], |r| {
+        let kind: String = r.get(2)?;
+        Ok(ModuleVersion {
+            id: r.get(0)?,
+            module_id: r.get(1)?,
+            kind: if kind == "draft" { VersionKind::Draft } else { VersionKind::Formal },
+            number: r.get(3)?,
+            created_ms: r.get(4)?,
+            position: r.get(5)?,
+            trashed_ms: r.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Restore a version from the recycle bin (rulings 2026-12-05
+/// 23:46-23:48). Index references that were re-anchored when the
+/// version was trashed are NOT pulled back. A formal version keeps its
+/// original number unless another active formal version took that
+/// number while it was in the bin; then a fresh number is generated
+/// from the module's current greatest active formal number with the
+/// smallest (patch) increment, and the outcome reports the change.
+pub fn restore_version(conn: &mut Connection, version_id: &str) -> rusqlite::Result<VersionRestoreOutcome> {
+    let tx = conn.transaction()?;
+    let version = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if version.trashed_ms.is_none() {
+        return Err(rusqlite::Error::InvalidParameterName("version is not in the recycle bin".into()));
+    }
+    let original_number = version.number.clone();
+    let mut renumbered = false;
+    if version.kind == VersionKind::Formal {
+        let number = original_number.clone().unwrap_or_default();
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_versions v
+             WHERE v.module_id=?1 AND v.kind='formal' AND v.number=?2 AND v.id<>?3
+               AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+               AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=v.id))",
+            params![version.module_id, number, version_id],
+            |r| r.get(0),
+        )?;
+        if taken {
+            let new_number = next_module_number(&tx, &version.module_id, Increment::Patch)?;
+            tx.execute(
+                "UPDATE module_versions SET number=?2 WHERE id=?1",
+                params![version_id, new_number],
+            )?;
+            renumbered = true;
+        }
+    }
+    tx.execute("DELETE FROM module_version_trash WHERE version_id=?1", params![version_id])?;
+    tx.commit()?;
+    let restored = get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    Ok(VersionRestoreOutcome { version: restored, renumbered, original_number })
+}
+
+/// Permanently remove trashed versions (recycle-bin purge). There is
+/// no automatic expiry: only this explicit operation destroys content
+/// (ruling 2026-12-05 23:48). Removal cascades the version's language
+/// groups and page references; a page entity is collected only when no
+/// reference remains anywhere in the database - references held by
+/// other trashed versions still count, so a shared page survives until
+/// its last referencing version is purged too. Index history commits
+/// and version consumption rows keep the removed version's ID on
+/// purpose; read-time resolution falls back to the module's latest
+/// active formal version.
+pub fn purge_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Result<()>{
+    if version_ids.is_empty(){
+        return Err(rusqlite::Error::InvalidParameterName("version purge requires at least one version".into()));
+    }
+    let tx=conn.transaction()?;
+    let mut unique=std::collections::HashSet::new();
+    let mut versions=Vec::with_capacity(version_ids.len());
+    let mut module_id:Option<String>=None;
+    for id in version_ids {
+        if !unique.insert(id.as_str()) {
+            return Err(rusqlite::Error::InvalidParameterName("duplicate version in purge request".into()));
+        }
+        let version=get_version(&tx,id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if version.trashed_ms.is_none() {
+            return Err(rusqlite::Error::InvalidParameterName("only versions in the recycle bin can be purged".into()));
+        }
+        if module_id.as_deref().is_some_and(|module|module!=version.module_id.as_str()) {
+            return Err(rusqlite::Error::InvalidParameterName("versions from different modules cannot be purged together".into()));
+        }
+        module_id=Some(version.module_id.clone());
+        versions.push(version);
     }
     let mut page_ids=std::collections::HashSet::new();
     for version in &versions {
@@ -1702,10 +2012,9 @@ pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Re
     tx.commit()
 }
 
-/// Single-version deletion shares the exact same invariants and transaction
-/// path as batch deletion.
-pub fn delete_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()>{
-    delete_versions(conn,&[version_id.to_string()])
+/// Single-version purge shares the batch path.
+pub fn purge_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()>{
+    purge_versions(conn,&[version_id.to_string()])
 }
 
 #[cfg(test)]
@@ -1732,7 +2041,11 @@ mod tests {
         assert!(get_version(&conn,"formal-a").unwrap().is_some());
 
         delete_version(&mut conn,"draft-a").unwrap();
-        assert!(get_version(&conn,"draft-a").unwrap().is_none());
+        // Deletion is a move into the recycle bin: the row survives,
+        // marked trashed, and leaves the active listing.
+        let trashed_draft=get_version(&conn,"draft-a").unwrap().unwrap();
+        assert!(trashed_draft.trashed_ms.is_some());
+        assert!(list_versions(&conn,"m").unwrap().iter().all(|v|v.id!="draft-a"));
 
         conn.execute(
             "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position)
@@ -1740,8 +2053,8 @@ mod tests {
             []
         ).unwrap();
         delete_version(&mut conn,"formal-a").unwrap();
-        assert!(get_version(&conn,"formal-a").unwrap().is_none());
-        assert!(get_version(&conn,"formal-b").unwrap().is_some());
+        assert!(get_version(&conn,"formal-a").unwrap().unwrap().trashed_ms.is_some());
+        assert!(get_version(&conn,"formal-b").unwrap().unwrap().trashed_ms.is_none());
     }
 
     #[test]
@@ -1768,9 +2081,9 @@ mod tests {
 
         let valid=vec!["batch-f1".to_string(),"batch-d1".to_string()];
         delete_versions(&mut conn,&valid).unwrap();
-        assert!(get_version(&conn,"batch-f1").unwrap().is_none());
-        assert!(get_version(&conn,"batch-d1").unwrap().is_none());
-        assert!(get_version(&conn,"batch-f2").unwrap().is_some());
+        assert!(get_version(&conn,"batch-f1").unwrap().unwrap().trashed_ms.is_some());
+        assert!(get_version(&conn,"batch-d1").unwrap().unwrap().trashed_ms.is_some());
+        assert!(get_version(&conn,"batch-f2").unwrap().unwrap().trashed_ms.is_none());
     }
 
     #[test]
@@ -1866,12 +2179,17 @@ mod tests {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','m','draft',NULL,1,0)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','m','formal','2.0',1,0)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('source','m','formal','1.0',2,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-group','source-zh')",[]).unwrap();
         conn.execute("INSERT INTO module_pages(id,title) VALUES('source-page','source')",[]).unwrap();
         conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES('source-ref','source-group','source-page',0)",[]).unwrap();
+        // The subject is formal so the merge passes planning and fails
+        // mid-transaction on the injected trigger: atomic rollback is
+        // what this test exercises. (A draft subject consuming the
+        // module's only formal version is rejected at plan time by the
+        // invariant guard instead; see the dedicated guard test.)
         conn.execute(
             "CREATE TRIGGER reject_source_consumption BEFORE INSERT ON module_version_consumptions
              WHEN NEW.version_id='source' BEGIN SELECT RAISE(ABORT,'injected merge failure'); END",[]
@@ -2247,6 +2565,14 @@ mod tests {
             let source=if source_kind==VersionKind::Formal {
                 formalize_version(&mut conn,&source_draft.id,Increment::Patch).unwrap().id
             } else { source_draft.id };
+            if case=="draft-formal" {
+                // Invariant guard (ruling 2026-12-05 23:41): a draft
+                // subject must not consume the module's ONLY active
+                // formal version. Keep a second formal alive so this
+                // case still exercises the draft-formal combination.
+                let extra=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+                formalize_version(&mut conn,&extra.id,Increment::Patch).unwrap();
+            }
             let subject_number=get_version(&conn,&subject).unwrap().unwrap().number;
             merge_versions(&mut conn,&VersionMergeRequest {
                 subject_version_id:subject.clone(),
@@ -2256,8 +2582,234 @@ mod tests {
             assert_eq!(result.kind,subject_kind,"{case}");
             assert_eq!(result.number,subject_number,"{case}");
             assert_eq!(resolve_version_id(&conn,&source).unwrap(),subject,"{case}");
-            assert_eq!(list_versions(&conn,"m").unwrap().len(),1,"{case}");
+            assert_eq!(list_versions(&conn,"m").unwrap().len(),if case=="draft-formal" {2} else {1},"{case}");
         }
+    }
+
+    #[test]
+    fn trashing_the_last_active_formal_version_is_rejected() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","only-formal","1.0.0",1,0);
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+
+        // The bin does not count as active stock: the module's only
+        // active formal version cannot be deleted at all.
+        assert!(delete_version(&mut conn,"only-formal").is_err());
+        assert!(get_version(&conn,"only-formal").unwrap().unwrap().trashed_ms.is_none());
+
+        // Drafts are not protected by the formal-version invariant.
+        delete_version(&mut conn,&draft.id).unwrap();
+        assert!(get_version(&conn,&draft.id).unwrap().unwrap().trashed_ms.is_some());
+        // A version already in the bin cannot be deleted again.
+        assert!(delete_version(&mut conn,&draft.id).is_err());
+    }
+
+    #[test]
+    fn draft_subject_merge_cannot_consume_the_modules_only_formal() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","only-formal","1.0.0",1,0);
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+
+        // Subject type rules would make the result a draft, leaving the
+        // module with zero active formal versions: rejected outright.
+        let result=merge_versions(&mut conn,&VersionMergeRequest{
+            subject_version_id:draft.id.clone(),
+            consumed_version_ids:vec!["only-formal".to_string()],
+        });
+        assert!(result.is_err());
+        assert!(get_version(&conn,"only-formal").unwrap().unwrap().trashed_ms.is_none());
+        assert_eq!(resolve_version_id(&conn,"only-formal").unwrap(),"only-formal");
+
+        // With a second active formal present, the same combination is
+        // allowed and the module stays stocked.
+        insert_formal_version(&conn,"m","second-formal","2.0.0",2,1);
+        merge_versions(&mut conn,&VersionMergeRequest{
+            subject_version_id:draft.id.clone(),
+            consumed_version_ids:vec!["only-formal".to_string()],
+        }).unwrap();
+        assert_eq!(resolve_version_id(&conn,"only-formal").unwrap(),draft.id);
+    }
+
+    #[test]
+    fn trashing_repoints_live_head_entries_and_keeps_history_storage() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0",1,0);
+        add_language_group(&conn,"f1","zh");
+        insert_formal_version(&conn,"m","f2","2.0.0",2,1);
+        add_language_group(&conn,"f2","zh");
+        let index_id=create_index(&mut conn,"Idx").unwrap();
+        let first=commit_index_entries(&mut conn,&index_id,"main","tester","c1",&[
+            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
+        ]).unwrap();
+
+        delete_version(&mut conn,"f1").unwrap();
+
+        // The branch head moved to a new system commit whose stored
+        // entry already points at the latest remaining formal version.
+        let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
+        assert_ne!(head,first);
+        assert_eq!(read_index_entries(&conn,&head).unwrap()[0].version_id,"f2");
+        let head_commit=get_index_commit(&conn,&head).unwrap().unwrap();
+        assert_eq!(head_commit.parent_commit_id.as_deref(),Some(first.as_str()));
+        assert_eq!(head_commit.author,"system");
+        // The original commit's stored entries are never rewritten.
+        assert_eq!(read_index_entries(&conn,&first).unwrap()[0].version_id,"f1");
+        assert_eq!(list_index_commits(&conn,&index_id,"main").unwrap().len(),2);
+    }
+
+    #[test]
+    fn history_resolution_falls_through_a_trashed_version_to_latest() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0",1,0);
+        add_language_group(&conn,"f1","zh");
+        insert_formal_version(&conn,"m","f2","2.0.0",2,1);
+        add_language_group(&conn,"f2","zh");
+        let index_id=create_index(&mut conn,"Idx").unwrap();
+        let first=commit_index_entries(&mut conn,&index_id,"main","tester","c1",&[
+            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
+        ]).unwrap();
+
+        delete_version(&mut conn,"f1").unwrap();
+        // The stored history still says f1, but f1 sits in the bin and
+        // counts as gone: resolution lands on the latest active formal.
+        assert_eq!(read_index_entries(&conn,&first).unwrap()[0].version_id,"f1");
+        assert_eq!(read_index_entries_resolved(&conn,&first).unwrap()[0].version_id,"f2");
+
+        // Restoring f1 does not pull the re-anchored live head back.
+        restore_version(&mut conn,"f1").unwrap();
+        let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
+        assert_eq!(read_index_entries(&conn,&head).unwrap()[0].version_id,"f2");
+    }
+
+    #[test]
+    fn history_resolution_falls_through_a_trashed_chain_end_to_latest() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0",1,0);
+        add_language_group(&conn,"f1","zh");
+        insert_formal_version(&conn,"m","f2","2.0.0",2,1);
+        add_language_group(&conn,"f2","zh");
+        insert_formal_version(&conn,"m","f3","3.0.0",3,2);
+        add_language_group(&conn,"f3","zh");
+        let index_id=create_index(&mut conn,"Idx").unwrap();
+        let first=commit_index_entries(&mut conn,&index_id,"main","tester","c1",&[
+            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
+        ]).unwrap();
+        merge_versions(&mut conn,&VersionMergeRequest{
+            subject_version_id:"f2".into(),
+            consumed_version_ids:vec!["f1".into()],
+        }).unwrap();
+
+        delete_version(&mut conn,"f2").unwrap();
+        // Chain f1 -> f2 ends on a trashed version: fall to latest (f3).
+        assert_eq!(read_index_entries_resolved(&conn,&first).unwrap()[0].version_id,"f3");
+        let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
+        assert_eq!(read_index_entries_resolved(&conn,&head).unwrap()[0].version_id,"f3");
+    }
+
+    #[test]
+    fn restore_keeps_free_number_and_renumbers_on_collision() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","f-old","1.0.0",1,0);
+        insert_formal_version(&conn,"m","f-keep","2.0.0",2,1);
+
+        delete_version(&mut conn,"f-old").unwrap();
+        let outcome=restore_version(&mut conn,"f-old").unwrap();
+        assert!(!outcome.renumbered);
+        assert_eq!(outcome.original_number.as_deref(),Some("1.0.0"));
+        assert_eq!(outcome.version.number.as_deref(),Some("1.0.0"));
+        assert!(outcome.version.trashed_ms.is_none());
+
+        // Trash it again; while it sits in the bin another formal takes
+        // the released 1.0.0 (the uniqueness guard ignores trashed rows).
+        delete_version(&mut conn,"f-old").unwrap();
+        insert_formal_version(&conn,"m","f-new","1.0.0",3,2);
+        let outcome=restore_version(&mut conn,"f-old").unwrap();
+        assert!(outcome.renumbered);
+        assert_eq!(outcome.original_number.as_deref(),Some("1.0.0"));
+        // Fresh number: greatest active formal (2.0.0) + smallest bump.
+        assert_eq!(outcome.version.number.as_deref(),Some("2.0.1"));
+        assert_eq!(latest_active_formal_version(&conn,"m").unwrap().unwrap().id,"f-old");
+    }
+
+    #[test]
+    fn trashed_formal_number_is_released_for_reuse() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","f-big","9.9.9",1,0);
+        insert_formal_version(&conn,"m","f-small","1.0.0",2,1);
+        delete_version(&mut conn,"f-big").unwrap();
+
+        // Number generation ignores the trashed 9.9.9: formalization
+        // continues from the greatest ACTIVE formal number.
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let formal=formalize_version(&mut conn,&draft.id,Increment::Patch).unwrap();
+        assert_eq!(formal.number.as_deref(),Some("1.0.1"));
+
+        // The uniqueness guard ignores the trashed row as well.
+        insert_formal_version(&conn,"m","f-reuse","9.9.9",5,4);
+        assert_eq!(get_version(&conn,"f-reuse").unwrap().unwrap().number.as_deref(),Some("9.9.9"));
+    }
+
+    #[test]
+    fn purge_collects_entities_only_after_the_last_reference_anywhere() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let v1=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let v2=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let page=append_page(&mut conn,&v1.id,"zh","hash","T","").unwrap();
+        reference_page(&mut conn,&v2.id,"zh",&page.id).unwrap();
+        let page_exists=|c:&Connection| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",params![page.id],|r|r.get(0)).unwrap()
+        };
+
+        // Purge is only possible from the recycle bin.
+        assert!(purge_version(&mut conn,&v1.id).is_err());
+        delete_version(&mut conn,&v1.id).unwrap();
+        delete_version(&mut conn,&v2.id).unwrap();
+        purge_version(&mut conn,&v1.id).unwrap();
+        assert!(get_version(&conn,&v1.id).unwrap().is_none());
+        // v2 is in the bin but still references the page: no GC yet,
+        // because trash references count toward the entity's lifetime.
+        assert!(page_exists(&conn));
+        purge_version(&mut conn,&v2.id).unwrap();
+        assert!(!page_exists(&conn));
+    }
+
+    #[test]
+    fn draft_trash_restore_and_purge_cycle_is_unrestricted() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+
+        delete_version(&mut conn,&draft.id).unwrap();
+        assert!(list_versions(&conn,"m").unwrap().is_empty());
+        let trashed=list_trashed_versions(&conn,"m").unwrap();
+        assert_eq!(trashed.len(),1);
+        assert_eq!(trashed[0].id,draft.id);
+
+        let outcome=restore_version(&mut conn,&draft.id).unwrap();
+        assert!(!outcome.renumbered);
+        assert_eq!(list_versions(&conn,"m").unwrap().len(),1);
+        assert!(list_trashed_versions(&conn,"m").unwrap().is_empty());
+
+        delete_version(&mut conn,&draft.id).unwrap();
+        purge_version(&mut conn,&draft.id).unwrap();
+        assert!(get_version(&conn,&draft.id).unwrap().is_none());
     }
 
     fn insert_formal_version(conn: &Connection, module_id: &str, version_id: &str, number: &str, created_ms: i64, position: i64) {
@@ -2707,9 +3259,27 @@ impl crate::store::Store {
         delete_version(&mut self.conn, version_id).map_err(|e| e.to_string())
     }
 
-    /// Delete selected versions atomically after validating all invariants.
+    /// Move selected versions into the recycle bin atomically after
+    /// validating all invariants (deletion is a state change, not
+    /// physical removal).
     pub fn delete_module_versions(&mut self, version_ids: &[String]) -> Result<(), String> {
         delete_versions(&mut self.conn, version_ids).map_err(|e| e.to_string())
+    }
+
+    pub fn list_trashed_module_versions(&self, module_id: &str) -> Result<Vec<ModuleVersion>, String> {
+        list_trashed_versions(&self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    pub fn restore_module_version(&mut self, version_id: &str) -> Result<VersionRestoreOutcome, String> {
+        restore_version(&mut self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    pub fn purge_module_version(&mut self, version_id: &str) -> Result<(), String> {
+        purge_version(&mut self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    pub fn purge_module_versions(&mut self, version_ids: &[String]) -> Result<(), String> {
+        purge_versions(&mut self.conn, version_ids).map_err(|e| e.to_string())
     }
 
     pub fn create_module_index_branch(
