@@ -1359,7 +1359,7 @@ fn greatest_numbered_version(versions: &[ModuleVersion]) -> Option<ModuleVersion
 
 /// The module's active formal version with the greatest version
 /// number, language aside. Index follow-latest entries no longer
-/// use this global form \— they resolve per language
+/// use this global form — they resolve per language
 /// (`latest_active_formal_version_for_language`, ruling 2026-12-06
 /// 00:09). This remains for language-free callers such as
 /// trash-time re-anchoring of live index heads (K line).
@@ -1382,7 +1382,7 @@ pub struct LanguageLatestResolution {
 /// superseding the \§15.6 "globally greatest number first" reading
 /// for index entries): among the module's active formal versions
 /// that carry a page group in the requested language, the greatest
-/// version number wins \— the greatest-number rule applies *inside*
+/// version number wins — the greatest-number rule applies *inside*
 /// each language. Only when no active formal version carries the
 /// requested language is the base-language order walked, one
 /// language at a time, repeating the same rule; the first language
@@ -2178,7 +2178,7 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
 ///   `requested_language` when given, else the head of
 ///   `base_languages` (language spec 2026-12-06 \§三; line L2 /
 ///   audit G-07: the entry's stored language is NOT a resolution
-///   source \— it is consulted only when neither a requested
+///   source — it is consulted only when neither a requested
 ///   language nor any base order exists, the order-less read form,
 ///   and otherwise survives only as the reported language when no
 ///   language group resolves at all); the returned entry's language
@@ -2198,7 +2198,7 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
 ///   written before the trash existed.
 /// The returned payload mirrors the stored entry_json with its
 /// embedded identity (module_id/version_id, and language when the
-/// payload carries one) updated to the resolved identity \— the same
+/// payload carries one) updated to the resolved identity — the same
 /// shape the re-anchored head commits written by `merge_versions`
 /// carry. The stored commit is never modified; `read_index_entries`
 /// keeps returning it exactly as written.
@@ -2224,7 +2224,7 @@ pub fn read_index_entries_resolved_for_language(
         // The language this read is for (language spec \§三;
         // line L2 / audit G-07): the caller's request first, then
         // the head of the base-language order. The entry's stored
-        // language is not a resolution source \— it remains only
+        // language is not a resolution source — it remains only
         // as the tiebreak of the order-less read form (no request
         // and no base order at all), where nothing else can steer.
         let effective_language = requested_language
@@ -2273,7 +2273,7 @@ pub fn read_index_entries_resolved_for_language(
             }
         } else {
             // A fixed entry reports the language the presentation
-            // actually lands in for its resolved version \— the
+            // actually lands in for its resolved version — the
             // same `resolve_language` walk the pin board read
             // performs (line L2 / audit G-07), never the stored
             // language verbatim. The stored language remains only
@@ -4937,7 +4937,7 @@ mod tests {
         // (`latest_resolution_selects_language_groups_inside_the_resolved_version`)
         // asserted the handover \§8.2 / \§15.6 reading: pick the globally
         // greatest version first, then take language groups from
-        // inside it. That reading is superseded \— latest is picked
+        // inside it. That reading is superseded — latest is picked
         // per language, so a newer Chinese-only version must not
         // shadow the newest English-carrying version for an English
         // read.
@@ -4964,7 +4964,7 @@ mod tests {
             },
         ]).unwrap();
         // Stored-language read: English latest is 2.1.0, the newest
-        // English carrier \— not the globally greatest 3.0.0.
+        // English carrier — not the globally greatest 3.0.0.
         let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
         assert_eq!(resolved[0].version_id, "v210");
         assert_eq!(resolved[0].language, "en");
@@ -5054,12 +5054,12 @@ mod tests {
             ModuleIndexEntry {
                 version_id: "v100".into(),
                 language: "ja".into(),
-                policy_json: r#"{\"mode\":\"latest\"}"#.into(),
+                policy_json: r#"{"mode":"latest"}"#.into(),
                 entry_json: "{}".into(),
             },
         ]).unwrap();
         // No requested language, base order headed by Chinese:
-        // the read resolves the Chinese latest (2.0.0) \— the
+        // the read resolves the Chinese latest (2.0.0) — the
         // stored Japanese must not steer it to the Japanese
         // carrier (1.0.0).
         let resolved = read_index_entries_resolved_for_language(&conn, &commit, None, &["zh".to_string()]).unwrap();
@@ -5075,8 +5075,8 @@ mod tests {
     fn fixed_entries_report_the_language_the_presentation_lands_in() {
         // Line L2 / audit G-07: a fixed entry's reported language
         // is the `resolve_language` landing for its pinned version
-        // under the requested language \— the same report the pin
-        // board read gives \— not the stored language verbatim.
+        // under the requested language — the same report the pin
+        // board read gives — not the stored language verbatim.
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
@@ -5088,7 +5088,7 @@ mod tests {
             ModuleIndexEntry {
                 version_id: "v100".into(),
                 language: "zh".into(),
-                policy_json: r#"{\"mode\":\"locked\"}"#.into(),
+                policy_json: r#"{"mode":"locked"}"#.into(),
                 entry_json: "{}".into(),
             },
         ]).unwrap();
@@ -6453,7 +6453,7 @@ impl crate::store::Store {
     /// Resolved index read for one display language (ruling
     /// 2026-12-06 00:09): follow-latest entries pick the latest
     /// formal version per language, falling back through the
-    /// persisted global base-language order \— `base_lang_order`, the
+    /// persisted global base-language order — `base_lang_order`, the
     /// same setting the settings card writes and the unified page
     /// read (`resolve_module_language_with_fallback`) reads.
     pub fn read_module_index_entries_resolved_for_language(
