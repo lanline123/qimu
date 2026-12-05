@@ -308,9 +308,14 @@ fn locked(unit_id: &str, rendition_id: &str, version: &VersionRec) -> IndexEntry
 }
 
 fn index_entries(store: &Store, index_id: &str) -> Vec<IndexEntry> {
-    let commits = store.list_commits(index_id, "main").unwrap();
-    assert_eq!(commits.len(), 1, "fixture indexes carry one commit");
-    commits[0].entries.clone()
+    // The branch head: a merge rewrites the entries that
+    // pointed at the dissolved source, landing a second
+    // commit — always read the head, never a count.
+    let head = store
+        .branch_head(index_id, "main")
+        .unwrap()
+        .expect("fixture indexes carry a head commit");
+    store.get_commit(&head).unwrap().entries.clone()
 }
 
 fn item(version_id: &str) -> LangSwitchItem {
@@ -395,8 +400,13 @@ fn check_fails_when_set_already_speaks_source_language() {
     let (t, tr, tv, s, _sr, _sv) = eligible_pair(&store, &group.id);
     let tv_rec = store.get_version(&tv).unwrap();
     let form = store.get_rendition(&tr).unwrap().form;
-    // An English member joins the target's 1.0.0 set.
-    add_version(&store, &t, &form, "en", SemVer::new(1, 0, 0), &tv_rec);
+    // An English member joins the target's 1.0.0 set:
+    // inserted at its own number (the module-unique gate
+    // refuses a direct second 1.0.0), then renumbered
+    // into the set — the production join path.
+    let en = add_version(&store, &t, &form, "en", SemVer::new(2, 0, 0), &tv_rec);
+    store.bind_version_into_set(&t, &en.id, &tv).unwrap();
+    assert_eq!(store.get_version(&en.id).unwrap().semver, "1.0.0");
     assert!(
         store.simple_bind_check(&t, &s).is_none(),
         "condition 3: the set already holds an English member"
