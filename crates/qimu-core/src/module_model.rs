@@ -422,6 +422,33 @@ pub fn list_languages(conn: &Connection, version_id: &str) -> rusqlite::Result<V
     rows.collect()
 }
 
+/// Resolve the language to display without changing the requested language
+/// or the version. The requested language wins when present; otherwise the
+/// caller-supplied global base-language order is applied.
+pub fn resolve_language(
+    conn: &Connection,
+    version_id: &str,
+    requested_language: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<Option<LanguageContent>> {
+    let available = list_languages(conn, version_id)?;
+    let requested = requested_language.trim().to_ascii_lowercase();
+    if let Some(found) = available.iter().find(|item| item.language == requested) {
+        return Ok(Some(found.clone()));
+    }
+    for base in base_languages {
+        let code = base.trim().to_ascii_lowercase();
+        if code.is_empty() || code == requested {
+            continue;
+        }
+        if let Some(found) = available.iter().find(|item| item.language == code) {
+            return Ok(Some(found.clone()));
+        }
+    }
+    Ok(None)
+}
+
+
 /// Ensure the one and only language content/page group for this version.
 pub fn ensure_language_group(
     conn: &Connection,
@@ -1436,6 +1463,21 @@ mod tests {
     }
 
     #[test]
+    fn language_resolution_uses_requested_then_global_base_priority_without_mutation() {
+        let conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','formal','1.0',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('zh-lc','v','zh'),('ja-lc','v','ja')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('zh-pg','zh-lc'),('ja-pg','ja-lc')",[]).unwrap();
+        let bases=vec!["zh".to_string(),"ja".to_string()];
+        assert_eq!(resolve_language(&conn,"v","ja",&bases).unwrap().unwrap().language,"ja");
+        assert_eq!(resolve_language(&conn,"v","en",&bases).unwrap().unwrap().language,"zh");
+        assert_eq!(resolve_language(&conn,"v","fr",&["de".into()]).unwrap(),None);
+        assert_eq!(list_languages(&conn,"v").unwrap().len(),2,"fallback must not create or alter language content");
+    }
+
+    #[test]
     fn page_entities_are_shared_but_group_order_and_deletion_are_independent() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
@@ -1708,6 +1750,16 @@ impl crate::store::Store {
 
     pub fn list_module_languages(&self, version_id: &str) -> Result<Vec<LanguageContent>, String> {
         list_languages(&self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    pub fn resolve_module_language(
+        &self,
+        version_id: &str,
+        requested_language: &str,
+        base_languages: &[String],
+    ) -> Result<Option<LanguageContent>, String> {
+        resolve_language(&self.conn, version_id, requested_language, base_languages)
+            .map_err(|e| e.to_string())
     }
 
     pub fn ensure_module_language(&self, version_id: &str, language: &str) -> Result<(LanguageContent, PageGroup), String> {
