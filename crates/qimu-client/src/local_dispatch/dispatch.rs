@@ -110,7 +110,10 @@ impl LocalStore {
     /// caller falls through to REST unchanged. The arms added in
     /// P4 additionally fall through when the target object is not
     /// in this library at all, so a stray organization object can
-    /// never be answered from the wrong store. Two showroom arms
+    /// never be answered from the wrong store. The POST /v1/showroom
+    /// arm (line SR1-b) follows that same rule: it answers only a
+    /// canonical submit (a `canon_index_id` body) for an index this
+    /// library holds, and falls through for everything else. Two showroom arms
     /// are the standing exception to that fall-through (the copy
     /// rule, user rulings 2026-12-02): the trash arm and the
     /// showroom rename arm own the rows this library itself
@@ -2573,6 +2576,51 @@ impl LocalStore {
                             Err("本地库中没有这份演示，无法重命名".to_string())
                         }
                         Err(e) => return Err(e),
+                    }
+                }
+                ("POST", ["v1", "showroom"]) => {
+                    // The canonical submit (SR1-a's entry,
+                    // client side, line SR1-b): a body carrying
+                    // `canon_index_id` for a module index THIS
+                    // library holds is answered locally through
+                    // the local showroom's canonical submit —
+                    // the row anchors on the module index and
+                    // the freeze lands on its pin board, never
+                    // on legacy pins. Anything else — a legacy
+                    // reference submission, or a canonical
+                    // index this library does not hold — is an
+                    // organization action and falls through to
+                    // REST unchanged. This shape is deliberately
+                    // NOT added to claimed_write: that store-less
+                    // predicate cannot see the body or the
+                    // ownership that decide here, and claiming
+                    // the shape wholesale would block lawful
+                    // legacy pushes that have no local landing.
+                    let canon_index_id = opt_str_field(&body, "canon_index_id")
+                        .filter(|s| !s.is_empty());
+                    match canon_index_id {
+                        Some(index_id) => {
+                            let held = {
+                                let store = self.store.lock().unwrap();
+                                matches!(
+                                    store.get_module_index(index_id),
+                                    Ok(Some(_))
+                                )
+                            };
+                            if !held {
+                                return Err(UNHANDLED.to_string());
+                            }
+                            Ok(self.submit_module_index_to_local_showroom(
+                                index_id,
+                                opt_str_field(&body, "title"),
+                                opt_str_field(&body, "intro"),
+                                opt_str_field(&body, "canon_commit_id"),
+                                opt_str_field(&body, "folder_id"),
+                                opt_str_field(&body, "folder_name"),
+                                opt_str_field(&body, "scope"),
+                            )?)
+                        }
+                        None => return Err(UNHANDLED.to_string()),
                     }
                 }
                 ("POST", ["v1", "indexes", id, "note"]) => {

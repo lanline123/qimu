@@ -640,6 +640,16 @@ impl App {
         let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
             return String::new();
         };
+        // Canon-anchored items (line SR1-b) have no legacy
+        // source index to take a cover from: the cover
+        // version is the first canonical entry's resolved
+        // version.
+        if showroom_is_canon(item) {
+            return showroom_canon_entries(item)
+                .first()
+                .map(|e| s(e, "version_id"))
+                .unwrap_or_default();
+        }
         self.cover_vid(&s(item, "source_index_id"))
     }
 
@@ -653,6 +663,21 @@ impl App {
         let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
             return false;
         };
+        // Canon-anchored items (line SR1-b): the presented
+        // entry's reported language against the caller's
+        // preference, the local_row_cover derivation.
+        if showroom_is_canon(item) {
+            let pref = self.pref_lang();
+            return showroom_canon_entries(item)
+                .first()
+                .map(|e| {
+                    let lang = s(e, "language");
+                    !pref.is_empty()
+                        && !lang.is_empty()
+                        && lang_code_of(&lang) != pref
+                })
+                .unwrap_or(false);
+        }
         self.cover_fell_back(&s(item, "source_index_id"))
     }
 
@@ -1795,6 +1820,21 @@ impl App {
 /// when the payload resolves no entry — the caller then
 /// falls back to the source index's cover.
 pub(super) fn local_row_cover(e: &Value, pref: &str) -> Option<(String, bool)> {
+    // Canon-anchored rows (line SR1-b) carry no legacy
+    // rows: the cover version is the first canonical
+    // entry's resolved version, and the fallback flag is
+    // that entry's reported language against the
+    // preference — the same derivation the legacy row
+    // below performs from its own fields.
+    if let Some(first) = e["canon_entries"].as_array().and_then(|a| a.first()) {
+        let vid = s(first, "version_id");
+        if !vid.is_empty() {
+            let lang = s(first, "language");
+            let fell_back =
+                !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref;
+            return Some((vid, fell_back));
+        }
+    }
     let row = e["resolved_entries"].as_array()?.first()?;
     let vid = s(&row["resolved"], "id");
     if vid.is_empty() {
@@ -1809,4 +1849,31 @@ pub(super) fn local_row_cover(e: &Value, pref: &str) -> Option<(String, bool)> {
             !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref
         });
     Some((vid, fell_back))
+}
+
+#[cfg(test)]
+mod canon_cover_tests {
+    use super::*;
+
+    #[test]
+    fn local_row_cover_reads_canon_entries() {
+        let item = json!({
+            "id": "shr-1",
+            "canon_index_id": "midx-1",
+            "canon_commit_id": "mc-1",
+            "canon_entries": [
+                {"version_id": "mv-1", "language": "en", "policy_json": "{}", "entry_json": "{}"}
+            ]
+        });
+        // The cover version is the first canonical entry's
+        // resolved version; presented in en, a zh preference
+        // marks the fallback, an en one does not.
+        let (vid, fell_back) = local_row_cover(&item, "zh").unwrap();
+        assert_eq!(vid, "mv-1");
+        assert!(fell_back);
+        let (_, fell_back_en) = local_row_cover(&item, "en").unwrap();
+        assert!(!fell_back_en);
+        // A legacy row without entries resolves no cover here.
+        assert!(local_row_cover(&json!({"id": "shr-2"}), "zh").is_none());
+    }
 }

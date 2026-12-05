@@ -264,3 +264,77 @@ fn canon_anchor_without_pin_board_reads_through_the_anchored_commit() {
     assert_eq!(via_showroom.len(), 2);
     assert!(via_showroom.iter().all(|e| e.version_id == v1));
 }
+
+#[test]
+fn canon_reanchor_updates_the_standing_row_and_refuses_legacy_rows() {
+    let (mut store, mut conn) = open_db("reanchor");
+    let v1 = seed_formal(&mut conn, "h-v1");
+    let (index_id, commit1) = seed_index(&mut store, &v1);
+    store.set_module_index_pins(&index_id, &commit1).unwrap();
+    let rec = store
+        .insert_showroom_canonical(
+            "演示",
+            "",
+            &index_id,
+            &commit1,
+            "tester",
+            "live",
+            None,
+            "org_public",
+        )
+        .unwrap();
+
+    // A second commit lands on the index; the re-push
+    // re-anchors the standing row at it and re-freezes the
+    // board — no new row, no legacy pins, legacy columns
+    // still empty.
+    let commit2 = store
+        .commit_module_index_entries(
+            &index_id,
+            "main",
+            "tester",
+            "c2",
+            &[entry(&v1, "latest", "e-latest"), entry(&v1, "fixed", "e-fixed")],
+        )
+        .unwrap();
+    store
+        .update_showroom_canon_anchor(&rec.id, "演示·改名", &commit2)
+        .unwrap();
+    store.set_module_index_pins(&index_id, &commit2).unwrap();
+    let after = store.get_showroom(&rec.id).unwrap().unwrap();
+    assert_eq!(after.canon_commit_id.as_deref(), Some(commit2.as_str()));
+    assert_eq!(after.title, "演示·改名");
+    assert!(after.source_index_id.is_none());
+    assert!(after.commit_id.is_none());
+    assert_eq!(
+        store.list_showroom(None).unwrap().len(),
+        1,
+        "a re-push must not duplicate the standing row"
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT COUNT(*) FROM showroom_pins WHERE showroom_id=?1",
+            &rec.id
+        ),
+        0
+    );
+    let board = store.list_module_index_pins(&index_id).unwrap().unwrap();
+    assert_eq!(board.commit_id, commit2);
+
+    // The legacy twin stays out of reach: a legacy row has
+    // no canonical anchor to re-point, and a missing row is
+    // the same refusal.
+    let legacy = store
+        .insert_showroom("旧演示", "", None, None, "tester", "live", None, "org_public")
+        .unwrap();
+    assert!(store
+        .update_showroom_canon_anchor(&legacy.id, "x", &commit2)
+        .is_err());
+    assert!(store
+        .update_showroom_canon_anchor("shr-missing", "x", &commit2)
+        .is_err());
+    let legacy_after = store.get_showroom(&legacy.id).unwrap().unwrap();
+    assert!(legacy_after.canon_index_id.is_none());
+    assert!(legacy_after.canon_commit_id.is_none());
+}

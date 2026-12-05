@@ -90,7 +90,7 @@ impl App {
                                     .showroom_live
                                     .iter()
                                     .find(|it| s(it, "id") == item_id)
-                                    .map(|it| showroom_pages(it).len() as i64)
+                                    .and_then(|it| showroom_card_pages(it))
                                     .filter(|n| *n > 0);
                                 card_tag_row(ui, pages, |ui| {
                                     // Fallback
@@ -397,8 +397,8 @@ impl App {
             selected,
             self.card_mine(&s(e, "submitted_by")),
             |app, ui| {
-                let pages = showroom_pages(e).len() as i64;
-                card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
+                let pages = showroom_card_pages(e);
+                card_tag_row(ui, pages.filter(|n| *n > 0), |ui| {
                     src_zone_chip(ui, e);
                     // Fallback presentation (the
                     // preference has no counterpart

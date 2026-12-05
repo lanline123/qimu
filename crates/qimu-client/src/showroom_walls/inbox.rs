@@ -66,8 +66,8 @@ impl App {
                 let offline = item["item_kind"] == "showroom"
                     && !app.org_online()
                     && !app.sr_bundle_cached(&id);
-                let pages = showroom_pages(item).len() as i64;
-                card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
+                let pages = showroom_card_pages(item);
+                card_tag_row(ui, pages.filter(|n| *n > 0), |ui| {
                     src_zone_chip(ui, item);
                     // Fallback presentation: the wall
                     // 缺译 mark (user ruling 2026-12-04).

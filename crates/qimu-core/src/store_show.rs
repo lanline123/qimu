@@ -581,6 +581,36 @@ impl Store {
         Ok(())
     }
 
+    /// Re-point a canon-anchored showroom row at a new frozen
+    /// commit (line SR1-b): the canonical twin of
+    /// `update_showroom_commit` — a canonical re-push updates
+    /// the standing row's anchor in place instead of
+    /// duplicating it, the title follows the index's current
+    /// name, and the caller re-freezes the pin board against
+    /// the new commit. The legacy `commit_id` column is never
+    /// touched here, and a row without a canonical anchor is
+    /// refused outright: the two anchor kinds stay mutually
+    /// exclusive, so a legacy row can never gain a canonical
+    /// anchor through the re-push path (or vice versa).
+    pub fn update_showroom_canon_anchor(
+        &self,
+        id: &str,
+        title: &str,
+        canon_commit_id: &str,
+    ) -> SResult<()> {
+        let n = self
+            .conn
+            .execute(
+                "UPDATE showroom SET title=?2, canon_commit_id=?3 WHERE id=?1 AND canon_index_id IS NOT NULL",
+                params![id, title, canon_commit_id],
+            )
+            .map_err(db_err)?;
+        if n == 0 {
+            return Err("演示条目不存在或不是 canonical 锚".into());
+        }
+        Ok(())
+    }
+
     /// Rename a showroom row in place (the std_title's
     /// double-click rename, POST /v1/showroom/{id}/rename):
     /// the row's own title field is the deck's name — it does

@@ -805,6 +805,16 @@ enum CanonicalAction {
     CloseHistory,
     PublishPins(String),
     ClearPins,
+    /// Push the index to the showroom through SR1-a's
+    /// canonical entry (line SR1-b): the showroom item
+    /// anchors on (module index, frozen commit) and the
+    /// freeze lands on the pin board — no legacy anchor, no
+    /// legacy pins. The payload names the commit to freeze;
+    /// None rides the entry's own default (the main-branch
+    /// head at submit time). Re-pushing is the re-anchor
+    /// path: the standing item's client submit goes through
+    /// this same entry, never the legacy re-submit.
+    PushShowroom(Option<String>),
     /// Open one index-level management dialog (rename /
     /// note / move folder / delete, line DF4 gap G4) for the
     /// named index, snapshotting its stored fields.
@@ -2045,6 +2055,9 @@ impl App {
             if ui.button("发布此提交到钉板").clicked() {
                 actions.push(CanonicalAction::PublishPins(open.clone()));
             }
+            if ui.button("推送此提交到演示厅").clicked() {
+                actions.push(CanonicalAction::PushShowroom(Some(open.clone())));
+            }
         });
         ui.separator();
         let mut path = format!("/v1/module-indexes/{index_id}/commits/{open}");
@@ -2119,6 +2132,9 @@ impl App {
             if !head_commit_id.is_empty() && ui.button("发布当前头部").clicked() {
                 actions.push(CanonicalAction::PublishPins(head_commit_id));
             }
+            if !head_commit_id.is_empty() && ui.button("推送到演示厅").clicked() {
+                actions.push(CanonicalAction::PushShowroom(None));
+            }
             return;
         }
         ui.horizontal(|ui| {
@@ -2129,6 +2145,9 @@ impl App {
             ));
             if ui.button("清除钉板").clicked() {
                 actions.push(CanonicalAction::ClearPins);
+            }
+            if ui.button("推送到演示厅").clicked() {
+                actions.push(CanonicalAction::PushShowroom(Some(commit_id.clone())));
             }
         });
         ui.separator();
@@ -2664,6 +2683,25 @@ impl App {
                     match self.call_work("DELETE", &format!("/v1/module-indexes/{index_id}/pins"), None) {
                         Ok(_) => self.msg = "钉板已清除".to_string(),
                         Err(e) => self.msg = format!("清除钉板失败：{e}"),
+                    }
+                }
+                CanonicalAction::PushShowroom(commit_id) => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let title = indexes
+                        .iter()
+                        .find(|x| s(x, "id") == index_id)
+                        .map(|x| s(x, "name"))
+                        .unwrap_or_default();
+                    let mut body = json!({
+                        "title": title,
+                        "canon_index_id": index_id,
+                    });
+                    if let Some(cid) = &commit_id {
+                        body["canon_commit_id"] = json!(cid);
+                    }
+                    match self.call_work("POST", "/v1/showroom", Some(body)) {
+                        Ok(_) => self.msg = "已推送到演示厅".to_string(),
+                        Err(e) => self.msg = format!("推送到演示厅失败：{e}"),
                     }
                 }
                 CanonicalAction::Paste => {

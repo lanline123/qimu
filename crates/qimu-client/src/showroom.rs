@@ -739,6 +739,43 @@ pub(super) fn showroom_pages(deck: &Value) -> Vec<ShowroomPage> {
     )
 }
 
+/// The canonical entries a canon-anchored item carries
+/// (line SR1-a): the showroom list — the server handler and
+/// its local mirror alike — attaches `canon_entries` to an
+/// item anchored on a module index: the index's pin board
+/// read through the unified resolution chain, entry for
+/// entry the #20.1.3 published face's read. Legacy items
+/// carry no such key.
+pub(super) fn showroom_canon_entries(item: &Value) -> Vec<Value> {
+    item["canon_entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Whether the item is anchored on a canonical module
+/// index (line SR1-a): such an item presents through
+/// `canon_entries` and its canonical anchor pair, never
+/// through the legacy source/commit fields (both empty by
+/// construction).
+pub(super) fn showroom_is_canon(item: &Value) -> bool {
+    !s(item, "canon_index_id").is_empty()
+}
+
+/// The page count a wall card presents for an item. Legacy
+/// items flatten their pinned rows into the page sequence
+/// and present its length, exactly as before. A
+/// canon-anchored item's list payload carries entries, not
+/// pages — its page sequence is assembled from the
+/// canonical page store (line SR1-c) — so the card presents
+/// no count rather than a fabricated zero.
+pub(super) fn showroom_card_pages(item: &Value) -> Option<i64> {
+    if showroom_is_canon(item) {
+        return None;
+    }
+    Some(showroom_pages(item).len() as i64)
+}
+
 /// The flattened page sequence over one resolved-entries
 /// row set — showroom_pages' core, addressed at the row
 /// slice directly so a switched index frame's synthetic
@@ -786,6 +823,16 @@ pub(super) fn deck_own_lang(item: &Value) -> String {
             return code;
         }
         let code = lang_code_of(&s(&entry["resolved"], "lang"));
+        if !code.is_empty() {
+            return code;
+        }
+    }
+    // Canon-anchored items (line SR1-b) carry no legacy
+    // rows: their own language is the first canonical
+    // entry's reported language — the language its
+    // resolution actually landed in.
+    for entry in item["canon_entries"].as_array().into_iter().flatten() {
+        let code = lang_code_of(&s(entry, "language"));
         if !code.is_empty() {
             return code;
         }
@@ -4860,7 +4907,16 @@ impl App {
     /// else the id's short form; "—" for source-less items
     /// (hand-made assemblies).
     pub(super) fn deck_source_label(&self, item: &Value) -> String {
-        let sid = s(item, "source_index_id");
+        let legacy_sid = s(item, "source_index_id");
+        // Canon-anchored items (line SR1-b) name their
+        // module index under the canonical anchor key; the
+        // name lookup below covers the legacy list, so a
+        // module index lands on the short-id form.
+        let sid = if legacy_sid.is_empty() {
+            s(item, "canon_index_id")
+        } else {
+            legacy_sid
+        };
         if sid.is_empty() {
             return "—".to_string();
         }
@@ -4878,7 +4934,14 @@ impl App {
     /// with no pinned commit follows its source index's
     /// current head, and the label says so.
     pub(super) fn deck_commit_label(&self, item: &Value) -> String {
-        let cid = s(item, "commit_id");
+        let legacy_cid = s(item, "commit_id");
+        // Canon-anchored items (line SR1-b) freeze their
+        // commit under the canonical anchor key.
+        let cid = if legacy_cid.is_empty() {
+            s(item, "canon_commit_id")
+        } else {
+            legacy_cid
+        };
         if cid.is_empty() {
             return tr("跟随索引最新").to_string();
         }
@@ -5009,5 +5072,51 @@ impl App {
                 self.finish_normal_deck_light(item, pages, values, index);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod canon_presentation_tests {
+    use super::*;
+
+    fn canon_item() -> Value {
+        json!({
+            "id": "shr-1",
+            "title": "演示",
+            "canon_index_id": "midx-1",
+            "canon_commit_id": "mc-1",
+            "canon_entries": [
+                {"version_id": "mv-1", "language": "en", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}"},
+                {"version_id": "mv-2", "language": "en", "policy_json": "{\"mode\":\"locked\"}", "entry_json": "{}"}
+            ]
+        })
+    }
+
+    #[test]
+    fn canon_items_present_through_canon_entries() {
+        let item = canon_item();
+        assert!(showroom_is_canon(&item));
+        assert_eq!(showroom_canon_entries(&item).len(), 2);
+        // The list payload carries entries, not pages: no
+        // page count is presented rather than a fabricated
+        // zero.
+        assert_eq!(showroom_card_pages(&item), None);
+        // The deck's own language is the first canonical
+        // entry's landed language.
+        assert_eq!(deck_own_lang(&item), "en");
+    }
+
+    #[test]
+    fn legacy_items_present_exactly_as_before() {
+        let legacy = json!({
+            "id": "shr-2",
+            "resolved_entries": [
+                {"entry": {}, "resolved": {"id": "v-1", "page_count": 3, "pages": [{}, {}, {}], "scripts": []}}
+            ]
+        });
+        assert!(!showroom_is_canon(&legacy));
+        assert!(showroom_canon_entries(&legacy).is_empty());
+        assert_eq!(showroom_card_pages(&legacy), Some(3));
+        assert_eq!(showroom_pages(&legacy).len(), 3);
     }
 }

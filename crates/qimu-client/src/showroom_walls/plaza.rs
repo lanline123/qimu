@@ -221,7 +221,7 @@ impl App {
                         egui::Label::new(egui::RichText::new(intro).small().weak()).truncate(),
                     );
                 }
-                let pages = showroom_pages(item).len() as i64;
+                let pages = showroom_card_pages(item);
                 if !app.org_online() && !app.sr_bundle_cached(&id) {
                     // Offline with no complete local bundle (T3
                     // ruling): the tag row carries the status
@@ -229,7 +229,7 @@ impl App {
                     // here would land on an empty deck or a
                     // failed request. The cover and title stay
                     // as they are.
-                    card_tag_row(ui, Some(pages), |ui| {
+                    card_tag_row(ui, pages, |ui| {
                         src_zone_chip(ui, item);
                         // Fallback presentation: the
                         // wall 缺译 mark (user ruling
@@ -250,7 +250,7 @@ impl App {
                     });
                     return;
                 }
-                card_tag_row(ui, Some(pages), |ui| {
+                card_tag_row(ui, pages, |ui| {
                     src_zone_chip(ui, item);
                     // Fallback presentation: the wall
                     // 缺译 mark (user ruling 2026-12-04).
