@@ -1566,21 +1566,48 @@ impl App {
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(rect),
                         |ui| {
-                            ui.with_layout(
-                                egui::Layout::top_down(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space((rect.height() - 28.0) / 2.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        if btn_primary(ui, tr("新建索引")).clicked() {
-                                            want_new = true;
-                                        }
-                                        if btn_default(ui, tr("导入 PPT")).clicked() {
-                                            want_import = true;
-                                        }
-                                    });
-                                },
-                            );
+                            ui.vertical_centered(|ui| {
+                                ui.add_space((rect.height() - 28.0) / 2.0);
+                                // Both button widths are
+                                // measured up front to centre
+                                // the pair (the #30
+                                // placeholder's doctrine): a
+                                // plain horizontal row inside a
+                                // centred column spans the full
+                                // width and lays out from the
+                                // left edge, so an unmeasured
+                                // row leaves the pair sitting
+                                // left (user report 2026-12-05).
+                                // A button's width is its 12.5
+                                // label plus the style's button
+                                // padding (10.0 a side).
+                                let new_label = tr("新建索引");
+                                let new_galley = ui.painter().layout_no_wrap(
+                                    new_label.to_string(),
+                                    egui::FontId::proportional(12.5),
+                                    egui::Color32::WHITE,
+                                );
+                                let new_w = new_galley.size().x + 20.0;
+                                let import_label = tr("导入 PPT");
+                                let import_galley = ui.painter().layout_no_wrap(
+                                    import_label.to_string(),
+                                    egui::FontId::proportional(12.5),
+                                    egui::Color32::WHITE,
+                                );
+                                let import_w = import_galley.size().x + 20.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    let w = ui.available_width();
+                                    ui.add_space((w - new_w - 8.0 - import_w).max(0.0) / 2.0);
+                                    if btn_primary(ui, new_label).clicked() {
+                                        want_new = true;
+                                    }
+                                    ui.add_space(8.0);
+                                    if btn_default(ui, import_label).clicked() {
+                                        want_import = true;
+                                    }
+                                });
+                            });
                         },
                     );
                     // The button scope must not size this
