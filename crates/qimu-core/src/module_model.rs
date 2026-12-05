@@ -14,6 +14,8 @@ pub struct Module {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub group_id: String,
+    pub folder_id: String,
     pub created_ms: i64,
 }
 
@@ -102,6 +104,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             description TEXT NOT NULL DEFAULT '',
+            group_id TEXT NOT NULL DEFAULT '',
+            folder_id TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS module_versions (
@@ -219,7 +223,35 @@ pub struct ModuleIndexCommit {
     pub created_ms: i64,
 }
 
-/// Create a module. Module identity is stable across all its versions.
+/// Create a module in an authorization group. Module identity is stable across versions.
+pub fn create_module_in_group(
+    conn: &Connection,
+    name: &str,
+    description: &str,
+    group_id: &str,
+    folder_id: &str,
+) -> rusqlite::Result<Module> {
+    let name = name.trim();
+    let group_id = group_id.trim();
+    if name.is_empty() || group_id.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("module name and group are required".into()));
+    }
+    let module = Module {
+        id: crate::auth::new_id("mod"),
+        name: name.to_string(),
+        description: description.to_string(),
+        group_id: group_id.to_string(),
+        folder_id: folder_id.trim().to_string(),
+        created_ms: crate::auth::now_ms(),
+    };
+    conn.execute(
+        "INSERT INTO modules(id,name,description,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![module.id,module.name,module.description,module.group_id,module.folder_id,module.created_ms],
+    )?;
+    Ok(module)
+}
+
+/// Convenience constructor for internal/test modules without an organization scope.
 pub fn create_module(
     conn: &Connection,
     name: &str,
@@ -233,11 +265,13 @@ pub fn create_module(
         id: crate::auth::new_id("mod"),
         name: name.to_string(),
         description: description.to_string(),
+        group_id: String::new(),
+        folder_id: String::new(),
         created_ms: crate::auth::now_ms(),
     };
     conn.execute(
-        "INSERT INTO modules(id,name,description,created_ms) VALUES(?1,?2,?3,?4)",
-        params![module.id,module.name,module.description,module.created_ms],
+        "INSERT INTO modules(id,name,description,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![module.id,module.name,module.description,module.group_id,module.folder_id,module.created_ms],
     )?;
     Ok(module)
 }
@@ -245,13 +279,15 @@ pub fn create_module(
 /// Load a module by its stable identity.
 pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<Module>> {
     conn.query_row(
-        "SELECT id,name,description,created_ms FROM modules WHERE id=?1",
+        "SELECT id,name,description,group_id,folder_id,created_ms FROM modules WHERE id=?1",
         params![module_id],
         |r| Ok(Module {
             id: r.get(0)?,
             name: r.get(1)?,
             description: r.get(2)?,
-            created_ms: r.get(3)?,
+            group_id: r.get(3)?,
+            folder_id: r.get(4)?,
+            created_ms: r.get(5)?,
         }),
     ).optional()
 }
@@ -259,13 +295,15 @@ pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option
 /// List modules by creation order.
 pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
     let mut stmt = conn.prepare(
-        "SELECT id,name,description,created_ms FROM modules ORDER BY created_ms,id"
+        "SELECT id,name,description,group_id,folder_id,created_ms FROM modules ORDER BY created_ms,id"
     )?;
     let rows = stmt.query_map([], |r| Ok(Module {
         id: r.get(0)?,
         name: r.get(1)?,
         description: r.get(2)?,
-        created_ms: r.get(3)?,
+        group_id: r.get(3)?,
+        folder_id: r.get(4)?,
+        created_ms: r.get(5)?,
     }))?;
     rows.collect()
 }
@@ -288,7 +326,6 @@ pub fn update_module(
     if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
     Ok(())
 }
-
 
 /// Create an independent draft or formal module version.
 pub fn create_version(
@@ -1067,7 +1104,7 @@ mod tests {
     fn version_identity_and_language_group_constraints_are_database_enforced() {
         let conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('draft-a','m','draft',NULL,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('lang-a','draft-a','zh')",[]).unwrap();
         assert!(conn.execute("INSERT INTO module_language_contents VALUES('lang-b','draft-a','zh')",[]).is_err());
@@ -1081,7 +1118,7 @@ mod tests {
     fn merge_uses_subject_identity_combines_languages_and_rebuilds_correspondence() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('source','module-b','formal','8.1',2)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('subject-zh','subject','zh')",[]).unwrap();
@@ -1232,7 +1269,7 @@ mod tests {
     fn merge_reanchors_all_branch_heads_without_rewriting_history_or_entry_policy() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1),('source','mb','draft',NULL,2),('other','ma','formal','2.0',3)", []).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh'),('other-en','other','en')", []).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh'),('other-en-group','other-en')", []).unwrap();
@@ -1321,6 +1358,17 @@ mod tests {
 impl crate::store::Store {
     pub fn create_module_record(&self, name: &str, description: &str) -> Result<Module, String> {
         create_module(&self.conn, name, description).map_err(|e| e.to_string())
+    }
+
+    pub fn create_module_in_group(
+        &self,
+        name: &str,
+        description: &str,
+        group_id: &str,
+        folder_id: &str,
+    ) -> Result<Module, String> {
+        create_module_in_group(&self.conn, name, description, group_id, folder_id)
+            .map_err(|e| e.to_string())
     }
 
     pub fn get_module_record(&self, module_id: &str) -> Result<Option<Module>, String> {
