@@ -47,20 +47,37 @@ pub(crate) struct ModuleVersionCopyReq {
 #[derive(Deserialize)]
 pub(crate) struct ModulePageCreateReq {
     language: String,
+    #[serde(default)]
     content_hash: String,
     #[serde(default)]
     title: String,
     #[serde(default)]
     description: String,
+    /// Page content bytes (single-page package), base64. When
+    /// present, the page is created with canonical-owned content
+    /// (line C) and `content_hash` is ignored.
+    #[serde(default)]
+    data_base64: Option<String>,
+    #[serde(default)]
+    fingerprint: String,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ModulePageUpdateReq {
+    #[serde(default)]
     content_hash: String,
     #[serde(default)]
     title: String,
     #[serde(default)]
     description: String,
+    /// Replacement content bytes (single-page package), base64.
+    /// When present, the shared entity's content is replaced through
+    /// the canonical content service (line C) and `content_hash` is
+    /// ignored.
+    #[serde(default)]
+    data_base64: Option<String>,
+    #[serde(default)]
+    fingerprint: String,
 }
 
 #[derive(Deserialize)]
@@ -336,9 +353,17 @@ pub(crate) async fn append_module_page_v2(
         store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
     };
     module_for_access(&st, &user, &version.module_id, "publish")?;
-    let page = st.store.lock().unwrap()
-        .append_module_page(&version_id, &req.language, &req.content_hash, &req.title, &req.description)
-        .map_err(bad)?;
+    let mut store = st.store.lock().unwrap();
+    let page = match req.data_base64.as_deref().filter(|s| !s.is_empty()) {
+        Some(encoded) => {
+            let bytes = decode_page_content(encoded)?;
+            store.append_module_page_content(&version_id, &req.language, &bytes, &req.fingerprint, &req.title, &req.description)
+                .map_err(bad)?
+        }
+        None => store
+            .append_module_page(&version_id, &req.language, &req.content_hash, &req.title, &req.description)
+            .map_err(bad)?,
+    };
     Ok(Json(json!({ "page": page })))
 }
 
@@ -389,10 +414,65 @@ pub(crate) async fn update_module_page_v2(
     for version in &page_versions {
         module_for_access(&st, &user, &version.module_id, "publish")?;
     }
-    st.store.lock().unwrap()
-        .update_module_page(&page_id, &req.content_hash, &req.title, &req.description)
-        .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
+    let mut store = st.store.lock().unwrap();
+    match req.data_base64.as_deref().filter(|s| !s.is_empty()) {
+        Some(encoded) => {
+            let bytes = decode_page_content(encoded)?;
+            let new_hash = store
+                .update_module_page_content(&page_id, &bytes, &req.fingerprint, &req.title, &req.description)
+                .map_err(bad)?;
+            Ok(Json(json!({ "ok": true, "content_hash": new_hash })))
+        }
+        None => {
+            store
+                .update_module_page(&page_id, &req.content_hash, &req.title, &req.description)
+                .map_err(bad)?;
+            Ok(Json(json!({ "ok": true })))
+        }
+    }
+}
+
+fn decode_page_content(encoded: &str) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+        .map_err(|_| bad("data_base64 不是有效的 base64"))
+}
+
+/// Read one page entity's content bytes through the canonical
+/// content service (line C): canonical-owned content is served from
+/// the entity's content record; stock bridge entities resolve through
+/// the single legacy read fallback inside the core service. The
+/// caller needs read access to at least one module that references
+/// the page (the same visibility rule as creating a reference).
+pub(crate) async fn get_module_page_content_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(page_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let page_versions = {
+        let store = st.store.lock().unwrap();
+        store.get_module_versions_for_page(&page_id).map_err(bad)?
+    };
+    if page_versions.is_empty() {
+        return Err(not_found());
+    }
+    let mut visible = false;
+    for version in &page_versions {
+        if module_for_access(&st, &user, &version.module_id, "read").is_ok() {
+            visible = true;
+            break;
+        }
+    }
+    if !visible { return Err(forbidden()); }
+    let bytes = st.store.lock().unwrap()
+        .get_module_page_content(&page_id)
+        .map_err(bad)?
+        .ok_or_else(not_found)?;
+    Ok(Json(json!({
+        "page_id": page_id,
+        "content_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+        "size": bytes.len()
+    })))
 }
 
 pub(crate) async fn delete_module_page_reference_v2(

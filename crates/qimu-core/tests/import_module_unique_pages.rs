@@ -6,12 +6,12 @@
 //! references, and importing the same deck twice creates a
 //! second independent draft whose entities share nothing with
 //! the first import's (acceptance scenarios T24/T25, judged
-//! on the final DB state). The canonical bridge still hangs
-//! each canonical page row on the legacy store id it was
-//! handed; what changed is only that the import path now
-//! registers a fresh legacy entity per slide
-//! (`register_page_unique`) instead of the deduplicating
-//! `register_page` the legacy import paths keep using.
+//! on the final DB state). Since line C (audit S5) the import
+//! also writes each slide's content straight into the
+//! canonical content record: no legacy page row is created at
+//! all, so the independence assertions below read the
+//! canonical `module_page_contents` table and require the
+//! legacy `pages` table to stay empty.
 //!
 //! The deck is generated in-file (the file-layer scaffold's
 //! minimal-deck pattern): two slides carrying the exact same
@@ -48,7 +48,7 @@ fn version_kind(root: &Path, version_id: &str) -> String {
     .unwrap()
 }
 
-/// All (id, fingerprint) rows of the legacy page store.
+/// All ids in the legacy page store.
 fn legacy_pages(root: &Path) -> Vec<(String, String)> {
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let mut stmt = conn.prepare("SELECT id, fp FROM pages").unwrap();
@@ -56,6 +56,24 @@ fn legacy_pages(root: &Path) -> Vec<(String, String)> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     rows.collect::<Result<Vec<_>, _>>().unwrap()
+}
+
+/// The fingerprints recorded in the canonical content records
+/// of the given page entities (one entry per record found).
+fn canonical_fingerprints(root: &Path, ids: &HashSet<&str>) -> Vec<String> {
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT page_id, fingerprint FROM module_page_contents")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .unwrap();
+    rows.collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .into_iter()
+        .filter(|(id, _)| ids.contains(id.as_str()))
+        .map(|(_, fp)| fp)
+        .collect()
 }
 
 fn page_ids_of(store: &Store, version_id: &str) -> Vec<String> {
@@ -87,19 +105,21 @@ fn canonical_import_gives_identical_slides_independent_entities() {
     );
     assert_ne!(pages[0].reference_id, pages[1].reference_id);
 
-    // DB final state: both canonical entities are backed by two
-    // distinct legacy store rows that carry ONE shared
-    // fingerprint — proof the slide content really was identical
-    // and only the dedup behaviour changed.
+    // DB final state (line C): the legacy page store stays
+    // completely empty — each canonical entity carries its own
+    // canonical content record instead, and the two records share
+    // ONE fingerprint, proof the slide content really was
+    // identical and only the dedup behaviour changed.
     let ids: HashSet<&str> = pages.iter().map(|p| p.id.as_str()).collect();
-    let legacy = legacy_pages(&root);
-    let mine: Vec<&(String, String)> = legacy
-        .iter()
-        .filter(|(id, _)| ids.contains(id.as_str()))
-        .collect();
-    assert_eq!(mine.len(), 2, "each canonical entity needs its own legacy row");
     assert_eq!(
-        mine[0].1, mine[1].1,
+        legacy_pages(&root).len(),
+        0,
+        "canonical import must not create legacy page rows"
+    );
+    let fps = canonical_fingerprints(&root, &ids);
+    assert_eq!(fps.len(), 2, "each canonical entity needs its own content record");
+    assert_eq!(
+        fps[0], fps[1],
         "the two slides share one fingerprint, so dedup would have collapsed them"
     );
     drop(store);
@@ -134,14 +154,16 @@ fn canonical_reimport_creates_second_independent_draft() {
         "the second import must not share page entities with the first"
     );
 
-    // DB final state: four distinct legacy entity rows back the
-    // two drafts — nothing was reused across the two imports.
-    let legacy = legacy_pages(&root);
-    let backed = legacy
+    // DB final state (line C): four distinct canonical content
+    // records back the two drafts — nothing was reused across the
+    // two imports — and the legacy page store is still empty.
+    assert_eq!(legacy_pages(&root).len(), 0);
+    let all: HashSet<&str> = ids_first
         .iter()
-        .filter(|(id, _)| ids_first.contains(id) || ids_second.contains(id))
-        .count();
-    assert_eq!(backed, 4);
+        .chain(ids_second.iter())
+        .map(|s| s.as_str())
+        .collect();
+    assert_eq!(canonical_fingerprints(&root, &all).len(), 4);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

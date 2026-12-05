@@ -209,6 +209,12 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             created_ms INTEGER NOT NULL DEFAULT 0,
             updated_ms INTEGER NOT NULL DEFAULT 0
          );
+         CREATE TABLE IF NOT EXISTS module_page_contents (
+            page_id TEXT PRIMARY KEY REFERENCES module_pages(id) ON DELETE CASCADE,
+            content_hash TEXT NOT NULL DEFAULT '',
+            fingerprint TEXT NOT NULL DEFAULT '',
+            updated_ms INTEGER NOT NULL DEFAULT 0
+         );
          CREATE TABLE IF NOT EXISTS module_page_references (
             id TEXT PRIMARY KEY,
             group_id TEXT NOT NULL REFERENCES module_page_groups(id) ON DELETE CASCADE,
@@ -546,6 +552,100 @@ pub fn append_page(
     let page = page_by_reference(&tx,&reference_id)?;
     tx.commit()?;
     Ok(page)
+}
+
+/// Append a page whose content is owned by the canonical model itself
+/// (audit S5, line C): the caller has already stored the content bytes
+/// in the shared content-addressed file store and hands over the blob
+/// hash; the entity row, its canonical content record
+/// (module_page_contents) and the group reference are created in one
+/// transaction, so a canonical page is never born borrowing content
+/// from the legacy page store. This operation never deduplicates by
+/// content hash and never creates a legacy page row.
+pub fn append_page_with_content(
+    conn: &mut Connection,
+    version_id: &str,
+    language: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    title: &str,
+    description: &str,
+) -> rusqlite::Result<Page> {
+    let tx = conn.transaction()?;
+    let (_, group) = ensure_language_group(&tx, version_id, language)?;
+    let position: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
+        params![group.id], |r| r.get(0),
+    )?;
+    let page_id = crate::auth::new_id("page");
+    let reference_id = crate::auth::new_id("pref");
+    let now = crate::auth::now_ms();
+    tx.execute(
+        "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?5)",
+        params![page_id,content_hash,title,description,now],
+    )?;
+    tx.execute(
+        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,updated_ms)
+         VALUES(?1,?2,?3,?4)",
+        params![page_id,content_hash,fingerprint,now],
+    )?;
+    tx.execute(
+        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![reference_id,group.id,page_id,position,now],
+    )?;
+    let page = page_by_reference(&tx,&reference_id)?;
+    tx.commit()?;
+    Ok(page)
+}
+
+/// Record (or replace) the canonical content record of an existing
+/// page entity. An empty fingerprint keeps the recorded one, so a
+/// content-only edit does not erase provenance the writer lacks.
+pub fn set_page_content(
+    conn: &Connection,
+    page_id: &str,
+    content_hash: &str,
+    fingerprint: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,updated_ms)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(page_id) DO UPDATE SET content_hash=excluded.content_hash,
+             fingerprint=CASE WHEN excluded.fingerprint='' THEN module_page_contents.fingerprint ELSE excluded.fingerprint END,
+             updated_ms=excluded.updated_ms",
+        params![page_id,content_hash,fingerprint,crate::auth::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// The blob hash in a page entity's canonical content record, when the
+/// canonical model owns the entity's content. Entities created through
+/// the legacy bridge (append_imported_page) have no record; their
+/// content is reached through the single legacy read fallback instead.
+pub fn page_content_hash(conn: &Connection, page_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT content_hash FROM module_page_contents WHERE page_id=?1",
+        params![page_id], |r| r.get(0),
+    ).optional()
+}
+
+/// Replace a page entity's content and metadata in one transaction:
+/// the shared entity row and its canonical content record move
+/// together, so every reference observes the same new content.
+pub fn replace_page_content(
+    conn: &mut Connection,
+    page_id: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    title: &str,
+    description: &str,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    update_page(&tx, page_id, content_hash, title, description)?;
+    set_page_content(&tx, page_id, content_hash, fingerprint)?;
+    tx.commit()
 }
 
 /// Import an existing shared page entity into a module language group.
@@ -2409,6 +2509,59 @@ impl crate::store::Store {
 
     pub fn reference_module_page(&mut self,version_id:&str,language:&str,page_id:&str)->Result<Page,String>{
         reference_page(&mut self.conn,version_id,language,page_id).map_err(|e|e.to_string())
+    }
+
+    /// Canonical page content, write entry (audit S5, line C): store
+    /// the content bytes through the shared content-addressed file
+    /// store primitive and create a page entity whose content record
+    /// the canonical model itself owns. No legacy page row is created;
+    /// the returned entity's content is served by
+    /// `get_module_page_content` without touching the legacy store.
+    pub fn append_module_page_content(&mut self, version_id:&str, language:&str, bytes:&[u8], fingerprint:&str, title:&str, description:&str)->Result<Page,String>{
+        let hash=self.file_put(bytes)?;
+        append_page_with_content(&mut self.conn,version_id,language,&hash,fingerprint,title,description).map_err(|e|e.to_string())
+    }
+
+    /// Canonical page content, edit entry: replace the shared
+    /// entity's content bytes. The entity keeps its identity and every
+    /// referencing version observes the new content (handover §6.3);
+    /// after this call the entity's content is canonical-owned even
+    /// when it was born through the legacy bridge. Returns the new
+    /// content hash.
+    pub fn update_module_page_content(&mut self, page_id:&str, bytes:&[u8], fingerprint:&str, title:&str, description:&str)->Result<String,String>{
+        let hash=self.file_put(bytes)?;
+        replace_page_content(&mut self.conn,page_id,&hash,fingerprint,title,description).map_err(|e|e.to_string())?;
+        Ok(hash)
+    }
+
+    /// Canonical page content, read entry: bytes come from the
+    /// entity's canonical content record when one exists. Only stock
+    /// entities created through the legacy bridge have no record;
+    /// those — and only those — are served by the single legacy read
+    /// fallback below.
+    pub fn get_module_page_content(&self, page_id:&str)->Result<Option<Vec<u8>>,String>{
+        if let Some(hash)=page_content_hash(&self.conn,page_id).map_err(|e|e.to_string())?{
+            return Ok(Some(self.file_get(&hash)?));
+        }
+        self.legacy_bridge_page_content_bytes(page_id)
+    }
+
+    /// PHASE-6 DELETION POINT — the one and only legacy read fallback
+    /// for canonical page content (audit S5, line C). Stock page
+    /// entities created through the import bridge carry their content
+    /// in a legacy `pages` row under the same id; this reads those
+    /// bytes (following the legacy merge alias, as every legacy reader
+    /// does). Read-only by construction: it never writes a legacy row,
+    /// and an edit through `update_module_page_content` moves the
+    /// entity's content into canonical ownership, after which this
+    /// fallback is never consulted for it again. Delete this function
+    /// together with the legacy page store in phase 6; do not add
+    /// callers beyond `get_module_page_content`.
+    pub fn legacy_bridge_page_content_bytes(&self, page_id:&str)->Result<Option<Vec<u8>>,String>{
+        match self.get_page(page_id)?{
+            Some(rec)=>Ok(Some(self.file_get(&rec.hash)?)),
+            None=>Ok(None),
+        }
     }
 
     pub fn copy_module_version(&mut self,source_version_id:&str,target_module_id:&str,kind:VersionKind,number:Option<&str>)->Result<ModuleVersion,String>{

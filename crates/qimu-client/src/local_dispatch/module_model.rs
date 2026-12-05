@@ -125,7 +125,16 @@ pub(super) fn dispatch(
                 let title = body.get("title").and_then(Value::as_str).unwrap_or_default();
                 let description = body.get("description").and_then(Value::as_str).unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
-                let page = store.append_module_page(version_id, language, hash, title, description)?;
+                // With content bytes attached, the page is born with
+                // canonical-owned content (line C); the hash-only form
+                // stays as the metadata-only append it always was.
+                let page = if body.get("data_base64").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                    let bytes = b64_field(body, "data_base64")?;
+                    let fingerprint = body.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
+                    store.append_module_page_content(version_id, language, &bytes, fingerprint, title, description)?
+                } else {
+                    store.append_module_page(version_id, language, hash, title, description)?
+                };
                 Ok(json!({ "page": page }))
             }
             ("POST", ["v1", "module-versions", version_id, "page-references"]) => {
@@ -140,8 +149,29 @@ pub(super) fn dispatch(
                 let title = body.get("title").and_then(Value::as_str).unwrap_or_default();
                 let description = body.get("description").and_then(Value::as_str).unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
-                store.update_module_page(page_id, hash, title, description)?;
-                Ok(json!({ "ok": true }))
+                // With content bytes attached, the shared entity's
+                // content is replaced through the canonical content
+                // service (line C); the hash-only form keeps the
+                // metadata-only edit semantics.
+                if body.get("data_base64").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                    let bytes = b64_field(body, "data_base64")?;
+                    let fingerprint = body.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
+                    let new_hash = store.update_module_page_content(page_id, &bytes, fingerprint, title, description)?;
+                    Ok(json!({ "ok": true, "content_hash": new_hash }))
+                } else {
+                    store.update_module_page(page_id, hash, title, description)?;
+                    Ok(json!({ "ok": true }))
+                }
+            }
+            ("GET", ["v1", "module-pages", page_id, "content"]) => {
+                let store = local.store.lock().unwrap();
+                let bytes = store.get_module_page_content(page_id)?
+                    .ok_or_else(|| "页面内容不存在".to_string())?;
+                Ok(json!({
+                    "page_id": page_id,
+                    "content_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+                    "size": bytes.len()
+                }))
             }
             ("DELETE", ["v1", "module-page-references", reference_id]) => {
                 let mut store = local.store.lock().unwrap();
