@@ -140,6 +140,13 @@ pub(super) fn dispatch(
                 store.reorder_module_pages(version_id, language, &ids)?;
                 Ok(json!({ "ok": true }))
             }
+            ("POST", ["v1", "modules", module_id, "versions", "delete-batch"]) => {
+                let ids = body.as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let mut store = local.store.lock().unwrap();
+                store.delete_module_versions(&ids)?;
+                Ok(json!({ "ok": true, "deleted_count": ids.len() }))
+            }
             ("POST", ["v1", "modules", module_id, "versions", "reorder"]) => {
                 let moved_id = body.get("moved_version_id").and_then(Value::as_str).unwrap_or_default();
                 let ids = body.get("ordered_version_ids").and_then(Value::as_array).into_iter()
