@@ -409,7 +409,7 @@ pub fn ensure_language_group(
         |r| r.get(0),
     )?;
     Ok((
-        LanguageContent{id:language_id,version_id:version_id.to_string(),language,page_group_id:group_id.clone()},
+        LanguageContent{id:language_id.clone(),version_id:version_id.to_string(),language,page_group_id:group_id.clone()},
         PageGroup{id:group_id,language_content_id:language_id}
     ))
 }
