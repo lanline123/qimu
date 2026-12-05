@@ -9,7 +9,9 @@
 //! index and the one showroom entry (new commit, re-frozen
 //! board), and the state machine's refusals (rejected /
 //! expired / gate skip / in-transaction drift) leave the
-//! submission pending and the store untouched.
+//! submission pending and the store untouched. The package's
+//! numbers use the legacy two-component form ("1.0"); landing
+//! normalizes them to canonical SemVer ("1.0.0").
 
 use qimu_core::model::{EntryPolicy, Id, IndexEntry};
 use qimu_core::store::{
@@ -316,8 +318,8 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
         .collect();
     a_numbers.sort();
     assert_eq!(a_numbers.len(), 2);
-    assert_eq!(a_numbers[0].0, "1.0");
-    assert_eq!(a_numbers[1].0, "1.1");
+    assert_eq!(a_numbers[0].0, "1.0.0");
+    assert_eq!(a_numbers[1].0, "1.1.0");
     let bundle10 = a_numbers[0].1.clone();
     let bundle11 = a_numbers[1].1.clone();
     assert!(a_versions
@@ -325,7 +327,7 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
         .all(|v| v.kind == qimu_core::module_model::VersionKind::Formal));
     let b_versions = store.list_module_versions(&mod_b.id).unwrap();
     assert_eq!(b_versions.len(), 1);
-    assert_eq!(b_versions[0].number.as_deref(), Some("2.0"));
+    assert_eq!(b_versions[0].number.as_deref(), Some("2.0.0"));
     let b20_id = b_versions[0].id.clone();
 
     // The 1.0 bundle carries BOTH language groups; 1.1 zh only.
@@ -439,7 +441,7 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     let entries2 = store.read_module_index_entries(&head2).unwrap();
     assert_eq!(entries2.len(), 3);
     let new_latest = store.get_module_version(&entries2[0].version_id).unwrap().unwrap();
-    assert_eq!(new_latest.number.as_deref(), Some("1.2"));
+    assert_eq!(new_latest.number.as_deref(), Some("1.2.0"));
     let board2 = store.list_module_index_pins(&index_id).unwrap().unwrap();
     assert_eq!(board2.commit_id, head2);
     assert_eq!(board2.pins[0].version_id, entries2[0].version_id);

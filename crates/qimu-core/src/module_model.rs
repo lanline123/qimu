@@ -4233,11 +4233,35 @@ pub fn formalize_version_with_number(
             "a draft in the recycle bin cannot be formalized; restore it first".into(),
         ));
     }
-    let number = SemVer::parse(number)
-        .map_err(|_| {
-            rusqlite::Error::InvalidParameterName("formal version number is invalid".into())
-        })?
-        .to_string();
+    let number = match SemVer::parse(number) {
+        Ok(v) => v,
+        Err(_) => {
+            // Submission packages carry the legacy world's
+            // business numbers, which allow the two-component
+            // form ("1.0"); the canonical model stores full
+            // SemVer, so a two-component number pads its patch
+            // ("1.0" lands as 1.0.0, the same version identity
+            // under SemVer comparison). Anything else malformed
+            // stays refused.
+            let trimmed = number.trim();
+            let core = trimmed
+                .strip_prefix('V')
+                .or_else(|| trimmed.strip_prefix('v'))
+                .unwrap_or(trimmed);
+            if core.split('.').count() == 2 {
+                SemVer::parse(&format!("{core}.0")).map_err(|_| {
+                    rusqlite::Error::InvalidParameterName(
+                        "formal version number is invalid".into(),
+                    )
+                })?
+            } else {
+                return Err(rusqlite::Error::InvalidParameterName(
+                    "formal version number is invalid".into(),
+                ));
+            }
+        }
+    }
+    .to_string();
     let clash: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM module_versions
          WHERE module_id=?1 AND kind='formal' AND number=?2 AND id<>?3
