@@ -335,10 +335,14 @@ fn multi_line_source_births_one_draft_per_line_and_loses_no_page() {
         .unwrap()
         .to_bytes()
         .unwrap();
+    // Numbering is module-unique since the 2026-12-05
+    // model: the zh line already holds 1.0.0 in this
+    // unit, so the English line is seeded at 2.0.0 (the
+    // exact value is not what this test is about).
     let en_ver = store
         .insert_version_from_pages(
             &en_rend.id,
-            SemVer::new(1, 0, 0),
+            SemVer::new(2, 0, 0),
             zh_ver.basis_revision,
             "tester",
             "",

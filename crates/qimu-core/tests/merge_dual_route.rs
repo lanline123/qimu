@@ -439,10 +439,14 @@ fn mixed_source_all_versions_become_drafts() {
         .unwrap()
         .to_bytes()
         .unwrap();
+    // Numbering is module-unique since the 2026-12-05
+    // model: the zh line already holds 1.0.0 in this
+    // unit, so the English line is seeded at 2.0.0 (the
+    // exact value is not what this test is about).
     let en_ver = store
         .insert_version_from_pages(
             &en_rend.id,
-            SemVer::new(1, 0, 0),
+            SemVer::new(2, 0, 0),
             zh_ver.basis_revision,
             "tester",
             "",
@@ -512,7 +516,7 @@ fn mixed_source_all_versions_become_drafts() {
     assert_eq!(zh_back.rendition_id, src_rend_id);
     let en_back = store.get_version(&en_ver.id).unwrap();
     assert_eq!(en_back.status, "normal");
-    assert_eq!(en_back.semver, "1.0.0");
+    assert_eq!(en_back.semver, "2.0.0");
     assert_eq!(en_back.rendition_id, en_rend.id);
     assert_eq!(store.get_rendition(&en_rend.id).unwrap().unit_id, src_id);
     assert_eq!(store.list_renditions(&tgt_id).unwrap().len(), 1);

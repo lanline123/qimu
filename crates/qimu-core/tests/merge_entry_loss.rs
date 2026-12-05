@@ -354,6 +354,9 @@ fn insert_version(
 /// its number and status through a merge, counts as
 /// neither live nor a line head, and is the raw
 /// material of the second-rendition shapes below.
+/// Callers pass a module-unique number (numbering is
+/// module-unique since the 2026-12-05 model; the
+/// source line already holds 1.0.0 in these fixtures).
 fn insert_closed(
     store: &Store,
     rend_id: &str,
@@ -469,7 +472,7 @@ fn simple_bind_follow_on_second_rendition_without_a_head_lands_and_resolves() {
     let en_rend = store
         .get_or_create_rendition(&src_id, &src_rend.form, "en")
         .unwrap();
-    let closed = insert_closed(&store, &en_rend.id, SemVer::new(1, 0, 0), &src_ver, 0);
+    let closed = insert_closed(&store, &en_rend.id, SemVer::new(2, 0, 0), &src_ver, 0);
     assert_eq!(closed.status, "recalled");
     let (tgt_id, _tr, _tv) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
@@ -541,7 +544,7 @@ fn simple_bind_follow_scattered_without_a_head_refuses_and_rolls_back() {
     let en_rend = store
         .get_or_create_rendition(&src_id, &src_rend.form, "en")
         .unwrap();
-    let closed_en = insert_closed(&store, &en_rend.id, SemVer::new(1, 0, 0), &src_ver, 0);
+    let closed_en = insert_closed(&store, &en_rend.id, SemVer::new(2, 0, 0), &src_ver, 0);
     assert_eq!(closed_en.lang, "en");
     let closed_ja = insert_closed(&store, &en_rend.id, SemVer::new(1, 1, 0), &src_ver, 1);
     let closed_ja = store.set_version_language(&closed_ja.id, "ja").unwrap();

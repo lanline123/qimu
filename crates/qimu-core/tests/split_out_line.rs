@@ -292,9 +292,12 @@ fn page_ids(ver: &qimu_core::store::VersionRec) -> Vec<String> {
 
 /// Add a published English line to `unit_id` in its OWN
 /// rendition (the dual-route merge test's construction):
-/// a (form, "en") rendition holding a v1.0.0 built from
-/// the first two pages of `src_ver`. Returns
-/// (rendition_id, version).
+/// a (form, "en") rendition holding a v2.0.0 built from
+/// the first two pages of `src_ver`. (2.0.0, not the
+/// 1.0.0 the zh line already holds: numbering is
+/// module-unique since the 2026-12-05 model, and the
+/// split tests assert the number is KEPT, not its
+/// value.) Returns (rendition_id, version).
 fn add_english_rendition(
     store: &Store,
     unit_id: &str,
@@ -312,7 +315,7 @@ fn add_english_rendition(
     let en_ver = store
         .insert_version_from_pages(
             &en_rend.id,
-            SemVer::new(1, 0, 0),
+            SemVer::new(2, 0, 0),
             src_ver.basis_revision,
             "tester",
             "",

@@ -220,13 +220,19 @@ impl Store {
     /// owns `rendition_id`, over every numbered row of every
     /// rendition of the unit. Unnumbered rows (the working
     /// draft and, since 2026-12-03, every draft) carry the
-    /// -1 parts encoding and never count. This is the base
+    /// -1 parts encoding and never count; draft rows are
+    /// excluded by status as well, because a draft holds
+    /// no number by the model — a numbered draft row is
+    /// legacy in-session stock (pre-migration, inside an
+    /// already-open store) whose stale value must not
+    /// drive fresh numbering. Seam-born working rows DO
+    /// hold real numbers and count. This is the base
     /// every module-scope number assignment bumps from.
     pub(crate) fn unit_max_semver(&self, rendition_id: &str) -> SResult<Option<SemVer>> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT v.major, v.minor, v.patch FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = (SELECT unit_id FROM renditions WHERE id = ?1) AND v.major >= 0",
+                "SELECT v.major, v.minor, v.patch FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = (SELECT unit_id FROM renditions WHERE id = ?1) AND v.major >= 0 AND v.status <> 'draft'",
             )
             .map_err(db_err)?;
         let rows = stmt
