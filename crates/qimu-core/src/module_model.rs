@@ -1458,14 +1458,14 @@ mod tests {
         conn.execute("INSERT INTO module_page_groups VALUES('group-a','lang-a')",[]).unwrap();
         assert!(conn.execute("INSERT INTO module_page_groups VALUES('group-b','lang-a')",[]).is_err());
         conn.execute("INSERT INTO module_versions(id,module_id,kind,number,created_ms) VALUES('formal-a','m','formal','1.1',2)",[]).unwrap();
-        assert!(conn.execute("INSERT INTO module_versions VALUES('formal-b','m','formal','1.1',3)",[]).is_err());
-        conn.execute("INSERT INTO module_versions VALUES('draft-b','m','draft',NULL,4)",[]).unwrap();
+        assert!(conn.execute("INSERT INTO module_versions VALUES('formal-b','m','formal','1.1',3,1)",[]).is_err());
+        conn.execute("INSERT INTO module_versions VALUES('draft-b','m','draft',NULL,4,2)",[]).unwrap();
     }
     #[test]
     fn merge_uses_subject_identity_combines_languages_without_language_links() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1),('source','module-b','formal','8.1',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','module-a','formal','2.4',1,0),('source','module-b','formal','8.1',2,0)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('subject-zh','subject','zh'),('source-zh','source','zh'),('source-ja','source','ja')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('subject-zh-group','subject-zh'),('source-zh-group','source-zh'),('source-ja-group','source-ja')",[]).unwrap();
         conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES('page-a','hash-a','A'),('page-b','hash-b','B'),('page-c','hash-c','C')",[]).unwrap();
@@ -1492,8 +1492,8 @@ mod tests {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','m','draft',NULL,1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('source','m','formal','1.0',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','m','draft',NULL,1,0)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('source','m','formal','1.0',2,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-group','source-zh')",[]).unwrap();
         conn.execute("INSERT INTO module_pages(id,title) VALUES('source-page','source')",[]).unwrap();
@@ -1591,7 +1591,7 @@ mod tests {
         let conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('v','m','formal','1.0',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','formal','1.0',1,0)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('zh-lc','v','zh'),('ja-lc','v','ja')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('zh-pg','zh-lc'),('ja-pg','ja-lc')",[]).unwrap();
         let bases=vec!["zh".to_string(),"ja".to_string()];
@@ -1605,7 +1605,7 @@ mod tests {
     fn page_entities_are_shared_but_group_order_and_deletion_are_independent() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('v1','m','draft',NULL,1),('v2','m','draft',NULL,2)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v1','m','draft',NULL,1,0),('v2','m','draft',NULL,2,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('lc1','v1','zh'),('lc2','v2','zh')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('g1','lc1'),('g2','lc2')",[]).unwrap();
         conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES('p1','h1','one'),('p2','h2','two'),('p3','h3','three')",[]).unwrap();
@@ -1633,7 +1633,7 @@ mod tests {
     fn deleting_one_language_collects_only_pages_without_other_references() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1),('other','m','draft',NULL,2)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1,0),('other','m','draft',NULL,2,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('zh-lc','v','zh'),('ja-lc','v','ja'),('en-lc','v','en'),('other-lc','other','en')",[]).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('zh-pg','zh-lc'),('ja-pg','ja-lc'),('en-pg','en-lc'),('other-pg','other-lc')",[]).unwrap();
         conn.execute("INSERT INTO module_pages(id,title) VALUES('shared','shared'),('ja-only','ja'),('en-only','en')",[]).unwrap();
@@ -1652,7 +1652,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1),('source','mb','draft',NULL,2),('other','ma','formal','2.0',3)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1,0),('source','mb','draft',NULL,2,0),('other','ma','formal','2.0',3,1)", []).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh'),('other-en','other','en')", []).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh'),('other-en-group','other-en')", []).unwrap();
 
