@@ -1,19 +1,69 @@
+# 启幕新基座（PR #11）模型层测试 —— 按包拆分跑法（用户 2026-12-06 批准）。
+#
+# 旧跑法是单 job 串行跑 core+server+client 三个套件，外加 concurrency
+# cancel-in-progress：并行线每几分钟一推，上一轮 run 就被整单取消，
+# 2026-12-05/06 夜间多条线的新测试连取消五轮都拿不到逐名结论。
+#
+# 新跑法（本文件）：
+# - 按包拆成四个独立 job（core / server / client / cli）并行跑：
+#   红照样红，但一个套件红或被取消不堵死其余套件的结论。
+#   各 job 的测试命令、工具链与系统依赖与旧单 job 逐项相同，
+#   只是把一条 `cargo test -p A -p B -p C` 拆开按包执行，
+#   cli 是新增覆盖（旧跑法没测它，check-rust 只验它编译）。
+# - 删除 concurrency 块：同分支新推送不再整单取消在跑的 run，
+#   run 排队跑完。总量的控制靠下面的 paths 触发收敛，不靠取消。
+# - 触发收敛：push（PR synchronize）只在 crates/**、根
+#   Cargo.toml / Cargo.lock 或本文件变动时触发；文档与无关
+#   路径不触发。另保留 workflow_dispatch，各线收尾需要逐名 ok
+#   时可手动指定分支跑一轮。
+#
+# 落仓须知：本文件经 PAT Contents API 写入（GitHub App 无 workflows
+# 写权限）。check-rust 工作流与本文件无关，不受此次改造影响。
+
 name: module-model
 
 on:
   pull_request:
     paths:
-      - "crates/qimu-core/**"
-      - "crates/qimu-server/**"
-      - "crates/qimu-client/**"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/module-model.yml"
-
-concurrency:
-  group: module-model-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  workflow_dispatch:
 
 jobs:
-  module-model:
+  core:
+    name: test qimu-core
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          components: rustfmt
+      - name: Test qimu-core
+        run: cargo test -p qimu-core
+
+  server:
+    name: test qimu-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          components: rustfmt
+      - name: Test qimu-server
+        run: cargo test -p qimu-server
+
+  client:
+    name: test qimu-client
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -36,5 +86,20 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt
-      - name: Test core, server and client
-        run: cargo test -p qimu-core -p qimu-server -p qimu-client
+      - name: Test qimu-client
+        run: cargo test -p qimu-client
+
+  cli:
+    name: test qimu-cli
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95"
+          components: rustfmt
+      - name: Test qimu-cli
+        run: cargo test -p qimu-cli
