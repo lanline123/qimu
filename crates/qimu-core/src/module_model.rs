@@ -774,4 +774,65 @@ mod tests {
         assert_eq!(source_page_owner,"source-group");
     }
 
+
+    #[test]
+    fn draft_formalization_is_explicit_and_numbers_remain_unique() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
+        assert_eq!(draft.kind, VersionKind::Draft);
+        let formal = formalize_version(&mut conn, &draft.id, " 1.2 ").unwrap();
+        assert_eq!(formal.kind, VersionKind::Formal);
+        assert_eq!(formal.number.as_deref(), Some("1.2"));
+        let second = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
+        assert!(formalize_version(&mut conn, &second.id, "1.2").is_err());
+        assert_eq!(get_version(&conn, &second.id).unwrap().unwrap().kind, VersionKind::Draft);
+    }
+
+    #[test]
+    fn page_order_is_a_complete_permutation_and_delete_compacts_positions() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO module_versions_v2 VALUES('v','m','draft',NULL,1)", []).unwrap();
+        for (lang_id, group_id) in [("lc","pg")] {
+            conn.execute("INSERT INTO module_language_contents_v2 VALUES(?1,'v','zh')", [lang_id]).unwrap();
+            conn.execute("INSERT INTO module_page_groups_v2 VALUES(?1,?2)", params![group_id,lang_id]).unwrap();
+        }
+        for (id, position) in [("p1",0i64),("p2",1),("p3",2)] {
+            conn.execute(
+                "INSERT INTO module_pages_v2(id,group_id,position,title) VALUES(?1,'pg',?2,?1)",
+                params![id,position],
+            ).unwrap();
+        }
+        assert!(reorder_pages(&mut conn, "v", "zh", &["p1".into(),"p1".into(),"p3".into()]).is_err());
+        reorder_pages(&mut conn, "v", "zh", &["p3".into(),"p1".into(),"p2".into()]).unwrap();
+        let ordered = list_pages(&conn, "v", "zh").unwrap();
+        assert_eq!(ordered.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["p3","p1","p2"]);
+        delete_page(&mut conn, "p1").unwrap();
+        let remaining = list_pages(&conn, "v", "zh").unwrap();
+        assert_eq!(remaining.iter().map(|p| (p.id.as_str(),p.position)).collect::<Vec<_>>(), vec![("p3",0),("p2",1)]);
+    }
+
+    #[test]
+    fn deleting_one_language_removes_its_correspondence_only() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO module_versions_v2 VALUES('v','m','draft',NULL,1)", []).unwrap();
+        for (lc, group, lang) in [("zh-lc","zh-pg","zh"),("ja-lc","ja-pg","ja"),("en-lc","en-pg","en")] {
+            conn.execute("INSERT INTO module_language_contents_v2 VALUES(?1,'v',?2)", params![lc,lang]).unwrap();
+            conn.execute("INSERT INTO module_page_groups_v2 VALUES(?1,?2)", params![group,lc]).unwrap();
+        }
+        add_group_correspondence(&conn,"zh-pg","ja-pg","translation").unwrap();
+        add_group_correspondence(&conn,"ja-pg","en-pg","translation").unwrap();
+        assert!(add_group_correspondence(&conn,"zh-pg","en-pg","invalid-cross-version").is_ok());
+        delete_language(&mut conn,"v","ja").unwrap();
+        let langs: Vec<String> = {
+            let mut stmt=conn.prepare("SELECT language FROM module_language_contents_v2 WHERE version_id='v' ORDER BY language").unwrap();
+            stmt.query_map([],|r|r.get(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+        };
+        assert_eq!(langs,vec!["en","zh"]);
+        let links: i64=conn.query_row("SELECT COUNT(*) FROM module_page_group_correspondences_v2",[],|r|r.get(0)).unwrap();
+        assert_eq!(links,1);
+    }
+
 }
