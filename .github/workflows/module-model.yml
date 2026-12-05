@@ -6,9 +6,6 @@ on:
       - "crates/qimu-core/**"
       - "crates/qimu-server/**"
       - ".github/workflows/module-model.yml"
-  push:
-    branches:
-      - "design/module-version-page-group-foundation"
 
 jobs:
   module-model:
@@ -34,5 +31,5 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt
-      - name: Test core and server
+      - name: Test core, server and client
         run: cargo test -p qimu-core -p qimu-server -p qimu-client
