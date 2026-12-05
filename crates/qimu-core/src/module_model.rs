@@ -1184,7 +1184,6 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
-        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lang_id, group_id) in [("lc","pg")] {
             conn.execute("INSERT INTO module_language_contents VALUES(?1,'v','zh')", [lang_id]).unwrap();
@@ -1209,6 +1208,7 @@ mod tests {
     fn deleting_one_language_removes_its_correspondence_only() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
+        conn.execute("INSERT INTO modules VALUES('m','M','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lc, group, lang) in [("zh-lc","zh-pg","zh"),("ja-lc","ja-pg","ja"),("en-lc","en-pg","en")] {
             conn.execute("INSERT INTO module_language_contents VALUES(?1,'v',?2)", params![lc,lang]).unwrap();
