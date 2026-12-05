@@ -1,5 +1,6 @@
 use super::*;
 use qimu_core::module_model::{VersionKind, VersionMergeRequest};
+use qimu_core::semver::Increment;
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleCreateReq {
@@ -20,14 +21,27 @@ pub(crate) struct ModuleUpdateReq {
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleVersionCreateReq {
-    kind: VersionKind,
+    #[serde(default)]
+    kind: Option<VersionKind>,
     #[serde(default)]
     number: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleFormalizeReq {
-    number: String,
+    increment: Increment,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModuleVersionMoveReq {
+    moved_version_id: String,
+    ordered_version_ids: Vec<String>,
+    increment: Option<Increment>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModuleVersionCopyReq {
+    source_version_id: String,
 }
 
 #[derive(Deserialize)]
@@ -52,7 +66,13 @@ pub(crate) struct ModulePageUpdateReq {
 #[derive(Deserialize)]
 pub(crate) struct ModulePageReorderReq {
     language: String,
-    ordered_page_ids: Vec<String>,
+    ordered_reference_ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModulePageReferenceReq {
+    language: String,
+    page_id: String,
 }
 
 #[derive(Deserialize)]
@@ -142,8 +162,11 @@ pub(crate) async fn create_module_version_v2(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     module_for_access(&st, &user, &module_id, "publish")?;
+    if req.kind.is_some_and(|kind| kind != VersionKind::Draft) || req.number.is_some() {
+        return Err(bad("新建模块版本只能创建草稿，正式版本必须通过正式化操作生成"));
+    }
     let version = st.store.lock().unwrap()
-        .create_module_version(&module_id, req.kind, req.number.as_deref())
+        .create_module_version(&module_id, VersionKind::Draft, None)
         .map_err(bad)?;
     Ok(Json(json!({ "version": version })))
 }
@@ -161,7 +184,7 @@ pub(crate) async fn formalize_module_version_v2(
     };
     module_for_access(&st, &user, &version.module_id, "publish")?;
     let version = st.store.lock().unwrap()
-        .formalize_module_version(&version_id, &req.number)
+        .formalize_module_version(&version_id, req.increment)
         .map_err(bad)?;
     Ok(Json(json!({ "version": version })))
 }
@@ -281,6 +304,34 @@ pub(crate) async fn append_module_page_v2(
     Ok(Json(json!({ "page": page })))
 }
 
+pub(crate) async fn reference_module_page_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+    Json(req): Json<ModulePageReferenceReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let target = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    module_for_access(&st, &user, &target.module_id, "publish")?;
+    let sources = st.store.lock().unwrap().get_module_versions_for_page(&req.page_id).map_err(bad)?;
+    if sources.is_empty() { return Err(not_found()); }
+    let mut visible_source = false;
+    for source in &sources {
+        if module_for_access(&st, &user, &source.module_id, "read").is_ok() {
+            visible_source = true;
+            break;
+        }
+    }
+    if !visible_source { return Err(forbidden()); }
+    let page = st.store.lock().unwrap()
+        .reference_module_page(&version_id, &req.language, &req.page_id)
+        .map_err(bad)?;
+    Ok(Json(json!({ "page": page })))
+}
+
 pub(crate) async fn update_module_page_v2(
     State(st): State<St>,
     headers: HeaderMap,
@@ -336,9 +387,42 @@ pub(crate) async fn reorder_module_pages_v2(
     };
     module_for_access(&st, &user, &version.module_id, "publish")?;
     st.store.lock().unwrap()
-        .reorder_module_pages(&version_id, &req.language, &req.ordered_page_ids)
+        .reorder_module_pages(&version_id, &req.language, &req.ordered_reference_ids)
         .map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+pub(crate) async fn reorder_module_versions_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(module_id): Path<String>,
+    Json(req): Json<ModuleVersionMoveReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &module_id, "publish")?;
+    let version = st.store.lock().unwrap()
+        .reorder_module_versions(&module_id, &req.moved_version_id, &req.ordered_version_ids, req.increment)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": version })))
+}
+
+pub(crate) async fn copy_module_version_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(module_id): Path<String>,
+    Json(req): Json<ModuleVersionCopyReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &module_id, "publish")?;
+    let source = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&req.source_version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    module_for_access(&st, &user, &source.module_id, "read")?;
+    let version = st.store.lock().unwrap()
+        .copy_module_version(&req.source_version_id, &module_id, VersionKind::Draft, None)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": version })))
 }
 
 pub(crate) async fn merge_module_versions_v2(

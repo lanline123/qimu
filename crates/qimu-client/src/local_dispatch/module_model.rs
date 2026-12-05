@@ -1,6 +1,7 @@
 //! Local-first dispatch for the canonical module/version/page/index model.
 use super::*;
 use qimu_core::module_model::{ModuleIndexEntry, VersionKind, VersionMergeRequest};
+use qimu_core::semver::Increment;
 
 pub(super) fn dispatch(
     local: &LocalStore,
@@ -43,14 +44,18 @@ pub(super) fn dispatch(
                 let kind: VersionKind = serde_json::from_value(body.get("kind").cloned().unwrap_or(Value::Null))
                     .map_err(|e| format!("版本类型无效：{e}"))?;
                 let number = body.get("number").and_then(Value::as_str);
+                if kind != VersionKind::Draft || number.is_some() {
+                    return Err("新建模块版本只能创建草稿，正式版本必须通过正式化操作生成".into());
+                }
                 let store = local.store.lock().unwrap();
-                let version = store.create_module_version(module_id, kind, number)?;
+                let version = store.create_module_version(module_id, VersionKind::Draft, None)?;
                 Ok(json!({ "version": version }))
             }
             ("POST", ["v1", "module-versions", version_id, "formalize"]) => {
-                let number = body.get("number").and_then(Value::as_str).unwrap_or_default();
+                let increment: Increment = serde_json::from_value(body.get("increment").cloned().unwrap_or(Value::Null))
+                    .map_err(|e| format!("版本增量类型无效：{e}"))?;
                 let mut store = local.store.lock().unwrap();
-                let version = store.formalize_module_version(version_id, number)?;
+                let version = store.formalize_module_version(version_id, increment)?;
                 Ok(json!({ "version": version }))
             }
             ("DELETE", ["v1", "module-versions", version_id]) => {
@@ -97,6 +102,13 @@ pub(super) fn dispatch(
                 let page = store.append_module_page(version_id, language, hash, title, description)?;
                 Ok(json!({ "page": page }))
             }
+            ("POST", ["v1", "module-versions", version_id, "page-references"]) => {
+                let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
+                let page_id = body.get("page_id").and_then(Value::as_str).unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let page = store.reference_module_page(version_id, language, page_id)?;
+                Ok(json!({ "page": page }))
+            }
             ("PUT", ["v1", "module-pages", page_id]) => {
                 let hash = body.get("content_hash").and_then(Value::as_str).unwrap_or_default();
                 let title = body.get("title").and_then(Value::as_str).unwrap_or_default();
@@ -112,11 +124,27 @@ pub(super) fn dispatch(
             }
             ("POST", ["v1", "module-versions", version_id, "pages", "reorder"]) => {
                 let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
-                let ids = body.get("ordered_page_ids").and_then(Value::as_array).into_iter()
+                let ids = body.get("ordered_reference_ids").and_then(Value::as_array).into_iter()
                     .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
                 store.reorder_module_pages(version_id, language, &ids)?;
                 Ok(json!({ "ok": true }))
+            }
+            ("POST", ["v1", "modules", module_id, "versions", "reorder"]) => {
+                let moved_id = body.get("moved_version_id").and_then(Value::as_str).unwrap_or_default();
+                let ids = body.get("ordered_version_ids").and_then(Value::as_array).into_iter()
+                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let increment: Option<Increment> = body.get("increment").cloned().filter(|v| !v.is_null())
+                    .map(serde_json::from_value).transpose().map_err(|e| format!("版本增量类型无效：{e}"))?;
+                let mut store = local.store.lock().unwrap();
+                let version = store.reorder_module_versions(module_id, moved_id, &ids, increment)?;
+                Ok(json!({ "version": version }))
+            }
+            ("POST", ["v1", "modules", module_id, "versions", "copy"]) => {
+                let source_id = body.get("source_version_id").and_then(Value::as_str).unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let version = store.copy_module_version(source_id, module_id, VersionKind::Draft, None)?;
+                Ok(json!({ "version": version }))
             }
             ("POST", ["v1", "module-versions", "merge"]) => {
                 let req: VersionMergeRequest = serde_json::from_value(body.clone())

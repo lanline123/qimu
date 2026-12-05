@@ -6,6 +6,7 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use crate::semver::{Increment, SemVer};
 
 pub const SCHEMA_VERSION: i64 = 4;
 
@@ -41,6 +42,8 @@ pub struct ModuleVersion {
     /// alter this number; formalization is a separate operation.
     pub number: Option<String>,
     pub created_ms: i64,
+    /// User-managed ordering within this module.
+    pub position: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,13 +152,14 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             kind TEXT NOT NULL CHECK(kind IN ('draft','formal')),
             number TEXT,
             created_ms INTEGER NOT NULL,
+            position INTEGER NOT NULL DEFAULT 0,
             CHECK((kind='draft' AND number IS NULL) OR
                   (kind='formal' AND number IS NOT NULL AND length(number)>0))
          );
-         CREATE INDEX IF NOT EXISTS module_versions_formal_number
+         CREATE UNIQUE INDEX IF NOT EXISTS module_versions_formal_number
             ON module_versions(module_id, number) WHERE kind='formal';
          CREATE INDEX IF NOT EXISTS module_versions_module
-            ON module_versions(module_id, created_ms);
+            ON module_versions(module_id, position, created_ms);
          CREATE TABLE IF NOT EXISTS module_version_consumptions (
             version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE RESTRICT,
             survivor_version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE RESTRICT,
@@ -164,32 +168,6 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_version_consumptions_survivor
             ON module_version_consumptions(survivor_version_id);
-         CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_insert
-         BEFORE INSERT ON module_versions
-         WHEN NEW.kind='formal'
-           AND EXISTS (
-             SELECT 1 FROM module_versions v
-             WHERE v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
-               AND NOT EXISTS (
-                 SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id
-               )
-           )
-         BEGIN
-           SELECT RAISE(ABORT,'formal version number already in use');
-         END;
-         CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_update
-         BEFORE UPDATE OF module_id,kind,number ON module_versions
-         WHEN NEW.kind='formal'
-           AND EXISTS (
-             SELECT 1 FROM module_versions v
-             WHERE v.id<>NEW.id AND v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
-               AND NOT EXISTS (
-                 SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id
-               )
-           )
-         BEGIN
-           SELECT RAISE(ABORT,'formal version number already in use');
-         END;
          CREATE TABLE IF NOT EXISTS module_language_contents (
             id TEXT PRIMARY KEY,
             version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE CASCADE,
@@ -411,26 +389,20 @@ pub fn create_version(
     kind: VersionKind,
     number: Option<&str>,
 ) -> rusqlite::Result<ModuleVersion> {
-    let normalized_number = match kind {
-        VersionKind::Draft => {
-            if number.is_some() {
-                return Err(rusqlite::Error::InvalidParameterName("draft versions cannot carry a number".into()));
-            }
-            None
-        }
-        VersionKind::Formal => {
-            let value = number.filter(|v| !v.trim().is_empty())
-                .ok_or_else(|| rusqlite::Error::InvalidParameterName("formal versions require a number".into()))?;
-            Some(value.trim().to_string())
-        }
-    };
+    if kind != VersionKind::Draft || number.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName("module versions must be created as drafts; formal numbers are system-generated".into()));
+    }
     let id = crate::auth::new_id("mv");
     let created_ms = crate::auth::now_ms();
-    conn.execute(
-        "INSERT INTO module_versions(id,module_id,kind,number,created_ms) VALUES(?1,?2,?3,?4,?5)",
-        params![id,module_id,kind.as_str(),normalized_number,created_ms]
+    let position: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
+        params![module_id], |r| r.get(0)
     )?;
-    Ok(ModuleVersion { id,module_id:module_id.to_string(),kind,number:normalized_number,created_ms })
+    conn.execute(
+        "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position) VALUES(?1,?2,'draft',NULL,?3,?4)",
+        params![id,module_id,created_ms,position]
+    )?;
+    Ok(ModuleVersion { id,module_id:module_id.to_string(),kind:VersionKind::Draft,number:None,created_ms,position })
 }
 
 /// List the independent language contents owned by a module version.
@@ -580,6 +552,9 @@ pub fn copy_version(
     kind:VersionKind,
     number:Option<&str>,
 )->rusqlite::Result<ModuleVersion>{
+    if kind != VersionKind::Draft || number.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName("copying a module version creates a draft; formalize it separately".into()));
+    }
     let tx=conn.transaction()?;
     if resolve_version_id(&tx,source_version_id)?!=source_version_id {
         return Err(rusqlite::Error::InvalidParameterName("cannot copy a consumed version".into()));
@@ -611,7 +586,7 @@ pub fn copy_version(
 /// Load a module version and reject malformed legacy-style combinations.
 pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     conn.query_row(
-        "SELECT id,module_id,kind,number,created_ms FROM module_versions WHERE id=?1",
+        "SELECT id,module_id,kind,number,created_ms,position FROM module_versions WHERE id=?1",
         params![id],
         |r| {
             let kind: String = r.get(2)?;
@@ -621,6 +596,7 @@ pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<Modul
                 kind: if kind == "draft" { VersionKind::Draft } else { VersionKind::Formal },
                 number: r.get(3)?,
                 created_ms: r.get(4)?,
+                position: r.get(5)?,
             })
         },
     ).optional()
@@ -671,6 +647,9 @@ pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite:
             return Err(rusqlite::Error::InvalidParameterName("duplicate or self merge source".into()));
         }
         let source = get_version(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if source.module_id != subject.module_id {
+            return Err(rusqlite::Error::InvalidParameterName("versions can only be merged within the same module".into()));
+        }
         if resolve_version_id(conn, &source.id)? != source.id {
             return Err(rusqlite::Error::InvalidParameterName("a consumed version cannot be merged again".into()));
         }
@@ -1085,10 +1064,10 @@ fn reanchor_index_branch_heads(
 /// presentation; callers must not infer merge-subject identity from this order.
 pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<ModuleVersion>> {
     let mut stmt = conn.prepare(
-        "SELECT id,module_id,kind,number,created_ms
+        "SELECT id,module_id,kind,number,created_ms,position
          FROM module_versions WHERE module_id=?1
            AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
-         ORDER BY created_ms,id"
+         ORDER BY position,created_ms,id"
     )?;
     let rows = stmt.query_map(params![module_id], |r| {
         let kind: String = r.get(2)?;
@@ -1098,45 +1077,69 @@ pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec
             kind: if kind == "draft" { VersionKind::Draft } else { VersionKind::Formal },
             number: r.get(3)?,
             created_ms: r.get(4)?,
+            position: r.get(5)?,
         })
     })?;
     rows.collect()
 }
 
-/// Explicitly turn a draft into a formal version. This is the only operation
-/// that assigns a formal number; editing pages never changes version identity.
-pub fn formalize_version(
-    conn: &mut Connection,
-    version_id: &str,
-    number: &str,
-) -> rusqlite::Result<ModuleVersion> {
-    let number = number.trim();
-    if number.is_empty() {
-        return Err(rusqlite::Error::InvalidParameterName("formal version number is required".into()));
+/// Compute the next module-wide number using the established X.Y.Z bump rules.
+/// The first formal version starts at 1.0.0; subsequent numbers bump the
+/// highest active formal version in this module.
+fn next_module_number(conn: &Connection, module_id: &str, increment: Increment) -> rusqlite::Result<String> {
+    let mut stmt = conn.prepare(
+        "SELECT number FROM module_versions WHERE module_id=?1 AND kind='formal'
+         AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)"
+    )?;
+    let rows = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?;
+    let mut highest: Option<SemVer> = None;
+    for row in rows {
+        let parsed = SemVer::parse(&row?).map_err(|_| rusqlite::Error::InvalidParameterName("stored formal version number is invalid".into()))?;
+        highest = Some(highest.map_or(parsed, |current| current.max(parsed)));
     }
+    Ok(match highest { Some(current) => current.bumped(increment).to_string(), None => SemVer::new(1,0,0).to_string() })
+}
+
+/// Formalize a draft. The system assigns the number; callers choose only the increment.
+pub fn formalize_version(conn: &mut Connection, version_id: &str, increment: Increment) -> rusqlite::Result<ModuleVersion> {
     let tx = conn.transaction()?;
     let current = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if current.kind != VersionKind::Draft || resolve_version_id(&tx, version_id)? != version_id {
         return Err(rusqlite::Error::InvalidParameterName("only an active draft can be formalized".into()));
     }
-    let number_in_use: bool = tx.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM module_versions v
-            WHERE v.module_id=?1 AND v.number=?2 AND v.kind='formal'
-              AND NOT EXISTS(SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
-        )",
-        params![current.module_id,number],
-        |r| r.get(0),
-    )?;
-    if number_in_use {
-        return Err(rusqlite::Error::InvalidParameterName("formal version number already in use".into()));
-    }
-    tx.execute(
-        "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
-        params![version_id, number],
-    )?;
+    let number = next_module_number(&tx, &current.module_id, increment)?;
+    tx.execute("UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1", params![version_id, number])?;
     tx.commit()?;
     get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Reorder a module's active versions. Draft moves have no number side effect;
+/// moving a formal version requires an increment and retains its stable ID.
+pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id: &str, ordered_version_ids: &[String], increment: Option<Increment>) -> rusqlite::Result<ModuleVersion> {
+    let tx = conn.transaction()?;
+    let versions = list_versions(&tx, module_id)?;
+    let moved = versions.iter().find(|v| v.id == moved_version_id).cloned().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let mut requested = ordered_version_ids.to_vec(); requested.sort();
+    let mut expected = versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>(); expected.sort();
+    if requested != expected || requested.len() != ordered_version_ids.len() {
+        return Err(rusqlite::Error::InvalidParameterName("version order must be a complete permutation of this module".into()));
+    }
+    match (moved.kind, increment) {
+        (VersionKind::Draft, None) => {}
+        (VersionKind::Draft, Some(_)) => return Err(rusqlite::Error::InvalidParameterName("draft versions do not receive a version-number increment".into())),
+        (VersionKind::Formal, None) => return Err(rusqlite::Error::InvalidParameterName("moving a formal version requires an increment".into())),
+        (VersionKind::Formal, Some(inc)) => {
+            let number = next_module_number(&tx, module_id, inc)?;
+            tx.execute("UPDATE module_versions SET number=?2 WHERE id=?1", params![moved_version_id, number])?;
+        }
+    }
+    let offset = versions.len() as i64 + 1;
+    tx.execute("UPDATE module_versions SET position=position+?2 WHERE module_id=?1", params![module_id, offset])?;
+    for (position, id) in ordered_version_ids.iter().enumerate() {
+        tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1 AND module_id=?3", params![id, position as i64, module_id])?;
+    }
+    tx.commit()?;
+    get_version(conn, moved_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 /// Load the ordered pages belonging to one version-language pair.
@@ -1164,7 +1167,7 @@ pub fn list_pages(conn:&Connection,version_id:&str,language:&str)->rusqlite::Res
 /// for a global edit must cover every returned module, not merely one location.
 pub fn get_module_versions_for_page(conn:&Connection,page_id:&str)->rusqlite::Result<Vec<ModuleVersion>>{
     let mut stmt=conn.prepare(
-        "SELECT DISTINCT v.id,v.module_id,v.kind,v.number,v.created_ms
+        "SELECT DISTINCT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position
          FROM module_versions v
          JOIN module_language_contents l ON l.version_id=v.id
          JOIN module_page_groups g ON g.language_content_id=l.id
@@ -1173,7 +1176,7 @@ pub fn get_module_versions_for_page(conn:&Connection,page_id:&str)->rusqlite::Re
     )?;
     let rows=stmt.query_map(params![page_id],|r|{
         let kind:String=r.get(2)?;
-        Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?})
+        Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?,position:r.get(5)?})
     })?;
     rows.collect()
 }
@@ -1184,14 +1187,14 @@ pub fn get_module_version_for_page(conn:&Connection,page_id:&str)->rusqlite::Res
 
 pub fn get_module_version_for_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Option<ModuleVersion>>{
     conn.query_row(
-        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms
+        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms,v.position
          FROM module_page_references r
          JOIN module_page_groups g ON g.id=r.group_id
          JOIN module_language_contents l ON l.id=g.language_content_id
          JOIN module_versions v ON v.id=l.version_id WHERE r.id=?1",
         params![reference_id],|r|{
             let kind:String=r.get(2)?;
-            Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?})
+            Ok(ModuleVersion{id:r.get(0)?,module_id:r.get(1)?,kind:if kind=="draft"{VersionKind::Draft}else{VersionKind::Formal},number:r.get(3)?,created_ms:r.get(4)?,position:r.get(5)?})
         }
     ).optional()
 }
@@ -1351,12 +1354,12 @@ mod tests {
         let conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('draft-a','m','draft',NULL,1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions(id,module_id,kind,number,created_ms) VALUES('draft-a','m','draft',NULL,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('lang-a','draft-a','zh')",[]).unwrap();
         assert!(conn.execute("INSERT INTO module_language_contents VALUES('lang-b','draft-a','zh')",[]).is_err());
         conn.execute("INSERT INTO module_page_groups VALUES('group-a','lang-a')",[]).unwrap();
         assert!(conn.execute("INSERT INTO module_page_groups VALUES('group-b','lang-a')",[]).is_err());
-        conn.execute("INSERT INTO module_versions VALUES('formal-a','m','formal','1.1',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions(id,module_id,kind,number,created_ms) VALUES('formal-a','m','formal','1.1',2)",[]).unwrap();
         assert!(conn.execute("INSERT INTO module_versions VALUES('formal-b','m','formal','1.1',3)",[]).is_err());
         conn.execute("INSERT INTO module_versions VALUES('draft-b','m','draft',NULL,4)",[]).unwrap();
     }
@@ -1423,35 +1426,13 @@ mod tests {
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
         let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
         assert_eq!(draft.kind, VersionKind::Draft);
-        let formal = formalize_version(&mut conn, &draft.id, " 1.2 ").unwrap();
+        let formal = formalize_version(&mut conn, &draft.id, Increment::Patch).unwrap();
         assert_eq!(formal.kind, VersionKind::Formal);
-        assert_eq!(formal.number.as_deref(), Some("1.2"));
+        assert_eq!(formal.number.as_deref(), Some("1.0.0"));
         let second = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
-        assert!(formalize_version(&mut conn, &second.id, "1.2").is_err());
-        assert_eq!(get_version(&conn, &second.id).unwrap().unwrap().kind, VersionKind::Draft);
-    }
-
-    #[test]
-    fn consumed_formal_version_releases_number_for_reuse() {
-        let mut conn=Connection::open_in_memory().unwrap();
-        install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','m','formal','2.0',1),('source','m','formal','1.2',2)",[]).unwrap();
-        let duplicate=conn.execute(
-            "INSERT INTO module_versions VALUES('duplicate','m','formal','1.2',3)",[]
-        );
-        assert!(duplicate.is_err(),"an active formal number cannot be duplicated");
-        conn.execute(
-            "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms) VALUES('source','subject',4)",[]
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO module_versions VALUES('replacement','m','formal','1.2',5)",[]
-        ).unwrap();
-        assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM module_versions WHERE module_id='m' AND number='1.2'",[],|r|r.get::<_,i64>(0)).unwrap(),
-            2,
-            "consumed tombstone and active replacement may retain the same business number"
-        );
+        let second_formal = formalize_version(&mut conn, &second.id, Increment::Patch).unwrap();
+        assert_eq!(second_formal.number.as_deref(), Some("1.0.1"));
+        assert_ne!(second_formal.id, formal.id);
     }
 
     #[test]
@@ -1572,17 +1553,22 @@ mod tests {
             let mut conn=Connection::open_in_memory().unwrap();
             install(&conn).unwrap();
             conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-            let subject_number = if subject_kind == VersionKind::Formal { Some("3.7") } else { None };
-            let source_number = if source_kind == VersionKind::Formal { Some("8.2") } else { None };
-            let subject=create_version(&conn,"m",subject_kind,subject_number).unwrap().id;
-            let source=create_version(&conn,"m",source_kind,source_number).unwrap().id;
+            let subject_draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+            let subject=if subject_kind==VersionKind::Formal {
+                formalize_version(&mut conn,&subject_draft.id,Increment::Patch).unwrap().id
+            } else { subject_draft.id };
+            let source_draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+            let source=if source_kind==VersionKind::Formal {
+                formalize_version(&mut conn,&source_draft.id,Increment::Patch).unwrap().id
+            } else { source_draft.id };
+            let subject_number=get_version(&conn,&subject).unwrap().unwrap().number;
             merge_versions(&mut conn,&VersionMergeRequest {
                 subject_version_id:subject.clone(),
                 consumed_version_ids:vec![source.clone()],
             }).unwrap();
             let result=get_version(&conn,&subject).unwrap().unwrap();
             assert_eq!(result.kind,subject_kind,"{case}");
-            assert_eq!(result.number.as_deref(),subject_number,"{case}");
+            assert_eq!(result.number,subject_number,"{case}");
             assert_eq!(resolve_version_id(&conn,&source).unwrap(),subject,"{case}");
             assert_eq!(list_versions(&conn,"m").unwrap().len(),1,"{case}");
         }
@@ -1630,9 +1616,20 @@ impl crate::store::Store {
     pub fn formalize_module_version(
         &mut self,
         version_id: &str,
-        number: &str,
+        increment: Increment,
     ) -> Result<ModuleVersion, String> {
-        formalize_version(&mut self.conn, version_id, number).map_err(|e| e.to_string())
+        formalize_version(&mut self.conn, version_id, increment).map_err(|e| e.to_string())
+    }
+
+    pub fn reorder_module_versions(
+        &mut self,
+        module_id: &str,
+        moved_version_id: &str,
+        ordered_version_ids: &[String],
+        increment: Option<Increment>,
+    ) -> Result<ModuleVersion, String> {
+        reorder_versions(&mut self.conn, module_id, moved_version_id, ordered_version_ids, increment)
+            .map_err(|e| e.to_string())
     }
 
     pub fn append_module_page(
