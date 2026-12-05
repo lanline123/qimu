@@ -1495,7 +1495,13 @@ impl crate::store::Store {
         update_module(&self.conn, module_id, name, description).map_err(|e| e.to_string())
     }
 
+    /// Return only an active version. Consumed identities are historical
+    /// aliases and must not be exposed as editable module versions.
     pub fn get_module_version(&self, version_id: &str) -> Result<Option<ModuleVersion>, String> {
+        let resolved = resolve_version_id(&self.conn, version_id).map_err(|e| e.to_string())?;
+        if resolved != version_id {
+            return Ok(None);
+        }
         get_version(&self.conn, version_id).map_err(|e| e.to_string())
     }
 
