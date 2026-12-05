@@ -155,19 +155,6 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             CHECK(left_group_id<>right_group_id),
             UNIQUE(left_group_id, right_group_id)
          );
-         CREATE TABLE IF NOT EXISTS module_index_live_refs_v2 (
-            id TEXT PRIMARY KEY,
-            index_id TEXT NOT NULL,
-            module_id TEXT NOT NULL,
-            branch TEXT NOT NULL,
-            commit_id TEXT NOT NULL,
-            entry_position INTEGER NOT NULL CHECK(entry_position>=0),
-            version_id TEXT NOT NULL REFERENCES module_versions_v2(id) ON DELETE RESTRICT,
-            policy_json TEXT NOT NULL DEFAULT '{}',
-            UNIQUE(index_id, branch, commit_id, entry_position)
-         );
-         CREATE INDEX IF NOT EXISTS module_index_live_refs_v2_version
-            ON module_index_live_refs_v2(version_id);
          CREATE TABLE IF NOT EXISTS module_indexes_v2 (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -395,29 +382,6 @@ pub fn append_page(
     Ok(Page{id,group_id:group.id,position,content_hash:content_hash.to_string(),title:title.to_string(),description:description.to_string()})
 }
 
-/// Register a branch-head reference in the normalized index reference
-/// registry. Historical immutable commits are intentionally not rewritten.
-pub fn register_live_index_ref(
-    conn: &Connection,
-    index_id: &str,
-    branch: &str,
-    commit_id: &str,
-    entry_position: i64,
-    version_id: &str,
-    policy_json: &str,
-) -> rusqlite::Result<()> {
-    let version=get_version(conn,version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if resolve_version_id(conn, version_id)? != version_id {
-        return Err(rusqlite::Error::InvalidParameterName("cannot register a consumed version as an active index reference".into()));
-    }
-    conn.execute(
-        "INSERT INTO module_index_live_refs_v2(id,index_id,module_id,branch,commit_id,entry_position,version_id,policy_json)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![crate::auth::new_id("mref"),index_id,version.module_id,branch,commit_id,entry_position,version_id,policy_json]
-    )?;
-    Ok(())
-}
-
 /// Load a module version and reject malformed legacy-style combinations.
 pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     conn.query_row(
@@ -594,13 +558,6 @@ pub fn merge_versions(
     // Re-anchor every affected active branch head with a new immutable commit.
     reanchor_index_branch_heads(&tx, &plan.survivor_version_id, &plan.module_id, &plan.consumed_version_ids)?;
 
-    // Re-anchor all normalized live references before consuming source rows.
-    for source_id in &plan.consumed_version_ids {
-        tx.execute(
-            "UPDATE module_index_live_refs_v2 SET version_id=?1, module_id=?2 WHERE version_id=?3",
-            params![plan.survivor_version_id,plan.module_id,source_id]
-        )?;
-    }
     for source_id in &plan.consumed_version_ids {
         tx.execute(
             "INSERT INTO module_version_consumptions_v2(version_id,survivor_version_id,consumed_ms)
@@ -1075,11 +1032,6 @@ mod tests {
             "INSERT INTO module_page_group_correspondences_v2(id,left_group_id,right_group_id)
              VALUES('corr-a','source-zh-group','source-ja-group')",[]
         ).unwrap();
-        conn.execute(
-            "INSERT INTO module_index_live_refs_v2(id,index_id,module_id,branch,commit_id,entry_position,version_id)
-             VALUES('ref-a','index-a','module-b','main','commit-a',0,'source')",[]
-        ).unwrap();
-
         let outcome=merge_versions(&mut conn,&VersionMergeRequest {
             subject_version_id:"subject".into(),
             consumed_version_ids:vec!["source".into()],
@@ -1115,11 +1067,6 @@ mod tests {
                AND rr.version_id='subject' AND rr.language='ja'",[],|r|r.get(0)
         ).unwrap();
         assert_eq!(correspondence_count,1);
-        let rebound: (String,String)=conn.query_row(
-            "SELECT version_id,module_id FROM module_index_live_refs_v2 WHERE id='ref-a'",[],
-            |r|Ok((r.get(0)?,r.get(1)?))
-        ).unwrap();
-        assert_eq!(rebound,("subject".into(),"module-a".into()));
     }
 
     #[test]
