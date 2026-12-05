@@ -40,6 +40,17 @@ pub(super) fn dispatch(
                 let module = store.get_module_record(id)?.ok_or_else(|| "模块不存在".to_string())?;
                 Ok(json!({ "module": module }))
             }
+            ("POST", ["v1", "modules", module_id, "import-pptx"]) => {
+                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
+                let language = body.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+                let bytes = b64_field(body, "data_base64")?;
+                let mut store = local.store.lock().unwrap();
+                let (version, page_count) = store.import_module_pptx(module_id, filename, &bytes, language)?;
+                Ok(json!({
+                    "version": version,
+                    "page_count": page_count
+                }))
+            }
             ("POST", ["v1", "modules", module_id, "versions"]) => {
                 let kind: VersionKind = serde_json::from_value(body.get("kind").cloned().unwrap_or(Value::Null))
                     .map_err(|e| format!("版本类型无效：{e}"))?;
