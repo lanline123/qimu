@@ -756,13 +756,20 @@ impl LocalStore {
                     // re-checks inside its own
                     // transaction.
                     let store = self.store.lock().unwrap();
-                    let info = store.simple_bind_check(
+                    let (info, reason) = store.simple_bind_probe(
                         id,
                         &str_field(&body, "source_id").unwrap_or_default(),
                     );
                     Ok(json!({
                         "eligible": info.is_some(),
-                        "info": serde_json::to_value(&info).unwrap_or(Value::Null)
+                        "info": serde_json::to_value(&info).unwrap_or(Value::Null),
+                        // Why the combo did not run (null
+                        // when eligible): the drop's status
+                        // line names it after the plain
+                        // merge the drop falls back to
+                        // (user ruling 2026-12-05 19:09,
+                        // 甲案 — merge anyway, but say so).
+                        "reason": reason
                     }))
                 }
                 ("POST", ["v1", "units", id, "merge-simple-bind"]) => {

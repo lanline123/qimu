@@ -599,8 +599,25 @@ impl Store {
         target_id: &str,
         source_id: &str,
     ) -> Option<crate::store::SimpleBindInfo> {
+        self.simple_bind_probe(target_id, source_id).0
+    }
+
+    /// The diagnostic twin of `simple_bind_check`: alongside
+    /// the eligibility answer it names the ONE condition
+    /// that failed (a short source-language phrase the
+    /// caller localizes), so a drop that falls back to the
+    /// plain merge can tell the user exactly why the combo
+    /// did not run instead of reciting the whole rule.
+    /// `merge_simple_bind` re-checks through
+    /// `simple_bind_check`, so the probe and the combo can
+    /// never disagree.
+    pub fn simple_bind_probe(
+        &self,
+        target_id: &str,
+        source_id: &str,
+    ) -> (Option<crate::store::SimpleBindInfo>, Option<&'static str>) {
         if target_id.is_empty() || source_id.is_empty() || target_id == source_id {
-            return None;
+            return (None, None);
         }
 
         let src = self.block_versions(source_id);
@@ -611,7 +628,7 @@ impl Store {
         let source = match formal.as_slice() {
             [only] => *only,
             [] if src.len() == 1 && src[0].0.status == "draft" => &src[0],
-            _ => return None,
+            _ => return (None, Some("源模块正式版本不唯一")),
         };
         let (src_ver, src_lang) = source;
 
@@ -626,7 +643,7 @@ impl Store {
             }
         }
         if numbers.len() != 1 {
-            return None;
+            return (None, Some("目标模块正式版本号不唯一"));
         }
 
         let number = numbers[0];
@@ -635,19 +652,23 @@ impl Store {
             .filter(|(v, _)| v.status == "normal" && v.semver == number)
             .collect();
         if members.iter().any(|(_, lang)| lang == src_lang) {
-            return None;
+            return (None, Some("目标版本集已有源语言成员"));
         }
-        let anchor = members
-            .iter()
-            .min_by(|a, b| {
-                (a.0.created_ms, a.0.id.as_str()).cmp(&(b.0.created_ms, b.0.id.as_str()))
-            })?;
-        Some(crate::store::SimpleBindInfo {
-            source_version_id: src_ver.id.clone(),
-            source_lang: src_lang.clone(),
-            anchor_version_id: anchor.0.id.clone(),
-            number: number.to_string(),
-        })
+        let anchor = match members.iter().min_by(|a, b| {
+            (a.0.created_ms, a.0.id.as_str()).cmp(&(b.0.created_ms, b.0.id.as_str()))
+        }) {
+            Some(a) => a,
+            None => return (None, None),
+        };
+        (
+            Some(crate::store::SimpleBindInfo {
+                source_version_id: src_ver.id.clone(),
+                source_lang: src_lang.clone(),
+                anchor_version_id: anchor.0.id.clone(),
+                number: number.to_string(),
+            }),
+            None,
+        )
     }
 
     /// The 「简单绑定」 combo (user ruling 2026-12-05

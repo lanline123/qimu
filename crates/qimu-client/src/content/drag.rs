@@ -134,9 +134,12 @@ impl App {
     /// holds is touched: its displayed version keeps
     /// exactly the pages it had, and the dragged pages
     /// arrive as separate version cards in its line.
-    pub(crate) fn card_drag_merge(&mut self, source: &str, target: &str, w: &mut WallState) {
+    /// Returns whether the merge landed — the drop
+    /// handler's simple-bind fallback notice keys off it
+    /// (a refused merge keeps its own failure line).
+    pub(crate) fn card_drag_merge(&mut self, source: &str, target: &str, w: &mut WallState) -> bool {
         if !self.need_identity_local("并入页面") {
-            return;
+            return false;
         }
         let target_name = self
             .units
@@ -236,9 +239,11 @@ impl App {
                     w.selected = None;
                 }
                 self.changed(Change::Units);
+                true
             }
             Err(e) => {
                 self.msg = craft_i18n::fmt(tr("并入失败：{e}"), &[("e", &e)]);
+                false
             }
         }
     }

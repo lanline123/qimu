@@ -1063,6 +1063,8 @@
 	未找到可翻译的版本	No translatable version was found
 	已生成 {n} 份 stub 占位草稿（未配置真实 AI，仅供流程预览，待校对）	Generated {n} stub placeholder drafts (no real AI configured; flow preview only, pending proofreading)
 	译文草稿已生成 {n} 份（共 {runs} 个文本，待校对）	Generated {n} translation drafts ({runs} text runs in total, pending proofreading)
+	译文草稿已生成，但机翻标记写入失败（{mark_err}），且清理草稿失败（{cleanup_err}）	The translation draft was created, but writing the machine-translation mark failed ({mark_err}), and cleaning up the draft also failed ({cleanup_err})
+	机翻标记写入失败，已回滚译文草稿：{mark_err}	Failed to write the machine-translation mark; the translation draft has been rolled back: {mark_err}
 	术语已强制修正 {n} 处	Glossary forcibly corrected in {n} places
 	术语未命中 {n} 处，请人工校对	{n} glossary terms missed; please proofread manually
 	{n} 个模块翻译失败（{name}：{err}）	{n} modules failed to translate ({name}: {err})
@@ -1100,3 +1102,9 @@
 	绑定失败：目标版本尚未取得正式版本号（源版本保留）	Binding failed: the target version has no official version number yet (source version kept)
 	入集失败：{error}（源版本及页面保留）	Failed to join the version set: {error} (source version and its pages kept)
 	已将{lang}版本整版加入版本集（同号 {num}），源版本及全部页面保留	The {lang} version has joined the version set as a whole (same number {num}); the source version and all its pages are kept
+	已按普通合并处理，未简单绑定：{reason}	Merged as an ordinary merge; not simple-bound: {reason}
+	简单绑定资格检查失败，已按普通合并处理，未简单绑定	The simple-bind eligibility check failed; merged as an ordinary merge instead (not simple-bound)
+	已按普通合并处理，未简单绑定：简单绑定条件不满足（源模块需有唯一正式版本，目标模块需只有一个正式版本号，目标版本集不能已有源语言成员）	Merged as an ordinary merge; not simple-bound: the simple-bind conditions are not met (the source module must have exactly one published version, the target module exactly one published version number, and the target version set must not already contain the source language)
+	源模块正式版本不唯一	The source module does not have exactly one published version
+	目标模块正式版本号不唯一	The target module does not have exactly one published version number
+	目标版本集已有源语言成员	The target version set already has a member in the source language
