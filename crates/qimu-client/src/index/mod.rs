@@ -22,6 +22,21 @@ mod paste;
 mod pick;
 
 
+/// One pick in the canonical insert panel (ruling
+/// 2026-12-06 03:26: the panel is version-level and
+/// two-stage — module first, then the version strategy).
+/// A pick names the module and the strategy the new entry
+/// is born with: `version_id: None` is the module's
+/// follow-latest slot (the default, keeping the panel's
+/// established habit); `Some(id)` pins that formal version
+/// into a fixed entry. Drafts never appear as a `Some`
+/// choice (fixed-purity, ruling 2026-12-06 00:12).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalPick {
+    pub(super) module_id: String,
+    pub(super) version_id: Option<String>,
+}
+
 pub(super) struct IndexState {
     /// 概览文件夹选择（页级：概览帧与导航树共用）——双态口径
     /// （用户裁定 2026-12-04）下这是定位/落点选择：详情态的
@@ -74,10 +89,12 @@ pub(super) struct IndexState {
     /// it (the circular + on a seam, spec SS3.1) never clears the
     /// target; cancelling keeps it; a successful insert clears it.
     pub(super) canonical_pick_open: bool,
-    /// Modules chosen in the picker, in the user's pick order
-    /// (spec SS7.1): confirmation inserts them at the seam in
-    /// exactly this order.
-    pub(super) canonical_pick_selection: Vec<String>,
+    /// Picks chosen in the insert panel, in the user's pick
+    /// order (spec SS7.1): confirmation inserts them at the
+    /// seam in exactly this order. One module may contribute
+    /// several picks — one per version slot (ruling
+    /// 2026-12-06 03:26).
+    pub(super) canonical_pick_selection: Vec<CanonicalPick>,
     /// Entry ID whose module-replacement picker is open.
     pub(super) canonical_replace_for: Option<String>,
     /// Entry ID whose version-change picker is open.
@@ -135,7 +152,10 @@ mod canonical_pick_session_tests {
         let mut st = IndexState {
             canonical_selected_id: Some("idx-1".to_string()),
             canonical_pick_open: true,
-            canonical_pick_selection: vec!["m1".to_string(), "m2".to_string()],
+            canonical_pick_selection: vec![
+                CanonicalPick { module_id: "m1".to_string(), version_id: None },
+                CanonicalPick { module_id: "m2".to_string(), version_id: Some("v1".to_string()) },
+            ],
             canonical_replace_for: Some("e1".to_string()),
             canonical_version_for: Some("e2".to_string()),
             ..Default::default()
