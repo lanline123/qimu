@@ -129,39 +129,35 @@ fn follow_latest_presents_each_languages_own_head() {
     let store = Store::open(&root).unwrap();
 
     let out = store
-        .lang_switch_resolve(&[item("v-zh23", true)], "en")
-        .unwrap();
-    assert_eq!(out.results[0].state, "bound");
+        .lang_switch_resolve(&[item("v-zh23", true)], "en");
+    assert_eq!(out.entries[0].state, "bound");
     assert_eq!(
-        out.results[0].home.as_ref().map(|h| h.version_id.as_str()),
+        out.entries[0].home.as_ref().map(|h| h.version_id.as_str()),
         Some("v-en21"),
         "English presentation is the English line's own head"
     );
-    assert!(out.results[0].pairs.iter().all(|p| !p.marked_missing));
+    assert!(out.entries[0].pairs.iter().all(|p| !p.marked_missing));
 
     let out = store
-        .lang_switch_resolve(&[item("v-zh23", true)], "ko")
-        .unwrap();
-    assert_eq!(out.results[0].state, "bound");
+        .lang_switch_resolve(&[item("v-zh23", true)], "ko");
+    assert_eq!(out.entries[0].state, "bound");
     assert_eq!(
-        out.results[0].home.as_ref().map(|h| h.version_id.as_str()),
+        out.entries[0].home.as_ref().map(|h| h.version_id.as_str()),
         Some("v-ko56"),
         "Korean presentation is the Korean line's own head"
     );
 
     let out = store
-        .lang_switch_resolve(&[item("v-zh23", true)], "zh")
-        .unwrap();
-    assert_eq!(out.results[0].state, "kept");
+        .lang_switch_resolve(&[item("v-zh23", true)], "zh");
+    assert_eq!(out.entries[0].state, "kept");
 
     // Symmetry: feeding any line's head resolves the
     // same per-language heads.
     let out = store
-        .lang_switch_resolve(&[item("v-en21", true)], "zh")
-        .unwrap();
-    assert_eq!(out.results[0].state, "bound");
+        .lang_switch_resolve(&[item("v-en21", true)], "zh");
+    assert_eq!(out.entries[0].state, "bound");
     assert_eq!(
-        out.results[0].home.as_ref().map(|h| h.version_id.as_str()),
+        out.entries[0].home.as_ref().map(|h| h.version_id.as_str()),
         Some("v-zh23")
     );
 
@@ -198,9 +194,8 @@ fn pinned_number_without_target_member_falls_back_marked() {
     let store = Store::open(&root).unwrap();
 
     let out = store
-        .lang_switch_resolve(&[item("v-zh20", false)], "en")
-        .unwrap();
-    let r = &out.results[0];
+        .lang_switch_resolve(&[item("v-zh20", false)], "en");
+    let r = &out.entries[0];
     assert_eq!(r.state, "missing");
     assert!(
         r.home.is_none(),
@@ -223,9 +218,8 @@ fn pinned_number_takes_the_bound_member_after_binding() {
         .unwrap();
 
     let out = store
-        .lang_switch_resolve(&[item("v-zh20", false)], "en")
-        .unwrap();
-    let r = &out.results[0];
+        .lang_switch_resolve(&[item("v-zh20", false)], "en");
+    let r = &out.entries[0];
     assert_eq!(r.state, "bound");
     assert_eq!(
         r.home.as_ref().map(|h| h.version_id.as_str()),
@@ -258,9 +252,8 @@ fn unbinding_the_member_returns_the_pinned_presentation_to_fallback() {
     }
 
     let out = store
-        .lang_switch_resolve(&[item("v-zh20", false)], "en")
-        .unwrap();
-    let r = &out.results[0];
+        .lang_switch_resolve(&[item("v-zh20", false)], "en");
+    let r = &out.entries[0];
     assert_eq!(r.state, "missing");
     assert!(r.home.is_none());
 }
@@ -279,9 +272,8 @@ fn follow_latest_falls_back_to_the_highest_ranked_head_marked() {
     let store = Store::open(&root).unwrap();
 
     let out = store
-        .lang_switch_resolve(&[item("v-en21", true)], "ja")
-        .unwrap();
-    let r = &out.results[0];
+        .lang_switch_resolve(&[item("v-en21", true)], "ja");
+    let r = &out.entries[0];
     assert_eq!(r.state, "missing");
     assert_eq!(
         r.home.as_ref().map(|h| h.version_id.as_str()),
@@ -296,9 +288,8 @@ fn follow_latest_falls_back_to_the_highest_ranked_head_marked() {
     );
 
     let out = store
-        .lang_switch_resolve(&[item("v-zh23", true)], "ja")
-        .unwrap();
-    let r = &out.results[0];
+        .lang_switch_resolve(&[item("v-zh23", true)], "ja");
+    let r = &out.entries[0];
     assert_eq!(r.state, "missing");
     assert!(r.home.is_none());
     assert!(r.pairs.iter().all(|p| p.marked_missing));
