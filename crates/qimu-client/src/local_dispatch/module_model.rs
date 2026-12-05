@@ -58,6 +58,13 @@ pub(super) fn dispatch(
                 store.delete_module_version(version_id)?;
                 Ok(json!({ "ok": true }))
             }
+            ("GET", ["v1", "module-versions", version_id]) => {
+                let store = local.store.lock().unwrap();
+                let version = store.get_module_version(version_id)?.ok_or_else(|| "版本不存在".to_string())?;
+                let module = store.get_module_record(&version.module_id)?.ok_or_else(|| "模块不存在".to_string())?;
+                let languages = store.list_module_languages(version_id)?;
+                Ok(json!({ "module": module, "version": version, "languages": languages }))
+            }
             ("GET", ["v1", "module-versions", version_id, "languages"]) => {
                 let store = local.store.lock().unwrap();
                 let languages = store.list_module_languages(version_id)?;
