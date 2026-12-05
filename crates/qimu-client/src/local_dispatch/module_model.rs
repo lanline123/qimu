@@ -121,6 +121,15 @@ pub(super) fn dispatch(
                 // adjust and hand back to a commit route. Abandoning
                 // the open leaves only the content-addressed deck
                 // blob in the file store.
+                //
+                // The whole-deck duplicate verdict rides along
+                // (line P5-2, design V2 §3): the deck's page
+                // sequence against every canonical index's
+                // resolved sequence, computed on the spot. It is
+                // a prompt for the client, never a veto — no
+                // commit route consults it. Local dispatch only;
+                // the server routes of the same shape belong to
+                // line P5-8.
                 let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
                 let language = body.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
                 let bytes = b64_field(body, "data_base64")?;
@@ -131,8 +140,14 @@ pub(super) fn dispatch(
                     .unwrap_or_else(|| "未命名".to_string());
                 let mut store = local.store.lock().unwrap();
                 let opened = store.open_module_import(&bytes, language, &stem)?;
+                let report = store.check_module_import_duplicate(&opened)?;
                 let plan = opened.plan.clone();
-                Ok(json!({ "opened": opened, "plan": plan }))
+                Ok(json!({
+                    "opened": opened,
+                    "plan": plan,
+                    "duplicate": report.matched,
+                    "incomparable_indexes": report.incomparable_indexes
+                }))
             }
             ("POST", ["v1", "module-imports", "commit"]) => {
                 // Planned commit creating one NEW module per block
@@ -1760,6 +1775,75 @@ mod tests {
         let after_plain_edit = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
         assert_eq!(after_plain_edit["pages"][0]["notes_text"], "edited notes",
             "an edit without the notes field must not clear the recorded notes");
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_import_open_reports_a_whole_deck_duplicate_and_commit_still_lands() {
+        // Line P5-2 (design V2 §3): the open route answers the
+        // whole-deck duplicate verdict alongside the opened
+        // state and plan (line P5-3's shapes), and the verdict
+        // never vetoes the planned commit.
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let deck = deck_bytes_multi(&["第一页", "第二页"]);
+        let encoded = b64_encode(&deck);
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"源模块","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let imported = call(&local, "POST", &["v1","modules",&module_id,"import-pptx"], "", json!({
+            "filename":"季度汇报.pptx","language":"zh","data_base64":encoded
+        }));
+        let draft_id = imported["version"]["id"].as_str().unwrap().to_string();
+        let formal = call(&local, "POST", &["v1","module-versions",&draft_id,"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        let formal_id = formal["id"].as_str().unwrap().to_string();
+
+        // An index over the formal version — the shape the
+        // auto-index port (line P5-5) will produce from an
+        // import: one follow-latest entry on the module.
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"季度索引","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
+            "message":"entries",
+            "entries":[{
+                "version_id":formal_id,"language":"zh",
+                "policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"
+            }]
+        }));
+
+        // Opening the same deck again reports the duplicate
+        // with the existing index's identity — and the open
+        // itself commits nothing.
+        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
+            "filename":"季度汇报.pptx","language":"zh","data_base64":encoded
+        }));
+        let duplicate = &opened["duplicate"];
+        assert_eq!(duplicate["index_id"], index_id);
+        assert_eq!(duplicate["index_name"], "季度索引");
+        assert_eq!(duplicate["page_count"], 2);
+        assert_eq!(duplicate["published"], false);
+
+        // "仍导入新的": the planned commit into another
+        // module lands anyway — the prompt is not a veto at
+        // any layer (design V2 §3.3).
+        let other = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"目标模块","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let other_id = other["id"].as_str().unwrap().to_string();
+        let committed = call(&local, "POST", &["v1","modules",&other_id,"import-pptx"], "", json!({
+            "filename":"季度汇报.pptx","data_base64":encoded,
+            "opened":opened["opened"].clone(),"plan":opened["plan"].clone()
+        }));
+        assert_eq!(committed["page_count"], 2);
+        assert_eq!(committed["versions"].as_array().unwrap().len(), 1);
+        assert_eq!(committed["versions"][0]["version"]["kind"], "draft");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

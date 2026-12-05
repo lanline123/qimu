@@ -20,6 +20,14 @@ pub(super) enum ImportEvent {
     /// plan prompt is up; the prompt's confirm sends the
     /// terminal Done, its cancel clears `importing` directly.
     ModulePlan(u64, Box<ModuleImportPlanPrompt>),
+    /// A canonical module import opened a deck whose page
+    /// sequence exactly matches an existing canonical index
+    /// (line P5-2, design V2 §3): nothing has been written
+    /// yet and `importing` stays set while the duplicate
+    /// prompt is up; "import anyway" resumes the very flow
+    /// the open was feeding (plan prompt or direct commit),
+    /// the other two choices clear `importing` directly.
+    ModuleDuplicate(u64, Box<ModuleImportDup>),
     /// Lazy import (2026-11-25): a deck finished opening — its
     /// pages are on the wall as wrappers and the durable split
     /// state exists under this pending id. Carries no generation:
@@ -235,6 +243,27 @@ impl ModuleImportPlanPrompt {
             .collect();
         Value::Array(blocks)
     }
+}
+
+/// The canonical import's whole-deck duplicate prompt
+/// payload (line P5-2, design V2 §3.3): the open response
+/// (opened state + default plan), the deck bytes and the
+/// import target ride along, so "import anyway" resumes
+/// the interrupted flow exactly where the open left it —
+/// the multi-block plan prompt for a sectioned deck, the
+/// direct commit otherwise. The matched index's identity
+/// is the prompt's content.
+pub(super) struct ModuleImportDup {
+    pub(super) filename: String,
+    pub(super) path: std::path::PathBuf,
+    pub(super) target: ModulePlanTarget,
+    pub(super) open_value: Value,
+    pub(super) bytes: Vec<u8>,
+    pub(super) index_id: String,
+    pub(super) index_name: String,
+    pub(super) index_created_ms: i64,
+    pub(super) page_count: i64,
+    pub(super) published: bool,
 }
 
 /// One side of the page-merge confirmation (fingerprint
@@ -1445,12 +1474,43 @@ impl App {
                 Some(body),
             ) {
                 Ok(value) => {
-                    let blocks = value
+                    // Whole-deck duplicate (line P5-2, design
+                    // V2 §3): the open's verdict pre-empts the
+                    // plan flow — the duplicate prompt decides
+                    // first, and "import anyway" resumes right
+                    // here (plan prompt or direct commit).
+                    let duplicate = value
+                        .get("duplicate")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    if duplicate.is_object() {
+                        let dup = ModuleImportDup {
+                            filename: name,
+                            path,
+                            target,
+                            open_value: value,
+                            bytes,
+                            index_id: s(&duplicate, "index_id"),
+                            index_name: s(&duplicate, "index_name"),
+                            index_created_ms: i(&duplicate, "created_ms"),
+                            page_count: i(&duplicate, "page_count"),
+                            published: duplicate
+                                .get("published")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        };
+                        let _ = tx.send(ImportEvent::ModuleDuplicate(
+                            gen,
+                            Box::new(dup),
+                        ));
+                        None
+                    } else if value
                         .get("plan")
                         .and_then(Value::as_array)
                         .map(|a| a.len())
-                        .unwrap_or(0);
-                    if blocks > 1 {
+                        .unwrap_or(0)
+                        > 1
+                    {
                         match ModuleImportPlanPrompt::from_open(
                             path,
                             name.clone(),
@@ -2243,6 +2303,138 @@ impl App {
             None => {
                 self.module_import_plan_prompt = Some(prompt);
             }
+        }
+    }
+
+    /// The canonical import's whole-deck duplicate prompt
+    /// (line P5-2, design V2 §3.3): the same three choices
+    /// as the lazy pipeline's prompt — open the existing
+    /// index (abandon this import), import anyway, or
+    /// cancel (abandon). The open wrote nothing, so
+    /// abandoning costs nothing; importing anyway resumes
+    /// the flow the open was feeding — the plan prompt for
+    /// a multi-block deck, the direct commit otherwise —
+    /// and no layer re-checks the verdict on the way.
+    pub(super) fn module_import_dup_window(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = &self.module_dup_prompt else { return };
+        let (filename, index_id, index_name, created, pages, published) = (
+            d.filename.clone(),
+            d.index_id.clone(),
+            d.index_name.clone(),
+            d.index_created_ms,
+            d.page_count,
+            d.published,
+        );
+        let mut act: Option<&'static str> = None;
+        egui::Window::new("这份 PPT 已经导入过了")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ui.ctx(), |ui| {
+                ui.set_width(430.0);
+                ui.label(format!(
+                    "「{filename}」的整份页面顺序与已有索引「{index_name}」（{}，共 {pages} 页）完全一致{}。",
+                    fmt_time(created),
+                    if published { "，命中的是它的发布钉板" } else { "" }
+                ));
+                ui.label("重复导入不会新增任何页面（页面已全部在库中），只会多出一份内容相同的导入结果。");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("打开已有索引").clicked() { act = Some("open"); }
+                    if ui.button("仍要导入一份新的").clicked() { act = Some("proceed"); }
+                    if ui.button("取消").clicked() { act = Some("cancel"); }
+                });
+            });
+        match act {
+            Some("open") => {
+                self.module_dup_prompt = None;
+                self.importing = None;
+                // Land on the canonical index face with the
+                // matched index selected (SelectIndex's reset
+                // set, applied inline: this is a jump, not a
+                // pick from the wall).
+                self.page = Page::Index;
+                self.index.canonical_workspace = true;
+                self.index.canonical_selected_id = Some(index_id.clone());
+                self.index.canonical_history = None;
+                self.index.canonical_pins_open = false;
+                self.index.canonical_pick_open = false;
+                self.index.canonical_replace_for = None;
+                self.index.canonical_version_for = None;
+                self.page_ref.target.leave_workspace();
+                self.msg = format!("已打开已有索引「{index_name}」，本次导入已放弃");
+            }
+            Some("proceed") => {
+                let Some(d) = self.module_dup_prompt.take() else { return };
+                let blocks = d
+                    .open_value
+                    .get("plan")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                if blocks > 1 {
+                    // Resume into the plan prompt (line P5-3):
+                    // it re-reads the file at confirm time and
+                    // `importing` stays set throughout.
+                    match ModuleImportPlanPrompt::from_open(
+                        d.path.clone(),
+                        d.filename.clone(),
+                        d.target.clone(),
+                        &d.open_value,
+                    ) {
+                        Some(prompt) => {
+                            self.module_import_plan_prompt = Some(prompt);
+                            self.msg = format!(
+                                "「{}」包含多个章节，请确认导入计划",
+                                d.filename
+                            );
+                        }
+                        None => {
+                            self.importing = None;
+                            self.msg = "导入计划无效，导入已取消".into();
+                        }
+                    }
+                    return;
+                }
+                let Some(local) = self.local.clone() else {
+                    self.importing = None;
+                    self.msg = "新模块版本导入目前需要本地工作区".into();
+                    return;
+                };
+                let (server, token, tx) = (
+                    self.server.clone(),
+                    self.token.clone(),
+                    self.import_tx.clone(),
+                );
+                let gen = self.import_gen;
+                let wake = self.egui_ctx.clone();
+                self.msg = format!("正在导入「{}」…", d.filename);
+                std::thread::spawn(move || {
+                    let done = module_import_commit_call(
+                        &Some(local),
+                        &server,
+                        token.as_deref(),
+                        &d.target,
+                        &d.filename,
+                        &d.bytes,
+                        &d.open_value,
+                        None,
+                    );
+                    let _ = tx.send(ImportEvent::Done(
+                        gen,
+                        done.map_err(|e| format!("导入失败：{e}")),
+                    ));
+                    if let Some(ctx) = &wake {
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Some("cancel") => {
+                self.module_dup_prompt = None;
+                self.importing = None;
+                self.msg = "已取消导入（页面已在库中，未做任何改动）".into();
+            }
+            _ => {}
         }
     }
 

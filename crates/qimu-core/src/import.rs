@@ -669,6 +669,12 @@ impl Store {
     /// still generated independently of content; the
     /// fingerprint is this path's reuse key, never an identity
     /// (design V2 §1.1).
+    ///
+    /// This one-shot wrapper does not run the whole-deck
+    /// duplicate prompt (design V2 §3): interactive callers
+    /// open first, consult `check_module_import_duplicate`,
+    /// and only then commit — the prompt is a client-side
+    /// gate between the two phases, never a commit-time veto.
     pub fn import_module_pptx(
         &mut self,
         module_id: &str,
@@ -978,6 +984,65 @@ impl Store {
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(landed)
+    }
+
+    /// Whole-deck duplicate check for an opened canonical
+    /// import (fingerprint port design V2 §3): the deck's page
+    /// sequence against every canonical index's resolved page
+    /// sequence, computed on the spot. A hit is a prompt for
+    /// the caller, never a veto — this check writes nothing,
+    /// and `commit_module_import` does not consult it, so a
+    /// caller that decides to import anyway is not blocked by
+    /// any layer (design V2 §3.3).
+    ///
+    /// Deck-side language and block: the language each page
+    /// will actually land in when this opened import
+    /// commits under its default plan, and the ordinal of
+    /// the plan block it belongs to (line P5-3's plan is
+    /// the deck's block structure). A block's own language
+    /// override wins, exactly as in the commit's landing;
+    /// an explicit import language stands as planned; a
+    /// fingerprint-known page goes through the same
+    /// language recheck landing rule the commit applies
+    /// (design §6.2, line P5-6) against the entity's
+    /// standing references; an unseen page lands as
+    /// planned. A page the plan does not mention keeps
+    /// block 0 — the default plan covers every page, so
+    /// this is only a defensive default.
+    pub fn check_module_import_duplicate(
+        &self,
+        opened: &ModuleImportOpened,
+    ) -> Result<crate::module_model::DeckDuplicateReport, String> {
+        let mut pages = Vec::with_capacity(opened.pages.len());
+        for plan in &opened.pages {
+            let (block, block_lang) = opened
+                .plan
+                .iter()
+                .enumerate()
+                .find(|(_, spec)| spec.pages.contains(&plan.index))
+                .map(|(ordinal, spec)| (ordinal, spec.lang.clone()))
+                .unwrap_or((0, None));
+            let language = if let Some(language) = block_lang {
+                language
+            } else if plan.language_explicit {
+                plan.language.clone()
+            } else if let Some(page_id) = &plan.known_page_id {
+                let existing = crate::module_model::reference_group_languages(
+                    &self.conn,
+                    page_id,
+                )
+                .map_err(|e| e.to_string())?;
+                recheck_landing_language(&plan.language, &existing)
+            } else {
+                plan.language.clone()
+            };
+            pages.push(crate::module_model::DeckSequencePage {
+                fingerprint: plan.fingerprint.clone(),
+                language,
+                block,
+            });
+        }
+        crate::module_model::find_duplicate_index_for_deck(&self.conn, &pages)
     }
 
     /// Import stage 1 — "open" the deck (staged import, user

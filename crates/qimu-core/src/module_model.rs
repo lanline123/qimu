@@ -2839,6 +2839,231 @@ pub fn read_index_pins_resolved_for_language(
     Ok(resolved_entries)
 }
 
+/// One page of a deck being whole-deck duplicate-checked
+/// (fingerprint port design V2 §3): the page's exact content
+/// fingerprint, the language group it will land in, and the
+/// ordinal of the chapter block it belongs to. Today's import
+/// lands one block per deck, so callers pass block 0; the
+/// chunking port (line P5-3) will fill real block ordinals
+/// from the deck's sections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckSequencePage {
+    pub fingerprint: String,
+    pub language: String,
+    pub block: usize,
+}
+
+/// One whole-deck duplicate hit: an existing canonical index
+/// whose resolved page sequence — its default branch head's,
+/// or its published pin board's — is identical to the deck's.
+/// The match is a prompt, never a veto (design V2 §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndexSeqMatch {
+    pub index_id: String,
+    pub index_name: String,
+    pub created_ms: i64,
+    pub page_count: usize,
+    /// The branch whose head produced the match; for a pin
+    /// board hit, the branch the board was frozen from.
+    pub branch: String,
+    /// True when the match came from the index's published
+    /// pin board rather than its working head.
+    pub published: bool,
+}
+
+/// The outcome of a whole-deck duplicate check: the earliest
+/// matching index, if any, plus how many candidate indexes
+/// had to be skipped as incomparable (design V2 §3.1: an
+/// index with a fingerprint-less resolved page cannot take
+/// part in an exact comparison — it is never treated as an
+/// empty sequence, and the skip is reported, not silent).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeckDuplicateReport {
+    pub matched: Option<ModuleIndexSeqMatch>,
+    pub incomparable_indexes: usize,
+}
+
+/// One cell of a whole-deck sequence: a page placed by the
+/// one global sort both sides share (design V2 §3.2).
+struct SequenceCell {
+    language: String,
+    block: usize,
+    position: i64,
+    fingerprint: String,
+}
+
+/// The one flattening definition of design V2 §3.2, used for
+/// the deck side and the index side alike: collect every
+/// page first, then sort globally by (language code,
+/// block ordinal, position inside the block's group of that
+/// language). Never sort per entry and concatenate.
+fn sorted_sequence_fingerprints(mut cells: Vec<SequenceCell>) -> Vec<String> {
+    cells.sort_by(|a, b| {
+        a.language
+            .cmp(&b.language)
+            .then_with(|| a.block.cmp(&b.block))
+            .then_with(|| a.position.cmp(&b.position))
+    });
+    cells.into_iter().map(|cell| cell.fingerprint).collect()
+}
+
+/// Deck-side cells: a page's position is its ordinal among
+/// the pages of its own block and language, counted in deck
+/// order (design V2 §3.2 as scoped by amendment note 3).
+fn deck_sequence_cells(pages: &[DeckSequencePage]) -> Vec<SequenceCell> {
+    let mut counters: Vec<((usize, String), i64)> = Vec::new();
+    pages
+        .iter()
+        .map(|page| {
+            let language = page.language.trim().to_ascii_lowercase();
+            let key = (page.block, language.clone());
+            let position = match counters.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, next)) => {
+                    let position = *next;
+                    *next += 1;
+                    position
+                }
+                None => {
+                    counters.push((key, 1));
+                    0
+                }
+            };
+            SequenceCell {
+                language,
+                block: page.block,
+                position,
+                fingerprint: page.fingerprint.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Index-side cells for one resolved entry set (a branch
+/// head's entries, or a pin board's): the entry's position
+/// in the set is its block ordinal, and every language group
+/// of every resolved version contributes its references at
+/// their stored positions. Returns None when any resolved
+/// page carries no fingerprint — such an index is
+/// incomparable as a whole (design V2 §3.1). The comparison
+/// domain is the entry set as it actually stands (amendment
+/// note 3): hand-built indexes and indexes whose entries
+/// were re-anchored are compared over what they resolve to
+/// now, never over an assumed import shape. An entry's
+/// stored language plays no part here — the resolved
+/// version's real groups are the domain, so an entry that
+/// resolves through a language fallback still contributes
+/// the pages it actually presents.
+fn index_sequence_cells(
+    conn: &Connection,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<Option<Vec<SequenceCell>>> {
+    let mut cells = Vec::new();
+    for (block, entry) in entries.iter().enumerate() {
+        for language in list_languages(conn, &entry.version_id)? {
+            let language_code = language.language.trim().to_ascii_lowercase();
+            for page in list_pages(conn, &entry.version_id, &language.language)? {
+                if page.fingerprint.trim().is_empty() {
+                    return Ok(None);
+                }
+                cells.push(SequenceCell {
+                    language: language_code.clone(),
+                    block,
+                    position: page.position,
+                    fingerprint: page.fingerprint,
+                });
+            }
+        }
+    }
+    Ok(Some(cells))
+}
+
+/// Whole-deck duplicate check (design V2 §3, ruling
+/// 2026-12-06 01:38: the pre-import whole-deck prompt is
+/// kept): compare the deck's page sequence against every
+/// canonical index's current resolved page sequence — the
+/// default branch head's and the published pin board's —
+/// computed on the spot, never stored (design §2.2: a
+/// stored sequence would silently go stale, because
+/// read-time resolution drifts when versions are trashed,
+/// consumed or converted without any new commit). Both
+/// sides flatten through the one global sort above and
+/// hash through the legacy chain's own `seq_fp_of_fps`, so
+/// an index the import itself produced is hit by the same
+/// deck that produced it. Pure query: writes nothing.
+pub fn find_duplicate_index_for_deck(
+    conn: &Connection,
+    deck_pages: &[DeckSequencePage],
+) -> rusqlite::Result<DeckDuplicateReport> {
+    let mut report = DeckDuplicateReport::default();
+    if deck_pages.is_empty()
+        || deck_pages
+            .iter()
+            .any(|page| page.fingerprint.trim().is_empty())
+    {
+        return Ok(report);
+    }
+    let deck_sequence = sorted_sequence_fingerprints(deck_sequence_cells(deck_pages));
+    let deck_hash = crate::store::seq_fp_of_fps(&deck_sequence);
+    let mut best: Option<ModuleIndexSeqMatch> = None;
+    for index in list_indexes(conn)? {
+        // The published pin board is a candidate in its own
+        // right (design V2 §3.1): it is the canonical
+        // counterpart of the legacy chain's published-tag
+        // hit, and it keeps matching after the working head
+        // moves on.
+        let mut candidates: Vec<(Vec<ModuleIndexEntry>, String, bool)> = Vec::new();
+        if let Some(pin_set) = list_index_pins(conn, &index.id)? {
+            let entries =
+                read_index_pins_resolved_for_language(conn, &index.id, None, &[])?;
+            if !entries.is_empty() {
+                let branch = get_index_commit(conn, &pin_set.commit_id)?
+                    .map(|commit| commit.branch)
+                    .unwrap_or_default();
+                candidates.push((entries, branch, true));
+            }
+        }
+        let branches = list_index_branches(conn, &index.id)?;
+        let default_branch = branches
+            .iter()
+            .find(|(name, _)| name == "main")
+            .or_else(|| branches.first());
+        if let Some((branch_name, Some(head_commit_id))) = default_branch {
+            let entries = read_index_entries_resolved(conn, head_commit_id)?;
+            if !entries.is_empty() {
+                candidates.push((entries, branch_name.clone(), false));
+            }
+        }
+        for (entries, branch, published) in candidates {
+            let Some(cells) = index_sequence_cells(conn, &entries)? else {
+                report.incomparable_indexes += 1;
+                continue;
+            };
+            let sequence = sorted_sequence_fingerprints(cells);
+            if sequence.len() == deck_sequence.len()
+                && !sequence.is_empty()
+                && crate::store::seq_fp_of_fps(&sequence) == deck_hash
+            {
+                let matched = ModuleIndexSeqMatch {
+                    index_id: index.id.clone(),
+                    index_name: index.name.clone(),
+                    created_ms: index.created_ms,
+                    page_count: sequence.len(),
+                    branch,
+                    published,
+                };
+                if best
+                    .as_ref()
+                    .map_or(true, |held| matched.created_ms < held.created_ms)
+                {
+                    best = Some(matched);
+                }
+            }
+        }
+    }
+    report.matched = best;
+    Ok(report)
+}
+
 /// For every active branch head containing a consumed version, create a
 /// replacement commit. Old commits and unrelated entry payloads stay intact.
 ///
@@ -6590,6 +6815,251 @@ mod tests {
         assert!(err.to_string().contains("no longer exists"),"{err}");
         assert!(snapshot_page_reference(&conn,&a.reference_id).unwrap().is_none());
     }
+
+    /// Build one version with language groups and fingerprinted
+    /// pages for the whole-deck duplicate tests: `groups` is
+    /// (language, fingerprints in reference order). Every page
+    /// gets its own entity and content record — the sequence
+    /// comparison reads fingerprints, never identities.
+    fn deck_fixture_version(
+        conn: &Connection,
+        version_id: &str,
+        module_id: &str,
+        kind: &str,
+        number: Option<&str>,
+        groups: &[(&str, &[&str])],
+    ) {
+        conn.execute(
+            "INSERT INTO module_versions VALUES(?1,?2,?3,?4,1,0)",
+            params![version_id, module_id, kind, number],
+        ).unwrap();
+        for (language, fingerprints) in groups {
+            let lang_id = format!("{version_id}-{language}");
+            let group_id = format!("{lang_id}-group");
+            conn.execute(
+                "INSERT INTO module_language_contents VALUES(?1,?2,?3)",
+                params![lang_id, version_id, language],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO module_page_groups VALUES(?1,?2)",
+                params![group_id, lang_id],
+            ).unwrap();
+            for (position, fingerprint) in fingerprints.iter().enumerate() {
+                let page_id = format!("{lang_id}-p{position}");
+                conn.execute(
+                    "INSERT INTO module_pages(id,content_hash,title) VALUES(?1,?2,?3)",
+                    params![page_id, format!("hash-{fingerprint}"), fingerprint],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms)
+                     VALUES(?1,?2,?3,'','', '',1)",
+                    params![page_id, format!("hash-{fingerprint}"), fingerprint],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO module_page_references(id,group_id,page_id,position) VALUES(?1,?2,?3,?4)",
+                    params![format!("{page_id}-ref"), group_id, page_id, position as i64],
+                ).unwrap();
+            }
+        }
+    }
+
+    fn deck_pages(spec: &[(&str, usize, &str)]) -> Vec<DeckSequencePage> {
+        spec.iter()
+            .map(|(language, block, fingerprint)| DeckSequencePage {
+                fingerprint: fingerprint.to_string(),
+                language: language.to_string(),
+                block: *block,
+            })
+            .collect()
+    }
+
+    fn locked_entry(version_id: &str, language: &str) -> ModuleIndexEntry {
+        ModuleIndexEntry {
+            version_id: version_id.into(),
+            language: language.into(),
+            policy_json: "{\"mode\":\"locked\"}".into(),
+            entry_json: "{}".into(),
+        }
+    }
+
+    #[test]
+    fn deck_duplicate_hits_the_same_sequence_in_the_same_language() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[("zh", &["fp-1", "fp-2", "fp-3"])]);
+        let index = create_index(&mut conn, "既有索引").unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "pin v1", &[locked_entry("v1", "zh")]).unwrap();
+
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"), ("zh", 0, "fp-3"),
+        ])).unwrap();
+        let matched = report.matched.expect("the identical deck must hit its index");
+        assert_eq!(matched.index_id, index);
+        assert_eq!(matched.index_name, "既有索引");
+        assert_eq!(matched.page_count, 3);
+        assert_eq!(matched.branch, "main");
+        assert!(!matched.published);
+        assert_eq!(report.incomparable_indexes, 0);
+    }
+
+    #[test]
+    fn deck_duplicate_misses_when_a_page_differs_or_order_changes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[("zh", &["fp-1", "fp-2", "fp-3"])]);
+        let index = create_index(&mut conn, "既有索引").unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "pin v1", &[locked_entry("v1", "zh")]).unwrap();
+
+        // One page differs: no hit, and page-level reuse is a
+        // separate mechanism that this check must not disturb.
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-x"), ("zh", 0, "fp-3"),
+        ])).unwrap();
+        assert!(report.matched.is_none());
+        // Same pages in a different in-group order: no hit.
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-2"), ("zh", 0, "fp-1"), ("zh", 0, "fp-3"),
+        ])).unwrap();
+        assert!(report.matched.is_none());
+        // A page missing: no hit.
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"),
+        ])).unwrap();
+        assert!(report.matched.is_none());
+    }
+
+    #[test]
+    fn deck_duplicate_global_sort_is_isomorphic_across_blocks_and_languages() {
+        // The review counterexample form (design V2 §3.2): two
+        // blocks, each bilingual, pages interleaved in deck
+        // order. A per-entry local language sort would flatten
+        // the index side differently from the deck side; the
+        // one global sort must land both on the same sequence,
+        // so an index built from a deck is hit by that deck.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',2)", []).unwrap();
+        deck_fixture_version(&conn, "va", "mod-a", "formal", Some("1.0.0"), &[
+            ("zh", &["a-zh-1", "a-zh-2"]),
+            ("en", &["a-en-1"]),
+        ]);
+        deck_fixture_version(&conn, "vb", "mod-b", "formal", Some("1.0.0"), &[
+            ("zh", &["b-zh-1"]),
+            ("en", &["b-en-1", "b-en-2"]),
+        ]);
+        let index = create_index(&mut conn, "双语双块索引").unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "two blocks", &[
+            locked_entry("va", "zh"),
+            locked_entry("vb", "zh"),
+        ]).unwrap();
+
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "a-zh-1"), ("en", 0, "a-en-1"), ("zh", 0, "a-zh-2"),
+            ("en", 1, "b-en-1"), ("zh", 1, "b-zh-1"), ("en", 1, "b-en-2"),
+        ])).unwrap();
+        let matched = report.matched.expect("the global sort must make both sides identical");
+        assert_eq!(matched.index_id, index);
+        assert_eq!(matched.page_count, 6);
+    }
+
+    #[test]
+    fn deck_duplicate_compares_the_resolved_versions_actual_groups() {
+        // The entry's stored language is "en", but the module's
+        // only formal version carries a zh group: resolution
+        // falls back and the entry presents the zh pages. The
+        // comparison domain is the resolved version's actual
+        // groups — never the stored language — so a zh deck
+        // still hits.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[("zh", &["fp-1", "fp-2"])]);
+        let index = create_index(&mut conn, "回退索引").unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "follow", &[
+            ModuleIndexEntry {
+                version_id: "v1".into(),
+                language: "en".into(),
+                policy_json: "{\"mode\":\"latest\"}".into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"),
+        ])).unwrap();
+        assert_eq!(report.matched.map(|m| m.index_id), Some(index));
+    }
+
+    #[test]
+    fn deck_duplicate_skips_an_index_with_a_fingerprintless_page() {
+        // A resolved page with no canonical content record
+        // carries no fingerprint: the index is incomparable
+        // as a whole (design V2 §3.1) — it must not match, and
+        // the skip must be counted, not silent.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[("zh", &["fp-1"])]);
+        conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES('bridged','hash-bridged','B')", []).unwrap();
+        conn.execute(
+            "INSERT INTO module_page_references(id,group_id,page_id,position) VALUES('bridged-ref','v1-zh-group','bridged',1)",
+            [],
+        ).unwrap();
+        let index = create_index(&mut conn, "桥接索引").unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "pin v1", &[locked_entry("v1", "zh")]).unwrap();
+
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"),
+        ])).unwrap();
+        assert!(report.matched.is_none());
+        assert_eq!(report.incomparable_indexes, 1);
+    }
+
+    #[test]
+    fn deck_duplicate_pin_board_hit_reports_published_after_the_head_moves() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',2)", []).unwrap();
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[("zh", &["fp-1", "fp-2"])]);
+        deck_fixture_version(&conn, "v2", "mod-b", "formal", Some("1.0.0"), &[("zh", &["fp-9"])]);
+        let index = create_index(&mut conn, "发布索引").unwrap();
+        let first = commit_index_entries(&mut conn, &index, "main", "tester", "pin v1", &[locked_entry("v1", "zh")]).unwrap();
+        set_index_pins(&mut conn, &index, &first, &[]).unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "move to v2", &[locked_entry("v2", "zh")]).unwrap();
+
+        // The published board still presents v1's sequence.
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"),
+        ])).unwrap();
+        let matched = report.matched.expect("the pin board must still hit");
+        assert_eq!(matched.index_id, index);
+        assert!(matched.published);
+
+        // The moved head presents v2's sequence, unpublished.
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
+            ("zh", 0, "fp-9"),
+        ])).unwrap();
+        let matched = report.matched.expect("the moved head must hit");
+        assert_eq!(matched.index_id, index);
+        assert!(!matched.published);
+    }
+
+    #[test]
+    fn deck_duplicate_never_matches_an_empty_sequence() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[]);
+        let index = create_index(&mut conn, "空索引").unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "pin empty", &[locked_entry("v1", "zh")]).unwrap();
+
+        let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[("zh", 0, "fp-1")])).unwrap();
+        assert!(report.matched.is_none());
+        let report = find_duplicate_index_for_deck(&conn, &[]).unwrap();
+        assert!(report.matched.is_none());
+    }
 }
 
 
@@ -7196,6 +7666,16 @@ impl crate::store::Store {
     ) -> Result<String, String> {
         commit_index_entries(&mut self.conn, index_id, branch, author, message, entries)
             .map_err(|e| e.to_string())
+    }
+
+    /// Whole-deck duplicate check for an import (design V2
+    /// §3): pure query, writes nothing. See
+    /// `find_duplicate_index_for_deck`.
+    pub fn find_duplicate_index_for_deck(
+        &self,
+        deck_pages: &[DeckSequencePage],
+    ) -> Result<DeckDuplicateReport, String> {
+        find_duplicate_index_for_deck(&self.conn, deck_pages).map_err(|e| e.to_string())
     }
 
     /// Freeze a commit's resolved versions as the index's pin

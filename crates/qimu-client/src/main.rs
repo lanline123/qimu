@@ -585,6 +585,13 @@ struct App {
     /// Canonical import plan awaiting confirmation (line
     /// P5-3); `importing` stays set while it is up.
     module_import_plan_prompt: Option<ModuleImportPlanPrompt>,
+    /// Whole-deck duplicate prompt for the canonical module
+    /// import (line P5-2): set when the open phase's page
+    /// sequence exactly matches an existing canonical index;
+    /// the open response + deck bytes ride in the payload
+    /// until the user picks open-existing / import-anyway /
+    /// cancel.
+    module_dup_prompt: Option<ModuleImportDup>,
     /// Page-merge confirmation (fingerprint dedup phase 2):
     /// set by the wall card's context menu or by a suspected
     /// pair's merge button; the dialog fetches nothing — the
@@ -1483,6 +1490,7 @@ impl App {
             folder_delete_confirm: None,
             import_dup_prompt: None,
             module_import_plan_prompt: None,
+            module_dup_prompt: None,
             page_merge: None,
             suspected_prompt: None,
             folder_deleting: None,
@@ -2755,6 +2763,19 @@ impl eframe::App for App {
                         self.module_import_plan_prompt = Some(*prompt);
                     }
                 }
+                ImportEvent::ModuleDuplicate(g, dup) => {
+                    // Canonical module import (line P5-2): the
+                    // open phase hit an existing index's exact
+                    // page sequence. `importing` stays set —
+                    // the import is parked, not done — until
+                    // the prompt resolves it (import-anyway
+                    // resumes to a normal Done or the plan
+                    // prompt; open-existing / cancel clear the
+                    // latch in the window).
+                    if g == self.import_gen {
+                        self.module_dup_prompt = Some(*dup);
+                    }
+                }
                 ImportEvent::LazyOpened(pending_id, dup) => {
                     // The deck is open: its pages are on the wall
                     // (refresh), the split state is adopted, and
@@ -3008,6 +3029,7 @@ impl eframe::App for App {
         self.msg_clear_window(ui);
         self.import_dup_window(ui);
         self.module_import_plan_window(ui);
+        self.module_import_dup_window(ui);
         self.page_merge_window(ui);
         self.suspected_window(ui);
         self.overlay_stack_ui(ui, screen);

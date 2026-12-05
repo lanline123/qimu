@@ -396,9 +396,16 @@ impl App {
     /// named after the file, as before. The modules are
     /// created by the import commit itself, never eagerly
     /// here, so cancelling the plan leaves nothing behind.
-    /// Nothing is deduplicated and no "already imported"
-    /// prompt exists on this path: dropping the same file
-    /// twice creates fresh modules. Folder trees in the drop
+    /// Page-level fingerprint reuse applies inside the
+    /// import, and the canonical import's whole-deck check
+    /// (line P5-2) runs at the open: when the deck's exact
+    /// page sequence already exists as an index, the
+    /// three-choice prompt (open existing / import anyway /
+    /// cancel) comes first — it is a hint, not a veto, and
+    /// dropping the same file twice and choosing "import
+    /// anyway" still creates fresh modules, while opening
+    /// the existing index or cancelling leaves nothing
+    /// behind on this path. Folder trees in the drop
     /// keep their landing semantics -- the chain is resolved
     /// (or created) in the shared folder table and each new
     /// module is filed under its deck's folder. (Drops on the
