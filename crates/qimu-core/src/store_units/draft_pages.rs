@@ -71,7 +71,7 @@ impl Store {
             }
         }
         if perm.iter().enumerate().all(|(new, old)| new == *old) {
-            return Ok(ver);
+            return Ok(ver.clone());
         }
         // Rebuild the fragment in the new order BEFORE touching
         // the row: any failure here leaves the draft untouched.
