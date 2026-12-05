@@ -1991,6 +1991,11 @@ impl crate::store::Store {
         delete_version(&mut self.conn, version_id).map_err(|e| e.to_string())
     }
 
+    /// Delete selected versions atomically after validating all invariants.
+    pub fn delete_module_versions(&mut self, version_ids: &[String]) -> Result<(), String> {
+        delete_versions(&mut self.conn, version_ids).map_err(|e| e.to_string())
+    }
+
     pub fn create_module_index_branch(
         &self,
         index_id: &str,
