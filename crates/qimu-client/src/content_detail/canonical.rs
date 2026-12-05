@@ -382,6 +382,35 @@ impl CanonicalUnit {
         self.selection_group = old.selection_group.clone();
     }
 
+    /// Drop the whole session half for a content-language
+    /// preference rebuild (language spec 2026-12-06 §五,
+    /// line L3): selections clear, any open dialog ends —
+    /// the page editor included, so its unsaved buffers
+    /// (title / description / notes) are discarded with it,
+    /// never committed and never carried into the new
+    /// language's group — and the add-page panel's input
+    /// drafts go with them. The snapshot half (module,
+    /// versions, the selected version, the shown pages) is
+    /// NOT touched here: the caller's reload re-resolves
+    /// the pages under the new preference, and its
+    /// `preserve_session_from` then carries exactly this
+    /// cleared session over, so the cleared state is what
+    /// survives the rebuild.
+    pub(crate) fn clear_session_for_language_rebuild(&mut self) {
+        self.dialog = None;
+        self.purge_armed = None;
+        self.clip_version_selection.clear();
+        self.selected_refs.clear();
+        self.selection_group.clear();
+        self.new_page_title.clear();
+        self.ref_page_id.clear();
+        self.new_language.clear();
+        self.edit_title.clear();
+        self.edit_desc.clear();
+        self.edit_notes.clear();
+        self.edit_content_size = None;
+    }
+
     /// The shown language group's id: the (version,
     /// language) group the page rows belong to. Falls back
     /// to the first row's group when the group reads empty.
@@ -711,6 +740,57 @@ impl App {
                             None => {
                                 st.canonical = Some(CanonicalUnit::not_found(e));
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reload the canonical snapshot of the unit frame
+    /// named `unit_id`, wherever it stands in the content
+    /// stack (line L3's language rebuild walks suspended
+    /// frames too, not just the top one
+    /// `reload_canonical_frame` serves). The landing
+    /// discipline is the standing one's: the previous
+    /// snapshot's session fields carry over through the
+    /// load (the rebuild clears them first, so the cleared
+    /// state is what carries), and a failed load puts the
+    /// previous snapshot back rather than blanking the
+    /// face — only a frame that never held a snapshot
+    /// lands the not-found face.
+    pub(crate) fn reload_canonical_frame_by_id(&mut self, unit_id: &str) {
+        let mut taken: Option<CanonicalUnit> = None;
+        for frame in self.content.stack.iter_mut() {
+            if let ContentFrame::Unit(st) = frame {
+                if st.unit_id == unit_id {
+                    taken = st.canonical.take();
+                    break;
+                }
+            }
+        }
+        let Some(old) = taken else {
+            return;
+        };
+        match self.load_canonical_snapshot(unit_id, Some(&old)) {
+            Ok(cu) => {
+                let payload = canonical_detail_payload(&cu);
+                for frame in self.content.stack.iter_mut() {
+                    if let ContentFrame::Unit(st) = frame {
+                        if st.unit_id == unit_id {
+                            st.detail = payload.clone();
+                            st.canonical = Some(cu);
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for frame in self.content.stack.iter_mut() {
+                    if let ContentFrame::Unit(st) = frame {
+                        if st.unit_id == unit_id {
+                            st.canonical = Some(old);
+                            break;
                         }
                     }
                 }
@@ -2533,6 +2613,55 @@ mod tests {
         assert_eq!(fresh.selected_version.as_deref(), Some("d1"));
         assert!(fresh.dialog.is_none());
         assert_eq!(fresh.new_page_title, "草稿标题");
+    }
+
+    #[test]
+    fn language_rebuild_clears_session_and_keeps_snapshot() {
+        let mut cu = CanonicalUnit::not_found(String::new());
+        cu.found = true;
+        cu.versions = vec![canonical_version_from(&ver(
+            "f1",
+            "formal",
+            Some("1.0.0"),
+            0,
+        ))];
+        cu.selected_version = Some("f1".to_string());
+        cu.pages_language = "zh".to_string();
+        cu.dialog = Some(CanonicalDialog::EditPage {
+            page_id: "p1".to_string(),
+        });
+        cu.edit_title = "未保存标题".to_string();
+        cu.edit_desc = "未保存简介".to_string();
+        cu.edit_notes = "未保存讲稿".to_string();
+        cu.edit_content_size = Some(42);
+        cu.selected_refs = vec!["ref-1".to_string(), "ref-2".to_string()];
+        cu.selection_group = "g-zh".to_string();
+        cu.clip_version_selection = vec!["f1".to_string()];
+        cu.purge_armed = Some("t1".to_string());
+        cu.new_page_title = "新页".to_string();
+        cu.ref_page_id = "p9".to_string();
+        cu.new_language = "en".to_string();
+        cu.clear_session_for_language_rebuild();
+        // Session half: everything is gone — the unsaved
+        // edit buffers are discarded with the dialog that
+        // held them (spec §五: no commit, no draft kept).
+        assert!(cu.dialog.is_none());
+        assert!(cu.edit_title.is_empty());
+        assert!(cu.edit_desc.is_empty());
+        assert!(cu.edit_notes.is_empty());
+        assert!(cu.edit_content_size.is_none());
+        assert!(cu.selected_refs.is_empty());
+        assert!(cu.selection_group.is_empty());
+        assert!(cu.clip_version_selection.is_empty());
+        assert!(cu.purge_armed.is_none());
+        assert!(cu.new_page_title.is_empty());
+        assert!(cu.ref_page_id.is_empty());
+        assert!(cu.new_language.is_empty());
+        // Snapshot half: untouched — the reload that
+        // follows the clear owns the re-resolution.
+        assert_eq!(cu.selected_version.as_deref(), Some("f1"));
+        assert_eq!(cu.versions.len(), 1);
+        assert_eq!(cu.pages_language, "zh");
     }
 
     #[test]

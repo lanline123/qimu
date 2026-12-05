@@ -253,3 +253,69 @@ pub(crate) struct WallState {
     pub(crate) scroll_to_unit: Option<String>,
 }
 
+impl WallState {
+    /// Drop the wall's interaction state for a
+    /// content-language preference rebuild (language spec
+    /// 2026-12-06 §五, line L3): the card selection (anchor
+    /// + multi set + the placeholder anchor) clears, the
+    /// pinned seam and every press candidate (blank / seam
+    /// / placeholder) are cancelled — an uncommitted drag
+    /// never arms out of a stale press — and the in-place
+    /// editors (folder-flow header edit, card rename) close
+    /// with their drafts discarded. What stays is not
+    /// interaction state: the search text, the per-frame
+    /// geometry caches (rebuilt by every render), the
+    /// layout metrics, and the one-shot scroll intent.
+    pub(crate) fn clear_interaction_for_language_rebuild(&mut self) {
+        self.selected = None;
+        self.multi.clear();
+        self.empty_selected = None;
+        self.pinned_seam = None;
+        self.seam_press = None;
+        self.empty_press = None;
+        self.blank_press = None;
+        self.flow_edit = None;
+        self.flow_edit_focus = false;
+        self.card_rename = None;
+        self.card_rename_focus = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_rebuild_clears_wall_interaction_state() {
+        let mut w = WallState {
+            search_text: "电池".to_string(),
+            selected: Some("u1".to_string()),
+            multi: vec!["u1".to_string(), "u2".to_string()],
+            empty_selected: Some("f1".to_string()),
+            pinned_seam: Some((Some("f1".to_string()), Some("u1".to_string()))),
+            seam_press: Some((egui::Pos2::new(1.0, 2.0), None, None)),
+            empty_press: Some((egui::Pos2::new(3.0, 4.0), "f1".to_string())),
+            blank_press: Some(egui::Pos2::new(5.0, 6.0)),
+            flow_edit: Some(FlowEdit {
+                folder_id: "f1".to_string(),
+                field: FlowField::Name,
+                text: "未保存".to_string(),
+            }),
+            card_rename: Some(("u1".to_string(), "未保存".to_string())),
+            ..Default::default()
+        };
+        w.clear_interaction_for_language_rebuild();
+        assert!(w.selected.is_none());
+        assert!(w.multi.is_empty());
+        assert!(w.empty_selected.is_none());
+        assert!(w.pinned_seam.is_none());
+        assert!(w.seam_press.is_none());
+        assert!(w.empty_press.is_none());
+        assert!(w.blank_press.is_none());
+        assert!(w.flow_edit.is_none());
+        assert!(w.card_rename.is_none());
+        // Not interaction state: the search text survives.
+        assert_eq!(w.search_text, "电池");
+    }
+}
+

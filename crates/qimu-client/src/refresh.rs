@@ -508,6 +508,76 @@ impl App {
         self.refresh_showroom_live();
     }
 
+    /// The display-context half of a content-language
+    /// preference change (language spec 2026-12-06 §五,
+    /// line L3): a preference change is a FULL rebuild of
+    /// the display context, not a re-render of the old one.
+    /// Fired from the one preference write
+    /// (`set_content_language_preference`) whenever the
+    /// effective preference actually moves — a same-value
+    /// re-pick never reaches here. The wall-presentation
+    /// half (covers retiring, wall lists re-reading) stays
+    /// with `on_content_language_preference_changed` and
+    /// its standing caller; this method owns the
+    /// interaction state the old display set leaves behind:
+    ///
+    /// - The shared activation target (page-reference spec
+    ///   §3.5): a seam belongs to the old display sequence
+    ///   and its neighbours may not exist in the new one,
+    ///   so seams AND card targets clear — no cross-language
+    ///   seam migration. The app clipboard is NOT cleared:
+    ///   it is application-level content, not display
+    ///   context (§十一 keeps the two states independent,
+    ///   and §五 does not list it).
+    /// - The #20.1.1 canonical face's picker sessions end
+    ///   (its head re-reads in the new preference every
+    ///   frame, so no data reload is owed there).
+    /// - The #30 wall drops its selection, its seam and
+    ///   press candidates, and its in-place editors.
+    /// - Every canonical #31 frame in the content stack —
+    ///   standing or suspended — has its session cleared
+    ///   in place (selections, the page editor with its
+    ///   unsaved buffers, the add-page drafts) and is then
+    ///   reloaded, so its pages re-resolve under the new
+    ///   preference and the reload's own preservation
+    ///   carries the CLEARED session over.
+    ///
+    /// Nothing here writes data: no entry, version,
+    /// reference or page-group order changes, and neither
+    /// the base-language order nor the language list is
+    /// touched (line L1's byte-identity stands).
+    ///
+    /// Async inventory (§八): the canonical faces read and
+    /// write synchronously through the local dispatch /
+    /// the sync REST funnel — no TaskManager submission,
+    /// no in-flight leg exists whose late landing could
+    /// overwrite the rebuilt context (the hub's kinds all
+    /// belong to the old faces, and its session generation
+    /// already voids stale landings there). No preference
+    /// generation counter is built for a channel that does
+    /// not exist.
+    pub(super) fn rebuild_display_context_for_language_change(&mut self) {
+        self.page_ref.target.clear();
+        self.index.clear_canonical_pick_session();
+        let mut unit_ids: Vec<String> = Vec::new();
+        for frame in self.content.stack.iter_mut() {
+            match frame {
+                ContentFrame::Wall(w) => {
+                    w.clear_interaction_for_language_rebuild();
+                }
+                ContentFrame::Unit(st) => {
+                    if let Some(cu) = &mut st.canonical {
+                        cu.clear_session_for_language_rebuild();
+                        unit_ids.push(st.unit_id.clone());
+                    }
+                }
+            }
+        }
+        for uid in unit_ids {
+            self.reload_canonical_frame_by_id(&uid);
+        }
+    }
+
     /// Re-read a chosen subset of the working-data lists
     /// (folders / units / indexes) from whichever face serves
     /// them — the local library, or REST in fallback mode —

@@ -800,6 +800,14 @@ impl App {
         if self.content_lang_pref.as_deref() == Some(code.as_str()) {
             return true;
         }
+        // The effective preference before the write (the
+        // stored value, or the list head standing in for
+        // it): line L3's rebuild fires only when this
+        // actually moves — writing the standing effective
+        // language for the first time changes the stored
+        // setting but not one presented page, so it must
+        // not cost the user their selections.
+        let pref_before = self.pref_lang();
         let server = self.token.is_some();
         let put = if server {
             self.call(
@@ -817,6 +825,23 @@ impl App {
         match put {
             Ok(_) => {
                 self.content_lang_pref = Some(code);
+                // A moved preference is a full display-
+                // context rebuild (language spec §五,
+                // line L3): selections, unsaved edits,
+                // drags and insertion seams of the old
+                // display set are dropped where they
+                // stand, and the canonical faces
+                // re-resolve under the new preference.
+                // This write is the one trigger — every
+                // seat that sets the preference (the
+                // toolbar's two picks, the settings
+                // card's 设为偏好, the old detail face's
+                // segctl) passes through here, so the
+                // rebuild fires exactly once per real
+                // change, whoever asked.
+                if self.pref_lang() != pref_before {
+                    self.rebuild_display_context_for_language_change();
+                }
                 true
             }
             Err(e) => {

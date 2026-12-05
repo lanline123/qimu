@@ -106,6 +106,50 @@ impl Default for IndexState {
     }
 }
 
+impl IndexState {
+    /// End the canonical face's picker sessions for a
+    /// content-language preference rebuild (language spec
+    /// 2026-12-06 §五, line L3): the module picker closes
+    /// with its pick selection, and the module-replacement
+    /// / version-change picker tickets retire — all of
+    /// them are temporary interaction state over the old
+    /// display set. The face's identity state (the open
+    /// index, the branch, which of the working / history /
+    /// pin faces stands) is NOT interaction state and
+    /// stays; the activation target and the clipboard live
+    /// on the App's PageRefState, not here.
+    pub(super) fn clear_canonical_pick_session(&mut self) {
+        self.canonical_pick_open = false;
+        self.canonical_pick_selection.clear();
+        self.canonical_replace_for = None;
+        self.canonical_version_for = None;
+    }
+}
+
+#[cfg(test)]
+mod canonical_pick_session_tests {
+    use super::*;
+
+    #[test]
+    fn language_rebuild_ends_canonical_pick_sessions() {
+        let mut st = IndexState {
+            canonical_selected_id: Some("idx-1".to_string()),
+            canonical_pick_open: true,
+            canonical_pick_selection: vec!["m1".to_string(), "m2".to_string()],
+            canonical_replace_for: Some("e1".to_string()),
+            canonical_version_for: Some("e2".to_string()),
+            ..Default::default()
+        };
+        st.clear_canonical_pick_session();
+        assert!(!st.canonical_pick_open);
+        assert!(st.canonical_pick_selection.is_empty());
+        assert!(st.canonical_replace_for.is_none());
+        assert!(st.canonical_version_for.is_none());
+        // Identity state is not interaction state.
+        assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
+    }
+}
+
 /// One frame of the index page's drill stack (design §3).
 pub(super) enum IndexFrame {
     Overview(OverviewState),
