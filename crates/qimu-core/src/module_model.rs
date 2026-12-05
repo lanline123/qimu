@@ -6,7 +6,7 @@
 //! tables remain readable during the staged cut-over, but new features must
 //! target these tables rather than extending the legacy shape.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: i64 = 1;
@@ -86,6 +86,7 @@ pub struct VersionMergeOutcome {
 
 /// Install the normalized model. Idempotent and safe to run on every open.
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
+    conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS module_model_meta (
             key TEXT PRIMARY KEY,
@@ -137,6 +138,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS module_index_live_refs_v2 (
             id TEXT PRIMARY KEY,
             index_id TEXT NOT NULL,
+            module_id TEXT NOT NULL,
             branch TEXT NOT NULL,
             commit_id TEXT NOT NULL,
             entry_position INTEGER NOT NULL CHECK(entry_position>=0),
@@ -184,9 +186,6 @@ pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite:
             return Err(rusqlite::Error::InvalidParameterName("duplicate or self merge source".into()));
         }
         let source = get_version(conn, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        if source.module_id != subject.module_id {
-            return Err(rusqlite::Error::InvalidParameterName("versions must belong to the same module".into()));
-        }
         consumed.push(id.clone());
     }
     Ok(VersionMergePlan {
@@ -221,6 +220,7 @@ pub fn merge_versions(
         drop(stmt);
 
         for (source_language_id, language) in source_langs {
+            languages += 1;
             let target_language: Option<(String,String)> = tx.query_row(
                 "SELECT id,(SELECT id FROM module_page_groups_v2 WHERE language_content_id=module_language_contents_v2.id)
                  FROM module_language_contents_v2 WHERE version_id=?1 AND language=?2",
@@ -245,7 +245,6 @@ pub fn merge_versions(
                     "INSERT INTO module_page_groups_v2(id,language_content_id) VALUES(?1,?2)",
                     params![group_id,new_language_id]
                 )?;
-                languages += 1;
                 group_id
             };
 
@@ -262,15 +261,17 @@ pub fn merge_versions(
             )))?.collect::<Result<Vec<_>,_>>()?;
             drop(page_stmt);
 
+            let mut moved_in_group = 0i64;
             for (page_id, _, hash, title, description) in source_pages {
                 tx.execute(
                     "UPDATE module_pages_v2 SET group_id=?1,position=?2 WHERE id=?3",
-                    params![target_group,start+pages as i64,page_id]
+                    params![target_group,start+moved_in_group,page_id]
                 )?;
                 // Metadata is deliberately retained; positions are rewritten
                 // sequentially in the target group's current ordering.
                 let _ = (hash,title,description);
                 pages += 1;
+                moved_in_group += 1;
             }
 
             // Preserve language-group correspondence by re-pointing endpoints
