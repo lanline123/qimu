@@ -76,7 +76,7 @@ pub(crate) struct ModuleVersionMergeReq {
     consumed_version_ids: Vec<String>,
 }
 
-fn module_for_access(st: &St, user: &UserRec, module_id: &str, cap: &str) -> Result<qimu_core::module_model::Module, (StatusCode, Json<Value>)> {
+pub(crate) fn module_for_access(st: &St, user: &UserRec, module_id: &str, cap: &str) -> Result<qimu_core::module_model::Module, (StatusCode, Json<Value>)> {
     let module = {
         let store = st.store.lock().unwrap();
         store.get_module_record(module_id).map_err(bad)?.ok_or_else(not_found)?
