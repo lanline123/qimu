@@ -154,6 +154,111 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+
+/// Create an independent draft or formal module version.
+pub fn create_version(
+    conn: &Connection,
+    module_id: &str,
+    kind: VersionKind,
+    number: Option<&str>,
+) -> rusqlite::Result<ModuleVersion> {
+    let normalized_number = match kind {
+        VersionKind::Draft => {
+            if number.is_some() {
+                return Err(rusqlite::Error::InvalidParameterName("draft versions cannot carry a number".into()));
+            }
+            None
+        }
+        VersionKind::Formal => {
+            let value = number.filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| rusqlite::Error::InvalidParameterName("formal versions require a number".into()))?;
+            Some(value.to_string())
+        }
+    };
+    let id = crate::auth::new_id("mv");
+    let created_ms = crate::auth::now_ms();
+    conn.execute(
+        "INSERT INTO module_versions_v2(id,module_id,kind,number,created_ms) VALUES(?1,?2,?3,?4,?5)",
+        params![id,module_id,kind.as_str(),normalized_number,created_ms]
+    )?;
+    Ok(ModuleVersion { id,module_id:module_id.to_string(),kind,number:normalized_number,created_ms })
+}
+
+/// Ensure the one and only language content/page group for this version.
+pub fn ensure_language_group(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+) -> rusqlite::Result<(LanguageContent,PageGroup)> {
+    let language = language.trim().to_ascii_lowercase();
+    if language.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("language is required".into()));
+    }
+    let existing: Option<(String,String)> = conn.query_row(
+        "SELECT l.id,g.id FROM module_language_contents_v2 l
+         JOIN module_page_groups_v2 g ON g.language_content_id=l.id
+         WHERE l.version_id=?1 AND l.language=?2",
+        params![version_id,language],
+        |r|Ok((r.get(0)?,r.get(1)?))
+    ).optional()?;
+    let (language_id,group_id)=if let Some(ids)=existing { ids } else {
+        let language_id=crate::auth::new_id("lc");
+        let group_id=crate::auth::new_id("pg");
+        conn.execute("INSERT INTO module_language_contents_v2(id,version_id,language) VALUES(?1,?2,?3)",
+            params![language_id,version_id,language])?;
+        conn.execute("INSERT INTO module_page_groups_v2(id,language_content_id) VALUES(?1,?2)",
+            params![group_id,language_id])?;
+        (language_id,group_id)
+    };
+    Ok((
+        LanguageContent{id:language_id,version_id:version_id.to_string(),language,page_group_id:group_id.clone()},
+        PageGroup{id:group_id,language_content_id:language_id}
+    ))
+}
+
+/// Append a page to the unique page group for one version language.
+pub fn append_page(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+    content_hash: &str,
+    title: &str,
+    description: &str,
+) -> rusqlite::Result<Page> {
+    let (_,group)=ensure_language_group(conn,version_id,language)?;
+    let position: i64=conn.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_pages_v2 WHERE group_id=?1",
+        params![group.id],|r|r.get(0)
+    )?;
+    let id=crate::auth::new_id("page");
+    conn.execute(
+        "INSERT INTO module_pages_v2(id,group_id,position,content_hash,title,description)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![id,group.id,position,content_hash,title,description]
+    )?;
+    Ok(Page{id,group_id:group.id,position,content_hash:content_hash.to_string(),title:title.to_string(),description:description.to_string()})
+}
+
+/// Register a branch-head reference in the normalized index reference
+/// registry. Historical immutable commits are intentionally not rewritten.
+pub fn register_live_index_ref(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    commit_id: &str,
+    entry_position: i64,
+    version_id: &str,
+    policy_json: &str,
+) -> rusqlite::Result<()> {
+    let version=get_version(conn,version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    conn.execute(
+        "INSERT INTO module_index_live_refs_v2(id,index_id,module_id,branch,commit_id,entry_position,version_id,policy_json)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![crate::auth::new_id("mref"),index_id,version.module_id,branch,commit_id,entry_position,version_id,policy_json]
+    )?;
+    Ok(())
+}
+
 /// Load a module version and reject malformed legacy-style combinations.
 pub fn get_version(conn: &Connection, id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     conn.query_row(
@@ -235,12 +340,12 @@ pub fn merge_versions(
             let target_group = if let Some((_, group_id)) = target_language {
                 group_id
             } else {
-                let new_language_id = format!("lc_{}", uuid_like_id());
+                let new_language_id = crate::auth::new_id("lc");
                 tx.execute(
                     "INSERT INTO module_language_contents_v2(id,version_id,language) VALUES(?1,?2,?3)",
                     params![new_language_id,plan.survivor_version_id,language]
                 )?;
-                let group_id = format!("pg_{}", uuid_like_id());
+                let group_id = crate::auth::new_id("pg");
                 tx.execute(
                     "INSERT INTO module_page_groups_v2(id,language_content_id) VALUES(?1,?2)",
                     params![group_id,new_language_id]
@@ -312,11 +417,6 @@ pub fn merge_versions(
     })
 }
 
-fn uuid_like_id() -> String {
-    use std::time::{SystemTime,UNIX_EPOCH};
-    let n=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    format!("{:032x}",n)
-}
 
 #[cfg(test)]
 mod tests {
