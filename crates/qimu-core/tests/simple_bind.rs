@@ -308,17 +308,15 @@ fn add_draft_version(
         .unwrap();
     let n = src_ver.pages.len();
     store
-        .insert_version_from_pages(
+        .insert_draft_from_pages(
             &rend.id,
-            SemVer::new(0, 0, 0),
             src_ver.basis_revision,
             "tester",
             "",
-            "draft",
             &src_ver.pages,
             &vec![String::new(); n],
             &vec![String::new(); n],
-            Some(&frag),
+            &frag,
         )
         .unwrap()
 }
