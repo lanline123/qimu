@@ -146,6 +146,22 @@ pub(crate) async fn get_module_index_branch_v2(
     Ok(Json(json!({ "branch": branch, "head": commit, "entries": entries })))
 }
 
+pub(crate) async fn list_module_index_commits_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((index_id, branch)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "read")?;
+    let store = st.store.lock().unwrap();
+    let branches = store.list_module_index_branches(&index_id).map_err(bad)?;
+    if !branches.iter().any(|(name, _)| name == &branch) {
+        return Err(not_found());
+    }
+    let commits = store.list_module_index_commits(&index_id, &branch).map_err(bad)?;
+    Ok(Json(json!({ "commits": commits })))
+}
+
 pub(crate) async fn commit_module_index_branch_v2(
     State(st): State<St>,
     headers: HeaderMap,
