@@ -78,7 +78,6 @@ pub(super) struct ShowroomState {
     /// user ruling 2026-12-04): while it is Some, the
     /// inbox wall narrows to the anchor's subtree.
     pub(super) inbox_anchor: Option<String>,
-    pub(super) library_view: usize,
     pub(super) share_source: usize,
     /// The org zone's sidebar scope filter (org slice
     /// convergence, 2026-12-04; the field keeps its name —
@@ -168,7 +167,6 @@ impl Default for ShowroomState {
             library_anchor: None,
             inbox_folder: None,
             inbox_anchor: None,
-            library_view: 0,
             share_source: 0,
             all_filter: 0,
             all_search: String::new(),

@@ -176,11 +176,8 @@ impl App {
                 }
                 TreeDomain::ShowroomLibrary => {
                     self.showroom.library_anchor = None;
-                    // Land on the all-groups presentation:
-                    // the folder's decks live in the 本地演示
-                    // group, which a single-section view may
-                    // not be showing.
-                    self.showroom.library_view = 0;
+                    // Land on the 本地演示 group header:
+                    // the folder's decks live in that group.
                     self.showroom.library_scroll = true;
                     self.showroom.stack.pop_to(0);
                 }

@@ -5,23 +5,21 @@ use super::*;
 
 impl App {
     pub(crate) fn library_view(&mut self, ui: &mut egui::Ui) {
-        let section = self.showroom.library_view;
+        // The wall always renders every source group (the
+        // sidebar's single-source filter rows were retired,
+        // user ruling 2026-12-05).
         // The unified landing's one-shot intent (user
         // ruling 2026-12-05): a library tree click lands
         // on the 本地演示 group — the one group holding
         // folder-filed decks — spent on its header below.
-        // The landing set the section to the all-groups
-        // view, so the group is on this render.
         let library_scroll = std::mem::take(&mut self.showroom.library_scroll);
         // Group emptiness, read up front (user feedback
-        // 2026-11-30): in the all-groups view (section 0) the
-        // 18px separator between two groups is added only when
-        // BOTH neighbouring groups render cards. An empty group
-        // draws nothing, so the old unconditional separators
-        // stacked up and pushed the first visible card 18/36/
-        // 54px below the page top (e.g. with an empty 收藏
-        // group). Single-group views never added separators
-        // and are unchanged.
+        // 2026-11-30): the 18px separator between two groups
+        // is added only when BOTH neighbouring groups render
+        // cards. An empty group draws nothing, so the old
+        // unconditional separators stacked up and pushed the
+        // first visible card 18/36/54px below the page top
+        // (e.g. with an empty 收藏 group).
         let fav_nonempty = !self.library_refs.is_empty();
         let cache_nonempty = !self.cache_entries.is_empty();
         let asm_nonempty = !self.my_assemblies.is_empty();
@@ -57,310 +55,302 @@ impl App {
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                if section == 0 || section == 1 {
-                    if fav_nonempty {
-                        // Source-group header (user ruling
-                        // 2026-12-05: the library wall's
-                        // groups take the shared #30 header
-                        // form; a source group has no note,
-                        // so the note slot stays empty). An
-                        // empty group still draws nothing —
-                        // the header rides on the group, it
-                        // does not resurrect it.
-                        group_header(ui, tr("收藏"), None, 0, |_| {});
-                    }
-                    self.showroom_cards(
-                        ui,
-                        &self.library_refs.clone(),
-                        |app, ui, e, width| {
-                            let item_id = s(e, "item_id");
-                            let (cover, cover_fb) = app.library_cover(&item_id);
-                            let selected = if app.showroom.multi.is_empty() {
-                                app.showroom.selected_card.as_deref()
-                                    == Some(item_id.as_str())
-                            } else {
-                                app.showroom.multi.contains(&item_id)
-                            };
-                            let cover_rect = app.showroom_card(
-                                ui,
-                                width,
-                                &app.obj_name(e, "title", None),
-                                &cover,
-                                selected,
-                                CardVariant::Normal,
-                                |app, ui| {
-                                    let pages = app
-                                        .showroom_live
-                                        .iter()
-                                        .find(|it| s(it, "id") == item_id)
-                                        .map(|it| showroom_pages(it).len() as i64)
-                                        .filter(|n| *n > 0);
-                                    card_tag_row(ui, pages, |ui| {
-                                        // Fallback
-                                        // presentation:
-                                        // the wall 缺译
-                                        // mark (user
-                                        // ruling
-                                        // 2026-12-04).
-                                        if cover_fb && !cover.is_empty() {
-                                            chip(
-                                                ui,
-                                                tr("缺译"),
-                                                egui::Color32::WHITE,
-                                                CHIP_RED_BG,
-                                            );
-                                        }
-                                        // Review mark on
-                                        // the cover
-                                        // version (user
-                                        // ruling
-                                        // 2026-12-04
-                                        // 22:38).
-                                        app.paint_review_chip_for(ui, &cover);
-                                        if s(&e, "item_kind") == "showroom"
-                                            && !app.org_online()
-                                            && !app.sr_bundle_cached(&item_id)
-                                        {
-                                            // Offline with no complete
-                                            // local bundle (T3 ruling):
-                                            // a status chip, not an
-                                            // action — opening would
-                                            // land on an empty deck.
-                                            chip(
-                                                ui,
-                                                tr("离线不可用"),
-                                                palette_color(CHIP_ORANGE_FG),
-                                                CHIP_ORANGE_BG,
-                                            );
-                                        }
-                                        let folder = s(&e, "folder");
-                                        if !folder.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(folder).small().weak(),
-                                            );
-                                        }
-                                    });
-                                },
-                            );
-                            // Prototype #3 card form: no visible
-                            // buttons on the card — single click
-                            // selects, double click opens the deck
-                            // (the plaza card's interaction, reused).
-                            // The meta the prototype folds into the
-                            // card tooltip (folder · added time)
-                            // rides the cover hover text.
-                            let folder = s(&e, "folder");
-                            let hover = if folder.is_empty() {
-                                fmt_time(i(&e, "added_ms"))
-                            } else {
-                                format!("{} · {}", folder, fmt_time(i(&e, "added_ms")))
-                            };
-                            let response = ui
-                                .interact(
-                                    cover_rect,
-                                    ui.scope_id().with(("library", &item_id)),
-                                    egui::Sense::click(),
-                                )
-                                .on_hover_text(hover);
-                            if response.double_clicked()
-                                && app.share_ref_openable(e, &item_id)
-                            {
-                                let kind = s(&e, "item_kind");
-                                let title = s(&e, "title");
-                                app.open_shared_ref(&kind, &item_id, &title);
-                            } else if response.clicked() {
-                                // The shared selection
-                                // model over this group's
-                                // own order (the refs list).
-                                let mods = ui.input(|i| i.modifiers);
-                                let order: Vec<String> = app
-                                    .library_refs
+                if fav_nonempty {
+                    // Source-group header (user ruling
+                    // 2026-12-05: the library wall's
+                    // groups take the shared #30 header
+                    // form; a source group has no note,
+                    // so the note slot stays empty). An
+                    // empty group still draws nothing —
+                    // the header rides on the group, it
+                    // does not resurrect it.
+                    group_header(ui, tr("收藏"), None, 0, |_| {});
+                }
+                self.showroom_cards(
+                    ui,
+                    &self.library_refs.clone(),
+                    |app, ui, e, width| {
+                        let item_id = s(e, "item_id");
+                        let (cover, cover_fb) = app.library_cover(&item_id);
+                        let selected = if app.showroom.multi.is_empty() {
+                            app.showroom.selected_card.as_deref()
+                                == Some(item_id.as_str())
+                        } else {
+                            app.showroom.multi.contains(&item_id)
+                        };
+                        let cover_rect = app.showroom_card(
+                            ui,
+                            width,
+                            &app.obj_name(e, "title", None),
+                            &cover,
+                            selected,
+                            CardVariant::Normal,
+                            |app, ui| {
+                                let pages = app
+                                    .showroom_live
                                     .iter()
-                                    .map(|x| s(x, "item_id"))
-                                    .collect();
-                                app.showroom.select_click(&order, &item_id, mods);
-                            }
-                        },
-                    );
-                }
-                if section == 0 || section == 2 {
-                    if section == 0 && fav_nonempty && cache_nonempty {
-                        ui.add_space(18.0);
-                    }
-                    if cache_nonempty {
-                        group_header(ui, tr("本地缓存"), None, 0, |_| {});
-                    }
-                    self.showroom_cards(
-                        ui,
-                        &self.cache_entries.clone(),
-                        |app, ui, e, width| {
-                            let key = s(&e, "key");
-                            let cover = app.cache_cover(e);
-                            let cover_rect = app.showroom_card(
-                                ui,
-                                width,
-                                &app.obj_name(e, "title", None),
-                                &cover,
-                                false,
-                                CardVariant::Normal,
-                                |app, ui| {
-                                    card_tag_row(ui, Some(i(&e, "page_count")), |ui| {
-                                        if e.get("stale").and_then(|v| v.as_bool())
-                                            == Some(true)
-                                        {
-                                            chip(
-                                                ui,
-                                                tr("已过期"),
-                                                palette_color(ROSE),
-                                                ROSE_SOFT_BG,
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    tr("正式版已更新或条目已下架"),
-                                                )
-                                                .small()
-                                                .weak(),
-                                            );
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(fmt_time(i(
-                                                &e, "cached_ms",
-                                            )))
-                                            .small()
-                                            .weak(),
-                                        );
-                                    });
-                                },
-                            );
-                            // Prototype #3 card form: no visible
-                            // buttons — double click opens the
-                            // cached deck (the card's primary
-                            // action). Cache removal lives in the
-                            // content cache list, not on this card.
-                            let response = ui.interact(
-                                cover_rect,
-                                ui.scope_id().with(("library-cache", &key)),
-                                egui::Sense::click(),
-                            );
-                            if response.double_clicked() {
-                                if let Some(item_id) = key.strip_prefix("sr_") {
-                                    app.open_deck_for_ref(
-                                        "showroom",
-                                        item_id,
-                                        &s(&e, "title"),
-                                    );
-                                } else {
-                                    app.open_cache(&key);
-                                }
-                            }
-                        },
-                    );
-                }
-                if section == 0 || section == 3 {
-                    if section == 0 && cache_nonempty && asm_nonempty {
-                        ui.add_space(18.0);
-                    }
-                    if asm_nonempty {
-                        group_header(ui, tr("我的组装"), None, 0, |_| {});
-                    }
-                    self.showroom_cards(
-                        ui,
-                        &self.my_assemblies.clone(),
-                        |app, ui, a, width| {
-                            let aid = s(&a, "id");
-                            let cover = s(&a, "cover");
-                            let variant = if app.user.is_some() {
-                                CardVariant::Mine
-                            } else {
-                                CardVariant::Normal
-                            };
-                            let cover_rect = app.showroom_card(
-                                ui,
-                                width,
-                                &s(a, "name"),
-                                &cover,
-                                false,
-                                variant,
-                                |app, ui| {
-                                    card_tag_row(ui, None, |ui| {
+                                    .find(|it| s(it, "id") == item_id)
+                                    .map(|it| showroom_pages(it).len() as i64)
+                                    .filter(|n| *n > 0);
+                                card_tag_row(ui, pages, |ui| {
+                                    // Fallback
+                                    // presentation:
+                                    // the wall 缺译
+                                    // mark (user
+                                    // ruling
+                                    // 2026-12-04).
+                                    if cover_fb && !cover.is_empty() {
                                         chip(
                                             ui,
-                                            &craft_i18n::fmt(tr("{n} 个条目"), &[("n", &i(&a, "entry_count").to_string())]),
-                                            palette_color(CHIP_GRAY_FG),
-                                            CHIP_GRAY_BG,
+                                            tr("缺译"),
+                                            egui::Color32::WHITE,
+                                            CHIP_RED_BG,
                                         );
-                                        // Review mark on
-                                        // the cover
-                                        // version (user
-                                        // ruling
-                                        // 2026-12-04
-                                        // 22:38).
-                                        app.paint_review_chip_for(ui, &cover);
+                                    }
+                                    // Review mark on
+                                    // the cover
+                                    // version (user
+                                    // ruling
+                                    // 2026-12-04
+                                    // 22:38).
+                                    app.paint_review_chip_for(ui, &cover);
+                                    if s(&e, "item_kind") == "showroom"
+                                        && !app.org_online()
+                                        && !app.sr_bundle_cached(&item_id)
+                                    {
+                                        // Offline with no complete
+                                        // local bundle (T3 ruling):
+                                        // a status chip, not an
+                                        // action — opening would
+                                        // land on an empty deck.
+                                        chip(
+                                            ui,
+                                            tr("离线不可用"),
+                                            palette_color(CHIP_ORANGE_FG),
+                                            CHIP_ORANGE_BG,
+                                        );
+                                    }
+                                    let folder = s(&e, "folder");
+                                    if !folder.is_empty() {
                                         ui.label(
-                                            egui::RichText::new(fmt_time(i(
-                                                &a, "created_ms",
-                                            )))
+                                            egui::RichText::new(folder).small().weak(),
+                                        );
+                                    }
+                                });
+                            },
+                        );
+                        // Prototype #3 card form: no visible
+                        // buttons on the card — single click
+                        // selects, double click opens the deck
+                        // (the plaza card's interaction, reused).
+                        // The meta the prototype folds into the
+                        // card tooltip (folder · added time)
+                        // rides the cover hover text.
+                        let folder = s(&e, "folder");
+                        let hover = if folder.is_empty() {
+                            fmt_time(i(&e, "added_ms"))
+                        } else {
+                            format!("{} · {}", folder, fmt_time(i(&e, "added_ms")))
+                        };
+                        let response = ui
+                            .interact(
+                                cover_rect,
+                                ui.scope_id().with(("library", &item_id)),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_text(hover);
+                        if response.double_clicked()
+                            && app.share_ref_openable(e, &item_id)
+                        {
+                            let kind = s(&e, "item_kind");
+                            let title = s(&e, "title");
+                            app.open_shared_ref(&kind, &item_id, &title);
+                        } else if response.clicked() {
+                            // The shared selection
+                            // model over this group's
+                            // own order (the refs list).
+                            let mods = ui.input(|i| i.modifiers);
+                            let order: Vec<String> = app
+                                .library_refs
+                                .iter()
+                                .map(|x| s(x, "item_id"))
+                                .collect();
+                            app.showroom.select_click(&order, &item_id, mods);
+                        }
+                    },
+                );
+                if fav_nonempty && cache_nonempty {
+                    ui.add_space(18.0);
+                }
+                if cache_nonempty {
+                    group_header(ui, tr("本地缓存"), None, 0, |_| {});
+                }
+                self.showroom_cards(
+                    ui,
+                    &self.cache_entries.clone(),
+                    |app, ui, e, width| {
+                        let key = s(&e, "key");
+                        let cover = app.cache_cover(e);
+                        let cover_rect = app.showroom_card(
+                            ui,
+                            width,
+                            &app.obj_name(e, "title", None),
+                            &cover,
+                            false,
+                            CardVariant::Normal,
+                            |app, ui| {
+                                card_tag_row(ui, Some(i(&e, "page_count")), |ui| {
+                                    if e.get("stale").and_then(|v| v.as_bool())
+                                        == Some(true)
+                                    {
+                                        chip(
+                                            ui,
+                                            tr("已过期"),
+                                            palette_color(ROSE),
+                                            ROSE_SOFT_BG,
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(
+                                                tr("正式版已更新或条目已下架"),
+                                            )
                                             .small()
                                             .weak(),
                                         );
-                                    });
-                                },
-                            );
-                            // Prototype #3 card form: no visible
-                            // buttons — double click runs the
-                            // card's only action, caching the
-                            // assembly deck locally (it then
-                            // opens from the 本地缓存 group).
-                            let response = ui.interact(
-                                cover_rect,
-                                ui.scope_id().with(("library-assembly", &aid)),
-                                egui::Sense::click(),
-                            );
-                            if response.double_clicked() {
-                                let name = s(&a, "name");
-                                // P4 sync-registered: the
-                                // assembly card's double-click
-                                // caches the deck inline (a
-                                // single POST; the verdict lands
-                                // in app.msg on the same
-                                // gesture); registered in the
-                                // P4 report.
-                                match app.call(
-                                    "POST",
-                                    &format!("/v1/assemblies/{aid}/export"),
-                                    Some(json!({ "kind": "personal" })),
-                                ) {
-                                    Ok(v) => {
-                                        if let Some(data) =
-                                            v.get("data_base64").and_then(|x| x.as_str())
-                                        {
-                                            if let Ok(bytes) = b64d(data) {
-                                                let pages = i(&v, "page_count");
-                                                app.cache_deck(&aid, &name, &bytes, pages);
-                                            }
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(fmt_time(i(
+                                            &e, "cached_ms",
+                                        )))
+                                        .small()
+                                        .weak(),
+                                    );
+                                });
+                            },
+                        );
+                        // Prototype #3 card form: no visible
+                        // buttons — double click opens the
+                        // cached deck (the card's primary
+                        // action). Cache removal lives in the
+                        // content cache list, not on this card.
+                        let response = ui.interact(
+                            cover_rect,
+                            ui.scope_id().with(("library-cache", &key)),
+                            egui::Sense::click(),
+                        );
+                        if response.double_clicked() {
+                            if let Some(item_id) = key.strip_prefix("sr_") {
+                                app.open_deck_for_ref(
+                                    "showroom",
+                                    item_id,
+                                    &s(&e, "title"),
+                                );
+                            } else {
+                                app.open_cache(&key);
+                            }
+                        }
+                    },
+                );
+                if cache_nonempty && asm_nonempty {
+                    ui.add_space(18.0);
+                }
+                if asm_nonempty {
+                    group_header(ui, tr("我的组装"), None, 0, |_| {});
+                }
+                self.showroom_cards(
+                    ui,
+                    &self.my_assemblies.clone(),
+                    |app, ui, a, width| {
+                        let aid = s(&a, "id");
+                        let cover = s(&a, "cover");
+                        let variant = if app.user.is_some() {
+                            CardVariant::Mine
+                        } else {
+                            CardVariant::Normal
+                        };
+                        let cover_rect = app.showroom_card(
+                            ui,
+                            width,
+                            &s(a, "name"),
+                            &cover,
+                            false,
+                            variant,
+                            |app, ui| {
+                                card_tag_row(ui, None, |ui| {
+                                    chip(
+                                        ui,
+                                        &craft_i18n::fmt(tr("{n} 个条目"), &[("n", &i(&a, "entry_count").to_string())]),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                    // Review mark on
+                                    // the cover
+                                    // version (user
+                                    // ruling
+                                    // 2026-12-04
+                                    // 22:38).
+                                    app.paint_review_chip_for(ui, &cover);
+                                    ui.label(
+                                        egui::RichText::new(fmt_time(i(
+                                            &a, "created_ms",
+                                        )))
+                                        .small()
+                                        .weak(),
+                                    );
+                                });
+                            },
+                        );
+                        // Prototype #3 card form: no visible
+                        // buttons — double click runs the
+                        // card's only action, caching the
+                        // assembly deck locally (it then
+                        // opens from the 本地缓存 group).
+                        let response = ui.interact(
+                            cover_rect,
+                            ui.scope_id().with(("library-assembly", &aid)),
+                            egui::Sense::click(),
+                        );
+                        if response.double_clicked() {
+                            let name = s(&a, "name");
+                            // P4 sync-registered: the
+                            // assembly card's double-click
+                            // caches the deck inline (a
+                            // single POST; the verdict lands
+                            // in app.msg on the same
+                            // gesture); registered in the
+                            // P4 report.
+                            match app.call(
+                                "POST",
+                                &format!("/v1/assemblies/{aid}/export"),
+                                Some(json!({ "kind": "personal" })),
+                            ) {
+                                Ok(v) => {
+                                    if let Some(data) =
+                                        v.get("data_base64").and_then(|x| x.as_str())
+                                    {
+                                        if let Ok(bytes) = b64d(data) {
+                                            let pages = i(&v, "page_count");
+                                            app.cache_deck(&aid, &name, &bytes, pages);
                                         }
                                     }
-                                    Err(e) => app.msg = format!("缓存失败：{e}"),
                                 }
+                                Err(e) => app.msg = format!("缓存失败：{e}"),
                             }
-                        },
-                    );
-                }
-                if section == 0 || section == 4 {
-                    if section == 0 && asm_nonempty && local_nonempty {
-                        ui.add_space(18.0);
-                    }
-                    if local_nonempty {
-                        let hdr = group_header(ui, tr("本地演示"), None, 0, |_| {});
-                        if library_scroll {
-                            ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                         }
-                    }
-                    // 本地演示: this library's own showroom rows
-                    // (local_showroom, fed by refresh_local),
-                    // folder-filtered above (local_items).
-                    self.showroom_cards(ui, &local_items, Self::showroom_local_card);
+                    },
+                );
+                if asm_nonempty && local_nonempty {
+                    ui.add_space(18.0);
                 }
+                if local_nonempty {
+                    let hdr = group_header(ui, tr("本地演示"), None, 0, |_| {});
+                    if library_scroll {
+                        ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
+                    }
+                }
+                // 本地演示: this library's own showroom rows
+                // (local_showroom, fed by refresh_local),
+                // folder-filtered above (local_items).
+                self.showroom_cards(ui, &local_items, Self::showroom_local_card);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

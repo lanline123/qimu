@@ -146,7 +146,11 @@ impl App {
                         self.showroom.folder = None;
                         self.showroom.folder_anchor = None;
                     }
-                    "library" => self.showroom.library_view = 0,
+                    // The library wall has no sidebar
+                    // selection to reset: its source rows
+                    // were retired (user ruling 2026-12-05)
+                    // and the wall always shows every group.
+                    "library" => {}
                     _ => self.showroom.share_source = 0,
                 }
             }
@@ -220,33 +224,11 @@ impl App {
                 // (No standalone new-folder editor row here:
                 // the library folder tree below renders it, the
                 // way every other folder-tree sidebar does.)
-                // Sidebar tree rows lead with an icon (prototype
-                // .tree blanket rule); the 全部 row reuses the
-                // all-applications glyph folder_tree uses for it.
-                for (idx, (label, icon)) in [
-                    ("全部", ChromeIcon::Settings),
-                    ("收藏", ChromeIcon::Folder),
-                    ("本地缓存", ChromeIcon::Cache),
-                    ("我的组装", ChromeIcon::Folder),
-                    ("本地演示", ChromeIcon::Showroom),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if tree_row(
-                        ui,
-                        self.showroom.library_view == idx,
-                        0.0,
-                        Some(icon),
-                        label,
-                        12.5,
-                    )
-                    .clicked()
-                    {
-                        self.showroom.library_view = idx;
-                        self.showroom.stack.pop_to(0);
-                    }
-                }
+                // (No source rows here either: the wall always
+                // shows every source group under its own
+                // header — the sidebar's single-source filter
+                // rows duplicated that dimension and were
+                // retired, user ruling 2026-12-05.)
                 // The library scope's folder tree (folderfix
                 // 2026-11-30): folders created by this zone's
                 // header button — and by the 全部 zone's, which
@@ -1713,8 +1695,9 @@ impl App {
     /// every zone's sources; a deck created there would
     /// have no clear home), and the completion line names
     /// the destination either way — the 明示 the plan asks
-    /// for. On the 我的 wall the view switches to 本地演示
-    /// so the new deck is on screen when the paste lands.
+    /// for. On the 我的 wall the view scrolls to the
+    /// 本地演示 group, so the new deck is on screen when
+    /// the paste lands.
     pub(super) fn paste_create_local_deck(&mut self, bytes: &[u8], from_all: bool) {
         // Whole-sequence duplicate guard (phase 2 item 3):
         // a fragment whose page sequence exactly matches an
@@ -1752,7 +1735,11 @@ impl App {
         match local.save_reordered_showroom_copy(&name, "", &refs) {
             Ok(_) => {
                 if !from_all {
-                    self.showroom.library_view = 4;
+                    // Land on the 本地演示 group (the wall
+                    // always shows every group now; the
+                    // one-shot scroll replaces the retired
+                    // single-section switch).
+                    self.showroom.library_scroll = true;
                 }
                 self.refresh_local();
                 if failed > 0 {

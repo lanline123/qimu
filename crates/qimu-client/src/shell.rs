@@ -239,7 +239,6 @@ impl App {
                 self.showroom.folder_anchor = None;
                 self.showroom.library_anchor = None;
                 self.showroom.inbox_anchor = None;
-                self.showroom.library_view = 0;
                 self.showroom.share_source = 0;
                 self.showroom.all_filter = 0;
                 self.showroom.all_search.clear();
@@ -305,7 +304,6 @@ impl App {
                     self.showroom.folder_anchor = None;
                 } else {
                     self.showroom.zone = "library".to_string();
-                    self.showroom.library_view = 0;
                 }
             }
             Page::Index => {
@@ -600,44 +598,24 @@ impl App {
                     // Zones take the 10 segment (renumber
                     // 2026-12-01; org convergence 2026-12-04;
                     // 全部 restored the same day): 全部 10 /
-                    // 组织 10 / 我的 12 / 分享 13. The 我的
-                    // and 分享 zones' sidebar sub-views dot
-                    // under their zone (12.1–12.4, 13.1–
-                    // 13.2), the org zone's scope filters dot
-                    // under it too (10.1–10.3); the 全部 row
+                    // 组织 10 / 我的 12 / 分享 13. The 分享
+                    // zone's sidebar sub-views dot under
+                    // their zone (13.1–13.2), the org zone's
+                    // scope filters dot under it too (10.1–
+                    // 10.3); the 我的 zone's source rows
+                    // were retired (user ruling 2026-12-05),
+                    // so 我的 is the bare 12. The 全部 row
                     // of a sub-view list is the zone page
                     // itself.
                     let hall = tr("演示厅");
                     let org_seg = tr("组织");
                     let (no, name, path): (&str, String, Vec<String>) =
                         match self.showroom.zone.as_str() {
-                            "library" => match self.showroom.library_view {
-                                1 => (
-                                    "12.1",
-                                    "演示厅 · 我的 · 收藏".to_string(),
-                                    vec!["演示厅".into(), "我的".into(), "收藏".into()],
-                                ),
-                                2 => (
-                                    "12.2",
-                                    "演示厅 · 我的 · 本地缓存".to_string(),
-                                    vec!["演示厅".into(), "我的".into(), "本地缓存".into()],
-                                ),
-                                3 => (
-                                    "12.3",
-                                    "演示厅 · 我的 · 我的组装".to_string(),
-                                    vec!["演示厅".into(), "我的".into(), "我的组装".into()],
-                                ),
-                                4 => (
-                                    "12.4",
-                                    "演示厅 · 我的 · 本地演示".to_string(),
-                                    vec!["演示厅".into(), "我的".into(), "本地演示".into()],
-                                ),
-                                _ => (
-                                    "12",
-                                    "演示厅 · 我的".to_string(),
-                                    vec!["演示厅".into(), "我的".into()],
-                                ),
-                            },
+                            "library" => (
+                                "12",
+                                "演示厅 · 我的".to_string(),
+                                vec!["演示厅".into(), "我的".into()],
+                            ),
                             "inbox" => match self.showroom.share_source {
                                 1 => (
                                     "13.1",
