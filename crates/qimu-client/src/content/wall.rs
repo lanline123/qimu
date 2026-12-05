@@ -349,7 +349,188 @@ impl App {
         }
     }
 
+    /// PR11 canonical #30/#31 workspace. The legacy wall remains
+    /// available behind the back action while the new module/page-group
+    /// migration proceeds. All writes use canonical module-model routes.
+    fn module_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        let modules = self.call_work("GET", "/v1/modules", None)
+            .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            if text_action(ui, "‹ 返回原模块墙", palette_color(ACCENT_DEEP), 13.0) {
+                self.content.module_workspace = false;
+                self.content.module_selected_id = None;
+                self.content.module_merge_source = None;
+            }
+            ui.add_space(12.0);
+            ui.heading("模块与版本（新基座）");
+        });
+        ui.separator();
+
+        let mut create_module = false;
+        ui.horizontal(|ui| {
+            ui.label("新模块");
+            ui.add(egui::TextEdit::singleline(&mut self.content.module_new_name)
+                .hint_text("输入模块名称").desired_width(260.0));
+            create_module = ui.button("创建模块").clicked();
+        });
+        if create_module {
+            let name = self.content.module_new_name.trim().to_string();
+            if name.is_empty() {
+                self.msg = "请先填写模块名称".to_string();
+            } else {
+                match self.call_work("POST", "/v1/modules", Some(json!({
+                    "name": name, "description": "",
+                    "group_id": self.content.import_group,
+                    "folder_id": self.content.folder_filter.clone().unwrap_or_default()
+                }))) {
+                    Ok(v) => {
+                        let id = v.get("module").map(|m| s(m, "id")).unwrap_or_default();
+                        self.content.module_new_name.clear();
+                        if !id.is_empty() { self.content.module_selected_id = Some(id); }
+                        self.msg = "模块已创建".to_string();
+                    }
+                    Err(e) => self.msg = format!("创建模块失败：{e}"),
+                }
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.columns(2, |cols| {
+            cols[0].set_min_width(260.0);
+            cols[0].heading(format!("模块列表（{}）", modules.len()));
+            egui::ScrollArea::vertical().id_salt("canonical-module-list").show(&mut cols[0], |ui| {
+                for module in &modules {
+                    let id = s(module, "id");
+                    let selected = self.content.module_selected_id.as_deref() == Some(id.as_str());
+                    let label = if selected {
+                        egui::RichText::new(s(module, "name")).strong().color(palette_color(ACCENT_DEEP))
+                    } else { egui::RichText::new(s(module, "name")) };
+                    if ui.selectable_label(selected, label).clicked() {
+                        self.content.module_selected_id = Some(id);
+                        self.content.module_merge_source = None;
+                    }
+                }
+            });
+
+            cols[1].heading("版本管理");
+            if let Some(module_id) = self.content.module_selected_id.clone() {
+                if let Some(detail) = self.call_work("GET", &format!("/v1/modules/{module_id}"), None).ok() {
+                    let module = detail.get("module").cloned().unwrap_or(Value::Null);
+                    let versions = detail.get("versions").and_then(Value::as_array).cloned().unwrap_or_default();
+                    cols[1].label(egui::RichText::new(s(&module, "name")).strong().size(17.0));
+                    cols[1].horizontal(|ui| {
+                        if ui.button("＋ 新建草稿").clicked() {
+                            match self.call_work("POST", &format!("/v1/modules/{module_id}/versions"), Some(json!({"kind":"draft"}))) {
+                                Ok(_) => self.msg = "已创建独立草稿".to_string(),
+                                Err(e) => self.msg = format!("创建草稿失败：{e}"),
+                            }
+                        }
+                        ui.label("正式化增量");
+                        egui::ComboBox::from_id_salt("canonical-version-increment")
+                            .selected_text(match self.content.module_increment.as_str() {
+                                "minor" => "大版本（Minor）", "major" => "新主版本（Major）",
+                                _ => "小版本（Patch）",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.content.module_increment, "patch".to_string(), "小版本（Patch）");
+                                ui.selectable_value(&mut self.content.module_increment, "minor".to_string(), "大版本（Minor）");
+                                ui.selectable_value(&mut self.content.module_increment, "major".to_string(), "新主版本（Major）");
+                            });
+                    });
+                    if let Some(source) = self.content.module_merge_source.clone() {
+                        cols[1].horizontal(|ui| {
+                            ui.label(format!("合并来源：{}（选择目标版本完成合并）", source));
+                            if ui.small_button("取消").clicked() { self.content.module_merge_source = None; }
+                        });
+                    }
+                    egui::ScrollArea::vertical().id_salt("canonical-version-list").show(&mut cols[1], |ui| {
+                        for (index, version) in versions.iter().enumerate() {
+                            let version_id = s(version, "id");
+                            let kind = s(version, "kind");
+                            let number = version.get("number").and_then(Value::as_str).unwrap_or("草稿");
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(if kind == "draft" { "草稿" } else { number }).strong());
+                                    ui.label(format!("位置 {}", index + 1));
+                                    if kind == "draft" && ui.button("正式化").clicked() {
+                                        match self.call_work("POST", &format!("/v1/module-versions/{version_id}/formalize"), Some(json!({
+                                            "increment": self.content.module_increment
+                                        }))) {
+                                            Ok(_) => self.msg = "草稿已正式化，版本 ID 保持不变".to_string(),
+                                            Err(e) => self.msg = format!("正式化失败：{e}"),
+                                        }
+                                    }
+                                    if kind == "draft" && ui.small_button("删除草稿").clicked() {
+                                        match self.call_work("DELETE", &format!("/v1/module-versions/{version_id}"), None) {
+                                            Ok(_) => self.msg = "草稿已删除".to_string(),
+                                            Err(e) => self.msg = format!("删除草稿失败：{e}"),
+                                        }
+                                    }
+                                    if index > 0 && ui.small_button("↑").clicked() {
+                                        let mut ids = versions.iter().map(|v| s(v, "id")).collect::<Vec<_>>();
+                                        ids.swap(index, index - 1);
+                                        let mut body = json!({"moved_version_id":version_id,"ordered_version_ids":ids});
+                                        if kind == "formal" { body["increment"] = json!(self.content.module_increment); }
+                                        match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(body)) {
+                                            Ok(_) => self.msg = "版本顺序已调整".to_string(),
+                                            Err(e) => self.msg = format!("移动版本失败：{e}"),
+                                        }
+                                    }
+                                    if index + 1 < versions.len() && ui.small_button("↓").clicked() {
+                                        let mut ids = versions.iter().map(|v| s(v, "id")).collect::<Vec<_>>();
+                                        ids.swap(index, index + 1);
+                                        let mut body = json!({"moved_version_id":version_id,"ordered_version_ids":ids});
+                                        if kind == "formal" { body["increment"] = json!(self.content.module_increment); }
+                                        match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(body)) {
+                                            Ok(_) => self.msg = "版本顺序已调整".to_string(),
+                                            Err(e) => self.msg = format!("移动版本失败：{e}"),
+                                        }
+                                    }
+                                    if self.content.module_merge_source.as_deref() == Some(version_id.as_str()) {
+                                        ui.label("待合并来源");
+                                    } else if self.content.module_merge_source.is_some() {
+                                        if ui.small_button("合并到此版本").clicked() {
+                                            let source = self.content.module_merge_source.clone().unwrap_or_default();
+                                            match self.call_work("POST", "/v1/module-versions/merge", Some(json!({
+                                                "subject_version_id": version_id, "consumed_version_ids": [source]
+                                            }))) {
+                                                Ok(_) => {
+                                                    self.content.module_merge_source = None;
+                                                    self.msg = "版本已合并；目标版本身份与版本号保留".to_string();
+                                                }
+                                                Err(e) => self.msg = format!("合并失败：{e}"),
+                                            }
+                                        }
+                                    } else if versions.len() > 1 && ui.small_button("设为合并来源").clicked() {
+                                        self.content.module_merge_source = Some(version_id.clone());
+                                    }
+                                });
+                                if let Ok(languages) = self.call_work("GET", &format!("/v1/module-versions/{version_id}/languages"), None) {
+                                    let names = languages.get("languages").and_then(Value::as_array).map(|a|
+                                        a.iter().map(|l| s(l, "language")).collect::<Vec<_>>().join("、")
+                                    ).unwrap_or_default();
+                                    ui.label(if names.is_empty() { "语言页面组：尚未创建".to_string() } else { format!("语言页面组：{names}") });
+                                }
+                                ui.label(egui::RichText::new(format!("ID：{version_id}")).small().weak());
+                            });
+                        }
+                    });
+                } else {
+                    cols[1].label("读取模块版本失败，请重试");
+                }
+            } else {
+                cols[1].label("从左侧选择一个模块，查看和管理它的独立版本");
+            }
+        });
+    }
+
     pub(crate) fn content_wall(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
+        if self.content.module_workspace {
+            self.module_workspace_ui(ui);
+            return;
+        }
         // Card drag long-press gate (user ruling 2026-11-25):
         // the folder tree's gate in the same shape — a press on
         // a card arms only after it has rested
@@ -462,9 +643,16 @@ impl App {
             // 2026-11-24): the wall is the block grid only.
             // Imports stay on the home / sidebar entries
             // (act_import_ppt is wired there).
-            if self.pick.is_none() && self.deep_source == Some(Page::Home) {
+            if self.pick.is_none() {
                 ui.horizontal(|ui| {
-                    if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
+                    if text_action(ui, "模块/版本新基座", palette_color(ACCENT_DEEP), 13.0) {
+                        self.content.module_workspace = true;
+                        self.content.module_selected_id = None;
+                        self.content.module_merge_source = None;
+                    }
+                    if self.deep_source == Some(Page::Home)
+                        && text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0)
+                    {
                         self.deep_source = None;
                         self.page = Page::Home;
                     }
