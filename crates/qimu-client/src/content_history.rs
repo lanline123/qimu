@@ -1881,7 +1881,7 @@ impl App {
                             if drop_resp.clicked() {
                                 acts.push(DetailAct::DropVersion(vid.clone()));
                             }
-                            let pub_resp = vh_btn_primary(ui, tr("发布为最新版本"));
+                            let pub_resp = vh_btn_primary(ui, tr("发布"));
                             hots.push(pub_resp.rect);
                             if pub_resp.clicked() {
                                 let added =
