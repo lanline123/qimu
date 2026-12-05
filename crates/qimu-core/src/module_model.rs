@@ -1168,24 +1168,51 @@ pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id
     let tx = conn.transaction()?;
     let versions = list_versions(&tx, module_id)?;
     let moved = versions.iter().find(|v| v.id == moved_version_id).cloned().ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let mut requested = ordered_version_ids.to_vec(); requested.sort();
-    let mut expected = versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>(); expected.sort();
+    let current_order = versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
+    let mut requested = ordered_version_ids.to_vec();
+    requested.sort();
+    let mut expected = current_order.clone();
+    expected.sort();
     if requested != expected || requested.len() != ordered_version_ids.len() {
         return Err(rusqlite::Error::InvalidParameterName("version order must be a complete permutation of this module".into()));
     }
-    match (moved.kind, increment) {
-        (VersionKind::Draft, None) => {}
-        (VersionKind::Draft, Some(_)) => return Err(rusqlite::Error::InvalidParameterName("draft versions do not receive a version-number increment".into())),
-        (VersionKind::Formal, None) => return Err(rusqlite::Error::InvalidParameterName("moving a formal version requires an increment".into())),
-        (VersionKind::Formal, Some(inc)) => {
+
+    // A drag is one moved card, not an arbitrary rewrite of the whole
+    // version list. This also distinguishes a real move from a pointer
+    // release that lands back at the card's original position.
+    let old_index = current_order.iter().position(|id| id == moved_version_id)
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let new_index = ordered_version_ids.iter().position(|id| id == moved_version_id)
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let mut expected_after_move = current_order.clone();
+    expected_after_move.remove(old_index);
+    expected_after_move.insert(new_index, moved_version_id.to_string());
+    if expected_after_move != ordered_version_ids {
+        return Err(rusqlite::Error::InvalidParameterName("version reorder must represent moving only the selected version".into()));
+    }
+    let did_move = old_index != new_index;
+
+    match (moved.kind, did_move, increment) {
+        (VersionKind::Draft, _, None) => {}
+        (VersionKind::Draft, _, Some(_)) => return Err(rusqlite::Error::InvalidParameterName("draft versions do not receive a version-number increment".into())),
+        (VersionKind::Formal, false, _) => {
+            // Dropping a card back into its original slot is not a move:
+            // neither its stable ID nor its formal number changes.
+            tx.rollback()?;
+            return get_version(conn, moved_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows);
+        }
+        (VersionKind::Formal, true, None) => return Err(rusqlite::Error::InvalidParameterName("moving a formal version requires an increment".into())),
+        (VersionKind::Formal, true, Some(inc)) => {
             let number = next_module_number(&tx, module_id, inc)?;
             tx.execute("UPDATE module_versions SET number=?2 WHERE id=?1", params![moved_version_id, number])?;
         }
     }
-    let offset = versions.len() as i64 + 1;
-    tx.execute("UPDATE module_versions SET position=position+?2 WHERE module_id=?1", params![module_id, offset])?;
-    for (position, id) in ordered_version_ids.iter().enumerate() {
-        tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1 AND module_id=?3", params![id, position as i64, module_id])?;
+    if did_move {
+        let offset = versions.len() as i64 + 1;
+        tx.execute("UPDATE module_versions SET position=position+?2 WHERE module_id=?1", params![module_id, offset])?;
+        for (position, id) in ordered_version_ids.iter().enumerate() {
+            tx.execute("UPDATE module_versions SET position=?2 WHERE id=?1 AND module_id=?3", params![id, position as i64, module_id])?;
+        }
     }
     tx.commit()?;
     get_version(conn, moved_version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
@@ -1622,6 +1649,39 @@ mod tests {
         assert_eq!(moved_draft.kind,VersionKind::Draft);
         assert_eq!(moved_draft.number,None);
         assert!(reorder_versions(&mut conn,"m",&draft.id,&draft_order,Some(Increment::Patch)).is_err());
+    }
+
+    #[test]
+    fn dropping_a_formal_version_back_into_its_original_slot_does_not_renumber_it() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let formal=formalize_version(&mut conn,&draft.id,Increment::Patch).unwrap();
+        let second_draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let second=formalize_version(&mut conn,&second_draft.id,Increment::Patch).unwrap();
+        let before=list_versions(&conn,"m").unwrap();
+        let unchanged_order=before.iter().map(|v|v.id.clone()).collect::<Vec<_>>();
+
+        let result=reorder_versions(&mut conn,"m",&formal.id,&unchanged_order,None).unwrap();
+        assert_eq!(result.id,formal.id);
+        assert_eq!(result.number,formal.number);
+        assert_eq!(list_versions(&conn,"m").unwrap().iter().map(|v|v.id.clone()).collect::<Vec<_>>(),unchanged_order);
+        assert!(reorder_versions(&mut conn,"m",&formal.id,&unchanged_order,Some(Increment::Major)).unwrap().number==formal.number);
+        assert_ne!(result.id,second.id);
+    }
+
+    #[test]
+    fn version_reorder_rejects_an_order_that_moves_a_different_card() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let a=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let b=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let c=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let order=vec![b.id.clone(),a.id.clone(),c.id.clone()];
+        assert!(reorder_versions(&mut conn,"m",&c.id,&order,None).is_err());
+        assert_eq!(list_versions(&conn,"m").unwrap().iter().map(|v|v.id.clone()).collect::<Vec<_>>(),vec![a.id,b.id,c.id]);
     }
 
     #[test]
