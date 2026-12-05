@@ -966,6 +966,7 @@ async fn main() {
         .route("/v1/modules/:id", get(get_module_v2).put(update_module_v2))
         .route("/v1/modules/:module_id/versions", post(create_module_version_v2))
         .route("/v1/module-versions/:version_id/formalize", post(formalize_module_version_v2))
+        .route("/v1/module-versions/:version_id", delete(delete_module_version_v2))
         .route("/v1/module-versions/:version_id/languages", get(list_module_languages_v2).post(ensure_module_language_v2))
         .route("/v1/module-versions/:version_id/languages/:language", delete(delete_module_language_v2))
         .route("/v1/module-versions/:version_id/correspondences", post(add_module_correspondence_v2))
