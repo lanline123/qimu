@@ -172,7 +172,7 @@ pub(super) fn dispatch(
             ("GET", ["v1", "module-indexes", index_id, "branches", branch]) => {
                 let store = local.store.lock().unwrap();
                 let branches = store.list_module_index_branches(index_id)?;
-                if !branches.iter().any(|(name, _)| name == branch) {
+                if !branches.iter().any(|(name, _)| name == *branch) {
                     return Err("分支不存在".into());
                 }
                 match store.get_module_index_branch_head(index_id, branch)? {
