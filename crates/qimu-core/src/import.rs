@@ -305,10 +305,12 @@ fn lang_marks_of<'a>(codes: impl Iterator<Item = &'a str>) -> Vec<(String, usize
 
 impl Store {
     /// Import a PPTX directly into the canonical module model. The import
-    /// creates exactly one fresh draft for this file, registers page bytes
-    /// in the shared page store, then adds independent language-group
-    /// references to those same global page identities. It deliberately
-    /// creates no legacy unit/rendition/version wrappers.
+    /// creates exactly one fresh draft for this file, registers every
+    /// slide as its own fresh page entity in the shared page store
+    /// (handover §10: no fingerprint dedup on this path — identical
+    /// slides and repeat imports still get independent entities), then
+    /// hangs canonical references on those per-slide page identities.
+    /// It deliberately creates no legacy unit/rendition/version wrappers.
     pub fn import_module_pptx(
         &mut self,
         module_id: &str,
@@ -350,7 +352,7 @@ impl Store {
                     .or_else(|| self.auto_lang_for(&full_text, true, explicit_language.is_some()))
                     .unwrap_or_else(|| "zh".to_string());
                 let fragment = singles[index].to_bytes()?;
-                let page = self.register_page(
+                let page = self.register_page_unique(
                     &slide.fingerprint,
                     &title,
                     &description,
