@@ -690,36 +690,104 @@ mod tests {
             call(&local, "POST", &["v1","module-versions",version["id"].as_str().unwrap(),"languages"], "", json!({"language":"en"}));
         }
 
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Resolution index","group_id":local.default_group_id,"folder_id":""
+        // One module may appear only once per index (task book), so
+        // the follow-latest entry and the locked entry live in two
+        // indexes over the same module; the resolution behavior under
+        // test is unchanged.
+        let index_latest = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Resolution index (latest)","group_id":local.default_group_id,"folder_id":""
         }))["index"].clone();
-        let index_id = index["id"].as_str().unwrap();
-        let commit = call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
+        let index_latest_id = index_latest["id"].as_str().unwrap().to_string();
+        let index_locked = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Resolution index (locked)","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_locked_id = index_locked["id"].as_str().unwrap().to_string();
+        let commit_latest = call(&local, "POST", &["v1","module-indexes",&index_latest_id,"branches","main","commits"], "", json!({
             "message":"first","entries":[
-                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"},
+                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
+            ]
+        }));
+        let commit_latest_id = commit_latest["commit"]["id"].as_str().unwrap().to_string();
+        let commit_locked = call(&local, "POST", &["v1","module-indexes",&index_locked_id,"branches","main","commits"], "", json!({
+            "message":"first","entries":[
                 {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
             ]
         }));
-        let commit_id = commit["commit"]["id"].as_str().unwrap().to_string();
+        let commit_locked_id = commit_locked["commit"]["id"].as_str().unwrap().to_string();
 
         // Follow-latest resolves to the greatest active formal number
         // (1.0.1); the locked entry still points at its own version.
-        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
-        assert_eq!(head["entries"][0]["version_id"], formal_b["id"]);
-        assert_eq!(head["entries"][1]["version_id"], formal_b["id"]);
+        let head_latest = call(&local, "GET", &["v1","module-indexes",&index_latest_id,"branches","main"], "", json!({}));
+        assert_eq!(head_latest["entries"][0]["version_id"], formal_b["id"]);
+        let head_locked = call(&local, "GET", &["v1","module-indexes",&index_locked_id,"branches","main"], "", json!({}));
+        assert_eq!(head_locked["entries"][0]["version_id"], formal_b["id"]);
 
-        // Consume 1.0.1 into the 1.0.0 subject. Both the branch head and
-        // the historical commit now resolve every entry to the survivor
-        // through the API; no stored reference is left unresolvable.
+        // Consume 1.0.1 into the 1.0.0 subject. Both indexes' branch
+        // heads and historical commits now resolve every entry to the
+        // survivor through the API; no stored reference is left
+        // unresolvable.
         call(&local, "POST", &["v1","module-versions","merge"], "", json!({
             "subject_version_id":formal_a["id"],"consumed_version_ids":[formal_b["id"]]
         }));
-        let head_after = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
-        assert_eq!(head_after["entries"][0]["version_id"], formal_a["id"]);
-        assert_eq!(head_after["entries"][1]["version_id"], formal_a["id"]);
-        let historical = call(&local, "GET", &["v1","module-indexes",index_id,"commits",&commit_id], "", json!({}));
-        assert_eq!(historical["entries"][0]["version_id"], formal_a["id"]);
-        assert_eq!(historical["entries"][1]["version_id"], formal_a["id"]);
+        for (index_id, commit_id) in [(&index_latest_id, &commit_latest_id), (&index_locked_id, &commit_locked_id)] {
+            let head_after = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+            assert_eq!(head_after["entries"][0]["version_id"], formal_a["id"]);
+            let historical = call(&local, "GET", &["v1","module-indexes",index_id,"commits",commit_id], "", json!({}));
+            assert_eq!(historical["entries"][0]["version_id"], formal_a["id"]);
+        }
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_index_commit_rejects_a_duplicate_module_and_stamps_entry_ids() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Uniqueness module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+
+        let draft_a = call(&local, "POST", &["v1","modules",&module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_b = call(&local, "POST", &["v1","modules",&module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        for version in [&formal_a, &formal_b] {
+            call(&local, "POST", &["v1","module-versions",version["id"].as_str().unwrap(),"languages"], "", json!({"language":"en"}));
+        }
+
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Uniqueness index","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+
+        // Two entries for the same module in one commit: rejected as a
+        // whole, with the module identified in the error.
+        let rejected = dispatch(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", &json!({
+            "message":"dup","entries":[
+                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"},
+                {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
+            ]
+        })).expect("canonical route is claimed");
+        let err = rejected.expect_err("duplicate module must be rejected");
+        assert!(err.contains(&module_id), "{err}");
+        assert!(err.contains("more than once"), "{err}");
+
+        // A single entry commits fine and comes back with a stable
+        // entry ID stamped into its payload.
+        let commit = call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
+            "message":"first","entries":[
+                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
+            ]
+        }));
+        let payload: Value = serde_json::from_str(commit["entries"][0]["entry_json"].as_str().unwrap()).unwrap();
+        let entry_id = payload["entry_id"].as_str().expect("entry_id stamped at commit");
+        assert!(!entry_id.is_empty());
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

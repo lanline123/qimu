@@ -1515,6 +1515,12 @@ pub fn create_index_branch(
 }
 
 /// Write an immutable commit and atomically move the branch head.
+///
+/// Commit-time validation (task book §索引, rulings 2026-12-06):
+/// a module may appear at most once in one commit's entry set, and a
+/// fixed (non-latest) entry may only reference an active formal version
+/// — never a draft and never a version in the recycle bin. Every entry
+/// also receives a stable entry ID (see the payload handling below).
 pub fn commit_index_entries(
     conn: &mut Connection,
     index_id: &str,
@@ -1536,10 +1542,58 @@ pub fn commit_index_entries(
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![commit_id,index_id,branch,parent,author,message,created_ms],
     )?;
+    // Stable entry IDs: an entry is born with an ID in the first commit
+    // that contains it and keeps that ID in every later head commit
+    // (reorder, policy conversion, re-anchoring) for as long as it
+    // survives. The ID lives in the entry payload next to the other
+    // embedded identity fields (module_id/version_id/language), so the
+    // head-rewriting paths that copy the payload — merge re-anchoring
+    // and the trash-time conversion — carry it without knowing about
+    // it. An incoming ID is honored only when the parent head contains
+    // it and no earlier entry in this commit claimed it; anything else
+    // (a re-added entry, an entry copied in from another index, a
+    // hand-written ID) is a new entry and receives a fresh ID, so an
+    // entry's ID ends when the entry leaves the head.
+    let parent_entry_ids: std::collections::HashSet<String> = match &parent {
+        Some(parent_id) => {
+            let mut stmt = tx.prepare(
+                "SELECT entry_json FROM module_index_entries WHERE commit_id=?1"
+            )?;
+            let rows = stmt.query_map(params![parent_id], |r| r.get::<_,String>(0))?
+                .collect::<Result<Vec<_>,_>>()?;
+            drop(stmt);
+            rows.iter().filter_map(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw).ok()
+                    .and_then(|value| value.get("entry_id")
+                        .and_then(|id| id.as_str()).map(str::to_string))
+            }).collect()
+        }
+        None => std::collections::HashSet::new(),
+    };
+    let mut seen_modules: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut claimed_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (position, entry) in entries.iter().enumerate() {
         let version = get_version(&tx,&entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if resolve_version_id(&tx,&entry.version_id)? != entry.version_id {
             return Err(rusqlite::Error::InvalidParameterName("new commits cannot add a consumed version".into()));
+        }
+        if !entry_policy_is_latest(&entry.policy_json) {
+            // A fixed entry may only reference an active formal version
+            // (rulings 2026-12-06 00:12/00:13): never a draft, never a
+            // version sitting in the recycle bin. (Consumed versions
+            // are rejected above for every entry.) Follow-latest entries
+            // only need their module to exist, which the version lookup
+            // above already establishes.
+            if version.kind != VersionKind::Formal {
+                return Err(rusqlite::Error::InvalidParameterName("fixed index entries must reference a formal version".into()));
+            }
+            if version.trashed_ms.is_some() {
+                return Err(rusqlite::Error::InvalidParameterName("fixed index entries cannot reference a version in the recycle bin".into()));
+            }
+        }
+        if !seen_modules.insert(version.module_id.clone()) {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "index entries contain module {} more than once", version.module_id)));
         }
         let language = entry.language.trim().to_ascii_lowercase();
         if language.is_empty() {
@@ -1560,6 +1614,12 @@ pub fn commit_index_entries(
         object.insert("module_id".into(),serde_json::Value::String(version.module_id.clone()));
         object.insert("version_id".into(),serde_json::Value::String(entry.version_id.clone()));
         object.insert("language".into(),serde_json::Value::String(language.clone()));
+        let entry_id = object.get("entry_id")
+            .and_then(|value| value.as_str()).map(str::to_string)
+            .filter(|id| parent_entry_ids.contains(id) && !claimed_entry_ids.contains(id))
+            .unwrap_or_else(|| crate::auth::new_id("ie"));
+        claimed_entry_ids.insert(entry_id.clone());
+        object.insert("entry_id".into(),serde_json::Value::String(entry_id));
         let _policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
         tx.execute(
@@ -3101,8 +3161,12 @@ mod tests {
     fn merge_reanchors_all_branch_heads_without_rewriting_history_or_entry_policy() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1,0),('source','ma','draft',NULL,2,1),('other','ma','formal','2.0',3,2)", []).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1),('mb','B','',2)", []).unwrap();
+        // Fixture adjusted for the commit-time rules (line O): a fixed
+        // entry may only reference a formal version, and one index may
+        // hold a module only once — so the consumed entry references a
+        // formal version and the unrelated entry belongs to module mb.
+        conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1,0),('source','ma','formal','1.5',2,1),('other','mb','formal','2.0',3,2)", []).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh'),('other-en','other','en')", []).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh'),('other-en-group','other-en')", []).unwrap();
 
@@ -3172,10 +3236,20 @@ mod tests {
         add_language_group(&conn,"f2","zh");
         let subject=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
         add_language_group(&conn,&subject.id,"zh");
-        let index_id=create_index(&mut conn,"Idx").unwrap();
-        let initial=commit_index_entries(&mut conn,&index_id,"main","tester","initial",&[
+        // One module may appear only once per index (line O), so the
+        // three entries under test live in three indexes over the same
+        // module; the merge conversion scans every branch head, so the
+        // behavior under test is unchanged.
+        let pinned_index=create_index(&mut conn,"Pinned").unwrap();
+        let pinned_initial=commit_index_entries(&mut conn,&pinned_index,"main","tester","initial",&[
             ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked","lock":"keep"}"#.into(),entry_json:r#"{"caption":"pinned"}"#.into()},
+        ]).unwrap();
+        let floating_index=create_index(&mut conn,"Floating").unwrap();
+        commit_index_entries(&mut conn,&floating_index,"main","tester","initial",&[
             ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"latest"}"#.into(),entry_json:r#"{"caption":"floating"}"#.into()},
+        ]).unwrap();
+        let untouched_index=create_index(&mut conn,"Untouched").unwrap();
+        commit_index_entries(&mut conn,&untouched_index,"main","tester","initial",&[
             ModuleIndexEntry{version_id:"f2".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:r#"{"caption":"untouched"}"#.into()},
         ]).unwrap();
 
@@ -3184,31 +3258,39 @@ mod tests {
             consumed_version_ids:vec!["f1".to_string()],
         }).unwrap();
 
-        let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
-        assert_ne!(head,initial);
+        let head=get_index_branch_head(&conn,&pinned_index,"main").unwrap().unwrap();
+        assert_ne!(head,pinned_initial);
         let entries=read_index_entries(&conn,&head).unwrap();
-        // Converted in place: same position, module, stored version_id
-        // and payload; only the policy changed to follow-latest.
+        // Converted in place: same module, stored version_id and
+        // payload; only the policy changed to follow-latest.
         assert_eq!(entries[0].version_id,"f1");
         assert_eq!(entries[0].policy_json,r#"{"mode":"latest"}"#);
         let payload: serde_json::Value=serde_json::from_str(&entries[0].entry_json).unwrap();
         assert_eq!(payload["version_id"],"f1");
         assert_eq!(payload["caption"],"pinned");
-        // The pre-existing latest entry keeps its policy, and the
-        // unrelated pin on the surviving formal version is untouched.
-        assert_eq!(entries[1].policy_json,r#"{"mode":"latest"}"#);
-        assert_eq!(entries[2].version_id,"f2");
-        assert_eq!(entries[2].policy_json,r#"{"mode":"locked"}"#);
         // Resolved reads follow the module's latest remaining formal
-        // version (f2) for both follow-latest entries — never the draft
-        // subject — while the surviving pin resolves to f2 by ID.
+        // version (f2) for the converted entry — never the draft
+        // subject.
         let resolved=read_index_entries_resolved(&conn,&head).unwrap();
         assert_eq!(resolved[0].version_id,"f2");
-        assert_eq!(resolved[1].version_id,"f2");
-        assert_eq!(resolved[2].version_id,"f2");
+        // The pre-existing latest entry keeps its policy and also
+        // resolves to f2.
+        let floating_head=get_index_branch_head(&conn,&floating_index,"main").unwrap().unwrap();
+        let floating=read_index_entries(&conn,&floating_head).unwrap();
+        assert_eq!(floating[0].policy_json,r#"{"mode":"latest"}"#);
+        let floating_resolved=read_index_entries_resolved(&conn,&floating_head).unwrap();
+        assert_eq!(floating_resolved[0].version_id,"f2");
+        // The unrelated pin on the surviving formal version is
+        // untouched and resolves to f2 by ID.
+        let untouched_head=get_index_branch_head(&conn,&untouched_index,"main").unwrap().unwrap();
+        let untouched=read_index_entries(&conn,&untouched_head).unwrap();
+        assert_eq!(untouched[0].version_id,"f2");
+        assert_eq!(untouched[0].policy_json,r#"{"mode":"locked"}"#);
+        let untouched_resolved=read_index_entries_resolved(&conn,&untouched_head).unwrap();
+        assert_eq!(untouched_resolved[0].version_id,"f2");
         // History is never rewritten: the original commit still stores
         // the locked pin on f1.
-        let history=read_index_entries(&conn,&initial).unwrap();
+        let history=read_index_entries(&conn,&pinned_initial).unwrap();
         assert_eq!(history[0].version_id,"f1");
         assert_eq!(history[0].policy_json,r#"{"mode":"locked","lock":"keep"}"#);
         assert_eq!(resolve_version_id(&conn,"f1").unwrap(),subject.id);
@@ -3245,10 +3327,12 @@ mod tests {
     #[test]
     fn draft_subject_merge_of_a_draft_still_migrates_fixed_entries() {
         // The conversion fires only when a FORMAL version is consumed.
-        // A consumed draft never carried the fixed-to-formal guarantee
-        // (stock entries pinned to drafts are a pre-existing shape the
-        // core does not police at commit time), so its entries migrate
-        // to the subject exactly as before.
+        // A consumed draft never carried the fixed-to-formal guarantee,
+        // so its entries migrate to the subject exactly as before.
+        // Such a pin is pre-existing stock only: commit-time validation
+        // (line O) refuses to create fixed entries on drafts, so the
+        // stock rows are inserted directly, exactly as an old commit
+        // would have stored them.
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
@@ -3258,9 +3342,10 @@ mod tests {
         let source=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
         add_language_group(&conn,&source.id,"zh");
         let index_id=create_index(&mut conn,"Idx").unwrap();
-        commit_index_entries(&mut conn,&index_id,"main","tester","initial",&[
-            ModuleIndexEntry{version_id:source.id.clone(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
-        ]).unwrap();
+        conn.execute("INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms) VALUES('stock-commit',?1,'main',NULL,'tester','initial',1)",rusqlite::params![index_id]).unwrap();
+        let stock_payload=format!("{{\"module_id\":\"m\",\"version_id\":\"{}\",\"language\":\"zh\",\"entry_id\":\"ie-stock\"}}",source.id);
+        conn.execute("INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json) VALUES('stock-commit',0,'m',?1,'zh','{\"mode\":\"locked\"}',?2)",rusqlite::params![source.id,stock_payload]).unwrap();
+        conn.execute("UPDATE module_index_branches SET head_commit_id='stock-commit' WHERE index_id=?1 AND name='main'",rusqlite::params![index_id]).unwrap();
 
         merge_versions(&mut conn,&VersionMergeRequest{
             subject_version_id:subject.id.clone(),
@@ -3522,16 +3607,24 @@ mod tests {
     fn trashing_converts_only_fixed_entries_pointing_at_the_trashed_version() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
-        insert_formal_version(&conn,"m","f1","1.0.0",1,0);
+        // Fixture adjusted for the one-module-per-index rule (line O):
+        // the three entries now belong to three different modules; the
+        // behavior under test — only the fixed entry pointing at the
+        // trashed version converts — is unchanged. Module m1 keeps a
+        // second formal (f1b) so f1 may be trashed at all.
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m1','M1','',1),('m2','M2','',2),('m3','M3','',3)",[]).unwrap();
+        insert_formal_version(&conn,"m1","f1","1.0.0",1,0);
         add_language_group(&conn,"f1","zh");
-        insert_formal_version(&conn,"m","f2","2.0.0",2,1);
+        insert_formal_version(&conn,"m1","f1b","1.1.0",2,1);
+        insert_formal_version(&conn,"m2","f2","2.0.0",3,2);
         add_language_group(&conn,"f2","zh");
+        insert_formal_version(&conn,"m3","f3","3.0.0",4,3);
+        add_language_group(&conn,"f3","zh");
         let index_id=create_index(&mut conn,"Idx").unwrap();
         let first=commit_index_entries(&mut conn,&index_id,"main","tester","c1",&[
             ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
             ModuleIndexEntry{version_id:"f2".into(),language:"zh".into(),policy_json:r#"{"mode":"locked","lock":"keep"}"#.into(),entry_json:"{}".into()},
-            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"latest"}"#.into(),entry_json:"{}".into()},
+            ModuleIndexEntry{version_id:"f3".into(),language:"zh".into(),policy_json:r#"{"mode":"latest"}"#.into(),entry_json:"{}".into()},
         ]).unwrap();
 
         delete_version(&mut conn,"f1").unwrap();
@@ -3547,7 +3640,7 @@ mod tests {
         assert_eq!(entries[1].version_id,"f2");
         // An already-latest entry is copied byte for byte.
         assert_eq!(entries[2].policy_json,r#"{"mode":"latest"}"#);
-        assert_eq!(entries[2].version_id,"f1");
+        assert_eq!(entries[2].version_id,"f3");
         assert_eq!(entries[2].entry_json,read_index_entries(&conn,&first).unwrap()[2].entry_json);
     }
 
@@ -4013,6 +4106,168 @@ mod tests {
         // when new formals appear.
         assert_eq!(read_index_entries_resolved_for_language(&conn, &fixed_commit, Some("en"), &[]).unwrap()[0].version_id, "v210");
         assert_eq!(read_index_entries_resolved(&conn, &fixed_commit).unwrap()[0].version_id, "v210");
+    }
+
+    fn payload_entry_id(entry: &ModuleIndexEntry) -> String {
+        let payload: serde_json::Value = serde_json::from_str(&entry.entry_json).unwrap();
+        payload["entry_id"].as_str().expect("stored entries carry an entry_id").to_string()
+    }
+
+    #[test]
+    fn commit_rejects_a_second_entry_for_the_same_module() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-dup','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "mod-dup", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        insert_formal_version(&conn, "mod-dup", "v200", "2.0.0", 2, 1);
+        add_language_group(&conn, "v200", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let err = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "v100".into(), language: "zh".into(), policy_json: r#"{"mode":"latest"}"#.into(), entry_json: "{}".into() },
+            ModuleIndexEntry { version_id: "v200".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap_err();
+        assert!(err.to_string().contains("mod-dup"), "{err}");
+        assert!(err.to_string().contains("more than once"), "{err}");
+        // The whole commit is rejected: no head, no stored commit.
+        assert_eq!(get_index_branch_head(&conn, &index_id, "main").unwrap(), None);
+        assert!(list_index_commits(&conn, &index_id, "main").unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_same_module_may_appear_in_different_indexes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        let index_a = create_index(&mut conn, "A").unwrap();
+        let index_b = create_index(&mut conn, "B").unwrap();
+        let entry = ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() };
+        let commit_a = commit_index_entries(&mut conn, &index_a, "main", "tester", "c1", &[entry]).unwrap();
+        // Even re-submitting index A's stored entry (entry ID included)
+        // into index B starts a new entry there: an ID is honored only
+        // inside the head lineage that issued it.
+        let stored_a = read_index_entries(&conn, &commit_a).unwrap()[0].clone();
+        let commit_b = commit_index_entries(&mut conn, &index_b, "main", "tester", "c1", &[stored_a]).unwrap();
+        let id_a = payload_entry_id(&read_index_entries(&conn, &commit_a).unwrap()[0]);
+        let id_b = payload_entry_id(&read_index_entries(&conn, &commit_b).unwrap()[0]);
+        assert_ne!(id_a, id_b);
+    }
+
+    #[test]
+    fn entry_ids_survive_reorder_trash_conversion_and_merge_reanchor() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m1','M1','',1),('m2','M2','',2)", []).unwrap();
+        insert_formal_version(&conn, "m1", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        insert_formal_version(&conn, "m1", "f2", "2.0.0", 2, 1);
+        add_language_group(&conn, "f2", "zh");
+        insert_formal_version(&conn, "m2", "g1", "1.0.0", 3, 2);
+        add_language_group(&conn, "g1", "zh");
+        insert_formal_version(&conn, "m2", "g2", "2.0.0", 4, 3);
+        add_language_group(&conn, "g2", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let first = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+            ModuleIndexEntry { version_id: "g1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        let first_entries = read_index_entries(&conn, &first).unwrap();
+        let id_m1 = payload_entry_id(&first_entries[0]);
+        let id_m2 = payload_entry_id(&first_entries[1]);
+        assert_ne!(id_m1, id_m2);
+
+        // Reorder: resubmitting the read-back entries in reverse order
+        // keeps each entry's ID attached to its own module.
+        let reordered = vec![first_entries[1].clone(), first_entries[0].clone()];
+        let second = commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &reordered).unwrap();
+        let second_entries = read_index_entries(&conn, &second).unwrap();
+        assert_eq!(second_entries[0].version_id, "g1");
+        assert_eq!(payload_entry_id(&second_entries[0]), id_m2);
+        assert_eq!(payload_entry_id(&second_entries[1]), id_m1);
+
+        // Trash conversion (line K2): the m1 entry converts to
+        // follow-latest in a system head commit; its ID survives in the
+        // raw read and in the resolved read alike.
+        delete_version(&mut conn, "f1").unwrap();
+        let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+        let head_entries = read_index_entries(&conn, &head).unwrap();
+        let m1_entry = head_entries.iter().find(|e| e.version_id == "f1").unwrap();
+        assert_eq!(m1_entry.policy_json, r#"{"mode":"latest"}"#);
+        assert_eq!(payload_entry_id(m1_entry), id_m1);
+        let resolved = read_index_entries_resolved(&conn, &head).unwrap();
+        let m1_resolved = resolved.iter().find(|e| {
+            let payload: serde_json::Value = serde_json::from_str(&e.entry_json).unwrap();
+            payload["module_id"] == "m1"
+        }).unwrap();
+        assert_eq!(m1_resolved.version_id, "f2");
+        assert_eq!(payload_entry_id(m1_resolved), id_m1);
+
+        // Merge re-anchoring: g1 is consumed by g2; the m2 entry moves
+        // to the survivor with its ID intact.
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: "g2".into(),
+            consumed_version_ids: vec!["g1".into()],
+        }).unwrap();
+        let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+        let head_entries = read_index_entries(&conn, &head).unwrap();
+        let m2_entry = head_entries.iter().find(|e| e.version_id == "g2").unwrap();
+        assert_eq!(payload_entry_id(m2_entry), id_m2);
+    }
+
+    #[test]
+    fn a_readded_entry_gets_a_fresh_id() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let first = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "f1".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        let id_first = payload_entry_id(&read_index_entries(&conn, &first).unwrap()[0]);
+        // Remove the entry entirely, then re-add the same module: even
+        // resubmitting the old stored entry verbatim cannot resurrect
+        // its ID, because the parent head no longer holds it.
+        let stored = read_index_entries(&conn, &first).unwrap()[0].clone();
+        commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &[]).unwrap();
+        let third = commit_index_entries(&mut conn, &index_id, "main", "tester", "c3", &[stored]).unwrap();
+        let id_third = payload_entry_id(&read_index_entries(&conn, &third).unwrap()[0]);
+        assert_ne!(id_first, id_third);
+    }
+
+    #[test]
+    fn fixed_entries_must_reference_an_active_formal_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "f1", "1.0.0", 1, 0);
+        add_language_group(&conn, "f1", "zh");
+        insert_formal_version(&conn, "m", "f2", "2.0.0", 2, 1);
+        add_language_group(&conn, "f2", "zh");
+        let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
+        add_language_group(&conn, &draft.id, "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let fixed = |version_id: &str| ModuleIndexEntry {
+            version_id: version_id.into(), language: "zh".into(),
+            policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into(),
+        };
+        // A draft cannot be pinned.
+        let err = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[fixed(&draft.id)]).unwrap_err();
+        assert!(err.to_string().contains("formal"), "{err}");
+        // An active formal version can.
+        commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &[fixed("f1")]).unwrap();
+        // Once f1 sits in the recycle bin it can no longer be pinned.
+        delete_version(&mut conn, "f1").unwrap();
+        let err = commit_index_entries(&mut conn, &index_id, "main", "tester", "c3", &[fixed("f1")]).unwrap_err();
+        assert!(err.to_string().contains("recycle bin"), "{err}");
+        // Follow-latest entries are not kind-checked: one may be stored
+        // against a draft, because resolution only needs the module.
+        let mut latest = fixed(&draft.id);
+        latest.policy_json = r#"{"mode":"latest"}"#.into();
+        commit_index_entries(&mut conn, &index_id, "main", "tester", "c4", &[latest]).unwrap();
     }
 }
 
