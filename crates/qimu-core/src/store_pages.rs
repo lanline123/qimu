@@ -117,6 +117,29 @@ impl Store {
             .ok_or_else(|| "页实体登记失败".to_string())
     }
 
+    /// Register a fresh page entity for an explicit import. Unlike
+    /// register_page, this path never reuses an existing page by
+    /// fingerprint: importing the same deck twice creates distinct page
+    /// entities, while ordinary module drag/drop continues to share ids.
+    pub fn register_page_unique(
+        &self,
+        fp: &str,
+        title: &str,
+        desc: &str,
+        single: &[u8],
+    ) -> SResult<PageRec> {
+        let id = crate::auth::new_id("page");
+        let hash = self.file_put(single)?;
+        let text_fp = page_text_fp(single);
+        let loose_fp = page_loose_fp(single);
+        self.conn.execute(
+            "INSERT INTO pages(id,fp,hash,title,desc,text_fp,loose_fp,created_ms)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![id,fp,hash,title,desc,text_fp,loose_fp,now_ms()],
+        ).map_err(db_err)?;
+        self.get_page(&id)?.ok_or_else(|| "新页面实体登记失败".to_string())
+    }
+
     /// Read a page entity, following a merge alias (phase 2,
     /// design §5.2): a merged-away page id resolves to its
     /// winner's record, so every consumer that reads pages
