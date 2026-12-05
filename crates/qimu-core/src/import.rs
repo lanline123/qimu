@@ -321,6 +321,9 @@ impl Store {
         }
         let package = Package::load(bytes)?;
         let slide_refs = pptx::slides(&package)?;
+        if slide_refs.is_empty() {
+            return Err("PPT 中没有可导入的幻灯片".to_string());
+        }
         let singles = pptx::split(&package)?;
         if singles.len() != slide_refs.len() {
             return Err("拆分页数与幻灯片数不符".to_string());
