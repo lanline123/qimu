@@ -84,7 +84,7 @@ pub struct VersionMergePlan {
     pub result_number: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionMergeOutcome {
     pub survivor_version_id: String,
     pub consumed_version_ids: Vec<String>,
