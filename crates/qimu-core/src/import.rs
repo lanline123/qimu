@@ -837,7 +837,7 @@ pub struct ModuleLazyState {
     pub state: String,
     pub error: String,
     #[serde(default)]
-    pub duplicate: Option<crate::store::IndexSeqMatch>,
+    pub duplicate: Option<crate::module_model::ModuleIndexSeqMatch>,
     pub pages: Vec<ModuleLazyPageState>,
     /// The auto-index this import's completion built, once
     /// built (mirrored onto the record before its deletion).
