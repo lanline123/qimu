@@ -685,11 +685,11 @@ impl App {
                     .cloned()
                     .collect();
                 if !unfiled.is_empty() {
-                    out.push((None, Some(tr("未分组")), None, 0, unfiled));
+                    out.push((None, Some(tr("未分组").to_string()), None, 0, unfiled));
                 }
                 out
             }
-            Some(fid) if fid.is_empty() => vec![(None, Some(tr("未分组")), None, 0, items.clone())],
+            Some(fid) if fid.is_empty() => vec![(None, Some(tr("未分组").to_string()), None, 0, items.clone())],
             Some(fid) => {
                 let set = self.folder_subtree_set("products", fid);
                 let mut out = Vec::new();
