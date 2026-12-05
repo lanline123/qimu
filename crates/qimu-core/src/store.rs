@@ -1582,10 +1582,10 @@ pub struct UnitSnapshot {
     pub trash_rows: Vec<TrashRec>,
 }
 
-/// One index entry the absorb route of a dual-route merge
+/// One index entry a whole-unit merge
 /// re-pointed at the surviving module (merge reference
 /// rebind, user model ruling 2026-12-03): when a module is
-/// absorbed, references pinned to its versions must release
+/// merged away, references pinned to its versions must release
 /// the dissolved module and re-bind to the survivor
 /// explicitly — never dangle, never merely fall back at
 /// resolution time. The migration lands as a NEW commit on
@@ -1633,10 +1633,11 @@ pub struct ShowroomPinRebind {
     pub new_version_id: String,
 }
 
-/// Every reference the absorb route of ONE dual-route
-/// merge re-pointed at the surviving module — the merge's
-/// return beside the created versions / renditions, and
-/// the composite undo / redo's rebind image: undoing the
+/// Every reference ONE whole-unit merge
+/// (`merge_unit_into_target`) re-pointed at the
+/// surviving module — the merge's return beside the
+/// moved versions / created renditions, and the
+/// composite undo / redo's rebind image: undoing the
 /// merge rolls each of these back to its old target, the
 /// redo re-points them, under the same snapshot guards as
 /// the version rows.
@@ -1663,16 +1664,6 @@ pub struct MergeRebinds {
     /// after state. The undo flips exactly these back.
     #[serde(default)]
     pub moved_renditions: Vec<RenditionRec>,
-    /// Page-binding rows the merge itself CREATED (the
-    /// simple case's direct bind writes the pair's page
-    /// bindings explicitly, user ruling 2026-12-05
-    /// 01:37 — entry resolution reads explicit binding
-    /// sets only, so a merge-born pair must stand in the
-    /// rows, not in a derivation). The undo deletes
-    /// exactly these rows; the redo re-inserts them
-    /// verbatim.
-    #[serde(default)]
-    pub created_bindings: Vec<PageBindingRec>,
     /// The use-selection rows naming the moved versions,
     /// before / after the merge (split-out image shapes):
     /// a moved version's manual in-use selection travels
@@ -1698,7 +1689,6 @@ impl MergeRebinds {
             && self.showroom_pins.is_empty()
             && self.bindings_moved.is_empty()
             && self.moved_renditions.is_empty()
-            && self.created_bindings.is_empty()
             && self.use_sel_before.is_empty()
             && self.use_sel_after.is_empty()
             && self.mounts_before.is_empty()
@@ -1773,14 +1763,14 @@ pub struct SplitVersionMove {
 }
 
 /// The whole product of one language-line split-out (user
-/// ruling 2026-12-03, the mirror of the #30 dual-route
+/// ruling 2026-12-03, the mirror of the #30 whole-unit
 /// merge): the new module's row, every version row that
 /// moved with its before / after image, the renditions the
 /// split created for mixed renditions, the renditions it
 /// re-homed whole, and the before / after images of every
 /// small record the split re-pointed (use_sel, language
 /// mounts, binding filings, index entries). One composite
-/// undo consumes exactly this record under the dual-route
+/// undo consumes exactly this record under the whole-unit
 /// merge undo's guard discipline: every recorded after
 /// image must still match the live row, or the undo
 /// refuses rather than rolling back over newer work.

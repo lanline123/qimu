@@ -1,6 +1,6 @@
 //! Coverage for the module language-line split-out
 //! (user ruling 2026-12-03, approved 17:11) — the mirror
-//! of the #30 dual-route merge: one language line of a
+//! of the #30 whole-unit merge: one language line of a
 //! module moves WHOLE into a newborn module in the same
 //! folder —
 //!
@@ -291,7 +291,7 @@ fn page_ids(ver: &qimu_core::store::VersionRec) -> Vec<String> {
 // ---------------------------------------------------------------------
 
 /// Add a published English line to `unit_id` in its OWN
-/// rendition (the dual-route merge test's construction):
+/// rendition (the whole-unit merge test's construction):
 /// a (form, "en") rendition holding a v2.0.0 built from
 /// the first two pages of `src_ver`. (2.0.0, not the
 /// 1.0.0 the zh line already holds: numbering is

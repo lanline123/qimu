@@ -1,27 +1,24 @@
 //! Coverage for the #30 card-drag merge under the
 //! MERGE MODEL of user ruling 2026-12-05
-//! 01:25/01:29/01:32 (this file's previous form covered
-//! the retired 2026-12-03 dual-route per-line judgment;
-//! its scenarios are re-asserted here under the new
-//! model, with each changed assertion's reason stated
-//! at the assertion):
+//! 01:25/01:29/01:32, as amended by the ruling of
+//! 2026-12-05 15:45 (the simple-case direct bind
+//! retired: merging and binding are two fully
+//! independent steps, and a merge NEVER writes a page
+//! binding):
 //!
-//! * ONE whole-merge judgment: the target holding
-//!   exactly one language and one version, the source
-//!   exactly one version, and the two versions'
-//!   languages differing — and only then — binds
-//!   directly: the source version MOVES into the
-//!   target's (form, source-language) rendition, stands
-//!   published at the TARGET version's number (binding
-//!   same-number), and the pair's page bindings are
-//!   written explicitly.
-//! * Every other case: ALL source versions become
-//!   drafts of the target — the ROWS move (ids, pages
-//!   and identity preserved), live rows take draft
-//!   status and lose their number, and a rendition
-//!   whose (form, language) pair the target lacks is
-//!   re-homed whole.
-//! * One Ctrl+Z reverses the whole gesture either way.
+//! * ONE road for every shape: ALL source versions
+//!   become drafts of the target — the ROWS move (ids,
+//!   pages and identity preserved), live rows take
+//!   draft status and lose their number, closed rows
+//!   keep status and number, and a rendition whose
+//!   (form, language) pair the target lacks is
+//!   re-homed whole. Not even the 1x1 unconflicted
+//!   shape (one language and one version on the
+//!   target, one version on the source, languages
+//!   differing) binds: it lands as a draft like
+//!   everything else, and binding it afterwards is a
+//!   separate explicit act.
+//! * One Ctrl+Z reverses the whole gesture.
 //!
 //! Fixtures are built through the real import path: a
 //! minimal synthetic deck (the file-layer tests' zip
@@ -31,7 +28,7 @@
 
 use qimu_core::import::ImportBlockSpec;
 use qimu_core::semver::SemVer;
-use qimu_core::store::Store;
+use qimu_core::store::{LangSwitchItem, Store};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,7 +39,7 @@ fn temp_store(tag: &str) -> (PathBuf, Store) {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "qimu-dualroute-{tag}-{}-{stamp}",
+        "qimu-mergeinto-{tag}-{}-{stamp}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -290,15 +287,16 @@ fn page_ids(ver: &qimu_core::store::VersionRec) -> Vec<String> {
 }
 
 #[test]
-fn pure_foreign_single_versions_directly_bind_at_target_number() {
-    // Was: pure_foreign_line_absorbs_as_formal_version_
-    // keeping_number — the absorb route kept the SOURCE
-    // version's number and wrote no bindings. The new
-    // model's simple case binds at the TARGET version's
-    // number (binding same-number: the pair shares one
-    // number) and writes the pair's page bindings
-    // explicitly (entry resolution reads explicit
-    // binding sets only, ruling 2026-12-05 01:37).
+fn pure_foreign_single_versions_become_a_draft_not_a_bind() {
+    // The shape that USED to bind directly (the retired
+    // simple case): a pure-English source card dragged
+    // onto a Chinese card, one version on each side.
+    // Since user ruling 2026-12-05 15:45 the merge takes
+    // the one road: the source row becomes a DRAFT of
+    // the target — it does NOT take the target version's
+    // number, and the merge writes NO page bindings;
+    // binding the pair afterwards is a separate,
+    // explicit act.
     let (_root, store) = temp_store("bind");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) = import_one_unit(
@@ -315,9 +313,10 @@ fn pure_foreign_single_versions_directly_bind_at_target_number() {
     assert!(!src_ver.semver.is_empty());
     let (tgt_id, tgt_rend_id, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
-    // Give the target its own distinct number so the
-    // same-number rule is observable: the bound source
-    // version must take THIS number, not keep its own.
+    // Give the target its own distinct number so a
+    // number transfer would be observable: the moved
+    // row must NOT take it (nor keep its own — drafts
+    // carry no number).
     store
         .renumber_version(&tgt_ver_id, SemVer::new(2, 0, 0))
         .unwrap();
@@ -328,37 +327,31 @@ fn pure_foreign_single_versions_directly_bind_at_target_number() {
 
     let snap = store.snapshot_unit(&src_id).unwrap();
     let (created, created_rends, rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1, "one version moved");
-    let bound = &created[0];
-    // Identity: the moved row IS the source version —
-    // the old absorb route BORN a new row with a new id.
-    assert_eq!(bound.id, src_ver_id);
-    assert_eq!(bound.status, "normal");
-    assert_eq!(
-        bound.semver, tgt_ver.semver,
-        "binding same-number: the pair shares the target version's number"
+    let moved = &created[0];
+    // Identity: the moved row IS the source version.
+    assert_eq!(moved.id, src_ver_id);
+    assert_eq!(moved.status, "draft", "the moved row lands as a draft");
+    assert!(
+        moved.semver.is_empty(),
+        "a draft carries no number — not the target's, not its own"
     );
-    assert_eq!(bound.lang, "en");
-    assert_eq!(page_ids(bound), page_ids(&src_ver));
-    // The bind created the target's (form, en) rendition
-    // and the version lives in it.
+    assert_eq!(moved.lang, "en");
+    assert_eq!(page_ids(moved), page_ids(&src_ver));
+    // The merge created the target's (form, en)
+    // rendition and the draft lives in it.
     assert_eq!(created_rends.len(), 1);
     assert_eq!(created_rends[0].unit_id, tgt_id);
     assert_eq!(created_rends[0].lang, "en");
-    assert_eq!(bound.rendition_id, created_rends[0].id);
-    // The pair's page bindings stand EXPLICITLY (the
-    // old absorb route wrote none): page by page in
-    // position order over the overlap (2 of 3 pages).
-    let bindings = store.list_page_bindings(&tgt_id).unwrap();
-    assert_eq!(bindings.len(), 2, "the overlap binds page by page");
-    for (i, b) in bindings.iter().enumerate() {
-        assert_eq!(b.from_version_id, src_ver_id);
-        assert_eq!(b.to_version_id, tgt_ver_id);
-        assert_eq!(b.from_slot, i as i64);
-        assert_eq!(b.to_slot, i as i64);
-    }
+    assert_eq!(moved.rendition_id, created_rends[0].id);
+    // NO page bindings were written: merging is not
+    // binding (user ruling 2026-12-05 15:45).
+    assert!(
+        store.list_page_bindings(&tgt_id).unwrap().is_empty(),
+        "a merge writes no page bindings"
+    );
     // The source dissolved; the target's own version is
     // untouched in its own rendition.
     assert!(store.get_unit(&src_id).is_err());
@@ -368,14 +361,14 @@ fn pure_foreign_single_versions_directly_bind_at_target_number() {
 
     // One undo reverses the whole gesture: the moved row
     // returns to the source with its OWN number and
-    // status, the created rendition and bindings go, the
+    // status, the created rendition goes, the
     // source comes back whole.
     let created_snaps: Vec<_> = created
         .iter()
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .undo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_ok());
     let restored = store.get_version(&src_ver_id).unwrap();
@@ -385,29 +378,77 @@ fn pure_foreign_single_versions_directly_bind_at_target_number() {
         restored.semver, src_ver.semver,
         "undo restores the source version's own number"
     );
-    assert!(
-        store.list_page_bindings(&tgt_id).unwrap().is_empty(),
-        "the created bindings go with the undo"
-    );
+    assert!(store.list_page_bindings(&tgt_id).unwrap().is_empty());
     assert_eq!(
         store.list_renditions(&tgt_id).unwrap().len(),
         tgt_rends_before,
         "the created rendition goes with the undo"
     );
 
-    // Redo: the bind re-applies — same row, target's
-    // number, twin rendition, bindings re-created;
+    // Redo: the draft move re-applies — same row, draft
+    // again in the twin rendition, still no bindings;
     // source dissolved again.
     store
-        .redo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .redo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_err());
     let back = store.get_version(&src_ver_id).unwrap();
-    assert_eq!(back.status, "normal");
-    assert_eq!(back.semver, tgt_ver.semver);
+    assert_eq!(back.status, "draft");
+    assert!(back.semver.is_empty());
     assert_eq!(back.lang, "en");
     assert_eq!(back.rendition_id, created_rends[0].id);
-    assert_eq!(store.list_page_bindings(&tgt_id).unwrap().len(), 2);
+    assert!(store.list_page_bindings(&tgt_id).unwrap().is_empty());
+}
+
+/// The direct assertion of the 2026-12-05 15:45
+/// ruling: in the canonical 1x1 unconflicted shape
+/// (target one language / one version, source one
+/// version, languages differing) the merge's binding
+/// behavior is ZERO — no binding rows appear, and
+/// language switching across the pair reports the
+/// counterpart MISSING, exactly as for two versions
+/// nobody ever bound.
+#[test]
+fn one_by_one_unconflicted_merge_writes_no_bindings() {
+    let (_root, store) = temp_store("nobind");
+    let group = store.create_group("G").unwrap();
+    let (src_id, _sr, src_ver_id) = import_one_unit(
+        &store,
+        &group.id,
+        "src.pptx",
+        &["Source one", "Source two"],
+    );
+    let src_ver = store.get_version(&src_ver_id).unwrap();
+    let src_ver = store.set_version_language(&src_ver.id, "en").unwrap();
+    assert_eq!(src_ver.status, "normal");
+    let (tgt_id, _tr, tgt_ver_id) =
+        import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
+
+    let (_created, _rends, _rebinds) = store
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
+        .unwrap();
+    assert!(store.get_unit(&src_id).is_err());
+    assert!(
+        store.list_page_bindings(&tgt_id).unwrap().is_empty(),
+        "the 1x1 merge writes zero page bindings"
+    );
+    // And the pair does not behave as bound either:
+    // switching the target's Chinese version to English
+    // finds no counterpart — the moved English draft
+    // stands unbound until an explicit binding act.
+    let out = store.lang_switch_resolve(
+        &[LangSwitchItem {
+            version_id: tgt_ver_id.clone(),
+            pages: None,
+            follow_latest: false,
+        }],
+        "en",
+    );
+    assert_eq!(
+        out.entries[0].state, "missing",
+        "an unbound pair must not switch as bound: {:?}",
+        out.entries[0]
+    );
 }
 
 #[test]
@@ -415,10 +456,12 @@ fn mixed_source_all_versions_become_drafts() {
     // Was: mixed_source_routes_each_line_and_one_undo_
     // reverses_both — the zh line collided into a born
     // draft and the en line absorbed as a formal version.
-    // The new model makes ONE judgment for the whole
-    // gesture: the source holds TWO versions, so there
-    // is no direct bind — every version becomes a draft,
-    // by identity.
+    // The merge model takes ONE road for the whole
+    // gesture: every version becomes a draft, by
+    // identity (the source holding TWO versions is not
+    // what decides it — since user ruling 2026-12-05
+    // 15:45 even a single-version source lands as
+    // drafts; nothing binds and nothing formalizes).
     let (_root, store) = temp_store("mixed");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, zh_ver_id) = import_one_unit(
@@ -464,7 +507,7 @@ fn mixed_source_all_versions_become_drafts() {
 
     let snap = store.snapshot_unit(&src_id).unwrap();
     let (created, created_rends, rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2, "both source versions moved");
     // The Chinese row moved into the target's own zh
@@ -507,7 +550,7 @@ fn mixed_source_all_versions_become_drafts() {
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .undo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_ok());
     let zh_back = store.get_version(&zh_ver_id).unwrap();
@@ -523,7 +566,7 @@ fn mixed_source_all_versions_become_drafts() {
 
     // Redo re-applies the draft move.
     store
-        .redo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .redo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_err());
     assert_eq!(store.get_version(&zh_ver_id).unwrap().status, "draft");
@@ -552,7 +595,7 @@ fn same_language_drag_moves_the_row_as_a_draft() {
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
 
     let (created, created_rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1);
     assert!(
@@ -577,10 +620,10 @@ fn same_language_drag_moves_the_row_as_a_draft() {
 fn working_draft_of_foreign_line_becomes_a_draft_too() {
     // Was: working_draft_of_foreign_line_formalizes_
     // beside_its_absorbed_head (the 2026-12-03 18:51
-    // option-B formalization). The new model knows no
+    // option-B formalization). The merge model knows no
     // per-line routing: a source holding TWO live rows
     // (the published head and its working draft) takes
-    // the else branch — BOTH rows become drafts of the
+    // the one road — BOTH rows become drafts of the
     // target, by identity; nothing is formalized by a
     // drag anymore.
     let (_root, store) = temp_store("workguard");
@@ -598,7 +641,7 @@ fn working_draft_of_foreign_line_becomes_a_draft_too() {
 
     let snap = store.snapshot_unit(&src_id).unwrap();
     let (created, created_rends, rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2, "both live rows moved");
     assert!(
@@ -625,7 +668,7 @@ fn working_draft_of_foreign_line_becomes_a_draft_too() {
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .undo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     let back_head = store.get_version(&ver.id).unwrap();
     assert_eq!(back_head.status, "normal");

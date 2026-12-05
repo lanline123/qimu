@@ -1035,14 +1035,15 @@ impl LocalStore {
         store.redo_merge_new_draft(source, created, rebinds)
     }
 
-    /// Dual-route card merge (user ruling 2026-12-03):
-    /// the undo deletes every version the gesture created
-    /// (drafts and absorbed formal versions alike), drops
-    /// the renditions the absorb route created once they
-    /// stand empty, and resurrects the source; the redo
-    /// re-creates the renditions, re-inserts the versions
-    /// verbatim and dissolves the source again.
-    pub fn undo_merge_dual_route(
+    /// Whole-unit card merge (merge model of user
+    /// ruling 2026-12-05): the undo moves every version
+    /// the gesture moved back to the source, drops the
+    /// renditions the merge created once they stand
+    /// empty, and resurrects the source; the redo
+    /// re-creates the renditions, returns the versions
+    /// to their after-images and dissolves the source
+    /// again.
+    pub fn undo_merge_into_target(
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
@@ -1050,10 +1051,10 @@ impl LocalStore {
         rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.undo_merge_dual_route(source, created, created_renditions, rebinds)
+        store.undo_merge_into_target(source, created, created_renditions, rebinds)
     }
 
-    pub fn redo_merge_dual_route(
+    pub fn redo_merge_into_target(
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
@@ -1061,7 +1062,7 @@ impl LocalStore {
         rebinds: &MergeRebinds,
     ) -> Result<(), String> {
         let store = self.store.lock().unwrap();
-        store.redo_merge_dual_route(source, created, created_renditions, rebinds)
+        store.redo_merge_into_target(source, created, created_renditions, rebinds)
     }
 
     /// Language-line split-out (user ruling 2026-12-03):
@@ -1086,8 +1087,8 @@ impl LocalStore {
         store.redo_split_out_language_line(record)
     }
 
-    /// One rendition row by id (the dual-route merge's
-    /// undo capture: the renditions the absorb route
+    /// One rendition row by id (the whole-unit merge's
+    /// undo capture: the renditions the merge
     /// created, taken right after the merge landed).
     pub fn undo_snapshot_rendition(&self, rendition_id: &str) -> Option<RenditionRec> {
         let store = self.store.lock().unwrap();

@@ -119,22 +119,15 @@ impl App {
         }
     }
 
-    /// Perform a card drag's merge, dual-route form
-    /// (user ruling 2026-12-03; see
-    /// Store::merge_unit_dual_route): each source language
-    /// line is judged against the target's languages — a
-    /// colliding line is born as a NEW unnumbered draft
-    /// of the target, stamped with its own line's
-    /// language (an unpublished line in a language the
-    /// target DOES speak likewise), while a line in a
-    /// language the target does not speak is born whole
-    /// as a formal version of the target — a published
-    /// one keeping its number, an unpublished one
-    /// formalized by the drag and numbered through the
-    /// binding same-number channel (user ruling
-    /// 2026-12-03 18:51) — standing as the block's
-    /// counterpart version of that language. The source
-    /// dissolves
+    /// Perform a card drag's merge (merge model of user
+    /// ruling 2026-12-05; see
+    /// Store::merge_unit_into_target): EVERY version row
+    /// of the source MOVES into the target as a draft —
+    /// the rows themselves, ids and pages intact, live
+    /// rows unnumbered — whatever the two modules'
+    /// shapes; the merge never binds (binding is a
+    /// separate, explicit step) and never formalizes.
+    /// The source dissolves
     /// (the source does NOT go to the trash; what moved
     /// was the reference layer, and its page entities stay
     /// in the page store). Nothing the target already
@@ -157,10 +150,9 @@ impl App {
         // Undo snapshot (Ctrl+Z): the source unit's full
         // pre-image (the merge dissolves it). No target
         // pre-image is taken — the merge touches no target
-        // row, so the undo's target side is the created
-        // versions' own post-images (one per source
-        // language line since 2026-12-03) plus the
-        // renditions the absorb route created, grabbed
+        // row, so the undo's target side is the moved
+        // versions' own post-images plus the renditions
+        // the merge created in the target, grabbed
         // after the call. If any snapshot is unavailable
         // the merge still runs — it simply records no
         // undo entry.
@@ -170,23 +162,11 @@ impl App {
             .and_then(|l| l.undo_snapshot_unit(source));
         let merge_resp = self.call_work(
             "POST",
-            &format!("/v1/units/{target}/merge-dual-route"),
+            &format!("/v1/units/{target}/merge-into-target"),
             Some(json!({ "source_id": source })),
         );
         match merge_resp {
             Ok(v) => {
-                // A moved row at formal status means the
-                // merge took the direct-bind case (the one
-                // whole-merge judgment of the 2026-12-05
-                // model); every other case turned the
-                // source's versions into drafts of the
-                // target — the confirmation message says
-                // which happened.
-                let absorbed = v
-                    .get("versions")
-                    .and_then(|vs| vs.as_array())
-                    .map(|arr| arr.iter().any(|ver| s(ver, "status") == "normal"))
-                    .unwrap_or(false);
                 if let (Some(local), Some(src_snap)) = (self.local.clone(), undo_snap) {
                     let created_ids: Vec<String> = v
                         .get("versions")
@@ -232,7 +212,7 @@ impl App {
                     {
                         self.push_undo(
                             format!("并入页面到《{target_name}》"),
-                            UndoAction::MergeDualRoute {
+                            UndoAction::MergeIntoTarget {
                                 target_id: target.to_string(),
                                 source: src_snap,
                                 created: created_snaps,
@@ -242,14 +222,12 @@ impl App {
                         );
                     }
                 }
-                self.msg = if absorbed {
-                    craft_i18n::fmt(tr("已并入《{target}》"), &[("target", &target_name)])
-                } else {
-                    craft_i18n::fmt(
-                        tr("已并入《{target}》，其版本已转为草稿"),
-                        &[("target", &target_name)],
-                    )
-                };
+                // One road, one message: every moved
+                // version became a draft of the target.
+                self.msg = craft_i18n::fmt(
+                    tr("已并入《{target}》，其版本已转为草稿"),
+                    &[("target", &target_name)],
+                );
                 // The source unit is gone: prune it from the
                 // selection so the deck bar never counts a
                 // dissolved card.

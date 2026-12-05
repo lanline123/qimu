@@ -2,27 +2,22 @@
 //! UNPUBLISHED source rows (this file's previous form
 //! covered the retired 2026-12-03 18:51 formalize
 //! route, under which a foreign line's draft was
-//! formalized by the drag):
+//! formalized by the drag; the form after that bound a
+//! lone live draft directly, under the simple case
+//! retired by user ruling 2026-12-05 15:45):
 //!
-//! * The counting caliber of the one whole-merge
-//!   judgment counts LIVE rows (normal / draft /
-//!   working, not trashed); recalled and rejected rows
-//!   are closed business. A source whose only LIVE row
-//!   is a working or parked draft therefore meets the
-//!   simple case when the target holds one published
-//!   version of another language: the draft binds
-//!   directly — it becomes the target version's
-//!   counterpart, published at the target's number,
-//!   with explicit page bindings — while its recalled
-//!   head moves along as recalled history.
-//! * With two or more live rows there is no bind: a
-//!   parked draft becomes a draft of the target like
-//!   everything else (nothing is formalized by a drag
-//!   in the else branch).
+//! * A source whose only LIVE row is a working or
+//!   parked draft — its published head recalled, closed
+//!   business that counts for nothing — lands that
+//!   draft as a parked draft of the target: the drag
+//!   never publishes it, never numbers it and never
+//!   binds it, while its recalled head moves along as
+//!   recalled history.
+//! * A parked draft among several live rows becomes a
+//!   draft of the target like everything else
+//!   (nothing is formalized by a drag, ever).
 //! * A same-language working draft still lands as a
-//!   draft with its head (the fence survives, now as a
-//!   consequence of the one judgment rather than a
-//!   per-line rule).
+//!   draft with its head.
 //!
 //! Fixtures are built through the real import path: a
 //! minimal synthetic deck (the file-layer tests' zip
@@ -43,7 +38,7 @@ fn temp_store(tag: &str) -> (PathBuf, Store) {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "qimu-dualroute-{tag}-{}-{stamp}",
+        "qimu-mergeinto-{tag}-{}-{stamp}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -294,19 +289,19 @@ use qimu_core::store::LangSwitchItem;
 
 /// A module whose only LIVE line is an English
 /// working draft (its published head recalled — closed
-/// business, outside the count) dragged onto a Chinese
-/// module: the one judgment sees ONE source version,
-/// so the draft BINDS directly — it becomes the target
-/// version's counterpart at the target's number, with
-/// explicit page bindings — and the recalled head
-/// moves along as recalled history. (Was:
+/// business) dragged onto a Chinese module: since the
+/// simple case was retired (user ruling 2026-12-05
+/// 15:45) the draft does NOT bind and is NOT
+/// published by the drag — it lands as a parked draft
+/// of the target, and the recalled head moves along
+/// as recalled history. (Was:
 /// pure_foreign_working_draft_formalizes_with_
 /// counterpart_number — the formalize route born a NEW
-/// row; the bind moves the draft row itself, and the
-/// moved set now includes the recalled head, which the
+/// row; the merge moves the draft row itself, and the
+/// moved set includes the recalled head, which the
 /// candidate-based routes never carried.)
 #[test]
-fn lone_working_draft_directly_binds_as_counterpart() {
+fn lone_working_draft_becomes_a_draft_not_a_bind() {
     let (_root, store) = temp_store("purework");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, ver_id) =
@@ -325,40 +320,39 @@ fn lone_working_draft_directly_binds_as_counterpart() {
 
     let snap = store.snapshot_unit(&src_id).unwrap();
     let (created, created_rends, rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
-    assert_eq!(created.len(), 2, "both rows move — the draft binds, the recalled head follows");
-    let bound = created.iter().find(|v| v.id == working.id).unwrap();
+    assert_eq!(created.len(), 2, "both rows move — the draft as a draft, the recalled head as history");
+    let moved = created.iter().find(|v| v.id == working.id).unwrap();
     assert_eq!(
-        bound.status, "normal",
-        "the lone live draft becomes the target version's counterpart"
+        moved.status, "draft",
+        "the lone live draft lands as a parked draft — the drag publishes nothing"
     );
-    assert_eq!(bound.lang, "en");
-    assert_eq!(
-        bound.semver, tgt_ver.semver,
-        "binding same-number: the target counterpart's number"
+    assert_eq!(moved.lang, "en");
+    assert!(
+        moved.semver.is_empty(),
+        "the moved draft does NOT take the target version's number"
     );
-    assert_eq!(page_ids(bound), page_ids(&working));
+    assert_eq!(page_ids(moved), page_ids(&working));
     assert_eq!(created_rends.len(), 1);
-    assert_eq!(bound.rendition_id, created_rends[0].id);
+    assert_eq!(moved.rendition_id, created_rends[0].id);
     // The recalled head moved as history: still
     // recalled, its own number kept — and it lands in
-    // the same English twin as the bound row (a
+    // the same English twin as the moved draft (a
     // colliding rendition's rows move by their own
     // effective language, and the head's stamp is en).
     let head = created.iter().find(|v| v.id == ver.id).unwrap();
     assert_eq!(head.status, "recalled");
     assert_eq!(head.semver, ver.semver);
     assert_eq!(head.rendition_id, created_rends[0].id);
-    // The pair's page bindings stand explicitly (the
-    // formalize route wrote none).
-    assert_eq!(store.list_page_bindings(&tgt_id).unwrap().len(), 2);
+    // NO page bindings: merging is not binding.
+    assert!(store.list_page_bindings(&tgt_id).unwrap().is_empty());
     assert!(store.get_unit(&src_id).is_err());
 
-    // Language switching reaches the counterpart at
-    // once, through the explicit bindings: resolving
-    // the target's Chinese head to English lands on the
-    // bound version as its home.
+    // Language switching does NOT reach the moved
+    // draft as a counterpart (no binding rows stand):
+    // resolving the target's Chinese head to English
+    // reports the counterpart missing.
     let out = store.lang_switch_resolve(
         &[LangSwitchItem {
             version_id: tgt_ver_id.clone(),
@@ -367,11 +361,10 @@ fn lone_working_draft_directly_binds_as_counterpart() {
         }],
         "en",
     );
-    assert_eq!(out.entries[0].state, "bound");
     assert_eq!(
-        out.entries[0].home.as_ref().unwrap().version_id,
-        bound.id,
-        "the bound version is the switch's counterpart home"
+        out.entries[0].state, "missing",
+        "an unbound draft is no switch counterpart: {:?}",
+        out.entries[0]
     );
 
     // One undo reverses the gesture: the source comes
@@ -383,31 +376,31 @@ fn lone_working_draft_directly_binds_as_counterpart() {
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .undo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_ok());
-    let bound_back = store.get_version(&bound.id).unwrap();
-    assert_eq!(bound_back.status, "working");
-    assert_eq!(bound_back.rendition_id, src_rend_id);
+    let moved_back = store.get_version(&moved.id).unwrap();
+    assert_eq!(moved_back.status, "working");
+    assert_eq!(moved_back.rendition_id, src_rend_id);
     let back = store.working_version(&src_rend_id).unwrap();
     assert_eq!(back.map(|w| w.id), Some(working.id.clone()));
     assert_eq!(store.get_version(&ver.id).unwrap().status, "recalled");
     assert!(store.list_page_bindings(&tgt_id).unwrap().is_empty());
 
-    // Redo re-applies: same row, counterpart again.
+    // Redo re-applies: same row, a draft again.
     store
-        .redo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .redo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_err());
-    let bound_fwd = store.get_version(&bound.id).unwrap();
-    assert_eq!(bound_fwd.status, "normal");
-    assert_eq!(bound_fwd.semver, tgt_ver.semver);
-    assert_eq!(bound_fwd.lang, "en");
+    let moved_fwd = store.get_version(&moved.id).unwrap();
+    assert_eq!(moved_fwd.status, "draft");
+    assert!(moved_fwd.semver.is_empty());
+    assert_eq!(moved_fwd.lang, "en");
 }
 
 /// A mixed source — a published Chinese line plus an
-/// English line whose head is a PARKED draft: TWO live
-/// rows, so no bind — both become drafts of the target,
+/// English line whose head is a PARKED draft: both
+/// become drafts of the target like everything else,
 /// the English one in its re-homed rendition. (Was:
 /// mixed_source_english_parked_draft_formalizes_while_
 /// chinese_drafts — the English draft formalized under
@@ -454,7 +447,7 @@ fn mixed_source_parked_draft_becomes_a_draft_too() {
 
     let snap = store.snapshot_unit(&src_id).unwrap();
     let (created, created_rends, rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2, "both live rows moved");
     // Chinese row: a draft in the target's lead
@@ -464,8 +457,8 @@ fn mixed_source_parked_draft_becomes_a_draft_too() {
     assert!(draft.semver.is_empty());
     assert_eq!(draft.rendition_id, tgt_rend_id);
     assert_eq!(page_ids(draft), page_ids(&zh_ver));
-    // English parked draft: still a draft (nothing
-    // formalizes in the else branch), in its RE-HOMED
+    // English parked draft: still a draft (a drag
+    // formalizes nothing), in its RE-HOMED
     // rendition — so no rendition was created.
     let en = created.iter().find(|v| v.id == parked.id).unwrap();
     assert_eq!(en.status, "draft");
@@ -483,7 +476,7 @@ fn mixed_source_parked_draft_becomes_a_draft_too() {
         .map(|v| store.snapshot_version_row(&v.id).unwrap())
         .collect();
     store
-        .undo_merge_dual_route(&snap, &created_snaps, &created_rends, &rebinds)
+        .undo_merge_into_target(&snap, &created_snaps, &created_rends, &rebinds)
         .unwrap();
     assert!(store.get_unit(&src_id).is_ok());
     let parked_back = store.get_version(&parked.id).unwrap();
@@ -496,11 +489,16 @@ fn mixed_source_parked_draft_becomes_a_draft_too() {
 }
 
 /// A module whose only LIVE row is a parked English
-/// draft (its imported head recalled): the draft binds
-/// directly, exactly like the working-draft case.
-/// (Was: pure_foreign_parked_draft_formalizes.)
+/// draft (its imported head recalled): the draft stays
+/// a draft, exactly like the working-draft case — the
+/// drag neither binds nor publishes it. Its English
+/// rendition is re-homed whole into the target (the
+/// target holds no (form, en) pair), and the recalled
+/// head moves as history into the target's own
+/// rendition. (Was: pure_foreign_parked_draft_
+/// formalizes.)
 #[test]
-fn lone_parked_draft_directly_binds_as_counterpart() {
+fn lone_parked_draft_stays_a_draft() {
     let (_root, store) = temp_store("purepark");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, ver_id) =
@@ -531,29 +529,38 @@ fn lone_parked_draft_directly_binds_as_counterpart() {
     // Recall the imported head: the parked English
     // draft is the module's only LIVE row.
     store.set_version_status(&ver.id, "recalled").unwrap();
-    let (tgt_id, _tr, tgt_ver_id) =
+    let (tgt_id, tgt_rend_id, _tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
-    let tgt_ver = store.get_version(&tgt_ver_id).unwrap();
 
     let (created, created_rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
-    assert_eq!(created.len(), 2, "the parked draft binds; the recalled head moves as history");
-    let bound = created.iter().find(|v| v.id == parked.id).unwrap();
-    assert_eq!(bound.status, "normal");
-    assert_eq!(bound.lang, "en");
-    assert_eq!(bound.semver, tgt_ver.semver);
-    assert_eq!(page_ids(bound), page_ids(&parked));
-    assert_eq!(created_rends.len(), 1);
-    assert_eq!(bound.rendition_id, created_rends[0].id);
+    assert_eq!(created.len(), 2, "the parked draft stays a draft; the recalled head moves as history");
+    let moved = created.iter().find(|v| v.id == parked.id).unwrap();
+    assert_eq!(moved.status, "draft");
+    assert_eq!(moved.lang, "en");
+    assert!(moved.semver.is_empty());
+    assert_eq!(page_ids(moved), page_ids(&parked));
+    // The English rendition was RE-HOMED whole (the
+    // target holds no (form, en) pair): no rendition
+    // was created, and the draft still lives in it.
+    assert!(created_rends.is_empty());
+    assert_eq!(moved.rendition_id, en_rend.id);
+    assert_eq!(store.get_rendition(&en_rend.id).unwrap().unit_id, tgt_id);
+    // The recalled head: status and number intact, in
+    // the target's own (form, zh) rendition.
+    let head = created.iter().find(|v| v.id == ver.id).unwrap();
+    assert_eq!(head.status, "recalled");
+    assert_eq!(head.semver, ver.semver);
+    assert_eq!(head.rendition_id, tgt_rend_id);
+    assert!(store.list_page_bindings(&tgt_id).unwrap().is_empty());
     assert!(store.get_unit(&src_id).is_err());
 }
 
-/// The fence, restated by the one judgment: a
-/// SAME-language working draft dragged with its line
-/// never binds (the languages do not differ) and is
-/// not formalized either — it and its published head
-/// both land as drafts.
+/// A SAME-language working draft dragged with its
+/// line is not formalized by the drag (and, like
+/// every merge, binds nothing) — it and its published
+/// head both land as drafts.
 #[test]
 fn same_language_working_draft_stays_a_draft() {
     let (_root, store) = temp_store("samework");
@@ -567,7 +574,7 @@ fn same_language_working_draft_stays_a_draft() {
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
 
     let (created, created_rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2, "the head and its working draft both land");
     assert!(

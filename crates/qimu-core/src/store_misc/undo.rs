@@ -688,7 +688,7 @@ impl Store {
         }
         Self::insert_unit_snapshot(&tx, source)?;
         // The merge's reference re-anchors roll back inside
-        // the same transaction (the dual-route discipline):
+        // the same transaction (the whole-unit merge's discipline):
         // each provisionally re-anchored entry returns to the
         // source version it named, mark and all, under the
         // guard that nothing has touched it since the merge.
@@ -1233,7 +1233,7 @@ impl Store {
             }
         }
         // The merge's reference re-anchors roll back before
-        // the created drafts go (the dual-route discipline):
+        // the created drafts go (the whole-unit merge's discipline):
         // each provisionally re-anchored entry returns to
         // the source version it named, mark and all, under
         // the guard that nothing has touched it since.
@@ -1354,7 +1354,7 @@ impl Store {
         Ok(())
     }
 
-    /// Undo a `merge_unit_dual_route` (the #30 card
+    /// Undo a `merge_unit_into_target` (the #30 card
     /// drag's composite merge, merge model of user
     /// ruling 2026-12-05): the merge MOVED the source's
     /// rows — it neither borned nor deleted them — so
@@ -1368,11 +1368,10 @@ impl Store {
     /// return to the source and dissolve-deleted ones
     /// are re-inserted; renditions the merge created
     /// drop once they stand empty; bindings the merge
-    /// created are deleted and bindings it re-filed
-    /// return to the source's filing; use-selections and
-    /// mounts return to their before-images; and the
-    /// entry migration rolls back through
-    /// `rebinds_apply_on`. Guards (the snapshot
+    /// re-filed return to the source's filing;
+    /// use-selections and mounts return to their
+    /// before-images; and the entry migration rolls back
+    /// through `rebinds_apply_on`. Guards (the snapshot
     /// discipline): every moved row must still equal its
     /// after-image (payload + status) AND still stand in
     /// the rendition the merge put it in — a row edited
@@ -1382,7 +1381,7 @@ impl Store {
     /// refusal is gone: a moved row legitimately carries
     /// the bindings and tags it already had before the
     /// merge.)
-    pub fn undo_merge_dual_route(
+    pub fn undo_merge_into_target(
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
@@ -1418,19 +1417,6 @@ impl Store {
         // inside this transaction, so a refusal leaves
         // the whole undo unapplied.
         let rebind_branches = Self::rebinds_apply_on(&tx, rebinds, false)?;
-        // Bindings the merge created go (guarded: the
-        // pair must still stand as the merge left it).
-        for b in &rebinds.created_bindings {
-            let n = tx
-                .execute(
-                    "DELETE FROM page_bindings WHERE id=?1 AND from_version_id=?2 AND to_version_id=?3",
-                    params![b.id, b.from_version_id, b.to_version_id],
-                )
-                .map_err(db_err)?;
-            if n != 1 {
-                return Err("并入新建的页面绑定已被修改，无法撤回并入".into());
-            }
-        }
         // Bindings the merge re-filed return to the
         // source's filing.
         for m in &rebinds.bindings_moved {
@@ -1503,13 +1489,9 @@ impl Store {
             }
         }
         // Version rows return to their pre-merge homes,
-        // numbers and statuses. The publish stamp follows
-        // the resurrection rule in reverse: a row the
-        // merge published (the direct bind) that was not
-        // published before loses the stamp the merge gave
-        // it.
-        let after_by_id: std::collections::HashMap<&str, &VersionRowSnap> =
-            created.iter().map(|v| (v.id.as_str(), v)).collect();
+        // numbers and statuses (the merge never touches
+        // `published_ms` — the as-of faces read it as the
+        // row's own history — so the undo leaves it too).
         for before in &source.versions {
             tx.execute(
                 "UPDATE versions SET rendition_id=?2, semver=?3, major=?4, minor=?5, patch=?6, status=?7 WHERE id=?1",
@@ -1524,17 +1506,6 @@ impl Store {
                 ],
             )
             .map_err(db_err)?;
-            if let Some(after) = after_by_id.get(before.id.as_str()) {
-                if after.status == "normal"
-                    && !matches!(before.status.as_str(), "normal" | "recalled")
-                {
-                    tx.execute(
-                        "UPDATE versions SET published_ms=0 WHERE id=?1",
-                        params![before.id],
-                    )
-                    .map_err(db_err)?;
-                }
-            }
         }
         // Attachments and trash-overlay rows the dissolve
         // took return from the snapshot.
@@ -1585,15 +1556,15 @@ impl Store {
         Ok(())
     }
 
-    /// Redo a `merge_unit_dual_route` that
-    /// `undo_merge_dual_route` reversed (Ctrl+Y):
+    /// Redo a `merge_unit_into_target` that
+    /// `undo_merge_into_target` reversed (Ctrl+Y):
     /// re-apply the move — created renditions return,
     /// re-homed renditions flip to the target, every
     /// moved version takes its after-image (home, number,
     /// status), small rows take their after-images,
-    /// re-filed bindings flip forward, created bindings
-    /// are re-inserted verbatim, the entry migration
-    /// re-applies, and the source dissolves again.
+    /// re-filed bindings flip forward, the entry
+    /// migration re-applies, and the source dissolves
+    /// again.
     /// Guards mirror the undo's: the resurrected source
     /// must still match its snapshot (an edit after the
     /// undo refuses — dissolving would destroy it), each
@@ -1602,7 +1573,7 @@ impl Store {
     /// the forward merge carries is re-checked, since a
     /// version could have been pinned while the source
     /// lived again.
-    pub fn redo_merge_dual_route(
+    pub fn redo_merge_into_target(
         &self,
         source: &UnitSnapshot,
         created: &[VersionRowSnap],
@@ -1675,12 +1646,9 @@ impl Store {
                 return Err("并入移动的形态在撤回并入后已被改动，无法重做并入".into());
             }
         }
-        // Version rows take their after-images; the
-        // publish stamp follows the standing redo rule (a
-        // row the merge published that was not published
-        // before is stamped with its birth instant).
-        let before_by_id: std::collections::HashMap<&str, &VersionRowSnap> =
-            source.versions.iter().map(|v| (v.id.as_str(), v)).collect();
+        // Version rows take their after-images
+        // (`published_ms` is the row's own history and
+        // neither the merge nor its redo touches it).
         for row in created {
             tx.execute(
                 "UPDATE versions SET rendition_id=?2, semver=?3, major=?4, minor=?5, patch=?6, status=?7 WHERE id=?1",
@@ -1695,17 +1663,6 @@ impl Store {
                 ],
             )
             .map_err(db_err)?;
-            if row.status == "normal" {
-                if let Some(before) = before_by_id.get(row.id.as_str()) {
-                    if !matches!(before.status.as_str(), "normal" | "recalled") {
-                        tx.execute(
-                            "UPDATE versions SET published_ms=?2 WHERE id=?1",
-                            params![row.id, row.created_ms],
-                        )
-                        .map_err(db_err)?;
-                    }
-                }
-            }
         }
         // Small rows take their after-images.
         let moved_ids: HashSet<String> = created.iter().map(|v| v.id.clone()).collect();
@@ -1715,8 +1672,7 @@ impl Store {
             &rebinds.use_sel_after,
             &rebinds.mounts_after,
         )?;
-        // Re-filed bindings flip forward; created
-        // bindings are re-inserted verbatim.
+        // Re-filed bindings flip forward.
         for m in &rebinds.bindings_moved {
             let n = tx
                 .execute(
@@ -1727,27 +1683,6 @@ impl Store {
             if n != 1 {
                 return Err("并入改归档的页面绑定已被改动，无法重做并入".into());
             }
-        }
-        for b in &rebinds.created_bindings {
-            tx.execute(
-                "INSERT INTO page_bindings(id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-                params![
-                    b.id,
-                    b.unit_id,
-                    b.from_version_id,
-                    b.from_slot,
-                    b.to_version_id,
-                    b.to_slot,
-                    b.kind,
-                    b.author,
-                    b.created_ms,
-                    b.from_page_id,
-                    b.to_page_id,
-                    b.lang,
-                    b.sort
-                ],
-            )
-            .map_err(db_err)?;
         }
         // The entry migration re-applies while the moved
         // rows stand restored and before the source
@@ -1763,12 +1698,12 @@ impl Store {
         Ok(())
     }
 
-    /// Apply one direction of a dual-route merge's
+    /// Apply one direction of a whole-unit merge's
     /// reference rebinds on a caller-provided connection
     /// (the undo / redo transaction): `forward = false`
     /// rolls each migration back to its pre-merge target,
     /// `forward = true` re-points each reference at the
-    /// surviving module's born row. Every guard is the
+    /// surviving module's moved row. Every guard is the
     /// snapshot discipline the version rows follow —
     /// the world must still equal the image the direction
     /// expects (a branch head still on the commit the
@@ -1908,7 +1843,7 @@ impl Store {
     // The split (`split_out_language_line`, store_notify)
     // moves a whole language line into a newborn module;
     // these two are its composite undo / redo, under the
-    // dual-route merge undo's guard discipline: every
+    // whole-unit merge undo's guard discipline: every
     // recorded after image must still match the live row,
     // or the operation refuses rather than rolling back
     // over newer work.
@@ -2110,7 +2045,7 @@ impl Store {
     /// Undo one language-line split-out (Ctrl+Z): the new
     /// module dissolves and every moved version, record
     /// and reference returns to the source module, exactly
-    /// as the split found them. Guards (the dual-route
+    /// as the split found them. Guards (the whole-unit
     /// discipline): the new module's row must still equal
     /// the recorded birth row; it must hold nothing the
     /// split did not put there (no extra versions,

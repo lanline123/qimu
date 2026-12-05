@@ -178,22 +178,22 @@ pub(super) enum UndoAction {
         /// (user ruling 2026-12-03), as on MergePage.
         rebinds: MergeRebinds,
     },
-    /// Dual-route card merge (user ruling 2026-12-03):
-    /// colliding (and unpublished) source lines were born
-    /// as unnumbered drafts of the target, foreign
-    /// published lines were absorbed as formal versions
-    /// keeping their numbers. The inverse deletes every
-    /// created version, drops the renditions the absorb
-    /// route created (`created_renditions`, each only
+    /// Whole-unit card merge (merge model of user
+    /// ruling 2026-12-05): every source version row
+    /// MOVED into the target as a draft — the rows
+    /// themselves, never born copies — and the source
+    /// dissolved. The inverse moves every moved version
+    /// back, drops the renditions the merge created
+    /// (`created_renditions`, each only
     /// once it stands empty) and resurrects the
     /// dissolved source unit. `created` is the undo's
     /// guard image, as in MergeNewDraft. `rebinds` is
-    /// the absorb route's reference migration (index /
-    /// assembly entries and showroom pins re-pointed at
+    /// the merge's reference migration (index /
+    /// assembly entries re-pointed at
     /// the surviving module): the undo rolls each one
     /// back to the dissolved source, the redo re-points
     /// them, under core's guards.
-    MergeDualRoute {
+    MergeIntoTarget {
         target_id: String,
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,
@@ -208,7 +208,7 @@ pub(super) enum UndoAction {
     /// under the core's snapshot-equality guards; the
     /// record is also exactly what re-applying needs, so
     /// the redo entry is minted from it without a fresh
-    /// capture (the MergeDualRoute discipline).
+    /// capture (the MergeIntoTarget discipline).
     SplitOutLine { record: SplitOutRecord },
     /// Version-card merge (user ruling 2026-12-03, #31
     /// version card dropped onto a version card, same
@@ -480,13 +480,13 @@ pub(super) enum RedoAction {
         created: Vec<VersionRowSnap>,
         rebinds: MergeRebinds,
     },
-    /// Dual-route card merge: re-apply — the absorb
-    /// route's renditions are re-created first, the
-    /// created version rows (drafts and formal versions)
-    /// are re-inserted verbatim, and the source unit
+    /// Whole-unit card merge: re-apply — the merge's
+    /// renditions are re-created first, the moved
+    /// version rows return to their after-images
+    /// verbatim, and the source unit
     /// (resurrected by the undo, verified unchanged
     /// against its snapshot) dissolves again.
-    MergeDualRoute {
+    MergeIntoTarget {
         target_id: String,
         source: UnitSnapshot,
         created: Vec<VersionRowSnap>,

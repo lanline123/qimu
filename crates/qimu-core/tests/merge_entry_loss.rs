@@ -2,30 +2,34 @@
 //! (user report 2026-12-05 11:42, diagnoses in
 //! qimu-mergeentry-loss/DIAGNOSIS{,2}.md): a
 //! follow-latest index entry standing on a source
-//! rendition OTHER than the directly bound row's own
+//! rendition OTHER than the moved live row's own
 //! could miss every conversion arm of
-//! `merge_unit_dual_route`'s entry rewrite — the
+//! `merge_unit_into_target`'s entry rewrite — the
 //! rewrite left it standing, the source dissolved
 //! under it, and the entry resolved to nothing (the
 //! card rendered as an empty "no version" placeholder
-//! — the entry looked deleted). The simple-branch
-//! rewrite had ZERO entry coverage before this file
-//! (the simple-case test built no index at all).
+//! — the entry looked deleted). The first tests below
+//! were born as the SIMPLE case's entry matrix (the
+//! retired direct bind built no entry coverage at
+//! first); since the simple case was retired (user
+//! ruling 2026-12-05 15:45) they assert the same
+//! survival under the one draft road.
 //!
 //! The fix under test:
 //! * a follow whose anchor language has no line head
 //!   on its rendition falls back to the rendition's
 //!   own (language-blind) head, pinned like a hit;
 //! * a follow whose rendition has no head at all
-//!   relocates — still following — to the single
-//!   destination rendition its rows landed in;
+//!   relocates — still following — with its rendition
+//!   when the rendition is re-homed whole, or to the
+//!   single destination rendition its rows landed in;
 //! * whatever still cannot be placed trips the merge
 //!   exit invariant (`assert_entries_clear_of_unit`,
 //!   shared with the two dormant merge routes): the
 //!   whole merge errors and rolls back, the source is
 //!   NOT dissolved.
 //!
-//! Fixtures follow merge_dual_route.rs: real imports
+//! Fixtures follow merge_into_target.rs: real imports
 //! of a minimal synthetic deck.
 
 use qimu_core::import::ImportBlockSpec;
@@ -385,13 +389,16 @@ fn insert_closed(
         .unwrap()
 }
 
-/// The simple case's canonical entry matrix (the
-/// coverage the simple branch never had): entries
-/// standing on the BOUND row's own rendition — one
-/// locked, one following — both follow the row into
-/// the twin rendition and resolve to it.
+/// The canonical entry matrix for the 1x1 shape (the
+/// coverage the retired direct bind never had, kept
+/// under the one road): entries standing on the moved
+/// row's own rendition — one locked, one following —
+/// both land on the moved DRAFT row in the target and
+/// resolve to it; the follow converts to a pin on the
+/// draft its line's head became, exactly like every
+/// other shape.
 #[test]
-fn simple_bind_entries_on_the_bound_rendition_resolve() {
+fn entries_on_the_moved_rendition_resolve_to_the_draft() {
     let (_root, store) = temp_store("onbound");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
@@ -400,6 +407,10 @@ fn simple_bind_entries_on_the_bound_rendition_resolve() {
     let src_ver = store.set_version_language(&src_ver.id, "en").unwrap();
     let (tgt_id, _tr, tgt_ver_id) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
+    // The target's own distinct number: under the
+    // retired bind the locked entry's anchor took THIS
+    // number (the pair's shared number). It must not
+    // anymore — there is no pair.
     store
         .renumber_version(&tgt_ver_id, SemVer::new(2, 0, 0))
         .unwrap();
@@ -418,48 +429,67 @@ fn simple_bind_entries_on_the_bound_rendition_resolve() {
         .unwrap();
 
     let (_created, created_rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created_rends.len(), 1);
     let entries = head_entries(&store, &index.id);
     assert_eq!(entries.len(), 2);
     // Locked: follows the row by identity; its anchor
-    // takes the pair's shared number.
+    // keeps the row's OWN number (a merge rewrites no
+    // anchors now).
     assert_eq!(entries[0].unit_id.0, tgt_id);
     assert_eq!(entries[0].rendition_id.0, created_rends[0].id);
-    assert_eq!(entries[0].locked_semver.as_deref(), Some("2.0.0"));
+    assert_eq!(
+        entries[0].locked_semver.as_deref(),
+        Some(src_ver.semver.as_str())
+    );
     let r0 = store
         .resolve_entry_version(&entries[0])
         .unwrap()
-        .expect("the locked entry must resolve after the bind");
+        .expect("the locked entry must resolve after the merge");
     assert_eq!(r0.id, src_ver.id);
-    // FollowLatest: follows into the twin rendition
-    // and KEEPS following (the pair stands published).
-    assert!(matches!(entries[1].policy, EntryPolicy::FollowLatest));
+    assert_eq!(
+        r0.status, "draft",
+        "the entry presents the draft the row became (the face badges 草稿 off this status)"
+    );
+    // FollowLatest: converts to locking the draft its
+    // line's head became and resolves to it.
+    assert!(
+        matches!(&entries[1].policy, EntryPolicy::Locked { version_id } if version_id.0 == src_ver.id),
+        "the follow converts to a pin on the moved draft: {:?}",
+        entries[1].policy
+    );
     assert_eq!(entries[1].unit_id.0, tgt_id);
     assert_eq!(entries[1].rendition_id.0, created_rends[0].id);
     let r1 = store
         .resolve_entry_version(&entries[1])
         .unwrap()
-        .expect("the following entry must resolve after the bind");
+        .expect("the converted entry must resolve after the merge");
     assert_eq!(r1.id, src_ver.id);
+    assert_eq!(r1.status, "draft");
+    // And the merge wrote no bindings.
+    assert!(store.list_page_bindings(&tgt_id).unwrap().is_empty());
 }
 
-/// THE repro shape (DIAGNOSIS2): the merge is judged
-/// SIMPLE (the bound row is the source's only LIVE
-/// row), but the source carries a second rendition
-/// whose only row is already closed — no line head in
-/// any language — and the follow-latest entry stands
-/// on THAT rendition. The simple bind creates the
-/// (form, en) twin, the second rendition's pair is
-/// taken by it, its row is split into the twin — and
-/// before the fix the entry missed every arm, stayed
-/// behind, and resolved to nothing once the source
-/// dissolved. Now the follow relocates to the
-/// rendition its line's rows landed in (the twin,
-/// which holds the bound row) and resolves to it.
+/// THE repro shape (DIAGNOSIS2), restated under the
+/// one road: the source's only LIVE row stands on its
+/// first rendition, but the source carries a second
+/// rendition whose only row is already closed — no
+/// line head in any language — and the follow-latest
+/// entry stands on THAT rendition. Before the fix the
+/// entry missed every arm, stayed behind, and
+/// resolved to nothing once the source dissolved.
+/// Now the second rendition is re-homed whole into
+/// the target (its (form, en) pair is the target's
+/// lack), the closed row rides along untouched, and
+/// the follow relocates WITH its rendition — still
+/// following. It resolves to nothing only until the
+/// English line publishes again (follow-latest
+/// follows published versions only, audit M2):
+/// formalizing the moved draft wakes it onto that
+/// very row.
 #[test]
-fn simple_bind_follow_on_second_rendition_without_a_head_lands_and_resolves() {
+fn follow_on_second_rendition_without_a_head_lands_and_resolves() {
     let (_root, store) = temp_store("secondrend");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
@@ -494,46 +524,71 @@ fn simple_bind_follow_on_second_rendition_without_a_head_lands_and_resolves() {
         .unwrap();
 
     let (_created, created_rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert!(store.get_unit(&src_id).is_err());
-    // The closed row was split into the bind's twin,
-    // status and number intact (history is not
-    // rewritten by a merge).
+    // The live row became a draft in the (form, en)
+    // rendition the merge created in the target.
+    let moved = store.get_version(&src_ver.id).unwrap();
+    assert_eq!(moved.status, "draft");
+    assert_eq!(created_rends.len(), 1);
+    assert_eq!(moved.rendition_id, created_rends[0].id);
+    // The second rendition was re-homed whole: the
+    // closed row still stands in it, status and number
+    // intact (history is not rewritten by a merge),
+    // and the rendition now files under the target.
     let closed_after = store.get_version(&closed.id).unwrap();
     assert_eq!(closed_after.status, "recalled");
-    assert_eq!(closed_after.rendition_id, created_rends[0].id);
-    // The follow relocated to that same twin and
-    // keeps following; it resolves to the bound row.
+    assert_eq!(closed_after.semver, "2.0.0");
+    assert_eq!(closed_after.rendition_id, en_rend.id);
+    assert_eq!(store.get_rendition(&en_rend.id).unwrap().unit_id, tgt_id);
+    // The follow relocated with its rendition and
+    // keeps following.
     let entries = head_entries(&store, &index.id);
     assert_eq!(entries[0].unit_id.0, tgt_id);
     assert_eq!(
-        entries[0].rendition_id.0, created_rends[0].id,
-        "the follow relocates to the rendition its line's rows landed in"
+        entries[0].rendition_id.0, en_rend.id,
+        "the follow rides its re-homed rendition into the target"
     );
     assert!(
         matches!(entries[0].policy, EntryPolicy::FollowLatest),
         "the relocation keeps the follow a follow: {:?}",
         entries[0].policy
     );
+    // Nothing on the English line stands published yet
+    // (the moved row is a draft): the follow resolves
+    // to nothing FOR NOW — it is not lost, only
+    // waiting, exactly as a follow on a never-published
+    // line does.
+    assert!(
+        store.resolve_entry_version(&entries[0]).unwrap().is_none(),
+        "a follow on an unpublished line resolves to nothing until the line publishes"
+    );
+    // Formalize the moved draft: the follow wakes onto
+    // that very row.
+    store
+        .publish_draft(&src_ver.id, None, "tester", None, None)
+        .unwrap();
     let resolved = store
         .resolve_entry_version(&entries[0])
         .unwrap()
-        .expect("the relocated follow must resolve after the merge");
+        .expect("the relocated follow must resolve once its line publishes");
     assert_eq!(resolved.id, src_ver.id);
 }
 
 /// The nowhere-to-land shape: the second rendition's
-/// closed rows scatter into TWO destination
-/// renditions (one per effective language), it has no
-/// head anywhere, and the follow standing on it
-/// cannot be placed. The merge must REFUSE as a
-/// whole — the exit invariant trips — and the
-/// transaction rolls every move back: the source
+/// (form, en) pair is TAKEN (the target already holds
+/// an English rendition), so the rendition cannot be
+/// re-homed whole and its closed rows scatter into
+/// TWO destination renditions (one per effective
+/// language); it has no head anywhere, and the follow
+/// standing on it cannot be placed. The merge must
+/// REFUSE as a whole — the exit invariant trips — and
+/// the transaction rolls every move back: the source
 /// stands whole, the target untouched, the entry
 /// verbatim.
 #[test]
-fn simple_bind_follow_scattered_without_a_head_refuses_and_rolls_back() {
+fn follow_scattered_without_a_head_refuses_and_rolls_back() {
     let (_root, store) = temp_store("nowhere");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, src_ver_id) =
@@ -549,8 +604,16 @@ fn simple_bind_follow_scattered_without_a_head_refuses_and_rolls_back() {
     let closed_ja = insert_closed(&store, &en_rend.id, SemVer::new(1, 1, 0), &src_ver, 1);
     let closed_ja = store.set_version_language(&closed_ja.id, "ja").unwrap();
     assert_eq!(closed_ja.lang, "ja");
-    let (tgt_id, _tr, _tv) =
+    let (tgt_id, tgt_rend_id, _tv) =
         import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
+    // The target already holds an English rendition:
+    // the source's English rendition's pair is taken,
+    // so its rows scatter by effective language instead
+    // of the rendition re-homing whole.
+    let tgt_rend = store.get_rendition(&tgt_rend_id).unwrap();
+    store
+        .get_or_create_rendition(&tgt_id, &tgt_rend.form, "en")
+        .unwrap();
     let e_follow = entry(&src_id, &en_rend.id, "en", EntryPolicy::FollowLatest, None);
     let index = store
         .create_index(
@@ -563,14 +626,16 @@ fn simple_bind_follow_scattered_without_a_head_refuses_and_rolls_back() {
         )
         .unwrap();
 
-    let res = store.merge_unit_dual_route(&tgt_id, &src_id, "tester");
+    let res = store.merge_unit_into_target(&tgt_id, &src_id, "tester");
     assert!(
         res.is_err(),
         "a follow with nowhere to land must refuse the merge: {res:?}"
     );
-    // Rolled back whole: the source stands with its
-    // bound row unbound, the target gained no
-    // rendition, and the entry is verbatim.
+    // Rolled back whole: the source stands untouched,
+    // the target gained no rendition (the Japanese
+    // twin born of the scatter goes with the rollback;
+    // its two pre-existing renditions stand), and the
+    // entry is verbatim.
     assert!(store.get_unit(&src_id).is_ok(), "the source is NOT dissolved");
     let s_after = store.get_version(&src_ver.id).unwrap();
     assert_eq!(s_after.rendition_id, src_rend_id);
@@ -578,24 +643,23 @@ fn simple_bind_follow_scattered_without_a_head_refuses_and_rolls_back() {
     assert_eq!(s_after.semver, src_ver.semver);
     assert_eq!(
         store.list_renditions(&tgt_id).unwrap().len(),
-        1,
-        "the created twin goes with the rollback"
+        2,
+        "the scattered move's created rendition goes with the rollback"
     );
     assert_eq!(head_entries(&store, &index.id), vec![e_follow]);
 }
 
-/// The non-simple branch's miss shape (DIAGNOSIS P1):
-/// a follow-latest entry whose anchor language has
-/// NO line on its rendition — here an English-stamped
-/// follow standing on a Chinese rendition with two
-/// published versions (two live source rows, so the
-/// merge takes the else branch). Before the fix the
-/// (rendition, anchor) lookup missed and the entry
-/// was left behind; now it falls back to the
+/// The draft road's fallback-head shape (DIAGNOSIS
+/// P1): a follow-latest entry whose anchor language
+/// has NO line on its rendition — here an
+/// English-stamped follow standing on a Chinese
+/// rendition with two published versions. Before the
+/// fix the (rendition, anchor) lookup missed and the
+/// entry was left behind; now it falls back to the
 /// rendition's own head and pins the draft that head
 /// became.
 #[test]
-fn non_simple_follow_with_foreign_anchor_lands_on_the_rendition_head() {
+fn follow_with_foreign_anchor_lands_on_the_rendition_head() {
     let (_root, store) = temp_store("foreignanchor");
     let group = store.create_group("G").unwrap();
     let (src_id, src_rend_id, v1_id) =
@@ -622,7 +686,7 @@ fn non_simple_follow_with_foreign_anchor_lands_on_the_rendition_head() {
         .unwrap();
 
     let (_created, _rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert!(store.get_unit(&src_id).is_err());
     let entries = head_entries(&store, &index.id);

@@ -19,7 +19,7 @@
 //! * stock provisional marks convert to identity pins
 //!   at the open-time migration.
 //!
-//! Fixtures follow merge_dual_route.rs: real imports
+//! Fixtures follow merge_into_target.rs: real imports
 //! of a minimal synthetic deck.
 
 use qimu_core::import::ImportBlockSpec;
@@ -530,11 +530,11 @@ fn historical_pin_resolves_to_the_moved_draft() {
     assert_eq!(before.id, v1.id);
     assert_eq!(before.status, "normal");
 
-    // Two source versions: the else branch — both rows
+    // Two source versions: both rows
     // become drafts in the target, and the source
     // rendition dies in the dissolve.
     let (created, _rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 2);
     assert!(store.get_rendition(&src_rend_id).is_err());

@@ -940,7 +940,7 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
-            UndoAction::MergeDualRoute {
+            UndoAction::MergeIntoTarget {
                 target_id,
                 source,
                 created,
@@ -950,16 +950,16 @@ impl App {
                 Some(local) => {
                     // Redo capture: the undo entry itself
                     // names the merge's whole product (the
-                    // created version rows, the renditions
-                    // the absorb route created and the
+                    // moved version rows, the renditions
+                    // the merge created and the
                     // source snapshot are exactly what
                     // re-applying needs), so no fresh grab
                     // is taken — the redo re-applies the
                     // recorded merge under
-                    // redo_merge_dual_route's own guards.
+                    // redo_merge_into_target's own guards.
                     let redo = RedoEntry {
                         label: label.clone(),
-                        action: RedoAction::MergeDualRoute {
+                        action: RedoAction::MergeIntoTarget {
                             target_id: target_id.clone(),
                             source: source.clone(),
                             created: created.clone(),
@@ -967,7 +967,7 @@ impl App {
                             rebinds: rebinds.clone(),
                         },
                     };
-                    match local.undo_merge_dual_route(&source, &created, &created_renditions, &rebinds) {
+                    match local.undo_merge_into_target(&source, &created, &created_renditions, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,
@@ -1972,7 +1972,7 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
-            RedoAction::MergeDualRoute {
+            RedoAction::MergeIntoTarget {
                 target_id,
                 source,
                 created,
@@ -1986,12 +1986,13 @@ impl App {
                     // the entry's own `created` /
                     // `created_renditions` images — the redo
                     // re-creates exactly those renditions
-                    // and re-inserts exactly those rows, so
+                    // and returns exactly those rows to
+                    // their after-images, so
                     // the entry's images ARE the state the
                     // redo produces (the MergeNewDraft
                     // redo's discipline).
                     let counter = local.undo_snapshot_unit(&source.unit.id).map(|src| {
-                        UndoAction::MergeDualRoute {
+                        UndoAction::MergeIntoTarget {
                             target_id: target_id.clone(),
                             source: src,
                             created: created.clone(),
@@ -1999,7 +2000,7 @@ impl App {
                             rebinds: rebinds.clone(),
                         }
                     });
-                    match local.redo_merge_dual_route(&source, &created, &created_renditions, &rebinds) {
+                    match local.redo_merge_into_target(&source, &created, &created_renditions, &rebinds) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,

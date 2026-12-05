@@ -714,22 +714,21 @@ impl LocalStore {
                         "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
                     }))
                 }
-                ("POST", ["v1", "units", id, "merge-dual-route"]) => {
+                ("POST", ["v1", "units", id, "merge-into-target"]) => {
                     // Card drag onto a card (merge model,
                     // user ruling 2026-12-05): the source's
-                    // version rows MOVE into this unit — a
-                    // direct bind when the whole-merge
-                    // judgment's one case holds (both sides
-                    // a single version, languages differing),
-                    // drafts of this unit in every other
-                    // case — and the source dissolves. The
-                    // response carries the moved versions,
-                    // the renditions created in this unit,
-                    // and the rebind image, for the undo
-                    // capture. Local-dispatch only, like the
-                    // merge-new-draft arm.
+                    // version rows MOVE into this unit as
+                    // drafts — every shape takes the same
+                    // road, and the merge writes no page
+                    // bindings (binding is a separate
+                    // explicit step) — and the source
+                    // dissolves. The response carries the
+                    // moved versions, the renditions created
+                    // in this unit, and the rebind image,
+                    // for the undo capture. Local-dispatch
+                    // only, like the merge-new-draft arm.
                     let store = self.store.lock().unwrap();
-                    let (vers, rends, rebinds) = store.merge_unit_dual_route(
+                    let (vers, rends, rebinds) = store.merge_unit_into_target(
                         id,
                         &str_field(&body, "source_id").unwrap_or_default(),
                         &self.owner.display_name,
@@ -748,7 +747,7 @@ impl LocalStore {
                     // Split one language line out of this
                     // unit into a NEW unit of its own (user
                     // ruling 2026-12-03, the mirror of
-                    // merge-dual-route): the whole line —
+                    // merge-into-target): the whole line —
                     // published versions, parked drafts, and
                     // the working draft when its language is
                     // the leaving one — moves with ids,

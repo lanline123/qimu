@@ -1726,43 +1726,24 @@ impl Store {
 
     /// Merge a whole unit into another unit (content-wall
     /// card drag onto a card; the merge model of user
-    /// ruling 2026-12-05 01:25/01:29/01:32, superseding
-    /// the 2026-12-03 dual-route per-line judgment): the
-    /// TARGET module does not change; the SOURCE module
-    /// dissolves; every version row of the source MOVES
-    /// into the target — rows are never copied, born or
-    /// deleted, so a version's id, pages and identity
-    /// survive the merge verbatim (the split-out's
-    /// row-move discipline, run in reverse). ONE judgment
-    /// for the whole gesture:
+    /// ruling 2026-12-05 01:25/01:29/01:32, with the
+    /// simple-case direct bind RETIRED by user ruling
+    /// 2026-12-05 15:45 — merging and binding are two
+    /// fully independent steps, and a merge NEVER writes
+    /// a page binding): the TARGET module does not
+    /// change; the SOURCE module dissolves; every version
+    /// row of the source MOVES into the target — rows are
+    /// never copied, born or deleted, so a version's id,
+    /// pages and identity survive the merge verbatim (the
+    /// split-out's row-move discipline, run in reverse).
+    /// ONE road for every shape:
     ///
-    /// * Direct bind — only when the target holds exactly
-    ///   one language and one version, the source holds
-    ///   exactly one version, and the two versions'
-    ///   languages differ: the source version becomes the
-    ///   target version's counterpart — it moves into the
-    ///   target's (form, source-language) rendition,
-    ///   stands published with the TARGET version's
-    ///   number (binding same-number: the pair shares
-    ///   one number), and the pair's page bindings are
-    ///   written EXPLICITLY, page by page in position
-    ///   order (user ruling 2026-12-05 01:37: entry
-    ///   resolution reads explicit binding sets only, so
-    ///   a merge-born pair stands in the binding rows).
-    ///   "One version" counts LIVE rows — status normal /
-    ///   draft / working and not sitting in the trash;
-    ///   recalled and rejected rows are closed business
-    ///   and count for neither side — and the target's
-    ///   single version must stand published (a draft
-    ///   target version cannot anchor a bind without
-    ///   changing the target, which the model forbids).
-    ///
-    /// * Every other case: ALL source versions become
-    ///   drafts of the target — live rows take status
-    ///   draft and their number is cleared (drafts carry
-    ///   no number); a working draft becomes a parked
-    ///   draft, the working slot being per-rendition and
-    ///   the target's own working draft untouched. Closed
+    /// * ALL source versions become drafts of the
+    ///   target — live rows take status draft and their
+    ///   number is cleared (drafts carry no number); a
+    ///   working draft becomes a parked draft, the
+    ///   working slot being per-rendition and the
+    ///   target's own working draft untouched. Closed
     ///   rows (recalled / rejected) move with status and
     ///   number intact: they are history, and a merge does
     ///   not rewrite history.
@@ -1821,10 +1802,10 @@ impl Store {
     /// source order), the renditions CREATED in the
     /// target, and the full rebind image the composite
     /// undo consumes (entry migrations, binding
-    /// re-filings, re-homed renditions, created bindings,
-    /// use-selection and mount images). The whole gesture
+    /// re-filings, re-homed renditions, use-selection
+    /// and mount images). The whole gesture
     /// is one transaction.
-    pub fn merge_unit_dual_route(
+    pub fn merge_unit_into_target(
         &self,
         target_id: &str,
         source_id: &str,
@@ -1877,23 +1858,6 @@ impl Store {
             .iter()
             .map(|v| (v.id.clone(), self.binding_lang_of(&v.id)))
             .collect();
-        let src_live: Vec<&VersionRowSnap> =
-            snap.versions.iter().filter(|v| live(v)).collect();
-        let tgt_live: Vec<&VersionRowSnap> =
-            tgt_snap.versions.iter().filter(|v| live(v)).collect();
-        // --- the ONE judgment ---
-        let simple: Option<(&VersionRowSnap, &VersionRowSnap)> =
-            if src_live.len() == 1 && tgt_live.len() == 1 {
-                let s = src_live[0];
-                let t = tgt_live[0];
-                if t.status == "normal" && src_lang[&s.id] != self.binding_lang_of(&t.id) {
-                    Some((s, t))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
         // Per-(rendition, language) line heads for the
         // follow-latest conversion, resolved BEFORE the
         // move by the resolution layer's own caliber: the
@@ -2003,51 +1967,6 @@ impl Store {
             // Every moved row's destination rendition.
             let mut row_dst: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
-            // --- the direct bind (the simple case) ---
-            let mut simple_row: Option<String> = None;
-            if let Some((s, t)) = simple {
-                let t_rend = tgt_snap
-                    .renditions
-                    .iter()
-                    .find(|r| r.id == t.rendition_id)
-                    .ok_or("目标内容块暂无版本")?;
-                let twin = self.get_or_create_rendition(
-                    target_id,
-                    &t_rend.form,
-                    &src_lang[&s.id],
-                )?;
-                if known.insert(twin.id.clone()) {
-                    created_rends.push(twin.clone());
-                }
-                self.conn
-                    .execute(
-                        "UPDATE versions SET rendition_id=?2, status='normal', semver=?3, major=?4, minor=?5, patch=?6, published_ms = CASE WHEN status='normal' THEN published_ms ELSE ?7 END WHERE id=?1",
-                        params![s.id, twin.id, t.semver, t.major, t.minor, t.patch, now_ms()],
-                    )
-                    .map_err(db_err)?;
-                row_dst.insert(s.id.clone(), twin.id.clone());
-                simple_row = Some(s.id.clone());
-                // The pair's explicit page bindings, page
-                // by page in position order (the overlap
-                // when the page counts differ).
-                let s_ver = self.get_version(&s.id)?;
-                let t_ver = self.get_version(&t.id)?;
-                let n = s_ver.pages.len().min(t_ver.pages.len());
-                for i in 0..n {
-                    let b = self.add_page_binding(
-                        target_id,
-                        &s.id,
-                        i as i64,
-                        &t.id,
-                        i as i64,
-                        "manual",
-                        author,
-                    )?;
-                    if !rebinds.created_bindings.iter().any(|x| x.id == b.id) {
-                        rebinds.created_bindings.push(b);
-                    }
-                }
-            }
             // --- move every source rendition's rows ---
             for rend in &snap.renditions {
                 let rows: Vec<&VersionRowSnap> = snap
@@ -2076,17 +1995,11 @@ impl Store {
                     after.unit_id = target_id.to_string();
                     rebinds.moved_renditions.push(after);
                     for v in &rows {
-                        if simple_row.as_deref() == Some(v.id.as_str()) {
-                            continue;
-                        }
                         row_dst.insert(v.id.clone(), rend.id.clone());
                         Self::merge_draften_row(&self.conn, v)?;
                     }
                 } else {
                     for v in &rows {
-                        if simple_row.as_deref() == Some(v.id.as_str()) {
-                            continue;
-                        }
                         let twin = self.get_or_create_rendition(
                             target_id,
                             &rend.form,
@@ -2200,8 +2113,6 @@ impl Store {
                     }
                 }
             }
-            let simple_semver = simple.map(|(_, t)| t.semver.clone());
-            let simple_src_rend = simple.map(|(s, _)| s.rendition_id.clone());
             let entry_rebinds = self.scan_entries_rewrite(
                 author,
                 "模块合并改绑：条目按身份改引存活模块",
@@ -2232,11 +2143,6 @@ impl Store {
                             if let Some(dst) = row_dst.get(&version_id.0) {
                                 e.unit_id = crate::model::Id(target_id.to_string());
                                 e.rendition_id = crate::model::Id(dst.clone());
-                                if simple_row.as_deref() == Some(version_id.0.as_str()) {
-                                    if let Some(sv) = &simple_semver {
-                                        e.locked_semver = Some(sv.clone());
-                                    }
-                                }
                                 Some(e)
                             } else if rebinds
                                 .moved_renditions
@@ -2256,31 +2162,6 @@ impl Store {
                             }
                         }
                         crate::model::EntryPolicy::FollowLatest => {
-                            // Direct-bind case (the settled
-                            // simple-case rule): a follow
-                            // entry on the bound row's own
-                            // rendition follows the row into
-                            // the twin rendition and KEEPS
-                            // following — the pair stands
-                            // published, so the follow has a
-                            // live head from the start. Only
-                            // the else branch converts follows
-                            // into identity pins.
-                            if let Some(sr) = &simple_src_rend {
-                                if e.rendition_id.0 == *sr {
-                                    if let Some(dst) = simple_row
-                                        .as_deref()
-                                        .and_then(|id| row_dst.get(id))
-                                    {
-                                        e.unit_id =
-                                            crate::model::Id(target_id.to_string());
-                                        e.rendition_id =
-                                            crate::model::Id(dst.clone());
-                                        e.provisional = None;
-                                        return Some(e);
-                                    }
-                                }
-                            }
                             let lang = self.entry_anchor_lang(&e);
                             // The anchor language's own head
                             // first; behind a miss, the
@@ -2712,7 +2593,7 @@ impl Store {
 
     /// Split ONE language line out of a module into a NEW
     /// module of its own (user ruling 2026-12-03, approved
-    /// 17:11) — the mirror of the dual-route merge above:
+    /// 17:11) — the mirror of the whole-unit merge above:
     /// where a merge dissolves a source INTO a target, the
     /// split moves a whole language line OUT into a newborn
     /// module in the same folder, and one composite undo

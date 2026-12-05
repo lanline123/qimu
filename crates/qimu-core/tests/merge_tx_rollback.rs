@@ -1,7 +1,7 @@
 //! Rollback coverage for the merge / language-move
 //! transaction guards (data-consistency audit F1/F5):
 //! the mutation segments of `merge_unit_page_into`,
-//! `merge_unit_into_new_draft`, `merge_unit_dual_route`
+//! `merge_unit_into_new_draft`, `merge_unit_into_target`
 //! and `move_pages_to_language` run under one
 //! transaction, so a failure injected at the LAST step
 //! (a trigger that aborts the source dissolve, resp.
@@ -11,7 +11,7 @@
 //! and the same call must succeed once the fault is
 //! removed.
 //!
-//! Fixtures follow the dual-route tests' pattern: a
+//! Fixtures follow the merge tests' pattern: a
 //! minimal synthetic deck imported with `import_blocks`,
 //! so every page is a genuine entity. The fault is
 //! injected through a second rusqlite connection to the
@@ -28,7 +28,7 @@ fn temp_store(tag: &str) -> (PathBuf, Store) {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "qimu-dualroute-{tag}-{}-{stamp}",
+        "qimu-mergeinto-{tag}-{}-{stamp}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -379,8 +379,8 @@ fn into_new_draft_rolls_back_when_the_dissolve_fails() {
 }
 
 #[test]
-fn dual_route_rolls_back_when_the_dissolve_fails() {
-    let (root, store) = temp_store("dualroute");
+fn merge_into_target_rolls_back_when_the_dissolve_fails() {
+    let (root, store) = temp_store("mergeinto");
     let group = store.create_group("G").unwrap();
     let (src_id, _sr, _sv) =
         import_one_unit(&store, &group.id, "src.pptx", &["源第一页", "源第二页"]);
@@ -389,7 +389,7 @@ fn dual_route_rolls_back_when_the_dissolve_fails() {
     let tgt_versions_before = unit_version_count(&store, &tgt_id);
 
     arm_dissolve_fault(&root);
-    let res = store.merge_unit_dual_route(&tgt_id, &src_id, "tester");
+    let res = store.merge_unit_into_target(&tgt_id, &src_id, "tester");
     assert!(res.is_err());
     disarm(&root, "qimu_fail_dissolve");
 
@@ -397,7 +397,7 @@ fn dual_route_rolls_back_when_the_dissolve_fails() {
     assert_eq!(unit_version_count(&store, &tgt_id), tgt_versions_before);
 
     let (created, _rends, _rebinds) = store
-        .merge_unit_dual_route(&tgt_id, &src_id, "tester")
+        .merge_unit_into_target(&tgt_id, &src_id, "tester")
         .unwrap();
     assert_eq!(created.len(), 1);
     assert!(store.get_unit(&src_id).is_err());
