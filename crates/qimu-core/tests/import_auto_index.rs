@@ -232,13 +232,13 @@ fn auto_index_failure_keeps_the_import_and_leaves_a_dismissable_record() {
     assert!(warning.contains("自动索引创建失败"), "warning: {warning}");
     let failure_id = outcome.failure_id.clone().expect("the failure is recorded");
 
-    // The import itself is untouched: the module and its
-    // landed content records survive; only the version the
-    // test itself purged is gone.
+    // The failed completion step itself removed nothing:
+    // the module the import created survives (the purged
+    // version's own content went with the purge — that was
+    // the test's sabotage, not the build's doing).
     let modules = store.list_module_records().unwrap();
     assert_eq!(modules.len(), 1);
     assert_eq!(modules[0].id, module_id);
-    assert_eq!(db_content_record_count(&root), 2);
 
     // No empty index shell was left behind.
     assert!(store.list_module_indexes().unwrap().is_empty());

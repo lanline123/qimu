@@ -75,10 +75,14 @@ fn ref_provenance(root: &Path, reference_id: &str) -> String {
 }
 
 #[test]
-fn schema_v10_carries_the_provenance_column() {
+fn schema_v11_carries_the_provenance_column() {
     let root = temp_root("schema");
     let store = Store::open(&root).unwrap();
-    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 10);
+    // v10 added the provenance column this test guards; v11
+    // (line P5-5) only added the import index-failure table,
+    // so the version pin follows the bump and the provenance
+    // assertions below stand as written.
+    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 11);
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let version: String = conn
         .query_row(
@@ -87,7 +91,15 @@ fn schema_v10_carries_the_provenance_column() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "10");
+    assert_eq!(version, "11");
+    let failure_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='module_import_index_failures'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(failure_table, 1, "v11 carries the index-failure table");
     let mut stmt = conn.prepare("PRAGMA table_info(module_page_references)").unwrap();
     let cols = stmt
         .query_map([], |r| {
