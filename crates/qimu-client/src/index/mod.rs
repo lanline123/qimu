@@ -37,6 +37,35 @@ pub(super) struct CanonicalPick {
     pub(super) version_id: Option<String>,
 }
 
+/// Which index-level management dialog stands open on the
+/// canonical surface (line DF4, gap G4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CanonicalIndexManageKind {
+    Rename,
+    Note,
+    MoveFolder,
+    Delete,
+}
+
+/// The canonical surface's index-level management dialog
+/// state: one dialog at a time, holding a snapshot of the
+/// index's stored fields at open time. Rename edits `name`
+/// in place and the note dialog edits `note`; a confirm
+/// writes the full (name, folder_id, note) triple through
+/// the standing PUT, because both route faces treat an
+/// absent field as empty — a partial write would blank the
+/// fields the user did not mean to touch. MoveFolder needs
+/// no draft (picking a folder is the write); Delete needs
+/// only the identity and the name it confirms against.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalIndexManage {
+    pub(super) index_id: String,
+    pub(super) kind: CanonicalIndexManageKind,
+    pub(super) name: String,
+    pub(super) folder_id: String,
+    pub(super) note: String,
+}
+
 pub(super) struct IndexState {
     /// 概览文件夹选择（页级：概览帧与导航树共用）——双态口径
     /// （用户裁定 2026-12-04）下这是定位/落点选择：详情态的
@@ -104,6 +133,10 @@ pub(super) struct IndexState {
     pub(super) canonical_replace_for: Option<String>,
     /// Entry ID whose version-change picker is open.
     pub(super) canonical_version_for: Option<String>,
+    /// The index-level management dialog (rename / note /
+    /// move folder / delete) open on the canonical surface,
+    /// if any (line DF4, gap G4).
+    pub(super) canonical_index_manage: Option<CanonicalIndexManage>,
 }
 
 impl Default for IndexState {
@@ -124,6 +157,7 @@ impl Default for IndexState {
             canonical_pick_selection: Vec::new(),
             canonical_replace_for: None,
             canonical_version_for: None,
+            canonical_index_manage: None,
         }
     }
 }
@@ -135,16 +169,20 @@ impl IndexState {
     /// with its pick selection, and the module-replacement
     /// / version-change picker tickets retire — all of
     /// them are temporary interaction state over the old
-    /// display set. The face's identity state (the open
-    /// index, the branch, which of the working / history /
-    /// pin faces stands) is NOT interaction state and
-    /// stays; the activation target and the clipboard live
-    /// on the App's PageRefState, not here.
+    /// display set. The index management dialog (line DF4)
+    /// retires with them: its drafts are unsaved edits,
+    /// which the rebuild discards outright. The face's
+    /// identity state (the open index, the branch, which
+    /// of the working / history / pin faces stands) is NOT
+    /// interaction state and stays; the activation target
+    /// and the clipboard live on the App's PageRefState,
+    /// not here.
     pub(super) fn clear_canonical_pick_session(&mut self) {
         self.canonical_pick_open = false;
         self.canonical_pick_selection.clear();
         self.canonical_replace_for = None;
         self.canonical_version_for = None;
+        self.canonical_index_manage = None;
     }
 }
 
@@ -163,6 +201,13 @@ mod canonical_pick_session_tests {
             ],
             canonical_replace_for: Some("e1".to_string()),
             canonical_version_for: Some("e2".to_string()),
+            canonical_index_manage: Some(CanonicalIndexManage {
+                index_id: "idx-1".to_string(),
+                kind: CanonicalIndexManageKind::Rename,
+                name: "草稿名".to_string(),
+                folder_id: String::new(),
+                note: String::new(),
+            }),
             ..Default::default()
         };
         st.clear_canonical_pick_session();
@@ -170,6 +215,9 @@ mod canonical_pick_session_tests {
         assert!(st.canonical_pick_selection.is_empty());
         assert!(st.canonical_replace_for.is_none());
         assert!(st.canonical_version_for.is_none());
+        // The management dialog's unsaved drafts die with the
+        // rebuild like every other piece of interaction state.
+        assert!(st.canonical_index_manage.is_none());
         // Identity state is not interaction state.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
     }

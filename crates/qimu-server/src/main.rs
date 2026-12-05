@@ -969,7 +969,7 @@ async fn main() {
             get(get_storage_migration).post(post_storage_migration),
         )
         .route("/v1/module-indexes", get(list_module_indexes_v2).post(create_module_index_v2))
-        .route("/v1/module-indexes/:index_id", get(get_module_index_v2).put(update_module_index_v2))
+        .route("/v1/module-indexes/:index_id", get(get_module_index_v2).put(update_module_index_v2).delete(delete_module_index_v2))
         .route("/v1/module-indexes/:index_id/branches", get(list_module_index_branches_v2).post(create_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/branches/:branch", get(get_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/branches/:branch/commits", get(list_module_index_commits_v2).post(commit_module_index_branch_v2))

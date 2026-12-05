@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -352,11 +352,18 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_page_merges(loser_id);
          CREATE INDEX IF NOT EXISTS module_page_merges_winner
             ON module_page_merges(winner_id);
+         -- The note column rides schema 13 (line DF4, gap
+         -- G4): the index wall shows it as the small text
+         -- following the index name, the legacy wall's
+         -- note placement. Like every canonical column it
+         -- arrives by the development-period rebuild above,
+         -- not by an in-place migration.
          CREATE TABLE IF NOT EXISTS module_indexes (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             group_id TEXT NOT NULL DEFAULT '',
             folder_id TEXT NOT NULL DEFAULT '',
+            note TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL
          );
          CREATE TABLE IF NOT EXISTS module_index_branches (
@@ -504,6 +511,9 @@ pub struct ModuleIndex {
     pub name: String,
     pub group_id: String,
     pub folder_id: String,
+    /// Free-text note shown after the index's name on the
+    /// wall (line DF4, gap G4); empty when never written.
+    pub note: String,
     pub created_ms: i64,
 }
 
@@ -2265,6 +2275,7 @@ pub fn create_index_in_group(
         name: name.to_string(),
         group_id: group_id.to_string(),
         folder_id: folder_id.trim().to_string(),
+        note: String::new(),
         created_ms: crate::auth::now_ms(),
     };
     tx.execute(
@@ -2281,35 +2292,41 @@ pub fn create_index_in_group(
 
 pub fn get_index(conn: &Connection, index_id: &str) -> rusqlite::Result<Option<ModuleIndex>> {
     conn.query_row(
-        "SELECT id,name,group_id,folder_id,created_ms FROM module_indexes WHERE id=?1",
+        "SELECT id,name,group_id,folder_id,note,created_ms FROM module_indexes WHERE id=?1",
         params![index_id],
         |r| Ok(ModuleIndex {
-            id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, folder_id: r.get(3)?, created_ms: r.get(4)?
+            id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, folder_id: r.get(3)?, note: r.get(4)?, created_ms: r.get(5)?
         }),
     ).optional()
 }
 
 pub fn list_indexes(conn: &Connection) -> rusqlite::Result<Vec<ModuleIndex>> {
-    let mut stmt = conn.prepare("SELECT id,name,group_id,folder_id,created_ms FROM module_indexes ORDER BY created_ms DESC,id")?;
+    let mut stmt = conn.prepare("SELECT id,name,group_id,folder_id,note,created_ms FROM module_indexes ORDER BY created_ms DESC,id")?;
     let rows = stmt.query_map([], |r| Ok(ModuleIndex {
-        id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, folder_id: r.get(3)?, created_ms: r.get(4)?
+        id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, folder_id: r.get(3)?, note: r.get(4)?, created_ms: r.get(5)?
     }))?;
     rows.collect()
 }
 
+/// Write an index's management fields (rename / move /
+/// note, line DF4 gap G4). The three travel together: both
+/// route faces treat an absent field as empty, so every
+/// caller passes the index's full current record with the
+/// one field it means to change.
 pub fn update_index(
     conn: &Connection,
     index_id: &str,
     name: &str,
     folder_id: &str,
+    note: &str,
 ) -> rusqlite::Result<()> {
     let name = name.trim();
     if name.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName("index name is required".into()));
     }
     let changed = conn.execute(
-        "UPDATE module_indexes SET name=?2,folder_id=?3 WHERE id=?1",
-        params![index_id, name, folder_id.trim()],
+        "UPDATE module_indexes SET name=?2,folder_id=?3,note=?4 WHERE id=?1",
+        params![index_id, name, folder_id.trim(), note],
     )?;
     if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
     Ok(())
@@ -2586,7 +2603,7 @@ pub fn create_import_auto_index(
     let index = if group_id.trim().is_empty() {
         let id = create_index(conn, &name)?;
         if !index_folder_id.trim().is_empty() {
-            update_index(conn, &id, &name, index_folder_id)?;
+            update_index(conn, &id, &name, index_folder_id, "")?;
         }
         get_index(conn, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?
     } else {
@@ -2616,10 +2633,13 @@ pub fn create_import_auto_index(
     Ok(Some(index.id))
 }
 
-/// Remove an index and everything that hangs off it. Only the
-/// auto-index failure cleanup uses this: the shell it removes
-/// was created moments earlier by the same build and never
-/// carried user content.
+/// Remove an index and everything that hangs off it, in
+/// cascade order: the entries (they hang off commits), the
+/// pin board, the commits themselves, the branches, and
+/// finally the index row. The cascade is shared by the
+/// auto-index failure cleanup (its shell was created moments
+/// earlier by the same build and never carried user content)
+/// and the public `delete_index` below.
 fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     tx.execute(
@@ -2641,6 +2661,29 @@ fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqlite::Result<
     )?;
     tx.execute("DELETE FROM module_indexes WHERE id=?1", params![index_id])?;
     tx.commit()
+}
+
+/// Delete an index outright (line DF4, gap G4): the public
+/// delete door over the cascade above. Canonical indexes
+/// have no recycle bin — the trash tables cover module
+/// VERSIONS, not indexes — so this is a hard delete, taken
+/// behind the face's confirmation: the index row, its
+/// branches, its whole commit history (entries hang off
+/// commits), and its pin board go together, leaving no
+/// orphan rows behind. What is NOT touched: the modules and
+/// versions the entries referenced (an index is a
+/// referencing view, never an owner of content), and
+/// `module_pending_imports.index_id` — that loose column is
+/// written only by an import's completion step immediately
+/// before the pending row itself is deleted, so no live
+/// record resolves through it. Deleting a missing index is
+/// an error, so a caller never mistakes a no-op for a
+/// delete.
+pub fn delete_index(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
+    if get_index(conn, index_id)?.is_none() {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    delete_index_rows(conn, index_id)
 }
 
 /// A durable record of an import whose content landed but
@@ -4922,6 +4965,7 @@ mod tests {
         };
         assert!(columns.iter().any(|c| c == "group_id"));
         assert!(columns.iter().any(|c| c == "folder_id"));
+        assert!(columns.iter().any(|c| c == "note"));
         let version: String = conn.query_row(
             "SELECT value FROM module_model_meta WHERE key='schema_version'", [], |r| r.get(0)
         ).unwrap();
@@ -4939,6 +4983,70 @@ mod tests {
         assert_eq!(list_indexes(&conn).unwrap().len(), 1);
         assert_eq!(list_index_branches(&conn, &index.id).unwrap(), vec![("main".to_string(), None)]);
         assert!(create_index_in_group(&mut conn, "No group", "", "").is_err());
+    }
+
+    #[test]
+    fn index_note_round_trips_and_update_writes_the_whole_record() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let index = create_index_in_group(&mut conn, "Roadmap", "group-a", "folder-a").unwrap();
+        assert_eq!(index.note, "", "a fresh index carries an empty note");
+        // Rename + move + note travel in one write (line DF4,
+        // gap G4): each field lands and the others survive.
+        update_index(&conn, &index.id, "Roadmap 2027", "folder-b", "季度复盘用").unwrap();
+        let loaded = get_index(&conn, &index.id).unwrap().unwrap();
+        assert_eq!(loaded.name, "Roadmap 2027");
+        assert_eq!(loaded.folder_id, "folder-b");
+        assert_eq!(loaded.note, "季度复盘用");
+        assert_eq!(list_indexes(&conn).unwrap()[0], loaded);
+        // Clearing the note is a write like any other.
+        update_index(&conn, &index.id, "Roadmap 2027", "folder-b", "").unwrap();
+        assert_eq!(get_index(&conn, &index.id).unwrap().unwrap().note, "");
+        assert!(update_index(&conn, "missing", "X", "", "").is_err());
+    }
+
+    #[test]
+    fn delete_index_removes_its_history_and_leaves_other_indexes_alone() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let doomed = create_index_in_group(&mut conn, "Doomed", "group-a", "").unwrap();
+        let spared = create_index_in_group(&mut conn, "Spared", "group-a", "").unwrap();
+        // Give both indexes a commit, an entry row and a pin
+        // board by direct rows (the shapes the delete cascade
+        // walks), then delete one of them (line DF4, gap G4).
+        for (index, commit) in [(&doomed, "commit-d"), (&spared, "commit-s")] {
+            conn.execute(
+                "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
+                 VALUES(?1,?2,'main',NULL,'tester','m',1)",
+                params![commit, index.id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+                 VALUES(?1,0,'m','v','zh','{}','{}')",
+                params![commit],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO module_index_pins(index_id,commit_id,position,entry_id,module_id,version_id,language,policy_json,created_ms)
+                 VALUES(?1,?2,0,'e','m','v','zh','{}',1)",
+                params![index.id, commit],
+            ).unwrap();
+        }
+        delete_index(&mut conn, &doomed.id).unwrap();
+        // Final state: no index row, no branches, no commits,
+        // no entries, no pins — nothing orphaned.
+        assert!(get_index(&conn, &doomed.id).unwrap().is_none());
+        assert!(list_index_branches(&conn, &doomed.id).unwrap().is_empty());
+        assert!(list_index_commits(&conn, &doomed.id, "main").unwrap().is_empty());
+        assert!(list_index_pins(&conn, &doomed.id).unwrap().is_none());
+        let entry_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM module_index_entries WHERE commit_id='commit-d'", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(entry_count, 0, "entries hang off commits: the history goes with the index");
+        // The other index keeps its full history.
+        assert_eq!(list_index_commits(&conn, &spared.id, "main").unwrap().len(), 1);
+        assert!(list_index_pins(&conn, &spared.id).unwrap().is_some());
+        // A second delete is an error, not a silent no-op.
+        assert!(delete_index(&mut conn, &doomed.id).is_err());
     }
 
     #[test]
@@ -8305,8 +8413,12 @@ impl crate::store::Store {
         list_indexes(&self.conn).map_err(|e| e.to_string())
     }
 
-    pub fn update_module_index(&self, index_id: &str, name: &str, folder_id: &str) -> Result<(), String> {
-        update_index(&self.conn, index_id, name, folder_id).map_err(|e| e.to_string())
+    pub fn update_module_index(&self, index_id: &str, name: &str, folder_id: &str, note: &str) -> Result<(), String> {
+        update_index(&self.conn, index_id, name, folder_id, note).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_module_index(&mut self, index_id: &str) -> Result<(), String> {
+        delete_index(&mut self.conn, index_id).map_err(|e| e.to_string())
     }
 
 

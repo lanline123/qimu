@@ -682,10 +682,19 @@ pub(super) fn dispatch(
             ("PUT", ["v1", "module-indexes", index_id]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
                 let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                let note = body.get("note").and_then(Value::as_str).unwrap_or_default();
                 let store = local.store.lock().unwrap();
-                store.update_module_index(index_id, name, folder)?;
+                store.update_module_index(index_id, name, folder, note)?;
                 let index = store.get_module_index(index_id)?.ok_or_else(|| "索引不存在".to_string())?;
                 Ok(json!({ "index": index }))
+            }
+            ("DELETE", ["v1", "module-indexes", index_id]) => {
+                // Hard delete (line DF4, gap G4): canonical
+                // indexes have no recycle bin; the face
+                // confirms before it sends this.
+                let mut store = local.store.lock().unwrap();
+                store.delete_module_index(index_id)?;
+                Ok(json!({ "ok": true }))
             }
             ("GET", ["v1", "module-indexes", index_id, "branches"]) => {
                 let store = local.store.lock().unwrap();
@@ -1337,6 +1346,45 @@ mod tests {
         // Both rejections left the head exactly as it was.
         let head = call(&local, "GET", &["v1","module-indexes",&index_id,"branches","main"], "", json!({}));
         assert_eq!(head["entries"].as_array().unwrap().len(), 2);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_index_update_carries_note_and_delete_removes_the_index() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Managed index","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        assert_eq!(index["note"], "", "a fresh index carries an empty note");
+
+        // Rename + move + note in one PUT (line DF4, gap G4);
+        // the response and the list read both carry the whole
+        // record afterwards.
+        let updated = call(&local, "PUT", &["v1","module-indexes",index_id.as_str()], "", json!({
+            "name":"Managed index II","folder_id":"folder-9","note":"墙面备注"
+        }))["index"].clone();
+        assert_eq!(updated["name"], "Managed index II");
+        assert_eq!(updated["folder_id"], "folder-9");
+        assert_eq!(updated["note"], "墙面备注");
+        let listed = call(&local, "GET", &["v1","module-indexes"], "", json!({}));
+        assert_eq!(listed["indexes"][0]["note"], "墙面备注");
+
+        // DELETE removes the index outright: reads then fail,
+        // the list is empty, and a second delete errors rather
+        // than silently succeeding.
+        call(&local, "DELETE", &["v1","module-indexes",index_id.as_str()], "", json!({}));
+        let after = dispatch(&local, "GET", &["v1","module-indexes",index_id.as_str()], "", &json!({}))
+            .expect("canonical route is claimed");
+        assert!(after.is_err(), "a deleted index no longer reads");
+        let listed = call(&local, "GET", &["v1","module-indexes"], "", json!({}));
+        assert_eq!(listed["indexes"].as_array().unwrap().len(), 0);
+        let again = dispatch(&local, "DELETE", &["v1","module-indexes",index_id.as_str()], "", &json!({}))
+            .expect("canonical route is claimed");
+        assert!(again.is_err(), "deleting a missing index errors");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

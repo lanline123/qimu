@@ -14,6 +14,11 @@ pub(crate) struct ModuleIndexUpdateReq {
     name: String,
     #[serde(default)]
     folder_id: String,
+    /// The index's wall note (line DF4, gap G4). Defaults to
+    /// empty like the folder: callers send the index's full
+    /// current record with the one field they mean to change.
+    #[serde(default)]
+    note: String,
 }
 
 #[derive(Deserialize)]
@@ -106,9 +111,25 @@ pub(crate) async fn update_module_index_v2(
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "publish")?;
     st.store.lock().unwrap()
-        .update_module_index(&index_id, &req.name, &req.folder_id).map_err(bad)?;
+        .update_module_index(&index_id, &req.name, &req.folder_id, &req.note).map_err(bad)?;
     let index = st.store.lock().unwrap().get_module_index(&index_id).map_err(bad)?.ok_or_else(not_found)?;
     Ok(Json(json!({ "index": index })))
+}
+
+pub(crate) async fn delete_module_index_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    // Hard delete behind the publish gate, like every other
+    // index-level write on this face (line DF4, gap G4):
+    // canonical indexes have no recycle bin, and the face
+    // confirms before it sends this.
+    module_index_for_access(&st, &user, &index_id, "publish")?;
+    st.store.lock().unwrap()
+        .delete_module_index(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 pub(crate) async fn create_module_index_branch_v2(

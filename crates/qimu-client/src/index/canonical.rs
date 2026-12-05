@@ -169,6 +169,15 @@ pub(super) fn canonical_patch_payload_version(entry_json: &str, version_id: &str
     payload.to_string()
 }
 
+/// The PUT body for an index-level management write (line
+/// DF4, gap G4): always the full (name, folder_id, note)
+/// triple. Both route faces treat an absent field as empty,
+/// so a confirm that sent only the field it edited would
+/// blank the other two.
+pub(super) fn canonical_index_update_body(name: &str, folder_id: &str, note: &str) -> Value {
+    json!({ "name": name, "folder_id": folder_id, "note": note })
+}
+
 /// One commit row built from a stored entry, verbatim: the
 /// caller hands back exactly what it read, entry_id included.
 pub(super) fn canonical_commit_row(entry: &Value) -> Value {
@@ -588,6 +597,22 @@ enum CanonicalAction {
     CloseHistory,
     PublishPins(String),
     ClearPins,
+    /// Open one index-level management dialog (rename /
+    /// note / move folder / delete, line DF4 gap G4) for the
+    /// named index, snapshotting its stored fields.
+    OpenIndexManage {
+        index_id: String,
+        kind: CanonicalIndexManageKind,
+    },
+    /// Confirm the open rename / note dialog: one PUT with
+    /// the dialog's full (name, folder_id, note) triple.
+    ConfirmIndexManage,
+    /// Move the dialog's index into the named folder (the
+    /// move dialog's pick IS the write).
+    MoveIndexToFolder(String),
+    /// Confirm the open delete dialog: the hard DELETE.
+    ConfirmDeleteIndex,
+    CancelIndexManage,
 }
 
 impl App {
@@ -696,6 +721,14 @@ impl App {
         }
         ui.add_space(8.0);
 
+        // The index-level management dialog (line DF4, gap
+        // G4) stands above the two columns: it is face-level
+        // state, reachable from both the wall and the detail
+        // header whichever sub-face is showing.
+        if self.index.canonical_index_manage.is_some() {
+            self.canonical_index_manage_panel(ui, &mut actions);
+        }
+
         let selected_id = self.index.canonical_selected_id.clone();
         ui.columns(2, |cols| {
             cols[0].set_min_width(240.0);
@@ -713,9 +746,50 @@ impl App {
                         } else {
                             egui::RichText::new(s(index, "name"))
                         };
-                        if ui.selectable_label(selected, label).clicked() {
-                            actions.push(CanonicalAction::SelectIndex(id));
-                        }
+                        ui.horizontal(|ui| {
+                            let resp = ui.selectable_label(selected, label);
+                            if resp.clicked() {
+                                actions.push(CanonicalAction::SelectIndex(id.clone()));
+                            }
+                            // Index-level management (line
+                            // DF4, gap G4): the wall's menu
+                            // entry to the same four actions
+                            // the detail header offers.
+                            resp.context_menu(|ui| {
+                                ui.set_min_width(140.0);
+                                if ui.button("重命名").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: id.clone(),
+                                        kind: CanonicalIndexManageKind::Rename,
+                                    });
+                                }
+                                if ui.button("编辑备注").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: id.clone(),
+                                        kind: CanonicalIndexManageKind::Note,
+                                    });
+                                }
+                                if ui.button("移动到文件夹").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: id.clone(),
+                                        kind: CanonicalIndexManageKind::MoveFolder,
+                                    });
+                                }
+                                if ui.button("删除索引").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: id.clone(),
+                                        kind: CanonicalIndexManageKind::Delete,
+                                    });
+                                }
+                            });
+                            // The note follows the name as
+                            // small text — the legacy wall's
+                            // note placement.
+                            let note = s(index, "note");
+                            if !note.is_empty() {
+                                ui.label(egui::RichText::new(note).small().weak());
+                            }
+                        });
                     }
                 });
 
@@ -724,6 +798,47 @@ impl App {
                 right.label("从左侧选择一个索引，或在上方新建。");
                 return;
             };
+            // Detail header (line DF4, gap G4): the open
+            // index's name with its note following as small
+            // text, and the four management actions — the
+            // detail-side entry to the same dialogs the wall's
+            // right-click menu opens.
+            if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
+                right.horizontal(|ui| {
+                    ui.label(egui::RichText::new(s(current, "name")).strong());
+                    let note = s(current, "note");
+                    if !note.is_empty() {
+                        ui.label(egui::RichText::new(note).small().weak());
+                    }
+                });
+                right.horizontal(|ui| {
+                    if ui.small_button("重命名").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::Rename,
+                        });
+                    }
+                    if ui.small_button("编辑备注").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::Note,
+                        });
+                    }
+                    if ui.small_button("移动到文件夹").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::MoveFolder,
+                        });
+                    }
+                    if ui.small_button("删除索引").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::Delete,
+                        });
+                    }
+                });
+                right.add_space(4.0);
+            }
             // Face switch: working face / history / pin board.
             right.horizontal(|ui| {
                 let on_work = self.index.canonical_history.is_none() && !self.index.canonical_pins_open;
@@ -757,6 +872,105 @@ impl App {
         });
 
         self.canonical_apply_actions(actions, &indexes, &modules);
+    }
+
+    /// The index-level management dialog (line DF4, gap G4),
+    /// drawn as one of this face's inline group panels, in the
+    /// pick panels' idiom. The dialog state is taken out for
+    /// the draw (its text drafts are edited in place) and put
+    /// back unless the draw dismissed it; the confirm actions
+    /// run afterwards in `canonical_apply_actions` and read
+    /// the restored state.
+    fn canonical_index_manage_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(mut manage) = self.index.canonical_index_manage.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            match manage.kind {
+                CanonicalIndexManageKind::Rename => {
+                    ui.label(egui::RichText::new("重命名索引").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut manage.name)
+                            .hint_text("输入索引名称")
+                            .desired_width(260.0),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            actions.push(CanonicalAction::ConfirmIndexManage);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+                CanonicalIndexManageKind::Note => {
+                    ui.label(egui::RichText::new(format!("编辑备注 · {}", manage.name)).strong());
+                    ui.add(
+                        egui::TextEdit::multiline(&mut manage.note)
+                            .hint_text("备注显示在索引名之后")
+                            .desired_width(320.0)
+                            .desired_rows(2),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            actions.push(CanonicalAction::ConfirmIndexManage);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+                CanonicalIndexManageKind::MoveFolder => {
+                    ui.label(egui::RichText::new(format!("移动到文件夹 · {}", manage.name)).strong());
+                    let priority = self.lang_priority_codes();
+                    if ui
+                        .selectable_label(manage.folder_id.is_empty(), "未分类（根目录）")
+                        .clicked()
+                    {
+                        actions.push(CanonicalAction::MoveIndexToFolder(String::new()));
+                    }
+                    for folder in &self.folders {
+                        let fid = s(folder, "id");
+                        if fid.is_empty() {
+                            continue;
+                        }
+                        let path = index_controls::resolve_folder_path(&self.folders, &fid, &priority);
+                        let label = if path.is_empty() { fid.clone() } else { path };
+                        if ui.selectable_label(manage.folder_id == fid, label).clicked() {
+                            actions.push(CanonicalAction::MoveIndexToFolder(fid));
+                        }
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::CancelIndexManage);
+                        keep = false;
+                    }
+                }
+                CanonicalIndexManageKind::Delete => {
+                    ui.label(egui::RichText::new(format!("删除索引「{}」？", manage.name)).strong());
+                    ui.label("该索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。");
+                    ui.horizontal(|ui| {
+                        if ui.button("删除").clicked() {
+                            actions.push(CanonicalAction::ConfirmDeleteIndex);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+            }
+        });
+        if keep {
+            self.index.canonical_index_manage = Some(manage);
+        }
+        ui.add_space(6.0);
     }
 
     /// The working face (#20.1.1): entry cards read through the
@@ -1571,7 +1785,7 @@ impl App {
         )
     }
 
-    fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, _indexes: &[Value], _modules: &[Value]) {
+    fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
                 CanonicalAction::SelectIndex(id) => {
@@ -1615,6 +1829,74 @@ impl App {
                 CanonicalAction::OpenPinsFace => {
                     self.index.canonical_pins_open = true;
                     self.index.canonical_history = None;
+                }
+                CanonicalAction::OpenIndexManage { index_id, kind } => {
+                    // Snapshot the index's stored fields from
+                    // the list this frame already read; the
+                    // dialog edits the snapshot and a confirm
+                    // writes the whole record back (line DF4).
+                    let Some(record) = indexes.iter().find(|ix| s(ix, "id") == index_id) else { continue };
+                    self.index.canonical_index_manage = Some(CanonicalIndexManage {
+                        index_id,
+                        kind,
+                        name: s(record, "name"),
+                        folder_id: s(record, "folder_id"),
+                        note: s(record, "note"),
+                    });
+                }
+                CanonicalAction::ConfirmIndexManage => {
+                    let Some(manage) = self.index.canonical_index_manage.take() else { continue };
+                    let body = canonical_index_update_body(&manage.name, &manage.folder_id, &manage.note);
+                    match self.call_work("PUT", &format!("/v1/module-indexes/{}", manage.index_id), Some(body)) {
+                        Ok(_) => {
+                            self.msg = if manage.kind == CanonicalIndexManageKind::Note {
+                                "备注已保存".to_string()
+                            } else {
+                                "索引已更新".to_string()
+                            };
+                        }
+                        Err(e) => {
+                            self.msg = format!("保存失败：{e}");
+                            self.index.canonical_index_manage = Some(manage);
+                        }
+                    }
+                }
+                CanonicalAction::MoveIndexToFolder(folder_id) => {
+                    let Some(mut manage) = self.index.canonical_index_manage.take() else { continue };
+                    manage.folder_id = folder_id;
+                    let body = canonical_index_update_body(&manage.name, &manage.folder_id, &manage.note);
+                    match self.call_work("PUT", &format!("/v1/module-indexes/{}", manage.index_id), Some(body)) {
+                        Ok(_) => self.msg = "索引已移动".to_string(),
+                        Err(e) => {
+                            self.msg = format!("移动失败：{e}");
+                            self.index.canonical_index_manage = Some(manage);
+                        }
+                    }
+                }
+                CanonicalAction::ConfirmDeleteIndex => {
+                    let Some(manage) = self.index.canonical_index_manage.take() else { continue };
+                    match self.call_work("DELETE", &format!("/v1/module-indexes/{}", manage.index_id), None) {
+                        Ok(_) => {
+                            if self.index.canonical_selected_id.as_deref() == Some(manage.index_id.as_str()) {
+                                self.index.canonical_selected_id = None;
+                                self.index.canonical_history = None;
+                                self.index.canonical_pins_open = false;
+                                self.index.canonical_pick_open = false;
+                                self.index.canonical_pick_selection.clear();
+                                self.index.canonical_replace_for = None;
+                                self.index.canonical_version_for = None;
+                                self.page_ref.target.leave_workspace();
+                            }
+                            self.msg = "索引已删除".to_string();
+                        }
+                        Err(e) => {
+                            self.msg = format!("删除失败：{e}");
+                            self.index.canonical_index_manage = Some(manage);
+                        }
+                    }
+                }
+                CanonicalAction::CancelIndexManage => {
+                    self.index.canonical_index_manage = None;
                 }
                 CanonicalAction::ActivateSeam { before, after } => {
                     let anchor = crate::page_ref_state::SeamAnchor {
@@ -2500,6 +2782,23 @@ mod tests {
             json!({ "id": "v2", "kind": "formal", "number": "1.1.0" }),
             json!({ "id": "v3", "kind": "draft", "number": null }),
         ]
+    }
+
+    #[test]
+    fn index_update_body_always_carries_the_full_triple() {
+        // Line DF4 (gap G4): a rename confirm sends the
+        // untouched folder and note along, a note confirm the
+        // untouched name and folder — both route faces treat
+        // an absent field as empty, so a partial body would
+        // blank the fields the user did not mean to touch.
+        let rename = canonical_index_update_body("新名", "folder-1", "原备注");
+        assert_eq!(rename["name"], "新名");
+        assert_eq!(rename["folder_id"], "folder-1");
+        assert_eq!(rename["note"], "原备注");
+        let note = canonical_index_update_body("原名", "", "改后的备注");
+        assert_eq!(note["name"], "原名");
+        assert_eq!(note["folder_id"], "");
+        assert_eq!(note["note"], "改后的备注");
     }
 
     #[test]
