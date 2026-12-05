@@ -427,6 +427,14 @@ impl App {
                                 Err(e) => self.msg = format!("创建草稿失败：{e}"),
                             }
                         }
+                        if ui.button("导入 PPT（新建草稿）").clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("PowerPoint", &["pptx"])
+                                .pick_file()
+                            {
+                                self.import_module_ppt_path(path, module_id.clone());
+                            }
+                        }
                     });
                     if let Some(source) = self.content.module_merge_source.clone() {
                         cols[1].horizontal(|ui| {
