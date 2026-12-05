@@ -1043,6 +1043,7 @@ impl Store {
             });
         }
         crate::module_model::find_duplicate_index_for_deck(&self.conn, &pages)
+            .map_err(|e| e.to_string())
     }
 
     /// Import stage 1 — "open" the deck (staged import, user
