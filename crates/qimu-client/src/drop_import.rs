@@ -218,8 +218,10 @@ impl App {
         // module per deck, one fresh draft per import — whatever
         // face received it (the wall catch below and the sidebar
         // folder tree's claim both pass through here). The index
-        // scope keeps the standing pipeline; its switch is line
-        // E's.
+        // scope's drops run through the scoped pipeline funnel,
+        // which line P5-8 switched to the same canonical import
+        // flow: new modules in the import group, the auto-index
+        // filed into the dropped index folder.
         if scope == "content" {
             self.handle_module_wall_os_drop(paths, parent);
             return;

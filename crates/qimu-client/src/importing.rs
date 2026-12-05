@@ -129,11 +129,19 @@ impl ImportDupPrompt {
 
 /// Where a canonical module import's blocks land (line
 /// P5-3): into one existing module as drafts, or each into
-/// a new module of its own.
+/// a new module of its own. The new-modules carrier also
+/// names the auto-index's filing folder (line P5-8): the
+/// import context's index folder — a drop on the #20 wall
+/// or its empty-folder placeholder — or empty for the
+/// unclassified landing every other entry keeps.
 #[derive(Clone)]
 pub(super) enum ModulePlanTarget {
     ExistingModule(String),
-    NewModules { group_id: String, folder_id: String },
+    NewModules {
+        group_id: String,
+        folder_id: String,
+        index_folder_id: String,
+    },
 }
 
 /// One plan block as the confirmation window shows it: the
@@ -265,6 +273,11 @@ pub(super) struct ModuleImportDup {
     pub(super) target: ModulePlanTarget,
     pub(super) open_value: Value,
     pub(super) bytes: Vec<u8>,
+    /// The scoped pipeline's per-page plan flag (line
+    /// P5-8): an import-anyway resume rebuilds the
+    /// per-page plan from the open response instead of
+    /// resuming into the plan prompt / default plan.
+    pub(super) per_page: bool,
     pub(super) index_id: String,
     pub(super) index_name: String,
     pub(super) index_created_ms: i64,
@@ -365,8 +378,17 @@ pub(super) enum LazyCmd {
     Kick,
 }
 
-/// The staged import sequence (line ⑤) shared by the import
-/// actions, run on the caller's worker thread: stage 1 "open"
+/// The staged import sequence (line ⑤), formerly shared by
+/// the import actions: its last live caller (the scoped
+/// pipeline funnel) switched to the canonical import flow
+/// with line P5-8. The one remaining caller is
+/// `act_import_split`, a greyed-out placeholder with no
+/// live invocation since the 2026-11-24 ruling (the AI
+/// proposer behind it never landed) — so this sequence
+/// serves no live entry, and stays, with the rest of the
+/// legacy chain, for phase 6 to remove wholesale.
+/// (Original description follows.) Run on the caller's
+/// worker thread: stage 1 "open"
 /// lands every page as a one-page unit — an `Opened` beat tells
 /// the UI to refresh onto the new cards — then stage 2 groups
 /// the pages into section / supplied blocks while a warm-up
@@ -869,6 +891,33 @@ pub(super) struct ImportDeckEntries {
     pub duplicate: Option<Value>,
 }
 
+/// The per-page plan (the scoped pipeline's plan flag,
+/// user rulings 2026-12-02/03; canonical form by line
+/// P5-8): one block per page of the opened deck, named
+/// after the page's own title — an empty title stays
+/// empty and the commit names the block after the file
+/// stem, as it does for any unnamed block. This is the
+/// canonical shape of the legacy per-page landing (every
+/// page its own one-page block, no section folding),
+/// built from the open response so it rides the same
+/// opened state the commit re-verifies.
+fn module_import_per_page_plan(open_value: &Value) -> Option<Value> {
+    let pages = open_value.get("opened")?.get("pages")?.as_array()?;
+    let blocks: Vec<Value> = pages
+        .iter()
+        .enumerate()
+        .map(|(i, page)| {
+            json!({
+                "name": s(page, "title"),
+                "pages": [i],
+                "form": Value::Null,
+                "lang": Value::Null,
+            })
+        })
+        .collect();
+    Some(Value::Array(blocks))
+}
+
 /// Commit an opened canonical import from a worker thread
 /// (line P5-3). With a plan it goes to the planned commit
 /// routes -- one draft per block into the target module, or
@@ -930,7 +979,11 @@ fn module_import_commit_call(
                 }
             }
         }
-        ModulePlanTarget::NewModules { group_id, folder_id } => {
+        ModulePlanTarget::NewModules {
+            group_id,
+            folder_id,
+            index_folder_id,
+        } => {
             let plan = plan_json.unwrap_or_else(|| {
                 opened_value
                     .get("plan")
@@ -947,6 +1000,7 @@ fn module_import_commit_call(
                 "plan": plan,
                 "group_id": group_id,
                 "folder_id": folder_id,
+                "index_folder_id": index_folder_id,
             });
             let value = work_call_thread(
                 local,
@@ -1052,9 +1106,14 @@ fn module_import_lazy_call(
         ModulePlanTarget::ExistingModule(module_id) => {
             body["target_module_id"] = json!(module_id);
         }
-        ModulePlanTarget::NewModules { group_id, folder_id } => {
+        ModulePlanTarget::NewModules {
+            group_id,
+            folder_id,
+            index_folder_id,
+        } => {
             body["group_id"] = json!(group_id);
             body["folder_id"] = json!(folder_id);
+            body["index_folder_id"] = json!(index_folder_id);
         }
     }
     let state = work_call_thread(
@@ -1648,6 +1707,9 @@ impl App {
             path,
             ModulePlanTarget::ExistingModule(module_id),
             "正在为模块创建草稿并导入",
+            None,
+            false,
+            false,
         );
     }
 
@@ -1666,28 +1728,50 @@ impl App {
     ) {
         self.start_module_import(
             path,
-            ModulePlanTarget::NewModules { group_id, folder_id },
+            ModulePlanTarget::NewModules {
+                group_id,
+                folder_id,
+                index_folder_id: String::new(),
+            },
             "正在新建模块并导入",
+            None,
+            false,
+            false,
         );
     }
 
-    /// Shared start of both canonical module imports: read the
-    /// deck, open it on a worker thread (the open writes
-    /// nothing), then either pause on the plan prompt when the
-    /// plan has several blocks or commit the default plan at
-    /// once -- a one-block deck keeps the exact behaviour it
-    /// had before plans existed.
+    /// Shared start of every canonical module import: read
+    /// the deck, open it on a worker thread (the open writes
+    /// nothing), then either pause on the plan prompt when
+    /// the plan has several blocks or commit the default
+    /// plan at once -- a one-block deck keeps the exact
+    /// behaviour it had before plans existed.
+    ///
+    /// `lang` is the caller's explicit language （导入为
+    /// {语言}), riding the open; `per_page` is the scoped
+    /// pipeline's plan flag — the import commits a per-page
+    /// plan built from the open and never pauses on the
+    /// plan prompt. `server_ok` lifts the local-library
+    /// requirement: the module faces' own entries keep it
+    /// (their gestures exist only over a local library),
+    /// while the scoped pipeline's entries run in a server
+    /// session too — the same calls then ride HTTP to the
+    /// server's canonical import routes (line P5-8).
+    #[allow(clippy::too_many_arguments)]
     fn start_module_import(
         &mut self,
         path: std::path::PathBuf,
         target: ModulePlanTarget,
         busy_label: &str,
+        lang: Option<String>,
+        per_page: bool,
+        server_ok: bool,
     ) {
         if self.importing.is_some() {
             self.msg = "正在导入，请稍候".to_string();
             return;
         }
-        if self.local.is_none() {
+        if self.local.is_none() && !server_ok {
             self.msg = "新模块版本导入目前需要本地工作区".to_string();
             return;
         }
@@ -1713,7 +1797,10 @@ impl App {
         self.importing = Some(name.clone());
         self.msg = format!("{busy_label}「{name}」…");
         std::thread::spawn(move || {
-            let body = json!({ "filename": name, "data_base64": b64e(&bytes) });
+            let mut body = json!({ "filename": name, "data_base64": b64e(&bytes) });
+            if let Some(l) = &lang {
+                body["language"] = json!(l);
+            }
             let result = match work_call_thread(
                 &local,
                 &server,
@@ -1739,6 +1826,7 @@ impl App {
                             target,
                             open_value: value,
                             bytes,
+                            per_page,
                             index_id: s(&duplicate, "index_id"),
                             index_name: s(&duplicate, "index_name"),
                             index_created_ms: i(&duplicate, "created_ms"),
@@ -1753,12 +1841,13 @@ impl App {
                             Box::new(dup),
                         ));
                         None
-                    } else if value
-                        .get("plan")
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0)
-                        > 1
+                    } else if !per_page
+                        && value
+                            .get("plan")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                            .unwrap_or(0)
+                            > 1
                     {
                         match ModuleImportPlanPrompt::from_open(
                             path,
@@ -1780,6 +1869,14 @@ impl App {
                         // (line P5-4): placeholders on the
                         // wall at once, pages landing behind
                         // them; ordinary decks commit one-shot.
+                        // A per-page import commits the plan
+                        // built from the open instead of the
+                        // deck's default plan.
+                        let plan_json = if per_page {
+                            module_import_per_page_plan(&value)
+                        } else {
+                            None
+                        };
                         let page_count = value
                             .get("opened")
                             .and_then(|o| o.get("pages"))
@@ -1795,7 +1892,7 @@ impl App {
                                 &name,
                                 &bytes,
                                 &value,
-                                None,
+                                plan_json,
                             ))
                         } else {
                             Some(module_import_commit_call(
@@ -1806,7 +1903,7 @@ impl App {
                                 &name,
                                 &bytes,
                                 &value,
-                                None,
+                                plan_json,
                             ))
                         }
                     }
@@ -1833,11 +1930,12 @@ impl App {
     /// set until the terminal Done event lands, as for any
     /// other import.
     fn confirm_module_import_plan(&mut self, prompt: ModuleImportPlanPrompt) {
-        let Some(local) = self.local.clone() else {
-            self.importing = None;
-            self.msg = "新模块版本导入目前需要本地工作区".to_string();
-            return;
-        };
+        // The local library rides as an Option (line
+        // P5-8): a plan confirmed in a server session —
+        // the scoped pipeline's entries can raise this
+        // prompt there — runs the same calls over HTTP
+        // against the server's canonical import routes.
+        let local = self.local.clone();
         let bytes = match std::fs::read(&prompt.path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1860,7 +1958,7 @@ impl App {
         std::thread::spawn(move || {
             let done = if module_import_uses_lazy(page_count) {
                 module_import_lazy_call(
-                    &Some(local),
+                    &local,
                     &server,
                     token.as_deref(),
                     &prompt.target,
@@ -1871,7 +1969,7 @@ impl App {
                 )
             } else {
                 module_import_commit_call(
-                    &Some(local),
+                    &local,
                     &server,
                     token.as_deref(),
                     &prompt.target,
@@ -1914,16 +2012,15 @@ impl App {
     }
 
     /// 导入 PPT into an explicit target folder: the folder id is
-    /// captured by value here and rides the worker closure into
-    /// the lazy-open / staged-import body, so the deck's blocks
-    /// land in THIS folder even if the sidebar selection moves
-    /// while the asynchronous import runs (the empty-folder
-    /// placeholder's import button passes its own folder; the
-    /// toolbar / home entries pass the current selection via
-    /// act_import_ppt). The pipeline below already threads
-    /// folder_id end to end — `lazy_open` files its wrapper units
-    /// under it and the pending record carries it into the fold,
-    /// so grouped blocks land there too.
+    /// captured by value here and rides into the import
+    /// target, so the deck's modules land in THIS folder even
+    /// if the sidebar selection moves while the asynchronous
+    /// import runs (the empty-folder placeholder's import
+    /// button passes its own folder; the toolbar / home
+    /// entries pass the current selection via act_import_ppt).
+    /// The pipeline below threads folder_id end to end — it
+    /// is the new-modules target's folder, so every module
+    /// the import creates files there.
     pub(super) fn act_import_ppt_into(&mut self, folder_id: Option<String>) {
         self.act_import_ppt_into_lang(folder_id, None);
     }
@@ -2091,6 +2188,21 @@ impl App {
     /// same kind of bytes — through the PPT import channel
     /// and resolve every page to a pinned index entry.
     ///
+    /// Line P5-8 registration (design §8.2, entry 8): both
+    /// flows live on the LEGACY index face, and this backend
+    /// stays theirs — it is NOT switched. The canonical
+    /// index face has no whole-PPT insertion gesture to
+    /// switch to: its insertion model is the module/version
+    /// pick panel and the entry/version clipboard (lines
+    /// L4 / PICK1), and a deck reaches a canonical index by
+    /// being imported (the import's auto-index, or the
+    /// #20-side entries of §8.2) and having its modules
+    /// inserted from there. Building a new PPT-at-seam
+    /// gesture on the canonical face would be a new
+    /// feature, not an entry switch; this backend is
+    /// phase-6 deletion surface together with the legacy
+    /// face it serves.
+    ///
     /// What the import does (the channel's standing rules,
     /// nothing re-invented here): stage 1 (`import_open` via
     /// POST /v1/import/open) splits and verifies the deck,
@@ -2250,11 +2362,14 @@ impl App {
     /// exception): every page lands as its own one-page
     /// block, no section folding — the same caliber the
     /// page wall's file paste and the page-side drop run.
-    /// The deck's auto-built index keeps its standing
-    /// shape: it still covers the whole deck, one locked
-    /// entry per page in deck order. An explicit `lang`
-    /// （导入为{语言}) rides as before, as every page's
-    /// import language, ahead of auto-detection.
+    /// Since line P5-8 the landing is canonical: one new
+    /// module per page, and the auto-built index covers
+    /// the deck with one follow-latest entry per module
+    /// (design §5.2's shape, replacing the legacy
+    /// locked-entry-per-page index this funnel used to
+    /// build). An explicit `lang` （导入为{语言}) rides as
+    /// before, as every page's import language, ahead of
+    /// auto-detection.
     pub(super) fn import_ppt_path(
         &mut self,
         path: std::path::PathBuf,
@@ -2270,20 +2385,28 @@ impl App {
     /// files into — the drop-on-#20 case, where the content
     /// blocks land folder-less （未分类） and the index follows
     /// the dropped folder structure. None keeps the standing
-    /// landing （未分类） every existing caller runs on. The
-    /// value rides both pipelines unchanged: the lazy open
-    /// records it on the pending import, the staged thread
-    /// carries it in its bodies to the group stage.
+    /// landing （未分类） every existing caller runs on.
     ///
     /// `per_page` is the same drop line's plan flag, decided
     /// by the drop's ENTRY surface: a drop on the page wall
     /// (#30) passes true (every page its own block, no
-    /// section folding, no wrapper adoption — the paste
-    /// plan, user ruling 2026-12-02), a drop on the index
-    /// wall (#20) passes false. It rides the same two
-    /// pipelines the same way: a field on the lazy-open body
-    /// (recorded on the pending import) and on the staged
-    /// thread's bodies.
+    /// section folding — the paste plan, user ruling
+    /// 2026-12-02), a drop on the index wall (#20) passes
+    /// false.
+    ///
+    /// Since line P5-8 this funnel runs the canonical import
+    /// flow (design §8.2, batches two and three): the deck is
+    /// opened through the canonical open — whole-deck
+    /// duplicate prompt first, plan prompt for a multi-block
+    /// deck — and lands as new modules in the import group,
+    /// its auto-index filed into `index_folder_id`. The
+    /// local form is the canonical size split (one-shot
+    /// commit, lazy road at the standing threshold, line
+    /// P5-4); a server session runs the same flow over HTTP
+    /// against the server's canonical import routes. The
+    /// legacy lazy/staged pipelines lost this funnel's
+    /// entries here; their remaining callers are the legacy
+    /// faces, and phase 6 removes the chain wholesale.
     pub(super) fn import_ppt_path_scoped(
         &mut self,
         path: std::path::PathBuf,
@@ -2292,146 +2415,13 @@ impl App {
         lang: Option<String>,
         per_page: bool,
     ) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let group_id = self.content.import_group.clone();
-            let (local, server, token, tx) = (
-                self.local.clone(),
-                self.server.clone(),
-                self.token.clone(),
-                self.import_tx.clone(),
-            );
-            let gen = self.import_gen;
-            self.importing = Some(name.clone());
-            if local.is_some() {
-                // Lazy import (user ruling 2026-11-25): open
-                // only — the deck lands on the wall at once,
-                // backed by the whole file, and the split
-                // worker turns its pages into entities in the
-                // background. The REST path below is
-                // unchanged (server imports stay staged
-                // one-shot this round).
-                self.msg = format!("正在打开「{name}」…");
-                let wake = self.lazy_wake_ctx.clone();
-                std::thread::spawn(move || {
-                    let mut body = json!({
-                        "filename": name,
-                        "data_base64": b64e(&bytes),
-                        "folder_id": folder_id,
-                        "group_id": group_id,
-                        "index_folder_id": index_folder_id,
-                    });
-                    if per_page {
-                        body["per_page"] = json!(true);
-                    }
-                    if let Some(l) = &lang {
-                        body["lang"] = json!(l);
-                    }
-                    let r = work_call_thread(
-                        &local,
-                        &server,
-                        token.as_deref(),
-                        "POST",
-                        "/v1/import/lazy-open",
-                        Some(body),
-                    );
-                    match r {
-                        Ok(v) => {
-                            let dup = v
-                                .get("duplicate")
-                                .cloned()
-                                .filter(|d| !d.is_null());
-                            let _ = tx.send(ImportEvent::LazyOpened(
-                                s(&v, "pending_id"),
-                                dup,
-                            ));
-                        }
-                        Err(e) => {
-                            let _ =
-                                tx.send(ImportEvent::Done(gen, Err(format!("导入失败：{e}"))));
-                        }
-                    }
-                    if let Some(ctx) = &wake {
-                        ctx.request_repaint();
-                    }
-                });
-                if let Some(ctx) = &self.egui_ctx {
-                    ctx.request_repaint();
-                }
-                return;
-            }
-            self.msg = format!("正在导入「{name}」…");
-            let wake = self.egui_ctx.clone();
-            std::thread::spawn(move || {
-                let r = staged_import_thread(
-                    &local,
-                    &server,
-                    token.as_deref(),
-                    &tx,
-                    gen,
-                    &name,
-                    &bytes,
-                    &folder_id,
-                    &group_id,
-                    None,
-                    lang.clone(),
-                    &index_folder_id,
-                    per_page,
-                    wake.as_ref(),
-                );
-                let done = match r {
-                    Ok(v) => {
-                        let mut msg = craft_i18n::fmt(
-                            tr("导入完成：{n} 页，校验通过"),
-                            &[(
-                                "n",
-                                &v.get("slide_count")
-                                    .and_then(|x| x.as_i64())
-                                    .unwrap_or(0)
-                                    .to_string(),
-                            )],
-                        );
-                        // The auto-detection sentence (user
-                        // ruling 2026-12-02), in the standing
-                        // summary's own shape.
-                        if let Some(marks) =
-                            v.get("lang_marks").and_then(|m| m.as_array())
-                        {
-                            let parts: Vec<String> = marks
-                                .iter()
-                                .filter_map(|pair| {
-                                    let a = pair.as_array()?;
-                                    let name = a.first().and_then(|x| x.as_str())?;
-                                    let n = a.get(1).and_then(|x| x.as_i64())?;
-                                    Some(craft_i18n::fmt(
-                                        tr("{name} {n} 页"),
-                                        &[("name", name), ("n", &n.to_string())],
-                                    ))
-                                })
-                                .collect();
-                            if !parts.is_empty() {
-                                msg = craft_i18n::fmt(
-                                    tr("{msg}（自动标注：{marks}）"),
-                                    &[("msg", &msg), ("marks", &parts.join("、"))],
-                                );
-                            }
-                        }
-                        Ok(msg)
-                    }
-                    Err(e) => Err(format!("导入失败：{e}")),
-                };
-                let _ = tx.send(ImportEvent::Done(gen, done));
-                if let Some(ctx) = &wake {
-                    ctx.request_repaint();
-                }
-            });
-            if let Some(ctx) = &self.egui_ctx {
-                ctx.request_repaint();
-            }
-        }
+        self.default_import_group();
+        let target = ModulePlanTarget::NewModules {
+            group_id: self.content.import_group.clone(),
+            folder_id: folder_id.unwrap_or_default(),
+            index_folder_id: index_folder_id.unwrap_or_default(),
+        };
+        self.start_module_import(path, target, "正在导入", lang, per_page, true);
     }
 
     /// Import-plan confirmation (line P5-3, design §3.3):
@@ -2658,7 +2648,7 @@ impl App {
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(0);
-                if blocks > 1 {
+                if !d.per_page && blocks > 1 {
                     // Resume into the plan prompt (line P5-3):
                     // it re-reads the file at confirm time and
                     // `importing` stays set throughout.
@@ -2682,11 +2672,11 @@ impl App {
                     }
                     return;
                 }
-                let Some(local) = self.local.clone() else {
-                    self.importing = None;
-                    self.msg = "新模块版本导入目前需要本地工作区".into();
-                    return;
-                };
+                // The local library rides as an Option
+                // (line P5-8): the scoped pipeline's entries
+                // reach this prompt in a server session too,
+                // where the resume runs over HTTP.
+                let local = self.local.clone();
                 let (server, token, tx) = (
                     self.server.clone(),
                     self.token.clone(),
@@ -2700,6 +2690,11 @@ impl App {
                     // the import-anyway resume), so the lazy
                     // road — taken for large decks as in the
                     // direct flow — acknowledges it.
+                    let plan_json = if d.per_page {
+                        module_import_per_page_plan(&d.open_value)
+                    } else {
+                        None
+                    };
                     let page_count = d
                         .open_value
                         .get("opened")
@@ -2709,25 +2704,25 @@ impl App {
                         .unwrap_or(0);
                     let done = if module_import_uses_lazy(page_count) {
                         module_import_lazy_call(
-                            &Some(local),
+                            &local,
                             &server,
                             token.as_deref(),
                             &d.target,
                             &d.filename,
                             &d.bytes,
                             &d.open_value,
-                            None,
+                            plan_json,
                         )
                     } else {
                         module_import_commit_call(
-                            &Some(local),
+                            &local,
                             &server,
                             token.as_deref(),
                             &d.target,
                             &d.filename,
                             &d.bytes,
                             &d.open_value,
-                            None,
+                            plan_json,
                         )
                     };
                     let _ = tx.send(ImportEvent::Done(
@@ -3212,4 +3207,50 @@ impl App {
         }
     }
 
+}
+
+#[cfg(test)]
+mod import_plan_tests {
+    use super::*;
+
+    /// The per-page plan (line P5-8): one block per page of
+    /// the opened deck, named after the page's own title,
+    /// each holding exactly its own page ordinal — the
+    /// canonical shape of the scoped pipeline's plan flag.
+    #[test]
+    fn per_page_plan_builds_one_named_block_per_page() {
+        let open = json!({
+            "opened": {
+                "pages": [
+                    { "title": "封面" },
+                    { "title": "" },
+                    { "title": "数据" },
+                ]
+            }
+        });
+        let plan = module_import_per_page_plan(&open).expect("plan");
+        let blocks = plan.as_array().expect("array");
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0]["name"], "封面");
+        assert_eq!(blocks[0]["pages"], json!([0]));
+        assert_eq!(blocks[1]["name"], "");
+        assert_eq!(blocks[1]["pages"], json!([1]));
+        assert_eq!(blocks[2]["name"], "数据");
+        assert_eq!(blocks[2]["pages"], json!([2]));
+        assert!(
+            blocks
+                .iter()
+                .all(|b| b["form"].is_null() && b["lang"].is_null()),
+            "per-page blocks carry no form or language override"
+        );
+    }
+
+    /// A malformed open response yields no plan at all —
+    /// the commit then falls back to the opened default
+    /// plan rather than a partial per-page plan.
+    #[test]
+    fn per_page_plan_rejects_a_malformed_open() {
+        assert!(module_import_per_page_plan(&json!({})).is_none());
+        assert!(module_import_per_page_plan(&json!({ "opened": {} })).is_none());
+    }
 }

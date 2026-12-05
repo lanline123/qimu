@@ -2147,6 +2147,28 @@ impl Store {
         }
     }
 
+    /// The permission anchor of a pending lazy import (line
+    /// P5-8): the (target_module_id, group_id) the record was
+    /// opened with — exactly one of the two is meaningful (the
+    /// into-existing-module carrier names its module, the
+    /// new-modules carrier its group). The state view above
+    /// deliberately carries no ownership facts; the server
+    /// routes that drive a record (split / dup-decision /
+    /// fail / dismiss) read this anchor to run their publish
+    /// checks before touching the record. Local dispatch is a
+    /// single-user library and never consults it.
+    pub fn module_lazy_import_anchor(
+        &self,
+        pending_id: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        match crate::module_model::get_pending_import(&self.conn, pending_id)
+            .map_err(|e| e.to_string())?
+        {
+            None => Ok(None),
+            Some(rec) => Ok(Some((rec.target_module_id, rec.group_id))),
+        }
+    }
+
     fn lazy_state_of(
         &self,
         rec: &crate::module_model::ModulePendingImport,

@@ -1,4 +1,5 @@
 use super::*;
+use qimu_core::import::{ImportBlockSpec, ModuleImportOpened};
 use qimu_core::module_model::{VersionKind, VersionMergeRequest};
 use qimu_core::semver::Increment;
 
@@ -121,6 +122,95 @@ pub(crate) struct ModuleMergeReq {
 pub(crate) struct ModulePageMergeReq {
     winner_id: String,
     loser_id: String,
+}
+
+/// Canonical import open (line P5-8): the same body the local
+/// dispatch takes — filename, optional explicit language and
+/// the deck bytes. Nothing is committed by the open.
+#[derive(Deserialize)]
+pub(crate) struct ModuleImportOpenReq {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    language: Option<String>,
+    data_base64: String,
+}
+
+/// Canonical import into an existing module (line P5-8):
+/// the standing one-shot body, plus the planned form — an
+/// opened state and a caller-adjusted plan, one draft per
+/// block — when the caller opened the deck first.
+#[derive(Deserialize)]
+pub(crate) struct ModuleImportPptxReq {
+    #[serde(default)]
+    filename: String,
+    #[serde(default)]
+    language: Option<String>,
+    data_base64: String,
+    #[serde(default)]
+    opened: Option<ModuleImportOpened>,
+    #[serde(default)]
+    plan: Option<Vec<ImportBlockSpec>>,
+}
+
+/// Canonical import creating one new module per plan block
+/// (line P5-8). `index_folder_id` is the auto-index's filing
+/// folder (the import context's index folder); empty files
+/// the index unclassified, as locally.
+#[derive(Deserialize)]
+pub(crate) struct ModuleImportCommitReq {
+    #[serde(default)]
+    filename: String,
+    data_base64: String,
+    opened: ModuleImportOpened,
+    plan: Vec<ImportBlockSpec>,
+    #[serde(default)]
+    group_id: String,
+    #[serde(default)]
+    folder_id: String,
+    #[serde(default)]
+    index_folder_id: String,
+}
+
+/// Canonical lazy import open (line P5-8): with
+/// `target_module_id` the blocks land in that module as
+/// drafts (and no auto-index is built); without it each
+/// block becomes a new module in `group_id`.
+#[derive(Deserialize)]
+pub(crate) struct ModuleImportOpenLazyReq {
+    #[serde(default)]
+    filename: String,
+    data_base64: String,
+    opened: ModuleImportOpened,
+    plan: Vec<ImportBlockSpec>,
+    #[serde(default)]
+    acknowledge_duplicate: bool,
+    #[serde(default)]
+    target_module_id: Option<String>,
+    #[serde(default)]
+    group_id: String,
+    #[serde(default)]
+    folder_id: String,
+    #[serde(default)]
+    index_folder_id: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModuleImportSplitReq {
+    #[serde(default)]
+    index: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModuleImportDupDecisionReq {
+    #[serde(default)]
+    proceed: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModuleImportFailReq {
+    #[serde(default)]
+    error: String,
 }
 
 #[derive(Deserialize)]
@@ -744,4 +834,1200 @@ pub(crate) async fn merge_modules_v2(
         })
         .map_err(bad)?;
     Ok(Json(json!({ "outcome": outcome })))
+}
+
+/// The file stem an import names its products after — the
+/// local dispatch's derivation, kept identical on purpose:
+/// the deck's file name without its extension, 未命名 for a
+/// name that carries none.
+fn module_import_stem(filename: &str) -> String {
+    std::path::Path::new(filename)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "未命名".to_string())
+}
+
+/// The no-target gate for the canonical import open (line
+/// P5-8): the open only computes — the plan, the per-page
+/// reuse facts, the whole-deck duplicate verdict — but it
+/// parses a whole package in memory and stores the deck
+/// blob, so it takes the same publish standing the legacy
+/// propose door takes (audit M8's caliber in
+/// routes_library.rs): a member must hold publish/manage
+/// in at least one group; broader roles pass as they do
+/// there.
+fn module_import_open_gate(st: &St, user: &UserRec) -> Result<(), (StatusCode, Json<Value>)> {
+    if user.role == "member" {
+        let store = st.store.lock().unwrap();
+        let mut may_publish = false;
+        for g in store.list_groups().map_err(bad)? {
+            let caps = store.capabilities(user, &g.id).map_err(bad)?;
+            if caps.contains("publish") || caps.contains("manage") {
+                may_publish = true;
+                break;
+            }
+        }
+        if !may_publish {
+            return Err(forbidden());
+        }
+    }
+    Ok(())
+}
+
+/// Publish check for one pending lazy import (line P5-8):
+/// the record's anchor decides whose publish standing its
+/// drive takes — the target module for the into-module
+/// carrier, the group for the new-modules carrier. Runs
+/// before any state step, like every other write door in
+/// this file.
+fn module_import_pending_gate(
+    st: &St,
+    user: &UserRec,
+    pending_id: &str,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let anchor = st
+        .store
+        .lock()
+        .unwrap()
+        .module_lazy_import_anchor(pending_id)
+        .map_err(bad)?
+        .ok_or_else(not_found)?;
+    if !anchor.0.is_empty() {
+        module_for_access(st, user, &anchor.0, "publish")?;
+    } else {
+        need_cap(st, user, &anchor.1, "publish")?;
+    }
+    Ok(())
+}
+
+/// Whether a pending lazy import is visible to this user at
+/// all (the pending list's filter): the anchor's group must
+/// be one the user can see, by the same anchor rule the
+/// write gate uses.
+fn module_import_pending_visible(
+    st: &St,
+    user: &UserRec,
+    pending_id: &str,
+) -> Result<bool, (StatusCode, Json<Value>)> {
+    let anchor = st
+        .store
+        .lock()
+        .unwrap()
+        .module_lazy_import_anchor(pending_id)
+        .map_err(bad)?;
+    let Some((target_module_id, group_id)) = anchor else {
+        return Ok(false);
+    };
+    if !target_module_id.is_empty() {
+        let module = st
+            .store
+            .lock()
+            .unwrap()
+            .get_module_record(&target_module_id)
+            .map_err(bad)?;
+        return match module {
+            Some(module) => st
+                .store
+                .lock()
+                .unwrap()
+                .can_see_group(user, &module.group_id)
+                .map_err(bad),
+            None => Ok(false),
+        };
+    }
+    st.store
+        .lock()
+        .unwrap()
+        .can_see_group(user, &group_id)
+        .map_err(bad)
+}
+
+/// Open a deck for canonical import without writing
+/// anything (line P5-8, design §8.1): the response carries
+/// the opened state, the default plan and the whole-deck
+/// duplicate verdict — a prompt for the client, never a
+/// veto; no commit route consults it. Same shape as the
+/// local dispatch route of this path.
+pub(crate) async fn open_module_import_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModuleImportOpenReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_import_open_gate(&st, &user)?;
+    let bytes = b64d(&req.data_base64)?;
+    let stem = module_import_stem(&req.filename);
+    let language = req.language.as_deref().filter(|s| !s.trim().is_empty());
+    let mut store = st.store.lock().unwrap();
+    let opened = store
+        .open_module_import(&bytes, language, &stem)
+        .map_err(bad)?;
+    let report = store.check_module_import_duplicate(&opened).map_err(bad)?;
+    let plan = opened.plan.clone();
+    Ok(Json(json!({
+        "opened": opened,
+        "plan": plan,
+        "duplicate": report.matched,
+        "incomparable_indexes": report.incomparable_indexes
+    })))
+}
+
+/// Import a deck into an existing module (line P5-8):
+/// the planned form when the caller hands back an opened
+/// state with a plan (one draft per block, one
+/// transaction), the standing one-shot otherwise. Publish
+/// on the module gates both, checked before any write.
+pub(crate) async fn import_module_pptx_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(module_id): Path<String>,
+    Json(req): Json<ModuleImportPptxReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &module_id, "publish")?;
+    let bytes = b64d(&req.data_base64)?;
+    let mut store = st.store.lock().unwrap();
+    if let (Some(opened), Some(plan)) = (req.opened, req.plan) {
+        let landed = store
+            .commit_module_import_planned(&module_id, &opened, &plan, &bytes)
+            .map_err(bad)?;
+        let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
+        let versions: Vec<Value> = landed
+            .into_iter()
+            .map(|(version, count)| json!({ "version": version, "page_count": count }))
+            .collect();
+        return Ok(Json(
+            json!({ "versions": versions, "page_count": page_count }),
+        ));
+    }
+    let language = req.language.as_deref().filter(|s| !s.trim().is_empty());
+    let (version, page_count) = store
+        .import_module_pptx(&module_id, &req.filename, &bytes, language)
+        .map_err(bad)?;
+    Ok(Json(
+        json!({ "version": version, "page_count": page_count }),
+    ))
+}
+
+/// Commit an opened import creating one NEW module per
+/// plan block (line P5-8), then run the completion step:
+/// the auto-index over the landed blocks, best-effort by
+/// design — a failure rides the response and a durable
+/// index_failed record, never the import's error. The
+/// server has no default group to fall back to (the local
+/// dispatch's is its own library's), so the group is
+/// required and publish on it gates the write, exactly as
+/// create_module_v2 gates module creation.
+pub(crate) async fn commit_module_import_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModuleImportCommitReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    if req.group_id.trim().is_empty() {
+        return Err(bad("group_id 不能为空"));
+    }
+    need_cap(&st, &user, &req.group_id, "publish")?;
+    let bytes = b64d(&req.data_base64)?;
+    let stem = module_import_stem(&req.filename);
+    let mut store = st.store.lock().unwrap();
+    let landed = store
+        .commit_module_import_new_modules(
+            &req.opened,
+            &req.plan,
+            &bytes,
+            &stem,
+            &req.group_id,
+            &req.folder_id,
+        )
+        .map_err(bad)?;
+    let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+    let auto_index = store.build_import_auto_index(
+        &landed,
+        &req.filename,
+        &stem,
+        &user.display_name,
+        &req.group_id,
+        &req.index_folder_id,
+    );
+    let modules: Vec<Value> = landed
+        .into_iter()
+        .map(|(module, version, count, _language)| {
+            json!({ "module": module, "version": version, "page_count": count })
+        })
+        .collect();
+    Ok(Json(json!({
+        "modules": modules,
+        "page_count": page_count,
+        "index_id": auto_index.index_id,
+        "index_name": auto_index.index_name,
+        "index_warning": auto_index.warning,
+        "index_failure_id": auto_index.failure_id
+    })))
+}
+
+/// Open a deck the lazy way (line P5-8): the placeholder
+/// modules/drafts and the durable pending record are
+/// created in one transaction; the split routes below
+/// drive it to completion. Unless the caller already
+/// decided the whole-deck duplicate question
+/// (`acknowledge_duplicate`), a matching deck is held in
+/// state "dup_hold" for the decision route.
+pub(crate) async fn open_module_import_lazy_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModuleImportOpenLazyReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let target_module_id = req
+        .target_module_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty());
+    match target_module_id {
+        Some(module_id) => {
+            module_for_access(&st, &user, module_id, "publish")?;
+        }
+        None => {
+            if req.group_id.trim().is_empty() {
+                return Err(bad("group_id 不能为空"));
+            }
+            need_cap(&st, &user, &req.group_id, "publish")?;
+        }
+    }
+    let bytes = b64d(&req.data_base64)?;
+    let stem = module_import_stem(&req.filename);
+    let mut store = st.store.lock().unwrap();
+    let opened_lazy = match target_module_id {
+        Some(module_id) => store.open_module_import_lazy_into_module(
+            module_id,
+            &req.opened,
+            &req.plan,
+            &bytes,
+            &req.filename,
+            &stem,
+            req.acknowledge_duplicate,
+        ),
+        None => store.open_module_import_lazy_new_modules(
+            &req.opened,
+            &req.plan,
+            &bytes,
+            &req.filename,
+            &stem,
+            &req.group_id,
+            &req.folder_id,
+            &req.index_folder_id,
+            req.acknowledge_duplicate,
+        ),
+    }
+    .map_err(bad)?;
+    let state = store
+        .get_module_lazy_import(&opened_lazy.pending_id)
+        .map_err(bad)?
+        .ok_or_else(|| bad("待拆分记录不存在"))?;
+    Ok(Json(
+        serde_json::to_value(state).map_err(|e| bad(format!("懒拆状态序列化失败：{e}")))?,
+    ))
+}
+
+/// Every lazy import still in flight that the caller may
+/// see (line P5-8): the resume path's work list, filtered
+/// by the anchor-visibility rule — an import anchored in a
+/// group the user cannot see is not theirs to resume.
+pub(crate) async fn list_module_import_pending_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let states = {
+        let store = st.store.lock().unwrap();
+        store.list_module_lazy_imports().map_err(bad)?
+    };
+    let mut visible = Vec::new();
+    for state in states {
+        if module_import_pending_visible(&st, &user, &state.pending_id)? {
+            visible.push(state);
+        }
+    }
+    Ok(Json(json!({ "states": visible })))
+}
+
+/// Land one page of a lazy import (or re-drive its
+/// completion jump): with `index`, that page; without, the
+/// first page still pending. The completing step builds
+/// the auto-index and deletes the record.
+pub(crate) async fn split_module_import_page_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(pending_id): Path<String>,
+    Json(req): Json<ModuleImportSplitReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_import_pending_gate(&st, &user, &pending_id)?;
+    let mut store = st.store.lock().unwrap();
+    let outcome = store
+        .split_module_import_page(&pending_id, req.index, &user.display_name)
+        .map_err(bad)?;
+    Ok(Json(
+        serde_json::to_value(outcome).map_err(|e| bad(format!("懒拆结果序列化失败：{e}")))?,
+    ))
+}
+
+/// The whole-deck duplicate decision for a held lazy
+/// import: proceed releases it to splitting; abandon
+/// deletes the record and its still-empty placeholders.
+pub(crate) async fn resolve_module_lazy_duplicate_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(pending_id): Path<String>,
+    Json(req): Json<ModuleImportDupDecisionReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_import_pending_gate(&st, &user, &pending_id)?;
+    let mut store = st.store.lock().unwrap();
+    let state = store
+        .resolve_module_lazy_duplicate(&pending_id, req.proceed)
+        .map_err(bad)?;
+    Ok(Json(
+        serde_json::to_value(state).map_err(|e| bad(format!("懒拆状态序列化失败：{e}")))?,
+    ))
+}
+
+/// Mark a lazy import failed (a split worker whose step
+/// errored past its retry cap reports here instead of
+/// spinning); the record and everything landed stay for
+/// the user.
+pub(crate) async fn fail_module_lazy_import_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(pending_id): Path<String>,
+    Json(req): Json<ModuleImportFailReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_import_pending_gate(&st, &user, &pending_id)?;
+    let mut store = st.store.lock().unwrap();
+    let state = store
+        .fail_module_lazy_import(&pending_id, &req.error)
+        .map_err(bad)?;
+    Ok(Json(
+        serde_json::to_value(state).map_err(|e| bad(format!("懒拆状态序列化失败：{e}")))?,
+    ))
+}
+
+/// Dismiss a lazy import: only its pending record is
+/// deleted — placeholders and landed pages are the user's
+/// content by then.
+pub(crate) async fn dismiss_module_lazy_import_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(pending_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_import_pending_gate(&st, &user, &pending_id)?;
+    let mut store = st.store.lock().unwrap();
+    store.dismiss_module_lazy_import(&pending_id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// The recorded auto-index failures (index_failed state,
+/// line P5-8): imports whose content landed but whose
+/// auto-index build failed, kept for retry or dismissal —
+/// the list shows only records anchored in groups the
+/// caller can see.
+pub(crate) async fn list_module_import_index_failures_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let failures = {
+        let store = st.store.lock().unwrap();
+        store.list_import_index_failures().map_err(bad)?
+    };
+    let mut visible = Vec::new();
+    for failure in failures {
+        let seen = st
+            .store
+            .lock()
+            .unwrap()
+            .can_see_group(&user, &failure.group_id)
+            .map_err(bad)?;
+        if seen {
+            visible.push(failure);
+        }
+    }
+    Ok(Json(json!({ "failures": visible })))
+}
+
+/// One recorded failure, fetched for its write gates
+/// (line P5-8): the record's group anchors the publish
+/// check, as the module routes anchor on their module.
+fn module_import_failure(
+    st: &St,
+    failure_id: &str,
+) -> Result<qimu_core::module_model::ModuleImportIndexFailure, (StatusCode, Json<Value>)> {
+    let store = st.store.lock().unwrap();
+    store
+        .list_import_index_failures()
+        .map_err(bad)?
+        .into_iter()
+        .find(|f| f.id == failure_id)
+        .ok_or_else(not_found)
+}
+
+/// Rebuild one recorded auto-index from its stored
+/// payload; success clears the record.
+pub(crate) async fn retry_module_import_index_failure_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(failure_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let failure = module_import_failure(&st, &failure_id)?;
+    need_cap(&st, &user, &failure.group_id, "publish")?;
+    let mut store = st.store.lock().unwrap();
+    let index_id = store
+        .retry_import_index_failure(&failure_id, &user.display_name)
+        .map_err(bad)?;
+    let index_name = store
+        .get_module_index(&index_id)
+        .map_err(bad)?
+        .map(|index| index.name);
+    Ok(Json(
+        json!({ "index_id": index_id, "index_name": index_name }),
+    ))
+}
+
+/// Give up on one recorded auto-index; the imported
+/// content is not touched.
+pub(crate) async fn dismiss_module_import_index_failure_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(failure_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let failure = module_import_failure(&st, &failure_id)?;
+    need_cap(&st, &user, &failure.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    store
+        .dismiss_import_index_failure(&failure_id)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(test)]
+mod import_route_tests {
+    use super::*;
+
+    /// Server fixture for the canonical import routes (line
+    /// P5-8): a fresh store, one group, a super user (every
+    /// capability everywhere) and a member with no grants at
+    /// all, both logged in. Returns (state, group_id, super
+    /// token, member token).
+    fn fixture(tag: &str) -> (St, String, String, String) {
+        let root = std::env::temp_dir().join(format!(
+            "qimu-server-import-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = qimu_core::Store::open(&root).unwrap();
+        let group = store.create_group("工作组").unwrap();
+        store
+            .create_user("root", "Root", "test-password", None, "super")
+            .unwrap();
+        store
+            .create_user("member", "Member", "test-password", None, "member")
+            .unwrap();
+        let (super_token, _) = store.login("root", "test-password").unwrap();
+        let (member_token, _) = store.login("member", "test-password").unwrap();
+        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
+        let st: St = std::sync::Arc::new(AppState {
+            store: crate::lock_timing::TimedMutex::new(store, "store"),
+            translate_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            data_dir: root,
+            standalone: false,
+            login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            shutdown: shutdown_tx,
+            migration: MigHub {
+                sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+                notify: tokio::sync::Notify::new(),
+            },
+            stats_last: std::sync::Mutex::new(None),
+            storage_apply_error: std::sync::Mutex::new(None),
+            storage_migration: std::sync::Mutex::new(None),
+            http_port: std::sync::atomic::AtomicU16::new(8730),
+        });
+        (st, group.id, super_token, member_token)
+    }
+
+    fn headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    async fn open_deck(st: &St, token: &str, filename: &str, deck: &[u8]) -> Value {
+        let Json(value) = open_module_import_v2(
+            State(st.clone()),
+            headers(token),
+            Json(ModuleImportOpenReq {
+                filename: filename.to_string(),
+                language: None,
+                data_base64: b64e(deck),
+            }),
+        )
+        .await
+        .unwrap();
+        value
+    }
+
+    #[tokio::test]
+    async fn server_import_open_and_commit_new_modules_match_the_local_shape() {
+        let (st, group_id, super_token, member_token) = fixture("commit");
+        let deck = deck_bytes_multi(&["第一页", "第二页", "第三页"]);
+
+        // Open: nothing written, the default plan covers the
+        // deck in one block, no duplicate yet — the local
+        // route's exact response shape.
+        let opened = open_deck(&st, &super_token, "计划.pptx", &deck).await;
+        assert_eq!(opened["opened"]["pages"].as_array().unwrap().len(), 3);
+        assert_eq!(opened["plan"].as_array().unwrap().len(), 1);
+        assert_eq!(opened["duplicate"], Value::Null);
+        {
+            let store = st.store.lock().unwrap();
+            assert!(store.list_module_records().unwrap().is_empty());
+        }
+
+        // Commit into the group with an index folder: one
+        // module, the auto-index built and filed there.
+        let Json(landed) = commit_module_import_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleImportCommitReq {
+                filename: "计划.pptx".to_string(),
+                data_base64: b64e(&deck),
+                opened: serde_json::from_value(opened["opened"].clone()).unwrap(),
+                plan: serde_json::from_value(opened["plan"].clone()).unwrap(),
+                group_id: group_id.clone(),
+                folder_id: String::new(),
+                index_folder_id: "idx-folder-1".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(landed["page_count"], 3);
+        assert_eq!(landed["modules"].as_array().unwrap().len(), 1);
+        assert_eq!(landed["modules"][0]["version"]["kind"], "draft");
+        assert_eq!(landed["index_name"], "计划");
+        assert_eq!(landed["index_warning"], Value::Null);
+        let index_id = landed["index_id"].as_str().unwrap().to_string();
+        {
+            let store = st.store.lock().unwrap();
+            let index = store.get_module_index(&index_id).unwrap().unwrap();
+            assert_eq!(index.folder_id, "idx-folder-1");
+        }
+
+        // Reopening the same deck now reports the duplicate
+        // (the soft prompt rides the open; nothing is vetoed).
+        let reopened = open_deck(&st, &super_token, "计划.pptx", &deck).await;
+        assert_eq!(reopened["duplicate"]["index_id"], index_id);
+
+        // A member with no grants is refused at both doors:
+        // the open's publish-anywhere gate and the commit's
+        // group publish check run before any write.
+        let refused = open_module_import_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Json(ModuleImportOpenReq {
+                filename: "计划.pptx".to_string(),
+                language: None,
+                data_base64: b64e(&deck),
+            }),
+        )
+        .await;
+        assert!(refused.is_err());
+        let refused = commit_module_import_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Json(ModuleImportCommitReq {
+                filename: "计划.pptx".to_string(),
+                data_base64: b64e(&deck),
+                opened: serde_json::from_value(opened["opened"].clone()).unwrap(),
+                plan: serde_json::from_value(opened["plan"].clone()).unwrap(),
+                group_id: group_id.clone(),
+                folder_id: String::new(),
+                index_folder_id: String::new(),
+            }),
+        )
+        .await;
+        assert!(refused.is_err());
+        let store = st.store.lock().unwrap();
+        assert_eq!(store.list_module_records().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn server_import_into_existing_module_plain_and_planned() {
+        let (st, group_id, super_token, member_token) = fixture("existing");
+        let module_id = {
+            let store = st.store.lock().unwrap();
+            store
+                .create_module_in_group("目标模块", "", &group_id, "")
+                .unwrap()
+                .id
+        };
+        let deck = deck_bytes_multi(&["甲页", "乙页"]);
+
+        // The standing one-shot: one fresh draft, page count
+        // reported — the local route's shape.
+        let Json(imported) = import_module_pptx_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(module_id.clone()),
+            Json(ModuleImportPptxReq {
+                filename: "目标.pptx".to_string(),
+                language: None,
+                data_base64: b64e(&deck),
+                opened: None,
+                plan: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imported["page_count"], 2);
+        assert_eq!(imported["version"]["kind"], "draft");
+
+        // The planned form: a caller-split plan lands one
+        // draft per block in the same module.
+        let deck3 = deck_bytes_multi(&["一", "二", "三"]);
+        let opened = open_deck(&st, &super_token, "计划.pptx", &deck3).await;
+        let plan = json!([
+            {"name":"上半","pages":[0,1],"form":null,"lang":null},
+            {"name":"下半","pages":[2],"form":null,"lang":null}
+        ]);
+        let Json(landed) = import_module_pptx_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(module_id.clone()),
+            Json(ModuleImportPptxReq {
+                filename: "计划.pptx".to_string(),
+                language: None,
+                data_base64: b64e(&deck3),
+                opened: Some(serde_json::from_value(opened["opened"].clone()).unwrap()),
+                plan: Some(serde_json::from_value(plan).unwrap()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(landed["page_count"], 3);
+        assert_eq!(landed["versions"].as_array().unwrap().len(), 2);
+        {
+            let store = st.store.lock().unwrap();
+            assert_eq!(store.list_module_versions(&module_id).unwrap().len(), 3);
+            // Into an existing module builds no auto-index
+            // (design §5.2's stated divergence).
+            assert!(store.list_module_indexes().unwrap().is_empty());
+        }
+
+        // A member without publish on the module is refused
+        // before any write.
+        let refused = import_module_pptx_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Path(module_id.clone()),
+            Json(ModuleImportPptxReq {
+                filename: "目标.pptx".to_string(),
+                language: None,
+                data_base64: b64e(&deck),
+                opened: None,
+                plan: None,
+            }),
+        )
+        .await;
+        assert!(refused.is_err());
+    }
+
+    #[tokio::test]
+    async fn server_import_lazy_splits_to_completion() {
+        let (st, group_id, super_token, member_token) = fixture("lazy");
+        let deck = deck_bytes_multi(&["懒一", "懒二"]);
+        let opened = open_deck(&st, &super_token, "懒拆.pptx", &deck).await;
+        let Json(state) = open_module_import_lazy_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleImportOpenLazyReq {
+                filename: "懒拆.pptx".to_string(),
+                data_base64: b64e(&deck),
+                opened: serde_json::from_value(opened["opened"].clone()).unwrap(),
+                plan: serde_json::from_value(opened["plan"].clone()).unwrap(),
+                acknowledge_duplicate: true,
+                target_module_id: None,
+                group_id: group_id.clone(),
+                folder_id: String::new(),
+                index_folder_id: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state["state"], "splitting");
+        let pending_id = state["pending_id"].as_str().unwrap().to_string();
+
+        // The pending list shows it to the super user and
+        // hides it from the member (anchor visibility).
+        let Json(list) = list_module_import_pending_v2(State(st.clone()), headers(&super_token))
+            .await
+            .unwrap();
+        assert_eq!(list["states"].as_array().unwrap().len(), 1);
+        let Json(list) = list_module_import_pending_v2(State(st.clone()), headers(&member_token))
+            .await
+            .unwrap();
+        assert_eq!(list["states"].as_array().unwrap().len(), 0);
+
+        // Split steps land the pages; the completing step
+        // reports done and the auto-index it built.
+        let mut done = Value::Null;
+        for _ in 0..8 {
+            let Json(outcome) = split_module_import_page_v2(
+                State(st.clone()),
+                headers(&super_token),
+                Path(pending_id.clone()),
+                Json(ModuleImportSplitReq { index: None }),
+            )
+            .await
+            .unwrap();
+            if outcome["done"].as_bool().unwrap_or(false) {
+                done = outcome;
+                break;
+            }
+        }
+        assert_eq!(done["done"], true);
+        assert!(done["index_id"].is_string());
+        let Json(list) = list_module_import_pending_v2(State(st.clone()), headers(&super_token))
+            .await
+            .unwrap();
+        assert_eq!(list["states"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn server_import_lazy_duplicate_hold_decision_and_gates() {
+        let (st, group_id, super_token, member_token) = fixture("hold");
+        let deck = deck_bytes_multi(&["重一", "重二"]);
+        // Land the deck once (one-shot) so its sequence
+        // exists as an index.
+        let opened = open_deck(&st, &super_token, "重导.pptx", &deck).await;
+        let Json(_) = commit_module_import_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleImportCommitReq {
+                filename: "重导.pptx".to_string(),
+                data_base64: b64e(&deck),
+                opened: serde_json::from_value(opened["opened"].clone()).unwrap(),
+                plan: serde_json::from_value(opened["plan"].clone()).unwrap(),
+                group_id: group_id.clone(),
+                folder_id: String::new(),
+                index_folder_id: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let modules_before = {
+            let store = st.store.lock().unwrap();
+            store.list_module_records().unwrap().len()
+        };
+
+        // The same deck opened lazy without acknowledging
+        // the duplicate is held.
+        let opened = open_deck(&st, &super_token, "重导.pptx", &deck).await;
+        let Json(state) = open_module_import_lazy_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleImportOpenLazyReq {
+                filename: "重导.pptx".to_string(),
+                data_base64: b64e(&deck),
+                opened: serde_json::from_value(opened["opened"].clone()).unwrap(),
+                plan: serde_json::from_value(opened["plan"].clone()).unwrap(),
+                acknowledge_duplicate: false,
+                target_module_id: None,
+                group_id: group_id.clone(),
+                folder_id: String::new(),
+                index_folder_id: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(state["state"], "dup_hold");
+        assert!(state["duplicate"].is_object());
+        let pending_id = state["pending_id"].as_str().unwrap().to_string();
+
+        // A member may not drive someone else's record: the
+        // anchor gate refuses the split before any step.
+        let refused = split_module_import_page_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Path(pending_id.clone()),
+            Json(ModuleImportSplitReq { index: None }),
+        )
+        .await;
+        assert!(refused.is_err());
+
+        // Abandon: the record and its placeholders go away.
+        let Json(decided) = resolve_module_lazy_duplicate_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(pending_id.clone()),
+            Json(ModuleImportDupDecisionReq { proceed: false }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(decided["state"], "discarded");
+        let Json(list) = list_module_import_pending_v2(State(st.clone()), headers(&super_token))
+            .await
+            .unwrap();
+        assert_eq!(list["states"].as_array().unwrap().len(), 0);
+        let store = st.store.lock().unwrap();
+        assert_eq!(store.list_module_records().unwrap().len(), modules_before);
+    }
+
+    #[tokio::test]
+    async fn server_import_lazy_fail_and_dismiss() {
+        let (st, group_id, super_token, _member_token) = fixture("fail");
+        let deck = deck_bytes_multi(&["败一", "败二"]);
+        let opened = open_deck(&st, &super_token, "失败.pptx", &deck).await;
+        let Json(state) = open_module_import_lazy_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Json(ModuleImportOpenLazyReq {
+                filename: "失败.pptx".to_string(),
+                data_base64: b64e(&deck),
+                opened: serde_json::from_value(opened["opened"].clone()).unwrap(),
+                plan: serde_json::from_value(opened["plan"].clone()).unwrap(),
+                acknowledge_duplicate: true,
+                target_module_id: None,
+                group_id: group_id.clone(),
+                folder_id: String::new(),
+                index_folder_id: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let pending_id = state["pending_id"].as_str().unwrap().to_string();
+        let Json(failed) = fail_module_lazy_import_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(pending_id.clone()),
+            Json(ModuleImportFailReq {
+                error: "worker gave up".to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failed["state"], "failed");
+        let Json(dismissed) = dismiss_module_lazy_import_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(pending_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dismissed["ok"], true);
+        let Json(list) = list_module_import_pending_v2(State(st.clone()), headers(&super_token))
+            .await
+            .unwrap();
+        assert_eq!(list["states"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn server_import_index_failures_list_retry_and_dismiss() {
+        let (st, group_id, super_token, member_token) = fixture("failures");
+        // Manufacture a record through the real failure path
+        // (line P5-5's own sabotage): a build whose entry
+        // language the anchor version does not carry fails
+        // the commit validation and is recorded.
+        let (failure_id, draft_id) = {
+            let mut store = st.store.lock().unwrap();
+            let deck = deck_bytes_multi(&["失手一", "失手二"]);
+            let opened = store
+                .open_module_import(&deck, Some("zh"), "失手稿")
+                .unwrap();
+            let landed = store
+                .commit_module_import_new_modules(
+                    &opened,
+                    &opened.plan.clone(),
+                    &deck,
+                    "失手稿",
+                    &group_id,
+                    "",
+                )
+                .unwrap();
+            let draft_id = landed[0].1.id.clone();
+            let mut wrong_language = landed.clone();
+            wrong_language[0].3 = "en".to_string();
+            let outcome = store.build_import_auto_index(
+                &wrong_language,
+                "失手稿.pptx",
+                "失手稿",
+                "tester",
+                &group_id,
+                "",
+            );
+            (
+                outcome.failure_id.expect("the failure is recorded"),
+                draft_id,
+            )
+        };
+
+        // The list shows it to the super user, hides it from
+        // the member (group visibility), and the member may
+        // not retry it (group publish).
+        let Json(list) =
+            list_module_import_index_failures_v2(State(st.clone()), headers(&super_token))
+                .await
+                .unwrap();
+        assert_eq!(list["failures"].as_array().unwrap().len(), 1);
+        assert_eq!(list["failures"][0]["id"], failure_id);
+        let Json(list) =
+            list_module_import_index_failures_v2(State(st.clone()), headers(&member_token))
+                .await
+                .unwrap();
+        assert_eq!(list["failures"].as_array().unwrap().len(), 0);
+        let refused = retry_module_import_index_failure_v2(
+            State(st.clone()),
+            headers(&member_token),
+            Path(failure_id.clone()),
+        )
+        .await;
+        assert!(refused.is_err());
+
+        // A retry while the cause stands fails and keeps the
+        // record; once the version gains the language, the
+        // same record builds its index and clears.
+        let still_failing = retry_module_import_index_failure_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(failure_id.clone()),
+        )
+        .await;
+        assert!(still_failing.is_err());
+        {
+            let store = st.store.lock().unwrap();
+            store.ensure_module_language(&draft_id, "en").unwrap();
+        }
+        let Json(retried) = retry_module_import_index_failure_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(failure_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert!(retried["index_id"].is_string());
+        let Json(list) =
+            list_module_import_index_failures_v2(State(st.clone()), headers(&super_token))
+                .await
+                .unwrap();
+        assert_eq!(list["failures"].as_array().unwrap().len(), 0);
+
+        // A second record, dismissed this time.
+        let failure_id = {
+            let mut store = st.store.lock().unwrap();
+            let deck = deck_bytes_multi(&["弃一"]);
+            let opened = store.open_module_import(&deck, Some("zh"), "弃稿").unwrap();
+            let landed = store
+                .commit_module_import_new_modules(
+                    &opened,
+                    &opened.plan.clone(),
+                    &deck,
+                    "弃稿",
+                    &group_id,
+                    "",
+                )
+                .unwrap();
+            let draft_id = landed[0].1.id.clone();
+            store.delete_module_version(&draft_id).unwrap();
+            store.purge_module_version(&draft_id).unwrap();
+            let outcome = store.build_import_auto_index(
+                &landed,
+                "弃稿.pptx",
+                "弃稿",
+                "tester",
+                &group_id,
+                "",
+            );
+            outcome.failure_id.expect("the failure is recorded")
+        };
+        let Json(dismissed) = dismiss_module_import_index_failure_v2(
+            State(st.clone()),
+            headers(&super_token),
+            Path(failure_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(dismissed["ok"], true);
+        let Json(list) =
+            list_module_import_index_failures_v2(State(st.clone()), headers(&super_token))
+                .await
+                .unwrap();
+        assert_eq!(list["failures"].as_array().unwrap().len(), 0);
+    }
+
+    // The deck scaffold, copied from the local dispatch
+    // tests (the same minimal in-memory PPTX the core import
+    // suites build): stored (uncompressed) zip entries with
+    // real CRCs.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            let name = name.as_bytes();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x21u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_T: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+        let mut s = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{RELS_NS}\">"
+        );
+        for (id, ty, target) in rels {
+            s.push_str(&format!(
+                "<Relationship Id=\"{id}\" Type=\"{REL_T}/{ty}\" Target=\"{target}\"/>"
+            ));
+        }
+        s.push_str("</Relationships>");
+        s
+    }
+
+    fn deck_bytes_multi(texts: &[&str]) -> Vec<u8> {
+        let n = texts.len();
+        let mut ct = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>             <Default Extension=\"xml\" ContentType=\"application/xml\"/>",
+        );
+        ct.push_str(
+            "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>",
+        );
+        for i in 1..=n {
+            ct.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+            ));
+        }
+        ct.push_str(
+            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>             <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>             <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>             </Types>",
+        );
+        let mut sld_ids = String::new();
+        let mut pres_rels: Vec<(String, String, String)> = vec![(
+            "rId1".into(),
+            "slideMaster".into(),
+            "slideMasters/slideMaster1.xml".into(),
+        )];
+        for i in 1..=n {
+            sld_ids.push_str(&format!("<p:sldId id=\"{}\" r:id=\"rId{}\"/>", 255 + i, i + 1));
+            pres_rels.push((format!("rId{}", i + 1), "slide".into(), format!("slides/slide{i}.xml")));
+        }
+        let pres = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n             <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"              xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">             <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>             <p:sldIdLst>{sld_ids}</p:sldIdLst>             <p:sldSz cx=\"9144000\" cy=\"5143500\"/></p:presentation>"
+        );
+        let pres_rels_refs: Vec<(&str, &str, &str)> = pres_rels
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.into_bytes()),
+            ("_rels/.rels".into(), rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")]).into_bytes()),
+            ("ppt/presentation.xml".into(), pres.into_bytes()),
+            ("ppt/_rels/presentation.xml.rels".into(), rels_xml(&pres_rels_refs).into_bytes()),
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            let slide = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n                 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"                  xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>                 <p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>                 </p:spTree></p:cSld></p:sld>"
+            );
+            parts.push((format!("ppt/slides/slide{}.xml", i + 1), slide.into_bytes()));
+            parts.push((
+                format!("ppt/slides/_rels/slide{}.xml.rels", i + 1),
+                rels_xml(&[("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")]).into_bytes(),
+            ));
+        }
+        parts.push((
+            "ppt/slideLayouts/slideLayout1.xml".into(),
+            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>".as_bytes().to_vec(),
+        ));
+        parts.push((
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/slideMasters/slideMaster1.xml".into(),
+            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>".as_bytes().to_vec(),
+        ));
+        parts.push((
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/theme/theme1.xml".into(),
+            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>".as_bytes().to_vec(),
+        ));
+        build_zip(&parts)
+    }
 }

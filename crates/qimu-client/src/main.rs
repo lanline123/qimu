@@ -592,6 +592,12 @@ struct App {
     /// until the user picks open-existing / import-anyway /
     /// cancel.
     module_dup_prompt: Option<ModuleImportDup>,
+    /// Import index-failure records (line P5-5 records, line
+    /// P5-8 surface): None until the settings storage section
+    /// first loads them; the section reloads after every
+    /// retry / dismiss so the list always shows the server's
+    /// (or local dispatch's) current records.
+    import_index_failures: Option<Vec<Value>>,
     /// Page-merge confirmation (fingerprint dedup phase 2):
     /// set by the wall card's context menu or by a suspected
     /// pair's merge button; the dialog fetches nothing — the
@@ -1491,6 +1497,7 @@ impl App {
             import_dup_prompt: None,
             module_import_plan_prompt: None,
             module_dup_prompt: None,
+            import_index_failures: None,
             page_merge: None,
             suspected_prompt: None,
             folder_deleting: None,

@@ -127,9 +127,8 @@ pub(super) fn dispatch(
                 // sequence against every canonical index's
                 // resolved sequence, computed on the spot. It is
                 // a prompt for the client, never a veto — no
-                // commit route consults it. Local dispatch only;
-                // the server routes of the same shape belong to
-                // line P5-8.
+                // commit route consults it. The server carries
+                // the same route in the same shape (line P5-8).
                 let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
                 let language = body.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
                 let bytes = b64_field(body, "data_base64")?;
@@ -170,9 +169,10 @@ pub(super) fn dispatch(
                 let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
                 // The auto-index's folder (design §5.2): the
                 // import context's index folder when the caller
-                // names one, else unclassified. No current client
-                // entry passes one; the #20-side entries that own
-                // an index folder are line P5-8's wiring.
+                // names one, else unclassified. The #20-side
+                // entries pass theirs since line P5-8 (the
+                // scoped pipeline funnel carries the drop's /
+                // picker's index folder into the commit).
                 let index_folder = body.get("index_folder_id").and_then(Value::as_str).unwrap_or_default();
                 let stem = std::path::Path::new(filename)
                     .file_stem()
@@ -257,8 +257,8 @@ pub(super) fn dispatch(
                 // whole-deck duplicate question
                 // (`acknowledge_duplicate`), a matching deck
                 // is held in state "dup_hold" for the decision
-                // route below. Local dispatch only; the server
-                // routes of the same shape belong to line P5-8.
+                // route below. The server carries the same
+                // route in the same shape (line P5-8).
                 let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
                 let bytes = b64_field(body, "data_base64")?;
                 let opened: ModuleImportOpened = serde_json::from_value(
@@ -1620,6 +1620,35 @@ mod tests {
         // No failure is recorded for a clean build.
         let failures = call(&local, "GET", &["v1","module-imports","index-failures"], "", json!({}));
         assert_eq!(failures["failures"].as_array().unwrap().len(), 0);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_import_commit_files_the_auto_index_into_the_named_index_folder() {
+        // Line P5-8 (the P5-5 leftover wiring): a commit
+        // carrying `index_folder_id` — the shape the #20-side
+        // entries now send — files the auto-index into that
+        // index folder, while the modules themselves keep the
+        // commit's own (content) folder.
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let deck = deck_bytes_multi(&["第一页", "第二页"]);
+        let encoded = b64_encode(&deck);
+        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
+            "filename":"落位.pptx","data_base64":encoded,"language":"zh"
+        }));
+        let plan = opened["plan"].clone();
+        let landed = call(&local, "POST", &["v1","module-imports","commit"], "", json!({
+            "filename":"落位.pptx","data_base64":encoded,
+            "opened":opened["opened"].clone(),"plan":plan,
+            "group_id":local.default_group_id.clone(),"folder_id":"",
+            "index_folder_id":"idx-folder-9"
+        }));
+        let index_id = landed["index_id"].as_str().expect("auto-index reported").to_string();
+        let index = call(&local, "GET", &["v1","module-indexes",index_id.as_str()], "", json!({}));
+        assert_eq!(index["index"]["folder_id"], "idx-folder-9");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
