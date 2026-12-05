@@ -453,6 +453,10 @@ mod tests {
         conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-ja-group','source-ja')",[]).unwrap();
         conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('page-c','source-ja-group',0,'C')",[]).unwrap();
         conn.execute(
+            "INSERT INTO module_page_group_correspondences_v2(id,left_group_id,right_group_id)
+             VALUES('corr-a','source-zh-group','source-ja-group')",[]
+        ).unwrap();
+        conn.execute(
             "INSERT INTO module_index_live_refs_v2(id,index_id,module_id,branch,commit_id,entry_position,version_id)
              VALUES('ref-a','index-a','module-b','main','commit-a',0,'source')",[]
         ).unwrap();
@@ -480,6 +484,16 @@ mod tests {
              WHERE l.version_id='subject' AND l.language='ja'",[],|r|r.get(0)
         ).unwrap();
         assert_eq!((zh,ja),(2,1));
+        let correspondence_count: i64=conn.query_row(
+            "SELECT COUNT(*) FROM module_page_group_correspondences_v2 c
+             JOIN module_page_groups_v2 l ON l.id=c.left_group_id
+             JOIN module_language_contents_v2 ll ON ll.id=l.language_content_id
+             JOIN module_page_groups_v2 r ON r.id=c.right_group_id
+             JOIN module_language_contents_v2 rr ON rr.id=r.language_content_id
+             WHERE ll.version_id='subject' AND ll.language='zh'
+               AND rr.version_id='subject' AND rr.language='ja'",[],|r|r.get(0)
+        ).unwrap();
+        assert_eq!(correspondence_count,1);
         let rebound: (String,String)=conn.query_row(
             "SELECT version_id,module_id FROM module_index_live_refs_v2 WHERE id='ref-a'",[],
             |r|Ok((r.get(0)?,r.get(1)?))
@@ -493,13 +507,26 @@ mod tests {
         install(&conn).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('subject','m','draft',NULL,1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('source','m','formal','1.0',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents_v2 VALUES('source-zh','source','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-group','source-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('source-page','source-group',0,'source')",[]).unwrap();
+        conn.execute(
+            "CREATE TRIGGER reject_source_consumption BEFORE DELETE ON module_versions_v2
+             WHEN OLD.id='source' BEGIN SELECT RAISE(ABORT,'injected merge failure'); END",[]
+        ).unwrap();
+
         let result=merge_versions(&mut conn,&VersionMergeRequest {
-            subject_version_id:"missing".into(),
+            subject_version_id:"subject".into(),
             consumed_version_ids:vec!["source".into()],
         });
         assert!(result.is_err());
         assert!(get_version(&conn,"source").unwrap().is_some());
         assert!(get_version(&conn,"subject").unwrap().is_some());
+        let source_page_owner: String=conn.query_row(
+            "SELECT g.id FROM module_pages_v2 p JOIN module_page_groups_v2 g ON g.id=p.group_id
+             WHERE p.id='source-page'",[],|r|r.get(0)
+        ).unwrap();
+        assert_eq!(source_page_owner,"source-group");
     }
 
 }
