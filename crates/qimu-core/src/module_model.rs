@@ -670,12 +670,12 @@ pub fn commit_index_entries(
         object.insert("module_id".into(),serde_json::Value::String(version.module_id.clone()));
         object.insert("version_id".into(),serde_json::Value::String(entry.version_id.clone()));
         object.insert("language".into(),serde_json::Value::String(language.clone()));
-        let policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
+        let _policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
         tx.execute(
             "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![commit_id,position as i64,version.module_id,entry.version_id,language,policy.to_string(),payload.to_string()],
+            params![commit_id,position as i64,version.module_id,entry.version_id,language,entry.policy_json,payload.to_string()],
         )?;
     }
     tx.execute(
