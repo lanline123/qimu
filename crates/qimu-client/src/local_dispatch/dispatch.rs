@@ -1,4 +1,5 @@
 use super::*;
+use super::module_model;
 use super::deck::{
     payload_with_names, query_param, resolved_entries, resolved_entries_pinned, trash_cover,
     trash_origin, unit_detail_extras,
@@ -237,6 +238,12 @@ impl LocalStore {
         };
         let seg: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
         let body = body.cloned().unwrap_or(Value::Null);
+        if let Some(result) = module_model::dispatch(self, method, &seg, q, &body) {
+            return match result {
+                Ok(value) => DispatchOutcome::Answered(Ok(value)),
+                Err(error) => DispatchOutcome::Answered(Err(error)),
+            };
+        }
         // The route match runs in a closure so its arms can use `?`
         // over the core calls; routes this face does not own — and
         // the server-owned objects above — surface as sentinels
