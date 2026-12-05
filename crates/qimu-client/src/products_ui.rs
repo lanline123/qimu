@@ -633,11 +633,14 @@ impl App {
         // filter anchor, every non-empty folder group renders
         // in the shared tree's order (depth-first, subfolders
         // at their depth) plus the unfiled products as one
-        // untitled closing group (the page flow's folder-less
-        // group wears no fake title either); a folder anchor
-        // shows its subtree's folders as one block each (the
-        // #30 filter caliber), and the 未分组 anchor shows no
-        // title. Under the dual-state tree (user ruling
+        // closing group under the shared 「未分组」 group
+        // header (the tree's sentinel is a filing bucket
+        // alongside the real folders, and its group heads
+        // itself the same way — user ruling 2026-12-05); a
+        // folder anchor shows its subtree's folders as one
+        // block each (the #30 filter caliber), and the
+        // 未分组 anchor shows that same header over its
+        // group alone. Under the dual-state tree (user ruling
         // 2026-12-04) the grouping keys on the filter anchor,
         // not the selection — the selection stays the create
         // target only. A product whose folder_id points at a
@@ -682,11 +685,11 @@ impl App {
                     .cloned()
                     .collect();
                 if !unfiled.is_empty() {
-                    out.push((None, None, None, 0, unfiled));
+                    out.push((None, Some(tr("未分组")), None, 0, unfiled));
                 }
                 out
             }
-            Some(fid) if fid.is_empty() => vec![(None, None, None, 0, items.clone())],
+            Some(fid) if fid.is_empty() => vec![(None, Some(tr("未分组")), None, 0, items.clone())],
             Some(fid) => {
                 let set = self.folder_subtree_set("products", fid);
                 let mut out = Vec::new();
@@ -735,15 +738,17 @@ impl App {
                     // folders carrying notes or depth.
                     let hdr = group_header(ui, name, note.as_deref(), *depth, |_| {});
                     // The click's landing: this group is
-                    // the one the sidebar click named.
-                    if matches!(&scroll_target, Some(Some(want)) if Some(want) == gfid.as_ref()) {
+                    // the one the sidebar click named — a
+                    // folder group by its folder id, the
+                    // unfiled group (no folder id) by the
+                    // sentinel's empty id, landing on its
+                    // header like a folder block's.
+                    if matches!(&scroll_target, Some(Some(want))
+                        if Some(want) == gfid.as_ref()
+                            || (gfid.is_none() && want.is_empty()))
+                    {
                         ui.scroll_to_rect(hdr, Some(egui::Align::TOP));
                     }
-                } else if matches!(&scroll_target, Some(Some(want)) if want.is_empty()) {
-                    // The unfiled group wears no header;
-                    // its landing is the cursor at its
-                    // first row.
-                    ui.scroll_to_rect(ui.cursor(), Some(egui::Align::TOP));
                 }
                 for row in group.chunks(columns.max(1)) {
                     ui.horizontal_top(|ui| {
