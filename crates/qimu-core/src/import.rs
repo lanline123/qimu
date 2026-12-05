@@ -304,6 +304,75 @@ fn lang_marks_of<'a>(codes: impl Iterator<Item = &'a str>) -> Vec<(String, usize
 }
 
 impl Store {
+    /// Import a PPTX directly into the canonical module model. The import
+    /// creates exactly one fresh draft for this file, registers page bytes
+    /// in the shared page store, then adds independent language-group
+    /// references to those same global page identities. It deliberately
+    /// creates no legacy unit/rendition/version wrappers.
+    pub fn import_module_pptx(
+        &mut self,
+        module_id: &str,
+        filename: &str,
+        bytes: &[u8],
+        explicit_language: Option<&str>,
+    ) -> Result<(crate::module_model::ModuleVersion, usize), String> {
+        if self.get_module_record(module_id)?.is_none() {
+            return Err("模块不存在".to_string());
+        }
+        let package = Package::load(bytes)?;
+        let slide_refs = pptx::slides(&package)?;
+        let singles = pptx::split(&package)?;
+        if singles.len() != slide_refs.len() {
+            return Err("拆分页数与幻灯片数不符".to_string());
+        }
+        let report = pptx::verify_from_singles(&package, &singles)?;
+        if !report.ok {
+            return Err(format!("PPT 页面完整性校验失败：{}", report.structural_errors.join("; ")));
+        }
+
+        let version = self.create_module_version(
+            module_id,
+            crate::module_model::VersionKind::Draft,
+            None,
+        )?;
+        let mut imported = 0usize;
+        let result = (|| -> Result<(), String> {
+            for (index, slide) in slide_refs.iter().enumerate() {
+                let xml = package.get_text(&slide.part)?;
+                let title = crate::text::slide_title(&xml);
+                let description = crate::text::slide_desc(&xml);
+                let full_text = crate::text::slide_full_text(&xml);
+                let language = explicit_language
+                    .map(str::to_string)
+                    .or_else(|| self.auto_lang_for(&full_text, true, explicit_language.is_some()))
+                    .unwrap_or_else(|| "zh".to_string());
+                let fragment = singles[index].to_bytes()?;
+                let page = self.register_page(
+                    &slide.fingerprint,
+                    &title,
+                    &description,
+                    &fragment,
+                )?;
+                self.append_imported_module_page(
+                    &version.id,
+                    &language,
+                    &page.id,
+                    &page.hash,
+                    &title,
+                    &description,
+                )?;
+                imported += 1;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = self.delete_module_version(&version.id);
+            return Err(error);
+        }
+        let _ = filename;
+        Ok((version, imported))
+    }
+
     /// Import stage 1 — "open" the deck (staged import, user
     /// ruling 2026-11-25): like opening the file in DeckCraft, the
     /// deck becomes visible page by page before any grouping
