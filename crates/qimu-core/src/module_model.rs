@@ -923,6 +923,32 @@ pub fn list_pages(
     rows.collect()
 }
 
+/// Resolve the owning active module version for a page occurrence.
+pub fn get_module_version_for_page(
+    conn: &Connection,
+    page_id: &str,
+) -> rusqlite::Result<Option<ModuleVersion>> {
+    conn.query_row(
+        "SELECT v.id,v.module_id,v.kind,v.number,v.created_ms
+         FROM module_pages p
+         JOIN module_page_groups g ON g.id=p.group_id
+         JOIN module_language_contents l ON l.id=g.language_content_id
+         JOIN module_versions v ON v.id=l.version_id
+         WHERE p.id=?1",
+        params![page_id],
+        |r| {
+            let kind: String = r.get(2)?;
+            Ok(ModuleVersion {
+                id: r.get(0)?,
+                module_id: r.get(1)?,
+                kind: if kind == "draft" { VersionKind::Draft } else { VersionKind::Formal },
+                number: r.get(3)?,
+                created_ms: r.get(4)?,
+            })
+        },
+    ).optional()
+}
+
 /// Update page metadata in place. The page occurrence ID and its position
 /// remain stable, including when its content hash changes.
 pub fn update_page(
@@ -1448,6 +1474,10 @@ impl crate::store::Store {
 
     pub fn list_module_pages(&self, version_id: &str, language: &str) -> Result<Vec<Page>, String> {
         list_pages(&self.conn, version_id, language).map_err(|e| e.to_string())
+    }
+
+    pub fn get_module_version_for_page(&self, page_id: &str) -> Result<Option<ModuleVersion>, String> {
+        get_module_version_for_page(&self.conn, page_id).map_err(|e| e.to_string())
     }
 
     pub fn update_module_page(
