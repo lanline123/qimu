@@ -1450,7 +1450,10 @@ mod line_narrow_tests {
         // (counterpart) line is refused — pinning it
         // would cross renditions and silently
         // substitute at resolution.
-        let own = versions();
+        let own = vec![
+            serde_json::json!({"id": "zh2", "semver": "2.0.0", "lang": "zh"}),
+            serde_json::json!({"id": "zh1", "semver": "1.0.0", "lang": "zh"}),
+        ];
         assert!(switched_strip_pick_lands(&own, "en3", true));
         assert!(switched_strip_pick_lands(&own, "zh1", false));
         assert!(!switched_strip_pick_lands(&own, "en3", false));
