@@ -117,6 +117,49 @@ pub(super) fn canonical_first_slot_collision(
     None
 }
 
+/// The version slot one insert-panel pick would occupy
+/// (ruling 2026-12-06 03:26): `None` is the module's latest
+/// slot, `Some(version_id)` the fixed slot of that version —
+/// the same slot space `canonical_entry_slot` keys stored
+/// entries by, so panel pre-checks and the core commit check
+/// speak one language.
+pub(super) fn canonical_pick_slot(
+    module_id: &str,
+    version_id: Option<&str>,
+) -> (String, String) {
+    match version_id {
+        None => (module_id.to_string(), "latest".to_string()),
+        Some(version_id) => (module_id.to_string(), format!("fixed:{version_id}")),
+    }
+}
+
+/// Why one insert-panel option cannot be offered, when it
+/// cannot (ruling 2026-12-06 03:26): the option's slot is
+/// already held by a stored entry of the target index, so
+/// the panel greys it out and names the reason instead of
+/// letting the confirm fail at commit. Slots are per
+/// strategy: a held latest slot never blocks a fixed option
+/// — not even the fixed option naming the very version the
+/// latest entry currently resolves to — and a held fixed
+/// slot never blocks the latest option. Presentation only:
+/// the core slot check in `commit_index_entries` stays the
+/// authoritative backstop (the panel builds no second
+/// duplicate logic of its own; it reads the same slot keys).
+pub(super) fn canonical_pick_block_reason(
+    taken: &[(String, String)],
+    module_id: &str,
+    version_id: Option<&str>,
+) -> Option<&'static str> {
+    if !taken.contains(&canonical_pick_slot(module_id, version_id)) {
+        return None;
+    }
+    if version_id.is_none() {
+        Some("该模块已有一条保持最新条目")
+    } else {
+        Some("该版本已在本索引中")
+    }
+}
+
 /// Parse-and-patch an entry payload's embedded version ID (line
 /// O's invariant: patch the payload, never rebuild it, so the
 /// entry ID and every other field survive verbatim).
@@ -318,6 +361,73 @@ pub(super) fn canonical_landing_entry(
     }))
 }
 
+/// The commit row for one insert-panel pick, built from the
+/// strategy the user EXPLICITLY chose in the panel's second
+/// stage (ruling 2026-12-06 03:26) — deliberately not the
+/// landing rule of `canonical_landing_entry`: a fixed pick
+/// naming the module's current latest formal still pins that
+/// version (a locked row), because the user asked for the
+/// fixed slot, and the latest slot is a different slot that
+/// may coexist with it. A latest pick anchors on the latest
+/// formal with a follow-latest policy. Drafts are never a
+/// fixed pick (fixed-purity): they yield None, as does an
+/// unknown version ID.
+pub(super) fn canonical_pick_entry(
+    versions: &[Value],
+    version_id: Option<&str>,
+    language: &str,
+) -> Option<Value> {
+    match version_id {
+        None => {
+            let latest = canonical_latest_formal(versions)?;
+            Some(json!({
+                "version_id": latest,
+                "language": language,
+                "policy_json": "{\"mode\":\"latest\"}",
+                "entry_json": "{}",
+            }))
+        }
+        Some(version_id) => {
+            let chosen = versions.iter().find(|v| s(v, "id") == version_id)?;
+            if s(chosen, "kind") != "formal" {
+                return None;
+            }
+            Some(json!({
+                "version_id": version_id,
+                "language": language,
+                "policy_json": "{\"mode\":\"locked\"}",
+                "entry_json": "{}",
+            }))
+        }
+    }
+}
+
+/// The strategy a module starts with when its name is picked
+/// (ruling 2026-12-06 03:26: latest by default, keeping the
+/// panel's established habit): the follow-latest strategy
+/// while the module's latest slot is free; when that slot is
+/// taken, the newest formal whose fixed slot is still free;
+/// None when the module has no free slot (or no formal at
+/// all) — the name click then changes nothing, and every
+/// option under the module renders greyed with its reason.
+pub(super) fn canonical_pick_default(
+    taken: &[(String, String)],
+    module_id: &str,
+    versions: &[Value],
+) -> Option<Option<String>> {
+    if canonical_pick_block_reason(taken, module_id, None).is_none()
+        && canonical_latest_formal(versions).is_some()
+    {
+        return Some(None);
+    }
+    versions
+        .iter()
+        .filter(|v| s(v, "kind") == "formal")
+        .max_by_key(|v| semver_key(&s(v, "number")))
+        .filter(|v| canonical_pick_block_reason(taken, module_id, Some(&s(v, "id"))).is_none())
+        .map(|v| Some(Some(s(v, "id"))))
+}
+
 /// One shared missing-translation predicate (ruling 2026-12-06
 /// 00:19): the resolved read landed in a language other than
 /// the presentation language — whether the pinned version lacks
@@ -458,6 +568,10 @@ enum CanonicalAction {
     Paste,
     OpenPick,
     TogglePickModule(String),
+    TogglePickVersion {
+        module_id: String,
+        version_id: Option<String>,
+    },
     ConfirmPick,
     CancelPick,
     ReplaceWith {
@@ -959,9 +1073,67 @@ impl App {
         });
     }
 
-    /// The seam-initiated module picker (the #30 pick form's
-    /// canonical counterpart): multi-select in pick order;
-    /// confirmation inserts the chosen modules at the seam.
+    /// One strategy option under a module in the insert
+    /// panel: numbered and lit while it is among the picks,
+    /// greyed out with the reason on hover while a stored
+    /// entry holds its slot, a plain selectable label
+    /// otherwise.
+    fn canonical_pick_chip(
+        &self,
+        ui: &mut egui::Ui,
+        taken: &[(String, String)],
+        module_id: &str,
+        version_id: Option<String>,
+        text: &str,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let order = self
+            .index
+            .canonical_pick_selection
+            .iter()
+            .position(|p| p.module_id == module_id && p.version_id == version_id);
+        if let Some(pos) = order {
+            if ui
+                .selectable_label(true, format!("{}. {}", pos + 1, text))
+                .clicked()
+            {
+                actions.push(CanonicalAction::TogglePickVersion {
+                    module_id: module_id.to_string(),
+                    version_id,
+                });
+            }
+            return;
+        }
+        match canonical_pick_block_reason(taken, module_id, version_id.as_deref()) {
+            Some(reason) => {
+                ui.add_enabled(false, egui::Button::new(text))
+                    .on_disabled_hover_text(reason);
+            }
+            None => {
+                if ui.selectable_label(false, text).clicked() {
+                    actions.push(CanonicalAction::TogglePickVersion {
+                        module_id: module_id.to_string(),
+                        version_id,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The seam-initiated insert picker (the #30 pick form's
+    /// canonical counterpart), version-level since the ruling
+    /// of 2026-12-06 03:26: two stages in one panel — first
+    /// the module (its name starts it with the default
+    /// strategy, follow-latest), then the version strategies
+    /// under it: the latest slot, or one fixed slot per
+    /// formal version (drafts are never offered as fixed
+    /// options). One module may contribute several picks, one
+    /// per free slot; confirmation inserts every pick at the
+    /// seam in click order — the position decides only the
+    /// sequence position, never the version. An option whose
+    /// slot a stored entry already holds renders greyed with
+    /// the reason; that greying is a pre-check only, the core
+    /// commit stays the authoritative slot check.
     fn canonical_pick_panel(
         &self,
         ui: &mut egui::Ui,
@@ -969,38 +1141,61 @@ impl App {
         stored_entries: &[Value],
         actions: &mut Vec<CanonicalAction>,
     ) {
-        // The pick flow only ever creates follow-latest
-        // entries, so a module is unavailable only when its
-        // latest slot is taken (rulings 2026-12-06
-        // 02:15/02:19): a module present through fixed
-        // entries alone can still join with a latest entry.
-        let present: Vec<String> = stored_entries
+        let taken: Vec<(String, String)> = stored_entries
             .iter()
-            .filter(|e| canonical_policy_is_latest(&s(e, "policy_json")))
-            .map(canonical_entry_module_id)
+            .map(canonical_stored_entry_slot)
             .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("选择要插入的模块（按点击顺序插入）").strong());
+            ui.label(egui::RichText::new("选择要插入的模块与版本（按点击顺序插入）").strong());
             for module in modules {
                 let module_id = s(module, "id");
-                if present.contains(&module_id) {
-                    continue;
-                }
-                let order = self
+                let detail = self
+                    .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                    .ok();
+                let versions = detail
+                    .as_ref()
+                    .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let formal: Vec<&Value> = versions
+                    .iter()
+                    .filter(|v| s(v, "kind") == "formal")
+                    .collect();
+                let pick_count = self
                     .index
                     .canonical_pick_selection
                     .iter()
-                    .position(|m| *m == module_id);
-                let label = match order {
-                    Some(pos) => format!("{}. {}", pos + 1, s(module, "name")),
-                    None => s(module, "name"),
-                };
-                if ui
-                    .selectable_label(order.is_some(), label)
-                    .clicked()
-                {
-                    actions.push(CanonicalAction::TogglePickModule(module_id));
+                    .filter(|p| p.module_id == module_id)
+                    .count();
+                ui.horizontal(|ui| {
+                    let label = if pick_count > 0 {
+                        format!("{}（已选 {} 条）", s(module, "name"), pick_count)
+                    } else {
+                        s(module, "name")
+                    };
+                    if ui.selectable_label(pick_count > 0, label).clicked() {
+                        actions.push(CanonicalAction::TogglePickModule(module_id.clone()));
+                    }
+                    if formal.is_empty() {
+                        ui.label("暂无正式版");
+                    }
+                });
+                if formal.is_empty() {
+                    continue;
                 }
+                ui.horizontal(|ui| {
+                    self.canonical_pick_chip(ui, &taken, &module_id, None, "保持最新", actions);
+                    for version in &formal {
+                        let text = format!("固定 v{}", s(version, "number"));
+                        self.canonical_pick_chip(
+                            ui,
+                            &taken,
+                            &module_id,
+                            Some(s(version, "id")),
+                            &text,
+                            actions,
+                        );
+                    }
+                });
             }
             ui.horizontal(|ui| {
                 if ui.button("确认插入").clicked() {
@@ -1515,11 +1710,54 @@ impl App {
                     if module_id.is_empty() {
                         continue;
                     }
+                    // The module name toggles the module's
+                    // whole presence in the panel (ruling
+                    // 2026-12-06 03:26): while it has picks
+                    // the click clears them all; while it has
+                    // none it starts the module with its
+                    // default strategy — follow-latest while
+                    // that slot is free (see
+                    // canonical_pick_default).
+                    if self
+                        .index
+                        .canonical_pick_selection
+                        .iter()
+                        .any(|p| p.module_id == module_id)
+                    {
+                        self.index
+                            .canonical_pick_selection
+                            .retain(|p| p.module_id != module_id);
+                        continue;
+                    }
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, _) = self.canonical_head_entries(&index_id);
+                    let taken: Vec<(String, String)> =
+                        stored.iter().map(canonical_stored_entry_slot).collect();
+                    let detail = self
+                        .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                        .ok();
+                    let versions = detail
+                        .as_ref()
+                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                        .unwrap_or_default();
+                    if let Some(version_id) =
+                        canonical_pick_default(&taken, &module_id, &versions)
+                    {
+                        self.index.canonical_pick_selection.push(CanonicalPick {
+                            module_id,
+                            version_id,
+                        });
+                    }
+                }
+                CanonicalAction::TogglePickVersion { module_id, version_id } => {
                     let selection = &mut self.index.canonical_pick_selection;
-                    if let Some(pos) = selection.iter().position(|m| *m == module_id) {
+                    if let Some(pos) = selection
+                        .iter()
+                        .position(|p| p.module_id == module_id && p.version_id == version_id)
+                    {
                         selection.remove(pos);
                     } else {
-                        selection.push(module_id);
+                        selection.push(CanonicalPick { module_id, version_id });
                     }
                 }
                 CanonicalAction::CancelPick => {
@@ -1551,31 +1789,45 @@ impl App {
                             continue;
                         }
                     };
-                    // Only the latest slot gates insertion
-                    // (see the pick panel): fixed entries of
-                    // the same module do not block it.
-                    let present: Vec<String> = stored
+                    // Every pick names its own version slot
+                    // (rulings 2026-12-06 02:15/02:19 +
+                    // 03:26): a pick is skipped when a stored
+                    // entry — or an earlier pick of this same
+                    // confirmation — already holds that slot.
+                    // The panel greys held slots out up front;
+                    // this pass re-derives the same keys, and
+                    // the core commit re-checks authoritatively
+                    // (no second duplicate logic anywhere).
+                    let taken: Vec<(String, String)> = stored
                         .iter()
-                        .filter(|e| canonical_policy_is_latest(&s(e, "policy_json")))
-                        .map(canonical_entry_module_id)
+                        .map(canonical_stored_entry_slot)
                         .collect();
+                    let mut claimed: Vec<(String, String)> = Vec::new();
                     let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
                     let mut inserted = 0usize;
                     let mut skipped: Vec<String> = Vec::new();
-                    for module_id in self.index.canonical_pick_selection.clone() {
-                        if present.contains(&module_id) {
-                            skipped.push(module_id);
+                    for pick in self.index.canonical_pick_selection.clone() {
+                        let slot = canonical_pick_slot(&pick.module_id, pick.version_id.as_deref());
+                        if taken.contains(&slot) || claimed.contains(&slot) {
+                            skipped.push(pick.module_id.clone());
                             continue;
                         }
                         let detail = self
-                            .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                            .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
                             .ok();
                         let versions = detail
                             .as_ref()
                             .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
                             .unwrap_or_default();
-                        let Some(latest) = canonical_latest_formal(&versions) else {
-                            skipped.push(module_id);
+                        // The version the pick lands on: its
+                        // pinned formal, or the module's latest
+                        // formal for a follow-latest pick.
+                        let anchor = match &pick.version_id {
+                            Some(version_id) => Some(version_id.clone()),
+                            None => canonical_latest_formal(&versions),
+                        };
+                        let Some(anchor) = anchor else {
+                            skipped.push(pick.module_id.clone());
                             continue;
                         };
                         // The landing language is the target
@@ -1589,10 +1841,10 @@ impl App {
                         // first group remain, as the creation
                         // record of an otherwise unpresentable
                         // version.
-                        let mut language = self.canonical_resolved_landing_language(&latest);
+                        let mut language = self.canonical_resolved_landing_language(&anchor);
                         if language.is_empty() {
                             language = self
-                                .call_work("GET", &format!("/v1/module-versions/{latest}"), None)
+                                .call_work("GET", &format!("/v1/module-versions/{anchor}"), None)
                                 .ok()
                                 .and_then(|v| {
                                     v.get("languages")
@@ -1603,18 +1855,21 @@ impl App {
                                 .unwrap_or_default();
                         }
                         if language.is_empty() {
-                            skipped.push(module_id);
+                            skipped.push(pick.module_id.clone());
                             continue;
                         }
-                        let Some(entry) = canonical_landing_entry(&versions, &latest, &language) else {
-                            skipped.push(module_id);
+                        let Some(entry) =
+                            canonical_pick_entry(&versions, pick.version_id.as_deref(), &language)
+                        else {
+                            skipped.push(pick.module_id.clone());
                             continue;
                         };
                         rows.insert(at + inserted, entry);
+                        claimed.push(slot);
                         inserted += 1;
                     }
                     if inserted == 0 {
-                        self.msg = "没有可插入的模块（保持最新条目已存在或暂无正式版）".to_string();
+                        self.msg = "没有可插入的内容（所选版本槽已存在或暂无正式版）".to_string();
                         continue;
                     }
                     if self.canonical_commit_entries(&index_id, rows, "插入条目") {
@@ -1624,7 +1879,7 @@ impl App {
                         self.index.canonical_pick_selection.clear();
                         self.page_ref.target.insert_succeeded();
                         if !skipped.is_empty() {
-                            self.msg = format!("已插入 {inserted} 个模块，跳过 {} 个", skipped.len());
+                            self.msg = format!("已插入 {inserted} 条，跳过 {} 条", skipped.len());
                         }
                     }
                 }
@@ -2559,6 +2814,116 @@ mod tests {
         assert_eq!(s(&rows[1], "policy_json"), "{\"mode\":\"locked\"}");
         assert_eq!(s(&rows[2], "version_id"), "v2");
         assert_eq!(s(&rows[2], "policy_json"), "{\"mode\":\"locked\"}");
+    }
+
+    #[test]
+    fn pick_entry_follows_the_explicit_strategy() {
+        // Ruling 2026-12-06 03:26: the panel's second stage
+        // names the strategy and the built row obeys it
+        // exactly — above all, a fixed pick naming the
+        // module's current latest formal (v2 here) stays a
+        // pin. The landing rule would have made it
+        // follow-latest; the pick flow must not, because the
+        // latest slot and the fixed:v2 slot are different
+        // slots that coexist.
+        let versions = versions_fixture();
+        let latest = canonical_pick_entry(&versions, None, "zh").unwrap();
+        assert_eq!(s(&latest, "version_id"), "v2");
+        assert_eq!(s(&latest, "policy_json"), "{\"mode\":\"latest\"}");
+        let fixed_newest = canonical_pick_entry(&versions, Some("v2"), "zh").unwrap();
+        assert_eq!(s(&fixed_newest, "version_id"), "v2");
+        assert_eq!(s(&fixed_newest, "policy_json"), "{\"mode\":\"locked\"}");
+        let fixed_older = canonical_pick_entry(&versions, Some("v1"), "zh").unwrap();
+        assert_eq!(s(&fixed_older, "version_id"), "v1");
+        assert_eq!(s(&fixed_older, "policy_json"), "{\"mode\":\"locked\"}");
+        // Drafts are never a fixed option (fixed-purity), and
+        // an unknown version builds nothing.
+        assert!(canonical_pick_entry(&versions, Some("v3"), "zh").is_none());
+        assert!(canonical_pick_entry(&versions, Some("gone"), "zh").is_none());
+    }
+
+    #[test]
+    fn pick_block_reason_greys_only_the_held_slot() {
+        // Ruling 2026-12-06 03:26 acceptance: an occupied
+        // slot greys out with its reason while the module's
+        // other slots stay offerable. In particular a held
+        // latest slot does NOT grey the fixed option naming
+        // the very version the latest entry resolves to.
+        let slot = |kind: &str| ("m1".to_string(), kind.to_string());
+        let taken = vec![slot("latest")];
+        assert_eq!(
+            canonical_pick_block_reason(&taken, "m1", None),
+            Some("该模块已有一条保持最新条目")
+        );
+        assert_eq!(canonical_pick_block_reason(&taken, "m1", Some("v1")), None);
+        let taken = vec![slot("fixed:v1")];
+        assert_eq!(
+            canonical_pick_block_reason(&taken, "m1", Some("v1")),
+            Some("该版本已在本索引中")
+        );
+        assert_eq!(canonical_pick_block_reason(&taken, "m1", None), None);
+        assert_eq!(canonical_pick_block_reason(&taken, "m1", Some("v2")), None);
+        // Another module's held slots never grey this module.
+        assert_eq!(canonical_pick_block_reason(&taken, "m2", Some("v1")), None);
+        // A full house — the state after inserting latest +
+        // fixed:v1 + fixed:v2 of one module — greys every
+        // option of that module: a second identical round has
+        // nothing left to offer, before the core ever has to
+        // refuse it (its own refusal is covered in core).
+        let taken = vec![slot("latest"), slot("fixed:v1"), slot("fixed:v2")];
+        assert!(canonical_pick_block_reason(&taken, "m1", None).is_some());
+        assert!(canonical_pick_block_reason(&taken, "m1", Some("v1")).is_some());
+        assert!(canonical_pick_block_reason(&taken, "m1", Some("v2")).is_some());
+    }
+
+    #[test]
+    fn pick_default_is_latest_then_the_newest_free_fixed() {
+        // Ruling 2026-12-06 03:26: picking a module starts
+        // it at follow-latest by default; only when that slot
+        // is taken does the default fall to the newest formal
+        // whose fixed slot is still free. Drafts never start
+        // a module.
+        let versions = versions_fixture();
+        assert_eq!(canonical_pick_default(&[], "m1", &versions), Some(None));
+        let taken = vec![("m1".to_string(), "latest".to_string())];
+        assert_eq!(
+            canonical_pick_default(&taken, "m1", &versions),
+            Some(Some("v2".to_string())),
+            "v2 (1.1.0) is the newest formal and its fixed slot is free"
+        );
+        let taken = vec![
+            ("m1".to_string(), "latest".to_string()),
+            ("m1".to_string(), "fixed:v2".to_string()),
+        ];
+        assert_eq!(
+            canonical_pick_default(&taken, "m1", &versions),
+            Some(Some("v1".to_string()))
+        );
+        let taken = vec![
+            ("m1".to_string(), "latest".to_string()),
+            ("m1".to_string(), "fixed:v2".to_string()),
+            ("m1".to_string(), "fixed:v1".to_string()),
+        ];
+        assert_eq!(canonical_pick_default(&taken, "m1", &versions), None);
+        let drafts = vec![json!({ "id": "v3", "kind": "draft", "number": null })];
+        assert_eq!(canonical_pick_default(&[], "m1", &drafts), None);
+    }
+
+    #[test]
+    fn pick_slots_are_the_commit_slots() {
+        // The panel's greying and the core's authoritative
+        // check share one slot space: the slot of the row a
+        // pick builds is exactly the slot the panel tested,
+        // so an offered pick can only be refused by the core
+        // when the index changed underneath the panel.
+        let versions = versions_fixture();
+        for version_id in [None, Some("v1"), Some("v2")] {
+            let row = canonical_pick_entry(&versions, version_id, "zh").unwrap();
+            assert_eq!(
+                canonical_entry_slot("m1", &s(&row, "version_id"), &s(&row, "policy_json")),
+                canonical_pick_slot("m1", version_id),
+            );
+        }
     }
 
     #[test]
