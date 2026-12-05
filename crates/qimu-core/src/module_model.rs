@@ -2,9 +2,7 @@
 //!
 //! This is the replacement domain model. A module version is a first-class
 //! object; language content is a member of that version, and each language
-//! member owns exactly one ordered page group. The old unit/rendition/version
-//! tables remain readable during the staged cut-over, but new features must
-//! target these tables rather than extending the legacy shape.
+//! member owns exactly one ordered page group. No legacy unit/rendition/version compatibility model is maintained.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -84,7 +82,7 @@ pub struct VersionMergeOutcome {
     pub merged_page_count: usize,
 }
 
-/// Install the normalized model. Idempotent and safe to run on every open.
+/// Install the canonical normalized model. Idempotent and safe to run on every open.
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(
@@ -417,6 +415,253 @@ pub fn merge_versions(
         merged_language_count: languages,
         merged_page_count: pages,
     })
+}
+
+
+
+
+/// Return all versions for a module, with drafts and formal versions kept
+/// together as peers. Formal versions sort by their creation time only for
+/// presentation; callers must not infer merge-subject identity from this order.
+pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec<ModuleVersion>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,module_id,kind,number,created_ms
+         FROM module_versions_v2 WHERE module_id=?1
+         ORDER BY created_ms,id"
+    )?;
+    stmt.query_map(params![module_id], |r| {
+        let kind: String = r.get(2)?;
+        Ok(ModuleVersion {
+            id: r.get(0)?,
+            module_id: r.get(1)?,
+            kind: if kind == "draft" { VersionKind::Draft } else { VersionKind::Formal },
+            number: r.get(3)?,
+            created_ms: r.get(4)?,
+        })
+    })?.collect()
+}
+
+/// Explicitly turn a draft into a formal version. This is the only operation
+/// that assigns a formal number; editing pages never changes version identity.
+pub fn formalize_version(
+    conn: &mut Connection,
+    version_id: &str,
+    number: &str,
+) -> rusqlite::Result<ModuleVersion> {
+    let number = number.trim();
+    if number.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("formal version number is required".into()));
+    }
+    let tx = conn.transaction()?;
+    let current = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if current.kind != VersionKind::Draft {
+        return Err(rusqlite::Error::InvalidParameterName("only a draft can be formalized".into()));
+    }
+    tx.execute(
+        "UPDATE module_versions_v2 SET kind='formal',number=?2 WHERE id=?1",
+        params![version_id, number],
+    )?;
+    tx.commit()?;
+    get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Load the ordered pages belonging to one version-language pair.
+pub fn list_pages(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+) -> rusqlite::Result<Vec<Page>> {
+    let normalized = language.trim().to_ascii_lowercase();
+    let mut stmt = conn.prepare(
+        "SELECT p.id,p.group_id,p.position,p.content_hash,p.title,p.description
+         FROM module_pages_v2 p
+         JOIN module_page_groups_v2 g ON g.id=p.group_id
+         JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+         WHERE l.version_id=?1 AND l.language=?2
+         ORDER BY p.position"
+    )?;
+    stmt.query_map(params![version_id, normalized], |r| {
+        Ok(Page {
+            id: r.get(0)?,
+            group_id: r.get(1)?,
+            position: r.get(2)?,
+            content_hash: r.get(3)?,
+            title: r.get(4)?,
+            description: r.get(5)?,
+        })
+    })?.collect()
+}
+
+/// Update page metadata in place. The page occurrence ID and its position
+/// remain stable, including when its content hash changes.
+pub fn update_page(
+    conn: &Connection,
+    page_id: &str,
+    content_hash: &str,
+    title: &str,
+    description: &str,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE module_pages_v2
+         SET content_hash=?2,title=?3,description=?4 WHERE id=?1",
+        params![page_id, content_hash, title, description],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// Reorder a page group using a complete permutation. Partial lists,
+/// duplicates, foreign page IDs and omitted pages are rejected.
+pub fn reorder_pages(
+    conn: &mut Connection,
+    version_id: &str,
+    language: &str,
+    ordered_page_ids: &[String],
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let normalized = language.trim().to_ascii_lowercase();
+    let group_id: String = tx.query_row(
+        "SELECT g.id FROM module_page_groups_v2 g
+         JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+         WHERE l.version_id=?1 AND l.language=?2",
+        params![version_id, normalized],
+        |r| r.get(0),
+    )?;
+    let mut stmt = tx.prepare(
+        "SELECT id FROM module_pages_v2 WHERE group_id=?1 ORDER BY position"
+    )?;
+    let current = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    let mut requested = ordered_page_ids.to_vec();
+    requested.sort();
+    let mut expected = current.clone();
+    expected.sort();
+    if requested != expected {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "page order must be a complete permutation of this language group".into(),
+        ));
+    }
+
+    let offset = current.len() as i64 + 1;
+    tx.execute(
+        "UPDATE module_pages_v2 SET position=position+?2 WHERE group_id=?1",
+        params![group_id, offset],
+    )?;
+    for (position, page_id) in ordered_page_ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE module_pages_v2 SET position=?2 WHERE id=?1 AND group_id=?3",
+            params![page_id, position as i64, group_id],
+        )?;
+    }
+    tx.commit()
+}
+
+/// Delete one page and compact the remaining positions without changing
+/// the order or identity of any other page.
+pub fn delete_page(conn: &mut Connection, page_id: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let group_id: String = tx.query_row(
+        "SELECT group_id FROM module_pages_v2 WHERE id=?1",
+        params![page_id],
+        |r| r.get(0),
+    )?;
+    tx.execute("DELETE FROM module_pages_v2 WHERE id=?1", params![page_id])?;
+    let mut stmt = tx.prepare(
+        "SELECT id FROM module_pages_v2 WHERE group_id=?1 ORDER BY position"
+    )?;
+    let ids = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let offset = ids.len() as i64 + 1;
+    tx.execute(
+        "UPDATE module_pages_v2 SET position=position+?2 WHERE group_id=?1",
+        params![group_id, offset],
+    )?;
+    for (position, id) in ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE module_pages_v2 SET position=?2 WHERE id=?1",
+            params![id, position as i64],
+        )?;
+    }
+    tx.commit()
+}
+
+/// Remove a language from a version. Its page group, pages and every
+/// correspondence touching that group are removed; other languages survive.
+pub fn delete_language(
+    conn: &mut Connection,
+    version_id: &str,
+    language: &str,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let normalized = language.trim().to_ascii_lowercase();
+    let changed = tx.execute(
+        "DELETE FROM module_language_contents_v2 WHERE version_id=?1 AND language=?2",
+        params![version_id, normalized],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    tx.commit()
+}
+
+/// Establish a group-level cross-language correspondence. Both groups must
+/// belong to different languages of the same module version.
+pub fn add_group_correspondence(
+    conn: &Connection,
+    left_group_id: &str,
+    right_group_id: &str,
+    relation: &str,
+) -> rusqlite::Result<()> {
+    if left_group_id == right_group_id {
+        return Err(rusqlite::Error::InvalidParameterName("a page group cannot correspond to itself".into()));
+    }
+    let left: (String, String) = conn.query_row(
+        "SELECT l.version_id,l.language FROM module_page_groups_v2 g
+         JOIN module_language_contents_v2 l ON l.id=g.language_content_id WHERE g.id=?1",
+        params![left_group_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let right: (String, String) = conn.query_row(
+        "SELECT l.version_id,l.language FROM module_page_groups_v2 g
+         JOIN module_language_contents_v2 l ON l.id=g.language_content_id WHERE g.id=?1",
+        params![right_group_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if left.0 != right.0 || left.1 == right.1 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "corresponding groups must be different languages in the same version".into(),
+        ));
+    }
+    let (a, b) = if left_group_id < right_group_id {
+        (left_group_id, right_group_id)
+    } else {
+        (right_group_id, left_group_id)
+    };
+    conn.execute(
+        "INSERT INTO module_page_group_correspondences_v2(id,left_group_id,right_group_id,relation)
+         VALUES(?1,?2,?3,?4)
+         ON CONFLICT(left_group_id,right_group_id) DO UPDATE SET relation=excluded.relation",
+        params![crate::auth::new_id("corr"), a, b, relation],
+    )?;
+    Ok(())
+}
+
+/// Delete a version only when no live index reference points to it.
+/// Cascades remove its language groups and pages.
+pub fn delete_version(conn: &mut Connection, version_id: &str) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "DELETE FROM module_versions_v2 WHERE id=?1",
+        params![version_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
 }
 
 
