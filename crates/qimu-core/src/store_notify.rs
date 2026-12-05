@@ -1365,6 +1365,9 @@ impl Store {
                 Some(e)
             },
         )?;
+        // --- exit invariant: no entry may still stand
+        // on the source when it dissolves ---
+        self.assert_entries_clear_of_unit(source_id)?;
         // --- dissolve the source (its page entity stays) ---
         self.delete_unit_permanent(source_id)?;
         Ok((draft, rebinds))
@@ -1704,6 +1707,9 @@ impl Store {
                 Some(e)
             },
         )?;
+        // --- exit invariant: no entry may still stand
+        // on the source when it dissolves ---
+        self.assert_entries_clear_of_unit(source_id)?;
         // --- dissolve the source (its page entities stay) ---
         self.delete_unit_permanent(source_id)?;
         Ok((created, rebinds))
@@ -1798,6 +1804,19 @@ impl Store {
     /// on any source version refuses the whole merge up
     /// front.
     ///
+    /// The follow conversion is total (the
+    /// merge-entry-loss fix): a follow whose anchor
+    /// language has no head on its rendition falls back
+    /// to the rendition's own head in any language, and
+    /// a follow whose rendition has no head at all
+    /// relocates to the single rendition its rows landed
+    /// in. Whatever still cannot be placed refuses the
+    /// merge — an exit invariant (`assert_entries_clear_
+    /// of_unit`, shared with the two dormant merge
+    /// routes) re-scans every head and assembly before
+    /// the dissolve, and a stranded entry fails the
+    /// whole gesture under the transaction guard.
+    ///
     /// Returns the moved versions (after-images, in
     /// source order), the renditions CREATED in the
     /// target, and the full rebind image the composite
@@ -1882,6 +1901,16 @@ impl Store {
         // birth), else its newest live row.
         let mut line_heads: std::collections::HashMap<(String, String), String> =
             std::collections::HashMap::new();
+        // Per-rendition fallback heads, language-blind
+        // (the same caliber, read across all the
+        // rendition's rows): a follow-latest entry whose
+        // anchor language has no line of its own on its
+        // rendition lands on the rendition's surviving
+        // head instead of missing every line and being
+        // left behind on a rendition the dissolve kills
+        // (the merge-entry-loss fix).
+        let mut rend_fallback_head: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for rend in &snap.renditions {
             let rows: Vec<&VersionRowSnap> = snap
                 .versions
@@ -1923,6 +1952,30 @@ impl Store {
                 if let Some(h) = head {
                     line_heads.insert((rend.id.clone(), lang), h.id.clone());
                 }
+            }
+            let all_rows: Vec<&&VersionRowSnap> = rows.iter().collect();
+            let any_head = all_rows
+                .iter()
+                .filter(|v| v.status == "normal" && !trashed.contains(&v.id))
+                .max_by(|a, b| {
+                    let ka = (
+                        SemVer::parse(&a.semver).unwrap_or(SemVer::new(0, 0, 0)),
+                        a.created_ms,
+                    );
+                    let kb = (
+                        SemVer::parse(&b.semver).unwrap_or(SemVer::new(0, 0, 0)),
+                        b.created_ms,
+                    );
+                    ka.cmp(&kb)
+                })
+                .or_else(|| {
+                    all_rows
+                        .iter()
+                        .filter(|v| live(v))
+                        .max_by_key(|v| v.created_ms)
+                });
+            if let Some(h) = any_head {
+                rend_fallback_head.insert(rend.id.clone(), h.id.clone());
             }
         }
         let moved_ids: HashSet<String> =
@@ -2128,6 +2181,25 @@ impl Store {
             // --- entries follow identity ---
             let src_rend_ids: HashSet<String> =
                 snap.renditions.iter().map(|r| r.id.clone()).collect();
+            // The destination renditions of each source
+            // rendition's rows, from the move above: the
+            // follow-latest relocation in the rewrite can
+            // only follow a rendition whose rows ALL
+            // landed in one destination rendition.
+            let mut rend_destinations: std::collections::HashMap<
+                String,
+                Vec<String>,
+            > = std::collections::HashMap::new();
+            for v in &snap.versions {
+                if let Some(dst) = row_dst.get(&v.id) {
+                    let list = rend_destinations
+                        .entry(v.rendition_id.clone())
+                        .or_default();
+                    if !list.contains(dst) {
+                        list.push(dst.clone());
+                    }
+                }
+            }
             let simple_semver = simple.map(|(_, t)| t.semver.clone());
             let simple_src_rend = simple.map(|(s, _)| s.rendition_id.clone());
             let entry_rebinds = self.scan_entries_rewrite(
@@ -2210,9 +2282,22 @@ impl Store {
                                 }
                             }
                             let lang = self.entry_anchor_lang(&e);
-                            if let Some(head) =
-                                line_heads.get(&(e.rendition_id.0.clone(), lang))
-                            {
+                            // The anchor language's own head
+                            // first; behind a miss, the
+                            // rendition's language-blind
+                            // fallback head — a follow on a
+                            // mixed-language rendition
+                            // still lands on its line's
+                            // surviving head (pinned to
+                            // the draft it became, exactly
+                            // like a hit) instead of being
+                            // left behind.
+                            let head = line_heads
+                                .get(&(e.rendition_id.0.clone(), lang))
+                                .or_else(|| {
+                                    rend_fallback_head.get(&e.rendition_id.0)
+                                });
+                            if let Some(head) = head {
                                 if let Some(dst) = row_dst.get(head) {
                                     e.unit_id =
                                         crate::model::Id(target_id.to_string());
@@ -2231,10 +2316,21 @@ impl Store {
                                     return Some(e);
                                 }
                             }
-                            // No live head on its line: the
-                            // entry keeps following, and only
-                            // its unit pointer follows a
-                            // re-homed rendition.
+                            // No live head anywhere on its
+                            // line: the entry keeps
+                            // following. A re-homed
+                            // rendition carries it by the
+                            // unit pointer alone; a split
+                            // rendition whose rows all
+                            // landed in ONE destination
+                            // rendition relocates the
+                            // follow there. Anything else
+                            // has nowhere to land: the
+                            // entry is left standing and
+                            // the exit invariant below
+                            // refuses the merge — the
+                            // source is never dissolved
+                            // under a live reference.
                             if rebinds
                                 .moved_renditions
                                 .iter()
@@ -2242,6 +2338,21 @@ impl Store {
                             {
                                 e.unit_id = crate::model::Id(target_id.to_string());
                                 Some(e)
+                            } else if let Some(dsts) =
+                                rend_destinations.get(&e.rendition_id.0)
+                            {
+                                if dsts.len() == 1 {
+                                    e.unit_id =
+                                        crate::model::Id(target_id.to_string());
+                                    e.rendition_id =
+                                        crate::model::Id(dsts[0].clone());
+                                    e.provisional = None;
+                                    Some(e)
+                                } else if changed {
+                                    Some(e)
+                                } else {
+                                    None
+                                }
                             } else if changed {
                                 Some(e)
                             } else {
@@ -2253,6 +2364,9 @@ impl Store {
             )?;
             rebinds.index_entries = entry_rebinds.index_entries;
             rebinds.assembly_entries = entry_rebinds.assembly_entries;
+            // --- exit invariant: no entry may still
+            // stand on the source when it dissolves ---
+            self.assert_entries_clear_of_unit(source_id)?;
             // --- dissolve the source (its page entities
             // stay; the moved rows are no longer under it,
             // so the cascade cannot reach them) ---
@@ -2314,6 +2428,85 @@ impl Store {
                 self.entry_line_lang(&entry.rendition_id.0)
             }
         }
+    }
+
+    /// The merge exit invariant (the merge-entry-loss
+    /// fix): before a merge dissolves its source unit,
+    /// every entry of every branch head of every index
+    /// and of every saved assembly must stand clear of
+    /// the unit being dissolved — its unit pointer off
+    /// the source, and its rendition not among the
+    /// renditions the source still holds at this point
+    /// (exactly the ones the dissolve is about to
+    /// delete; a rendition re-homed by the merge already
+    /// files under its new unit and does not count).
+    /// A stranded entry fails the whole merge: every
+    /// caller runs this inside the merge's transaction
+    /// guard, so the refusal rolls every move back and
+    /// no undo record is owed — a merge never dissolves
+    /// its source under a live reference. The scan
+    /// surface is the rewrite's own (branch heads and
+    /// assemblies); history commits keep their pins,
+    /// which the as-of resolution reaches by id.
+    fn assert_entries_clear_of_unit(&self, unit_id: &str) -> SResult<()> {
+        let doomed: HashSet<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM renditions WHERE unit_id=?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![unit_id], |r| r.get::<_, String>(0))
+                .map_err(db_err)?;
+            let mut v = HashSet::new();
+            for row in rows {
+                v.insert(row.map_err(db_err)?);
+            }
+            v
+        };
+        let stranded = |e: &IndexEntry| {
+            e.unit_id.0 == unit_id || doomed.contains(&e.rendition_id.0)
+        };
+        for index in self.list_indexes(None)? {
+            for branch in self.list_branches(&index.id)? {
+                let Some(head_id) = self.branch_head(&index.id, &branch)? else {
+                    continue;
+                };
+                let head = self.get_commit(&head_id)?;
+                if head.entries.iter().any(|e| stranded(e)) {
+                    return Err(
+                        "有索引条目仍指向源内容块的版本且无处改引，不能并入；请先处理这些条目"
+                            .into(),
+                    );
+                }
+            }
+        }
+        let asm_rows: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, entries_json FROM assemblies")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            let mut v = Vec::new();
+            for row in rows {
+                v.push(row.map_err(db_err)?);
+            }
+            v
+        };
+        for (_asm_id, entries_json) in &asm_rows {
+            let entries: Vec<IndexEntry> =
+                serde_json::from_str(entries_json).unwrap_or_default();
+            if entries.iter().any(|e| stranded(e)) {
+                return Err(
+                    "有索引条目仍指向源内容块的版本且无处改引，不能并入；请先处理这些条目"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// The shared entry-rewrite scan behind every merge's
