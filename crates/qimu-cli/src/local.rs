@@ -2,9 +2,13 @@
 //!
 //! 与客户端进程内的 local_store 走同一条 core 路径：同一个 `Store`、
 //! 同一套写语义（发布治理、回收站、导入编排都在 core 里），打开库时
-//! 做与 `LocalStore::open` 相同的准备（种子所有者、默认组「本机」与
-//! 其四项授权），并持有同一把咨询锁 `qimu-local.lock`——客户端开着
-//! 时 CLI 拒绝打开同一库，反之亦然（锁协议逐字对齐客户端实现）。
+//! 做与 `LocalStore::open` 同样的准备（种子所有者、默认组「本机」与
+//! 其四项授权；实现机制有差异：客户端走 core 的 ensure_* 原子面，
+//! 本面为查后建，见线 CL2 汇报）。咨询锁 `qimu-local.lock` 只在本面
+//! 与多开裁定（2026-12-02）之前的旧客户端之间有效：现行客户端已
+//! 退役该锁、改用实例登记（qimu-instances/），不再被本锁拒绝，
+//! 本锁现只互斥其他 CLI 进程与旧版客户端。pid 文件读取与存活
+//! 探测已抽到 `qimu_core::proc`，两面共用一份实现。
 //!
 //! 库定位与客户端 `library_dir()` 同一优先级（见 `resolve_library`），
 //! 但 CLI 不做客户端启动时的旧库发现/搬迁/救援：只定位、只打开现状。
@@ -15,6 +19,7 @@ use clap::Subcommand;
 use qimu_core::import::{ImportBlockSpec, ImportOpened};
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::model::{EntryPolicy, Id, IndexEntry};
+use qimu_core::proc::{pid_alive, read_lock_pid};
 use qimu_core::store::{FolderDeleteMode, Store, UserRec};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -171,57 +176,7 @@ pub fn resolve_library(explicit: &Option<String>) -> (PathBuf, &'static str) {
     (home.join("library"), "标准目录（数据根下 library）")
 }
 
-// ---------------- 咨询锁（与客户端 LocalStore::open 同协议） ----------------
-
-fn read_lock_pid(lock_path: &Path) -> Option<u32> {
-    std::fs::read_to_string(lock_path)
-        .ok()?
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-/// 持有者是否存活——与客户端实现同口径：查不动时保守按存活处理，
-/// 锁宁可留给人工删，绝不抢活进程的锁。
-#[cfg(target_os = "windows")]
-fn pid_alive(pid: u32) -> bool {
-    let mut cmd = std::process::Command::new("cmd");
-    cmd.args([
-        "/C",
-        "tasklist",
-        "/FI",
-        &format!("PID eq {pid}"),
-        "/FO",
-        "CSV",
-        "/NH",
-    ])
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    match cmd.output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.lines().any(|l| l.contains(&format!(",\"{pid}\",")))
-        }
-        Err(_) => true,
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(true)
-}
+// ---------------- 咨询锁（本面专用；客户端已退役，见文件头） ----------------
 
 /// 持有期间 Drop 释放（删锁文件）——CLI 正常/出错退出都不留锁。
 struct LockGuard {

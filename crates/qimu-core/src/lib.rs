@@ -18,6 +18,7 @@ pub mod model;
 pub mod page_ref_ops;
 pub mod personalize;
 pub mod pptx;
+pub mod proc;
 pub mod propose;
 pub mod section_link;
 pub mod semver;

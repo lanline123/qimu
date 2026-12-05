@@ -14,7 +14,7 @@ mod content;
 mod content_bind;
 mod content_detail;
 mod content_drawer;
-mod content_history;
+mod unit_version_history;
 mod content_light;
 mod control;
 mod deck_bar;
@@ -30,7 +30,7 @@ mod i18n;
 mod importing;
 mod index;
 mod index_controls;
-mod index_history;
+mod index_version_history;
 mod index_lineage;
 mod index_merge;
 mod index_snapshot;
@@ -1106,7 +1106,7 @@ struct App {
     export_batch: Option<ExportBatch>,
     /// Page edit lock rows cache (phase 2): the #31
     /// version cards' 「编辑中」 badge reads the live rows
-    /// through here; content_history refreshes it on a
+    /// through here; unit_version_history refreshes it on a
     /// short cadence, never per frame.
     edit_lock_cache: Option<(std::time::Instant, Vec<Value>)>,
     /// Whole-file paste queue (paste plan §4.1): CF_HDROP

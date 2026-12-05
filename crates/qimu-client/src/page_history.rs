@@ -1,5 +1,11 @@
 //! History Manager for canonical page-reference operations
 //! (page-reference spec §9, §11.3, §12.5).
+//! 
+//! Name note: this is the page-reference Undo/Redo history.
+//! The version-history UI walls live in `unit_version_history`
+//! (#101) and `index_version_history` (#20) — a different
+//! meaning behind a similar filename; do not merge the two
+//! concepts.
 //!
 //! Application-level undo/redo covering exactly the four
 //! page-reference operation kinds — copy, cut-move, delete and

@@ -479,7 +479,7 @@ impl App {
                                     // #105 here would eject the
                                     // user from the page pick (the
                                     // version cards' dive guard in
-                                    // content_history.rs, same
+                                    // unit_version_history.rs, same
                                     // PickState test).
                                     if response.double_clicked()
                                         && st.page_drag.is_none()

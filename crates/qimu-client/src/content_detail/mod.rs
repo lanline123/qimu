@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::content_history::{HistAddPress, VH_TAG_H};
+use crate::unit_version_history::{HistAddPress, VH_TAG_H};
 
 // ----------------------------------------------------------------
 // #101 模块详情页 — rebuild2 (user order 2026-11-25 21:09/21:22:

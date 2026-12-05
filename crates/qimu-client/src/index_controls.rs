@@ -1368,9 +1368,9 @@ impl App {
                     Ok(res) => {
                         let tagged_commit = s(&res, "commit_id");
                         let short = if tagged_commit.is_empty() {
-                            super::index_history::commit_short_id(&s(&st.detail["head"], "id"))
+                            super::index_version_history::commit_short_id(&s(&st.detail["head"], "id"))
                         } else {
-                            super::index_history::commit_short_id(&tagged_commit)
+                            super::index_version_history::commit_short_id(&tagged_commit)
                         };
                         self.msg = format!("已在提交 {short} 打 tag V{next_ver} 并发布。");
                         *action = Some(IndexDetailAction::Reload);
@@ -1501,7 +1501,7 @@ pub(super) fn open_publish_tag_dialog(st: &mut IndexDetailState, branch: String)
 /// Infer `(bump_idx, reason)` from the revision scope between the previous tag
 /// on `branch` and its current HEAD (0 = Major, 1 = Minor, 2 = Patch).
 fn recommend_tag_bump(st: &IndexDetailState, branch: &str) -> (usize, String) {
-    let Some(latest_ver) = super::index_history::latest_branch_semver(&st.detail, branch) else {
+    let Some(latest_ver) = super::index_version_history::latest_branch_semver(&st.detail, branch) else {
         return (0, "首次发布版本".to_string());
     };
     let latest_str = latest_ver.to_string();
@@ -1733,7 +1733,7 @@ fn resolve_publish_tag_plan(
     branch: &str,
     bump: usize,
 ) -> (Option<qimu_core::SemVer>, String) {
-    let latest = super::index_history::latest_branch_semver(detail, branch);
+    let latest = super::index_version_history::latest_branch_semver(detail, branch);
     let base = latest.unwrap_or_else(|| qimu_core::SemVer::new(0, 0, 0));
     let inc = match bump {
         0 => qimu_core::Increment::Major,
