@@ -9,6 +9,14 @@ use serde::{Deserialize, Serialize};
 
 pub const SCHEMA_VERSION: i64 = 1;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Module {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub created_ms: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionKind {
@@ -90,9 +98,15 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
          );
+         CREATE TABLE IF NOT EXISTS modules_v2 (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS module_versions_v2 (
             id TEXT PRIMARY KEY,
-            module_id TEXT NOT NULL,
+            module_id TEXT NOT NULL REFERENCES modules_v2(id) ON DELETE RESTRICT,
             kind TEXT NOT NULL CHECK(kind IN ('draft','formal')),
             number TEXT,
             created_ms INTEGER NOT NULL,
@@ -150,6 +164,78 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             VALUES('schema_version','1')
             ON CONFLICT(key) DO NOTHING;"
     )
+}
+
+
+
+
+/// Create a module. Module identity is stable across all its versions.
+pub fn create_module(
+    conn: &Connection,
+    name: &str,
+    description: &str,
+) -> rusqlite::Result<Module> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("module name is required".into()));
+    }
+    let module = Module {
+        id: crate::auth::new_id("mod"),
+        name: name.to_string(),
+        description: description.to_string(),
+        created_ms: crate::auth::now_ms(),
+    };
+    conn.execute(
+        "INSERT INTO modules_v2(id,name,description,created_ms) VALUES(?1,?2,?3,?4)",
+        params![module.id,module.name,module.description,module.created_ms],
+    )?;
+    Ok(module)
+}
+
+/// Load a module by its stable identity.
+pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<Module>> {
+    conn.query_row(
+        "SELECT id,name,description,created_ms FROM modules_v2 WHERE id=?1",
+        params![module_id],
+        |r| Ok(Module {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            description: r.get(2)?,
+            created_ms: r.get(3)?,
+        }),
+    ).optional()
+}
+
+/// List modules by creation order.
+pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,name,description,created_ms FROM modules_v2 ORDER BY created_ms,id"
+    )?;
+    stmt.query_map([], |r| Ok(Module {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        created_ms: r.get(3)?,
+    }))?.collect()
+}
+
+/// Update the module's display metadata without changing its identity or versions.
+pub fn update_module(
+    conn: &Connection,
+    module_id: &str,
+    name: &str,
+    description: &str,
+) -> rusqlite::Result<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("module name is required".into()));
+    }
+    let changed = conn.execute(
+        "UPDATE modules_v2 SET name=?2,description=?3 WHERE id=?1",
+        params![module_id,name,description],
+    )?;
+    if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    Ok(())
 }
 
 
@@ -673,6 +759,7 @@ mod tests {
     fn version_identity_and_language_group_constraints_are_database_enforced() {
         let conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
+        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('draft-a','m','draft',NULL,1)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents_v2 VALUES('lang-a','draft-a','zh')",[]).unwrap();
         assert!(conn.execute("INSERT INTO module_language_contents_v2 VALUES('lang-b','draft-a','zh')",[]).is_err());
@@ -686,6 +773,7 @@ mod tests {
     fn merge_uses_subject_identity_combines_languages_and_rebinds_every_live_index_ref() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
+        conn.execute("INSERT INTO modules_v2 VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('subject','module-a','formal','2.4',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('source','module-b','formal','8.1',2)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents_v2 VALUES('subject-zh','subject','zh')",[]).unwrap();
@@ -750,6 +838,7 @@ mod tests {
     fn failed_merge_rolls_back_without_consuming_any_source() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
+        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('subject','m','draft',NULL,1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('source','m','formal','1.0',2)",[]).unwrap();
         conn.execute("INSERT INTO module_language_contents_v2 VALUES('source-zh','source','zh')",[]).unwrap();
@@ -793,6 +882,7 @@ mod tests {
     fn page_order_is_a_complete_permutation_and_delete_compacts_positions() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
+        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lang_id, group_id) in [("lc","pg")] {
             conn.execute("INSERT INTO module_language_contents_v2 VALUES(?1,'v','zh')", [lang_id]).unwrap();
