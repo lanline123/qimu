@@ -2528,10 +2528,22 @@ impl App {
                     Vec::new()
                 };
                 // The cover column's width adapts to the
-                // list's length: one page stays compact,
-                // three pages spread to three tile columns,
-                // and the right column keeps its floor.
-                let row_cover_width = {
+                // list's length: three pages spread to
+                // three tile columns, and the right column
+                // keeps its floor. A version with exactly
+                // ONE page keeps the pre-adaptive cover
+                // width (user ruling 2026-12-05 17:58):
+                // the adaptive span was only ever asked
+                // for multi-page lists, so a single tile
+                // takes half the card's inner width as it
+                // did before fec4cd69. The zero-page
+                // placeholder (tile_pages == [0] on an
+                // empty version) keeps the adaptive width.
+                let row_cover_width = if tile_pages.len() == 1
+                    && i(&ver, "page_count") == 1
+                {
+                    ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0)
+                } else {
                     let n = tile_pages.len().max(1);
                     let cols = n.min(3) as f32;
                     let want = cols * 188.0 + (cols - 1.0) * thumb_gap;
