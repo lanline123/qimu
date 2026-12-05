@@ -610,7 +610,7 @@ impl Store {
             .collect();
         let source = match formal.as_slice() {
             [only] => *only,
-            [] if src.len() == 1 => &src[0],
+            [] if src.len() == 1 && src[0].0.status == "draft" => &src[0],
             _ => return None,
         };
         let (src_ver, src_lang) = source;
@@ -1095,12 +1095,12 @@ impl Store {
         Some((home, entry, pairs, uncovered))
     }
 
-    /// The head of ONE language line of a module form
+    /// The head of ONE language line of a module
     /// (pin-by-number model, user ruling 2026-12-05
     /// 13:51): the newest NUMBERED published version
     /// whose effective language (`binding_lang_of`) is
     /// `lang`, among the versions of every rendition of
-    /// the unit carrying `form`. "Newest" is the version
+    /// the unit, regardless of form. "Newest" is the version
     /// line's own order — highest number first, the
     /// newer row on a tie — read across every rendition
     /// of the module, not only the caller's rendition form.
