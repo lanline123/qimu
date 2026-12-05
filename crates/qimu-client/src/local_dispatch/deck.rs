@@ -993,6 +993,15 @@ fn present_pinned_rows(
         items.push(qimu_core::store::LangSwitchItem {
             version_id: anchor_id.to_string(),
             pages,
+            // The entry's own policy speaks (pin-by-number
+            // model, user ruling 2026-12-05 13:51): a
+            // follow-latest entry presents the target
+            // language's own line head, never a bound
+            // counterpart of its home head.
+            follow_latest: matches!(
+                e.policy,
+                qimu_core::model::EntryPolicy::FollowLatest
+            ),
         });
         item_rows.push(pos);
     }

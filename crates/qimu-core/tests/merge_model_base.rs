@@ -433,6 +433,7 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
     let item = |v: &str| LangSwitchItem {
         version_id: v.to_string(),
         pages: None,
+        follow_latest: false,
     };
 
     // No bindings anywhere: switching zh -> en is

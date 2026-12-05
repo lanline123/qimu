@@ -440,7 +440,20 @@ impl App {
                         .collect::<Vec<String>>()
                 })
                 .filter(|v| !v.is_empty());
-            if let Some(pair) = local.index_cover_at_lang(&own_vid, pages, &pref) {
+            // The row's entry policy names the caliber
+            // (pin-by-number model, user ruling
+            // 2026-12-05 13:51): a follow-latest entry's
+            // cover presents the preference language's
+            // own line head, exactly as its detail
+            // switch does.
+            let follow_latest = row
+                .get("entry")
+                .and_then(|e| e.get("policy"))
+                .and_then(|p| p.as_str())
+                == Some("follow_latest");
+            if let Some(pair) =
+                local.index_cover_at_lang(&own_vid, pages, &pref, follow_latest)
+            {
                 return Some(pair);
             }
         }

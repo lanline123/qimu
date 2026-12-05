@@ -2130,14 +2130,23 @@ impl LocalStore {
         version_id: &str,
         pages: Option<Vec<String>>,
         target: &str,
+        follow_latest: bool,
     ) -> Option<(String, bool)> {
         let store = self.lock_timed("index_cover_at_lang");
         if store.get_version(version_id).is_err() {
             return None;
         }
+        // The caller names the entry's caliber
+        // (pin-by-number model, user ruling 2026-12-05
+        // 13:51): a follow-latest entry's cover presents
+        // the target language's own line head, as the
+        // detail face's switch does; a bare version
+        // anchor (a product's cover ref, no entry behind
+        // it) speaks as pinned.
         let item = LangSwitchItem {
             version_id: version_id.to_string(),
             pages,
+            follow_latest,
         };
         let outcome = store.lang_switch_resolve(&[item], target);
         let result = outcome.entries.into_iter().next()?;
@@ -2520,7 +2529,7 @@ mod tests {
             version_id.as_str()
         );
         let (cover_vid, fell_back) = local
-            .index_cover_at_lang(&version_id, None, "zh")
+            .index_cover_at_lang(&version_id, None, "zh", false)
             .unwrap();
         assert_eq!(cover_vid, version_id);
         assert!(!fell_back);

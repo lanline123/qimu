@@ -1647,7 +1647,7 @@ impl App {
         match self
             .local
             .as_ref()
-            .and_then(|l| l.index_cover_at_lang(&cover_ref, None, &pref))
+            .and_then(|l| l.index_cover_at_lang(&cover_ref, None, &pref, false))
         {
             Some((vid, fell_back)) => IndexCover { vid, fell_back },
             None => IndexCover {

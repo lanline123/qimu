@@ -363,6 +363,7 @@ fn lone_working_draft_directly_binds_as_counterpart() {
         &[LangSwitchItem {
             version_id: tgt_ver_id.clone(),
             pages: None,
+            follow_latest: false,
         }],
         "en",
     );

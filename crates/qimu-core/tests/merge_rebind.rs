@@ -492,6 +492,7 @@ fn direct_bind_repoints_entries_by_identity_and_undo_redo_roll_them() {
         &[LangSwitchItem {
             version_id: bound.id.clone(),
             pages: None,
+            follow_latest: false,
         }],
         "zh",
     );
@@ -508,6 +509,7 @@ fn direct_bind_repoints_entries_by_identity_and_undo_redo_roll_them() {
         &[LangSwitchItem {
             version_id: tgt_ver.id.clone(),
             pages: None,
+            follow_latest: false,
         }],
         "en",
     );
