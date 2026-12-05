@@ -7,7 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -95,6 +95,35 @@ pub struct VersionMergeOutcome {
 /// Install the canonical normalized model. Idempotent and safe to run on every open.
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS module_model_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );"
+    )?;
+    let installed: Option<String> = conn.query_row(
+        "SELECT value FROM module_model_meta WHERE key='schema_version'",
+        [],
+        |r| r.get(0),
+    ).optional()?;
+    if installed.as_deref().is_some_and(|v| v.parse::<i64>().ok() != Some(SCHEMA_VERSION)) {
+        // This is a development-only model. There is intentionally no
+        // compatibility migration: discard the previous canonical schema
+        // and rebuild it at the current version.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS module_index_entries;
+             DROP TABLE IF EXISTS module_index_commits;
+             DROP TABLE IF EXISTS module_index_branches;
+             DROP TABLE IF EXISTS module_indexes;
+             DROP TABLE IF EXISTS module_page_group_correspondences;
+             DROP TABLE IF EXISTS module_pages;
+             DROP TABLE IF EXISTS module_page_groups;
+             DROP TABLE IF EXISTS module_language_contents;
+             DROP TABLE IF EXISTS module_version_consumptions;
+             DROP TABLE IF EXISTS module_versions;
+             DROP TABLE IF EXISTS modules;"
+        )?;
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS module_model_meta (
             key TEXT PRIMARY KEY,
@@ -196,10 +225,14 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_index_entries_version
             ON module_index_entries(version_id);
-         INSERT INTO module_model_meta(key,value)
-            VALUES('schema_version','1')
-            ON CONFLICT(key) DO NOTHING;"
-    )
+         "
+    )?;
+    conn.execute(
+        "INSERT INTO module_model_meta(key,value) VALUES('schema_version',?1)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![SCHEMA_VERSION.to_string()],
+    )?;
+    Ok(())
 }
 
 
