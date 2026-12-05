@@ -346,6 +346,34 @@ mod tests {
         assert_eq!(formal_survivor["kind"], "formal");
         assert_eq!(formal_survivor["number"], formal_number);
 
+        // Draft + draft keeps the designated draft subject.
+        let draft_subject_2 = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_source_2 = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_draft_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
+            "subject_version_id":draft_subject_2["id"],"consumed_version_ids":[draft_source_2["id"]]
+        }))["outcome"].clone();
+        assert_eq!(draft_draft_merge["survivor_version_id"], draft_subject_2["id"]);
+
+        // Formal + formal keeps the designated formal subject and its number.
+        let formal_subject_2_draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_source_2_draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_subject_2 = call(&local, "POST", &["v1","module-versions",formal_subject_2_draft["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        let formal_source_2 = call(&local, "POST", &["v1","module-versions",formal_source_2_draft["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        let formal_number_2 = formal_subject_2["number"].clone();
+        let formal_formal_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
+            "subject_version_id":formal_subject_2["id"],"consumed_version_ids":[formal_source_2["id"]]
+        }))["outcome"].clone();
+        assert_eq!(formal_formal_merge["survivor_version_id"], formal_subject_2["id"]);
+        let final_versions = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
+        let formal_subject_2_after = final_versions.iter().find(|v| v["id"] == formal_subject_2["id"]).unwrap();
+        assert_eq!(formal_subject_2_after["kind"], "formal");
+        assert_eq!(formal_subject_2_after["number"], formal_number_2);
+        assert!(!final_versions.iter().any(|v| v["id"] == formal_source_2["id"]));
+
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }
