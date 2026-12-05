@@ -1317,6 +1317,7 @@ pub(crate) async fn dismiss_module_import_index_failure_v2(
 #[cfg(test)]
 mod import_route_tests {
     use super::*;
+    use qimu_core::store::Store;
 
     /// Server fixture for the canonical import routes (line
     /// P5-8): a fresh store, one group, a super user (every
@@ -1332,7 +1333,7 @@ mod import_route_tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let store = qimu_core::Store::open(&root).unwrap();
+        let store = Store::open(&root).unwrap();
         let group = store.create_group("工作组").unwrap();
         store
             .create_user("root", "Root", "test-password", None, "super")
