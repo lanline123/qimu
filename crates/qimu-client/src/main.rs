@@ -41,6 +41,7 @@ mod messages;
 mod migration;
 mod full_editor;
 mod page_ref_state;
+mod page_history;
 mod palette;
 mod present;
 mod produce;

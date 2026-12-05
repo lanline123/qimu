@@ -2208,6 +2208,130 @@ pub fn delete_page(conn:&mut Connection,reference_id:&str)->rusqlite::Result<()>
     tx.commit()
 }
 
+/// Point-in-time capture of one page reference plus the page-entity
+/// fields a later restore needs. This is the accounting shape the
+/// page-reference operation service (page-reference spec §12.3)
+/// returns for created/deleted references and the history layer
+/// (§9.4) stores: reference identity, owning page group, original
+/// position, and the entity's content pointer and titles at capture
+/// time. Restoring never rolls the shared entity's content back
+/// (§2.2); these fields only resurrect an entity row that the
+/// delete-side garbage collection already removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageReferenceSnapshot {
+    pub reference_id: String,
+    pub group_id: String,
+    pub page_id: String,
+    pub position: i64,
+    pub content_hash: String,
+    pub title: String,
+    pub description: String,
+}
+
+/// Capture the current state of one page reference for operation
+/// accounting / undo snapshots. Returns None when the reference no
+/// longer exists.
+pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Option<PageReferenceSnapshot>>{
+    conn.query_row(
+        "SELECT r.id,r.group_id,r.page_id,r.position,p.content_hash,p.title,p.description
+         FROM module_page_references r JOIN module_pages p ON p.id=r.page_id WHERE r.id=?1",
+        params![reference_id],|r|Ok(PageReferenceSnapshot{
+            reference_id:r.get(0)?,group_id:r.get(1)?,page_id:r.get(2)?,position:r.get(3)?,
+            content_hash:r.get(4)?,title:r.get(5)?,description:r.get(6)?,
+        })
+    ).optional()
+}
+
+/// Restore previously captured page references with their original
+/// IDs, groups and positions, in one transaction (history undo/redo
+/// primitive, page-reference spec §9.2). Semantics:
+///
+/// - A snapshot whose reference is already live with the same group
+///   and page is a no-op; a live reference reusing the ID for a
+///   different target aborts the whole restore.
+/// - A page entity the delete-side collection already removed is
+///   resurrected from the snapshot (row plus its canonical content
+///   record, fingerprint unknown and left empty); an entity that
+///   still exists is never modified.
+/// - Restored references are spliced into their group's current
+///   order at their original positions, clamped to the group's
+///   current length, keeping their snapshot relative order; the
+///   group's positions are then rewritten compactly.
+/// - A snapshot whose page group no longer exists aborts the whole
+///   restore; nothing is partially applied.
+pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSnapshot])->rusqlite::Result<()>{
+    if snapshots.is_empty(){return Ok(());}
+    let tx=conn.transaction()?;
+    let mut groups:Vec<(String,Vec<&PageReferenceSnapshot>)>=Vec::new();
+    for snap in snapshots{
+        match groups.iter_mut().find(|(g,_)|*g==snap.group_id){
+            Some((_,v))=>v.push(snap),
+            None=>groups.push((snap.group_id.clone(),vec![snap])),
+        }
+    }
+    let now=crate::auth::now_ms();
+    for (group_id,mut snaps) in groups{
+        snaps.sort_by_key(|s|s.position);
+        let group_exists:bool=tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_page_groups WHERE id=?1)",
+            params![group_id],|r|r.get(0)
+        )?;
+        if !group_exists{
+            return Err(rusqlite::Error::InvalidParameterName(format!("page group {group_id} no longer exists")));
+        }
+        for snap in &snaps{
+            tx.execute(
+                "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+                 VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(id) DO NOTHING",
+                params![snap.page_id,snap.content_hash,snap.title,snap.description,now]
+            )?;
+            tx.execute(
+                "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,updated_ms)
+                 VALUES(?1,?2,'',?3) ON CONFLICT(page_id) DO NOTHING",
+                params![snap.page_id,snap.content_hash,now]
+            )?;
+            let existing:Option<(String,String)>=tx.query_row(
+                "SELECT group_id,page_id FROM module_page_references WHERE id=?1",
+                params![snap.reference_id],|r|Ok((r.get(0)?,r.get(1)?))
+            ).optional()?;
+            if let Some((g,p))=existing{
+                if g!=group_id||p!=snap.page_id{
+                    return Err(rusqlite::Error::InvalidParameterName(format!("reference {} already exists with a different target",snap.reference_id)));
+                }
+            }
+        }
+        let existing_ids:Vec<String>={
+            let mut stmt=tx.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position,id")?;
+            let rows=stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?;
+            rows.collect::<Result<Vec<_>,_>>()?
+        };
+        let pending:Vec<&PageReferenceSnapshot>=snaps.iter().copied().filter(|s|!existing_ids.contains(&s.reference_id)).collect();
+        let mut merged:Vec<String>=existing_ids.clone();
+        for snap in &pending{
+            let at=(snap.position.max(0) as usize).min(merged.len());
+            merged.insert(at,snap.reference_id.clone());
+        }
+        // Rewrite positions through an offset window so the
+        // UNIQUE(group_id, position) constraint never sees a clash:
+        // every live row first moves above any final position, the
+        // restored rows are inserted into that same window, and only
+        // then are the compact final positions assigned.
+        let offset=merged.len() as i64+1;
+        tx.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",params![group_id,offset])?;
+        for (i,snap) in pending.iter().enumerate(){
+            tx.execute(
+                "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
+                 VALUES(?1,?2,?3,?4,?5)",
+                params![snap.reference_id,group_id,snap.page_id,offset+1+(i as i64),now]
+            )?;
+        }
+        for (position,id) in merged.iter().enumerate(){
+            tx.execute("UPDATE module_page_references SET position=?2 WHERE id=?1",params![id,position as i64])?;
+        }
+    }
+    tx.commit()
+}
+
 pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusqlite::Result<()>{
     let tx=conn.transaction()?;
     let normalized=language.trim().to_ascii_lowercase();
@@ -4324,6 +4448,105 @@ mod tests {
         latest.policy_json = r#"{"mode":"latest"}"#.into();
         commit_index_entries(&mut conn, &index_id, "main", "tester", "c4", &[latest]).unwrap();
     }
+
+    #[test]
+    fn restore_page_references_round_trips_a_deleted_reference_with_its_identity() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
+        let c=append_page(&mut conn,&version.id,"zh","hash-c","C","").unwrap();
+
+        let snap=snapshot_page_reference(&conn,&b.reference_id).unwrap().unwrap();
+        assert_eq!(snap.page_id,b.id);
+        assert_eq!(snap.position,1);
+        delete_page(&mut conn,&b.reference_id).unwrap();
+        let after_delete=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(after_delete.iter().map(|p|p.id.clone()).collect::<Vec<_>>(),vec![a.id.clone(),c.id.clone()]);
+        // B's entity had no other reference, so the delete-side
+        // collection removed its row; the snapshot is now the only
+        // record of it.
+        let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![b.id],|r|r.get(0)).unwrap();
+        assert_eq!(entity_rows,0);
+
+        restore_page_references(&mut conn,&[snap]).unwrap();
+        let restored=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(restored.iter().map(|p|p.id.clone()).collect::<Vec<_>>(),vec![a.id.clone(),b.id.clone(),c.id.clone()]);
+        assert_eq!(restored[1].reference_id,b.reference_id);
+        assert_eq!(restored[1].position,1);
+        assert_eq!(restored[1].content_hash,"hash-b");
+        assert_eq!(restored[1].title,"B");
+        // Restoring the same snapshot again is a no-op, not a duplicate.
+        let snap_again=snapshot_page_reference(&conn,&b.reference_id).unwrap().unwrap();
+        restore_page_references(&mut conn,&[snap_again]).unwrap();
+        assert_eq!(list_pages(&conn,&version.id,"zh").unwrap().len(),3);
+    }
+
+    #[test]
+    fn restore_page_references_restores_a_batch_and_leaves_sibling_references_alone() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let v1=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let v2=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&v1.id,"zh","hash-a","A","").unwrap();
+        let b=append_page(&mut conn,&v1.id,"zh","hash-b","B","").unwrap();
+        // The same entity is also referenced from v2; deleting v1's
+        // references must not touch it, and the restore must not
+        // either.
+        let a_in_v2=reference_page(&mut conn,&v2.id,"zh",&a.id).unwrap();
+
+        let snap_a=snapshot_page_reference(&conn,&a.reference_id).unwrap().unwrap();
+        let snap_b=snapshot_page_reference(&conn,&b.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&a.reference_id).unwrap();
+        delete_page(&mut conn,&b.reference_id).unwrap();
+        assert!(list_pages(&conn,&v1.id,"zh").unwrap().is_empty());
+        assert_eq!(list_pages(&conn,&v2.id,"zh").unwrap().len(),1);
+
+        restore_page_references(&mut conn,&[snap_a,snap_b]).unwrap();
+        let restored=list_pages(&conn,&v1.id,"zh").unwrap();
+        assert_eq!(restored.iter().map(|p|p.reference_id.clone()).collect::<Vec<_>>(),vec![a.reference_id.clone(),b.reference_id.clone()]);
+        assert_eq!(restored[0].reference_count,2);
+        let v2_pages=list_pages(&conn,&v2.id,"zh").unwrap();
+        assert_eq!(v2_pages.len(),1);
+        assert_eq!(v2_pages[0].reference_id,a_in_v2.reference_id);
+    }
+
+    #[test]
+    fn restore_page_references_splices_at_the_original_position_after_later_appends() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
+        let c=append_page(&mut conn,&version.id,"zh","hash-c","C","").unwrap();
+        let snap_b=snapshot_page_reference(&conn,&b.reference_id).unwrap().unwrap();
+        delete_page(&mut conn,&b.reference_id).unwrap();
+        let d=append_page(&mut conn,&version.id,"zh","hash-d","D","").unwrap();
+
+        restore_page_references(&mut conn,&[snap_b]).unwrap();
+        let pages=list_pages(&conn,&version.id,"zh").unwrap();
+        assert_eq!(pages.iter().map(|p|p.id.clone()).collect::<Vec<_>>(),vec![a.id.clone(),b.id.clone(),c.id.clone(),d.id.clone()]);
+        assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1,2,3]);
+    }
+
+    #[test]
+    fn restore_page_references_fails_atomically_when_the_group_is_gone() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module=create_module(&conn,"M","").unwrap();
+        let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
+        let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
+        let snap=snapshot_page_reference(&conn,&a.reference_id).unwrap().unwrap();
+        delete_language(&mut conn,&version.id,"zh").unwrap();
+
+        let err=restore_page_references(&mut conn,&[snap]).unwrap_err();
+        assert!(err.to_string().contains("no longer exists"),"{err}");
+        assert!(snapshot_page_reference(&conn,&a.reference_id).unwrap().is_none());
+    }
 }
 
 
@@ -4607,6 +4830,19 @@ impl crate::store::Store {
 
     pub fn delete_module_page_reference(&mut self,reference_id:&str)->Result<(),String>{
         delete_page(&mut self.conn,reference_id).map_err(|e|e.to_string())
+    }
+
+    /// Capture one page reference (identity, group, position and
+    /// entity fields) for operation accounting / undo snapshots.
+    pub fn snapshot_module_page_reference(&self,reference_id:&str)->Result<Option<PageReferenceSnapshot>,String>{
+        snapshot_page_reference(&self.conn,reference_id).map_err(|e|e.to_string())
+    }
+
+    /// Restore page references captured earlier, with their original
+    /// IDs, groups and positions, in one transaction (history
+    /// undo/redo primitive). See `restore_page_references`.
+    pub fn restore_module_page_references(&mut self,snapshots:&[PageReferenceSnapshot])->Result<(),String>{
+        restore_page_references(&mut self.conn,snapshots).map_err(|e|e.to_string())
     }
 
     pub fn delete_module_language(&mut self, version_id: &str, language: &str) -> Result<(), String> {
