@@ -1381,8 +1381,9 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
 /// - a chain that ends on a version in the recycle bin (or one already
 ///   purged from it) lands on the module's latest active formal version:
 ///   trashed versions count as gone for resolution (rulings 2026-12-05
-///   23:43/23:47). Live branch heads are additionally re-anchored in
-///   storage at trash time, so this read-time fallback is what serves
+///   23:43/23:47). Fixed entries in live branch heads are additionally
+///   converted to follow-latest in storage at trash time (ruling
+///   2026-12-06 00:11), so this read-time fallback is what serves
 ///   historical commits and any head written before the trash existed.
 /// The returned payload mirrors the stored entry_json with its embedded
 /// module_id/version_id updated to the resolved identity — the same shape
@@ -1760,15 +1761,22 @@ pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusq
     tx.commit()
 }
 
-/// For every active branch head containing one of `from_version_ids`,
-/// create a replacement commit whose matching entries point at `target`
-/// instead. Mirrors the merge re-anchoring: old commits stay intact, and
-/// the replacement commit's message records that a version deletion (a
-/// move into the recycle bin) moved the head.
-fn repoint_index_branch_heads(
+/// When versions move into the recycle bin, every fixed (non-latest)
+/// entry in an active branch head that points at one of them converts
+/// to the follow-latest policy inside the same transaction (ruling
+/// 2026-12-06 00:11, replacing the 2026-12-05 23:38 repoint rule): a
+/// fixed entry may only point at a live formal version, so the entry
+/// keeps its payload (and with it its entry ID), its module and its
+/// stored version ID - only the policy changes, and the stored version
+/// ID stops being the resolution basis. Follow-latest entries and
+/// entries pointing at other versions are copied unchanged, and a
+/// branch head only advances when at least one entry converts. The
+/// new head is a system commit whose message records the conversion
+/// (trigger=version_trashed); stored history commits are never
+/// rewritten.
+fn convert_fixed_head_entries_to_latest_on_trash(
     tx: &rusqlite::Transaction<'_>,
-    from_version_ids: &[String],
-    target: &ModuleVersion,
+    trashed_version_ids: &[String],
 ) -> rusqlite::Result<usize> {
     let mut stmt = tx.prepare(
         "SELECT index_id,name,head_commit_id FROM module_index_branches
@@ -1791,27 +1799,25 @@ fn repoint_index_branch_heads(
         )))?.collect::<Result<Vec<_>,_>>()?;
         drop(entry_stmt);
 
-        if !rows.iter().any(|row| from_version_ids.contains(&row.2)) { continue; }
+        let converts=|version_id:&str,policy_json:&str| {
+            trashed_version_ids.iter().any(|id| id==version_id)
+                && !entry_policy_is_latest(policy_json)
+        };
+        if !rows.iter().any(|row| converts(&row.2,&row.4)) { continue; }
         let commit_id = crate::auth::new_id("ic");
         tx.execute(
             "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
-             VALUES(?1,?2,?3,?4,'system','版本移入回收站：引用改指最新正式版',?5)",
+             VALUES(?1,?2,?3,?4,'system','版本移入回收站：固定条目转为保持最新（trigger=version_trashed）',?5)",
             params![commit_id,index_id,branch,head_id,crate::auth::now_ms()],
         )?;
         for (position,module_id,version_id,language,policy_json,entry_json) in rows {
-            let (new_module,new_version,new_payload) = if from_version_ids.contains(&version_id) {
-                let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
-                    .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;
-                let object = payload.as_object_mut()
-                    .ok_or_else(|| rusqlite::Error::InvalidParameterName("stored index entry must be an object".into()))?;
-                object.insert("module_id".into(),serde_json::Value::String(target.module_id.clone()));
-                object.insert("version_id".into(),serde_json::Value::String(target.id.clone()));
-                (target.module_id.clone(),target.id.clone(),payload.to_string())
-            } else { (module_id,version_id,entry_json) };
+            let new_policy = if converts(&version_id,&policy_json) {
+                "{\"mode\":\"latest\"}".to_string()
+            } else { policy_json };
             tx.execute(
                 "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
                  VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![commit_id,position,new_module,new_version,language,policy_json,new_payload],
+                params![commit_id,position,module_id,version_id,language,new_policy,entry_json],
             )?;
         }
         tx.execute(
@@ -1829,11 +1835,11 @@ fn repoint_index_branch_heads(
 /// groups and page references all stay intact so the versions can be
 /// restored later. The request must belong to one module, contain no
 /// duplicate IDs, and must not remove the module's last active formal
-/// version (versions in the bin do not count as active stock). Live
-/// index branch heads pointing at a trashed version are re-anchored to
-/// the module's latest remaining active formal version in the same
-/// transaction, with a system commit as the trace; stored history
-/// commits are never rewritten.
+/// version (versions in the bin do not count as active stock). Fixed
+/// index entries in live branch heads that point at a trashed version
+/// convert to the follow-latest policy in the same transaction, with
+/// a system commit as the trace (ruling 2026-12-06 00:11); stored
+/// history commits are never rewritten.
 pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Result<()>{
     if version_ids.is_empty(){
         return Err(rusqlite::Error::InvalidParameterName("version deletion requires at least one version".into()));
@@ -1876,10 +1882,8 @@ pub fn delete_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Re
             params![version.id,trashed_ms]
         )?;
     }
-    if let Some(target)=latest_active_formal_version(&tx,&module_id)? {
-        let from=versions.iter().map(|v|v.id.clone()).collect::<Vec<_>>();
-        repoint_index_branch_heads(&tx,&from,&target)?;
-    }
+    let from=versions.iter().map(|v|v.id.clone()).collect::<Vec<_>>();
+    convert_fixed_head_entries_to_latest_on_trash(&tx,&from)?;
     tx.commit()
 }
 
@@ -1916,8 +1920,8 @@ pub fn list_trashed_versions(conn: &Connection, module_id: &str) -> rusqlite::Re
 }
 
 /// Restore a version from the recycle bin (rulings 2026-12-05
-/// 23:46-23:48). Index references that were re-anchored when the
-/// version was trashed are NOT pulled back. A formal version keeps its
+/// 23:46-23:48). Index entries that were converted to follow-latest
+/// when the version was trashed are NOT pulled back. A formal version keeps its
 /// original number unless another active formal version took that
 /// number while it was in the bin; then a fresh number is generated
 /// from the module's current greatest active formal number with the
@@ -2635,7 +2639,7 @@ mod tests {
     }
 
     #[test]
-    fn trashing_repoints_live_head_entries_and_keeps_history_storage() {
+    fn trashing_converts_fixed_head_entries_to_latest_and_keeps_history_storage() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
@@ -2645,21 +2649,36 @@ mod tests {
         add_language_group(&conn,"f2","zh");
         let index_id=create_index(&mut conn,"Idx").unwrap();
         let first=commit_index_entries(&mut conn,&index_id,"main","tester","c1",&[
-            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
+            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:r#"{"id":"entry-1"}"#.into()},
         ]).unwrap();
+        let first_entry=read_index_entries(&conn,&first).unwrap()[0].clone();
 
         delete_version(&mut conn,"f1").unwrap();
 
-        // The branch head moved to a new system commit whose stored
-        // entry already points at the latest remaining formal version.
+        // Ruling 2026-12-06 00:11: the branch head moved to a new
+        // system commit where the entry converted to follow-latest.
+        // Its stored version ID and its payload (entry ID included)
+        // are unchanged - the stored ID is no longer the resolution
+        // basis, and the entry ID survives the policy change.
         let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
         assert_ne!(head,first);
-        assert_eq!(read_index_entries(&conn,&head).unwrap()[0].version_id,"f2");
+        let head_entry=read_index_entries(&conn,&head).unwrap()[0].clone();
+        assert_eq!(head_entry.version_id,"f1");
+        assert_eq!(head_entry.policy_json,r#"{"mode":"latest"}"#);
+        assert_eq!(head_entry.entry_json,first_entry.entry_json);
+        // Resolution follows the module's latest active formal version
+        // (A-line global-latest resolution; the per-language rework is
+        // line A2 and has not landed yet).
+        assert_eq!(read_index_entries_resolved(&conn,&head).unwrap()[0].version_id,"f2");
         let head_commit=get_index_commit(&conn,&head).unwrap().unwrap();
         assert_eq!(head_commit.parent_commit_id.as_deref(),Some(first.as_str()));
         assert_eq!(head_commit.author,"system");
-        // The original commit's stored entries are never rewritten.
-        assert_eq!(read_index_entries(&conn,&first).unwrap()[0].version_id,"f1");
+        assert!(head_commit.message.contains("trigger=version_trashed"),"{}",head_commit.message);
+        // The original commit's stored entries are never rewritten:
+        // conversion happens in the live head only.
+        let original=read_index_entries(&conn,&first).unwrap()[0].clone();
+        assert_eq!(original.version_id,"f1");
+        assert_eq!(original.policy_json,r#"{"mode":"locked"}"#);
         assert_eq!(list_index_commits(&conn,&index_id,"main").unwrap().len(),2);
     }
 
@@ -2683,10 +2702,72 @@ mod tests {
         assert_eq!(read_index_entries(&conn,&first).unwrap()[0].version_id,"f1");
         assert_eq!(read_index_entries_resolved(&conn,&first).unwrap()[0].version_id,"f2");
 
-        // Restoring f1 does not pull the re-anchored live head back.
+        // Restoring f1 does not pull the converted live head back:
+        // the entry stays follow-latest with its stored version ID
+        // intact, and resolution keeps landing on the latest formal.
         restore_version(&mut conn,"f1").unwrap();
         let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
-        assert_eq!(read_index_entries(&conn,&head).unwrap()[0].version_id,"f2");
+        let head_entry=read_index_entries(&conn,&head).unwrap()[0].clone();
+        assert_eq!(head_entry.version_id,"f1");
+        assert_eq!(head_entry.policy_json,r#"{"mode":"latest"}"#);
+        assert_eq!(read_index_entries_resolved(&conn,&head).unwrap()[0].version_id,"f2");
+    }
+
+    #[test]
+    fn trashing_converts_only_fixed_entries_pointing_at_the_trashed_version() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0",1,0);
+        add_language_group(&conn,"f1","zh");
+        insert_formal_version(&conn,"m","f2","2.0.0",2,1);
+        add_language_group(&conn,"f2","zh");
+        let index_id=create_index(&mut conn,"Idx").unwrap();
+        let first=commit_index_entries(&mut conn,&index_id,"main","tester","c1",&[
+            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
+            ModuleIndexEntry{version_id:"f2".into(),language:"zh".into(),policy_json:r#"{"mode":"locked","lock":"keep"}"#.into(),entry_json:"{}".into()},
+            ModuleIndexEntry{version_id:"f1".into(),language:"zh".into(),policy_json:r#"{"mode":"latest"}"#.into(),entry_json:"{}".into()},
+        ]).unwrap();
+
+        delete_version(&mut conn,"f1").unwrap();
+
+        let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
+        assert_ne!(head,first);
+        let entries=read_index_entries(&conn,&head).unwrap();
+        // Only the fixed entry pointing at the trashed version converted.
+        assert_eq!(entries[0].policy_json,r#"{"mode":"latest"}"#);
+        assert_eq!(entries[0].version_id,"f1");
+        // The fixed entry for the surviving version is untouched.
+        assert_eq!(entries[1].policy_json,r#"{"mode":"locked","lock":"keep"}"#);
+        assert_eq!(entries[1].version_id,"f2");
+        // An already-latest entry is copied byte for byte.
+        assert_eq!(entries[2].policy_json,r#"{"mode":"latest"}"#);
+        assert_eq!(entries[2].version_id,"f1");
+        assert_eq!(entries[2].entry_json,read_index_entries(&conn,&first).unwrap()[2].entry_json);
+    }
+
+    #[test]
+    fn trashing_without_fixed_pointers_leaves_branch_heads_untouched() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0",1,0);
+        add_language_group(&conn,"f1","zh");
+        insert_formal_version(&conn,"m","f2","2.0.0",2,1);
+        add_language_group(&conn,"f2","zh");
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let index_id=create_index(&mut conn,"Idx").unwrap();
+        let first=commit_index_entries(&mut conn,&index_id,"main","tester","c1",&[
+            ModuleIndexEntry{version_id:"f2".into(),language:"zh".into(),policy_json:r#"{"mode":"locked"}"#.into(),entry_json:"{}".into()},
+        ]).unwrap();
+
+        // Nothing in the head points at f1 or at the draft: trashing
+        // them creates no conversion commit at all.
+        delete_version(&mut conn,"f1").unwrap();
+        delete_version(&mut conn,&draft.id).unwrap();
+        let head=get_index_branch_head(&conn,&index_id,"main").unwrap().unwrap();
+        assert_eq!(head,first);
+        assert_eq!(list_index_commits(&conn,&index_id,"main").unwrap().len(),1);
     }
 
     #[test]
