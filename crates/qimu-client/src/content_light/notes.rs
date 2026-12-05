@@ -463,7 +463,8 @@ impl App {
         // No leading add_space(20) (user ruling 2026-12-01):
         // the gap under the header is the std_title B segment
         // composed in unit_header_ui, on this face too.
-        let Some((uv, _)) = resolve_unit_bar_version(st) else {
+        let order = self.lang_priority_codes();
+        let Some((uv, _)) = resolve_unit_bar_version(st, &order) else {
             ui.label(egui::RichText::new("暂无可查看的版本").color(palette_color(TEXT_WEAK)));
             return;
         };
@@ -473,7 +474,7 @@ impl App {
         if st.scripts_for.as_deref() != Some(version_id.as_str())
             || st.scripts_edit.len() != page_count
         {
-            seed_unit_notes(st);
+            seed_unit_notes(st, &self.lang_priority_codes());
             // The dual-track state belongs to the version
             // just seeded: another version's tracks, mine
             // buffers and failure marks do not carry over.

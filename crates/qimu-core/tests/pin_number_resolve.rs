@@ -11,15 +11,17 @@
 //!   the module holds nothing in the presented
 //!   language, the highest-ranked head it does hold
 //!   stands in under the missing mark.
-//! - A pin locks a NUMBER: the anchor row's binding
-//!   set speaks. The set holding a member in the
-//!   presented language presents that member; holding
-//!   none, the set's own version stands in under the
-//!   missing mark — never the presented language's own
-//!   line head, and never a same-number version the
-//!   bindings do not reach. Binding a member in and
-//!   unbinding it again move the presentation with the
-//!   set, computed live.
+//! - A pin locks a NUMBER: the anchor row's version
+//!   set speaks — under the version-set model (user
+//!   ruling 2026-12-05 15:56) the set is the versions of
+//!   the module carrying that number, and carrying the
+//!   number IS the binding. The set holding a member in
+//!   the presented language presents that member;
+//!   holding none, the entry stands missing — never the
+//!   presented language's own line head. Binding a
+//!   member in (renumbering it onto the number) and
+//!   unbinding it again (renumbering it out) move the
+//!   presentation with the set, computed live.
 
 use qimu_core::model::{EntryPolicy, Id, IndexEntry};
 use qimu_core::store::{LangSwitchItem, Store};
@@ -70,10 +72,12 @@ fn version_sql(
     )
 }
 
-/// One module, three language lines standing unbound:
-/// Chinese head 2.3 (with 2.0 and 1.0 below it),
-/// English head 2.1 (with a same-number 2.0 below it),
-/// Korean head 5.6. No binding rows anywhere.
+/// One module, three language lines: Chinese head 2.3
+/// (with 2.0 and 1.0 below it), English head 2.1 (with
+/// a 2.0 below it — the same number as the Chinese 2.0,
+/// so under the set model those two form the 2.0 set),
+/// Korean head 5.6. No binding rows anywhere: numbers
+/// alone carry the membership.
 fn seed_three_lines(root: &Path) {
     seed(
         root,
@@ -180,7 +184,28 @@ fn follow_latest_presents_each_languages_own_head() {
     assert_eq!(ko.id, "v-ko56");
 }
 
-/// A pinned Chinese 2.0 with no bindings: the English
+/// A pinned Chinese 2.3: no other version of the
+/// module carries 2.3.0, so the set holds no English
+/// member and the English presentation stands missing
+/// — NOT the English line head (2.1), even though the
+/// module holds English versions.
+#[test]
+fn pinned_number_without_target_member_falls_back_marked() {
+    let root = temp_root("pin-fallback");
+    seed_three_lines(&root);
+    let store = Store::open(&root).unwrap();
+
+    let out = store
+        .lang_switch_resolve(&[item("v-zh23", false)], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "missing");
+    assert!(
+        r.home.is_none(),
+        "no English member stands in the set, so no English home may be named"
+    );
+    assert!(r.entry.is_none());
+}
+
 /// presentation falls back to the pinned version
 /// itself under the missing mark — NOT to the English
 /// line head (2.1), and NOT to the same-number English
@@ -204,7 +229,29 @@ fn pinned_number_without_target_member_falls_back_marked() {
     assert!(r.entry.is_none());
 }
 
-/// Binding the English 2.0 to the pinned Chinese 2.0
+/// The English 2.0 carries the pinned Chinese 2.0's
+/// number, so it IS the set's English member: the
+/// English presentation takes it, unmarked — no
+/// binding rows anywhere, the number is the binding.
+#[test]
+fn pinned_number_takes_the_same_number_member() {
+    let root = temp_root("pin-bound");
+    seed_three_lines(&root);
+    let store = Store::open(&root).unwrap();
+
+    let out = store
+        .lang_switch_resolve(&[item("v-zh20", false)], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "bound");
+    assert_eq!(
+        r.home.as_ref().map(|h| h.version_id.as_str()),
+        Some("v-en20"),
+        "the set's English member presents, at the pinned number"
+    );
+    assert!(r.pairs.iter().all(|p| !p.marked_missing));
+    assert!(r.missing_pages.is_empty());
+}
+
 /// makes the English presentation take the member,
 /// unmarked — the set changed, the resolution follows
 /// it live.
@@ -230,7 +277,29 @@ fn pinned_number_takes_the_bound_member_after_binding() {
     assert!(r.missing_pages.is_empty());
 }
 
-/// Deleting the binding takes the member out of the
+/// Unbinding the English member (renumbering it out
+/// of the set) returns the English presentation to
+/// missing. This asserts on resolution state and
+/// homes, never on the departed version's new number.
+#[test]
+fn unbinding_the_member_returns_the_pinned_presentation_to_fallback() {
+    let root = temp_root("pin-unbound");
+    seed_three_lines(&root);
+    let store = Store::open(&root).unwrap();
+    store.unbind_version_from_set("u", "v-en20").unwrap();
+    assert_ne!(
+        store.get_version("v-en20").unwrap().semver,
+        "2.0.0",
+        "the departed member left the set's number"
+    );
+
+    let out = store
+        .lang_switch_resolve(&[item("v-zh20", false)], "en");
+    let r = &out.entries[0];
+    assert_eq!(r.state, "missing");
+    assert!(r.home.is_none());
+}
+
 /// set: the English presentation returns to the
 /// fallback under the missing mark. (Deleting the
 /// last binding may renumber the departed version —

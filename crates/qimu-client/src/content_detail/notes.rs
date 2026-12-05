@@ -7,8 +7,8 @@ use super::*;
 /// seeded for this version at this page count are kept: a
 /// failed commit leaves them in place, and re-entering the
 /// view must show the unsaved text, not the stale array.
-pub(crate) fn seed_unit_notes(st: &mut UnitState) {
-    let Some((uv, _)) = resolve_unit_bar_version(st) else {
+pub(crate) fn seed_unit_notes(st: &mut UnitState, order_codes: &[String]) {
+    let Some((uv, _)) = resolve_unit_bar_version(st, order_codes) else {
         return;
     };
     let vid = s(&uv.version, "id");

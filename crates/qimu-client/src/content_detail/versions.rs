@@ -131,6 +131,75 @@ pub(crate) fn row_using_version(row: &RendRow, order_codes: &[String]) -> Option
     row_lang_group_rep(row, &top_code)
 }
 
+/// The version of a whole MODULE that is IN USE (user
+/// ruling 2026-12-05 16:06): the three-key derivation of
+/// row_using_version, lifted from the rendition row to
+/// the module — in-use is module-global and unique,
+/// however many language lines the module holds:
+/// ① the highest-priority language present among ALL
+/// rows' published versions; ② any row's use marker
+/// naming a published version of that language (the
+/// marker is per-row storage, but the pick it names is
+/// the module's one in-use version); ③ the highest
+/// number among that language's published versions
+/// across the rows (payload order is per-row, so the
+/// number decides, the newer row on a tie). None when
+/// the module has nothing published.
+pub(crate) fn unit_using_version(rows: &[RendRow], order_codes: &[String]) -> Option<Value> {
+    let rank = |code: &str| {
+        order_codes
+            .iter()
+            .position(|c| c == code)
+            .unwrap_or(usize::MAX)
+    };
+    let mut top: Option<(usize, String)> = None;
+    for row in rows {
+        for v in row.versions.iter().filter(|v| s(v, "status") == "normal") {
+            let code = lang_code_of(&version_own_lang(v, &row.lang));
+            let r = rank(&code);
+            if top.as_ref().is_none_or(|(tr, _)| r < *tr) {
+                top = Some((r, code));
+            }
+        }
+    }
+    let (_, top_code) = top?;
+    for row in rows {
+        if let Some(sel) = &row.use_sel {
+            if let Some(v) = row.versions.iter().find(|v| {
+                s(v, "id") == *sel
+                    && s(v, "status") == "normal"
+                    && lang_code_of(&version_own_lang(v, &row.lang)) == top_code
+            }) {
+                return Some(v.clone());
+            }
+        }
+    }
+    let parse = |v: &Value| {
+        qimu_core::semver::SemVer::parse(&s(v, "semver"))
+            .unwrap_or(qimu_core::semver::SemVer::new(0, 0, 0))
+    };
+    let mut best: Option<&Value> = None;
+    for row in rows {
+        for v in row.versions.iter().filter(|v| {
+            s(v, "status") == "normal"
+                && lang_code_of(&version_own_lang(v, &row.lang)) == top_code
+        }) {
+            let wins = match best {
+                None => true,
+                Some(b) => {
+                    parse(v).cmp(&parse(b)).then_with(|| {
+                        i(v, "created_ms").cmp(&i(b, "created_ms"))
+                    }) == std::cmp::Ordering::Greater
+                }
+            };
+            if wins {
+                best = Some(v);
+            }
+        }
+    }
+    best.cloned()
+}
+
 /// The version the #101 page wall shows for one rendition
 /// row (user ruling 2026-12-01: the wall follows the
 /// version IN USE in the version line, not the newest):
@@ -440,9 +509,21 @@ pub(crate) struct CopySplitRest {
 /// view actions when #101 is open:
 /// - selected working card -> `row.working.or(row.latest)`
 /// - selected numbered card -> that version in the active rendition
-/// - default (wall head) -> `row.working.or(row.latest)`
+/// - default (wall head) -> the row's SHOWN version
+///   (row_shown_version: the working draft, else the
+///   version IN USE by the three-key derivation, else
+///   the latest) — the default used to read the latest
+///   outright, which diverged from the wall whenever a
+///   use marker pinned an older version or the priority
+///   crowned another language (the #31 in-use check,
+///   user ruling 2026-12-05 16:06); the explicit
+///   selection branches above stay, as deliberate
+///   inspection of a named card.
 /// Returns `(version_obj, show_version_tag_in_title)`.
-pub(crate) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, bool)> {
+pub(crate) fn resolve_unit_bar_version(
+    st: &UnitState,
+    order_codes: &[String],
+) -> Option<(UnitVersion, bool)> {
     let rows = rendition_rows(&st.detail);
     let row = st
         .selected_rendition
@@ -466,8 +547,8 @@ pub(crate) fn resolve_unit_bar_version(st: &UnitState) -> Option<(UnitVersion, b
         let differs = s(&v, "id") != latest_id;
         (v, differs)
     } else {
-        let v = row.working.clone().or_else(|| row.latest.clone())?;
-        let differs = row.working.is_some() && s(&v, "id") != latest_id;
+        let v = row_shown_version(row, order_codes)?;
+        let differs = s(&v, "id") != latest_id;
         (v, differs)
     };
     // The version's OWN language (per-version model, user
@@ -511,7 +592,7 @@ pub(crate) fn resolve_unit_share(
             return Some((shown, Some(slot), false));
         }
     }
-    let (t, non_latest) = resolve_unit_bar_version(st)?;
+    let (t, non_latest) = resolve_unit_bar_version(st, order_codes)?;
     Some((t.version, None, non_latest))
 }
 

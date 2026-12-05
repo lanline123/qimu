@@ -2429,7 +2429,6 @@ impl App {
             .show(ui, |ui| {
             let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
             let column_gap = 16.0;
-            let cover_width = ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0);
             // 用户 2026-11-30 真机反馈：卡内内容改占满内宽（原先钉死在
             // columns_width 并居中，宽屏时左右各空出上百 px），故不再
             // 计算 columns_width，set_min_width/set_width 直接用
@@ -2507,12 +2506,39 @@ impl App {
                 // the switch marks — and keeps the
                 // wall-level layers (the insert seams, the
                 // selection / drag arbitration below) here.
+                // The tile span is the presented version's
+                // WHOLE page list (version-set model, user
+                // ruling 2026-12-05 15:56): while a switch
+                // stands, `ver` IS the presentation
+                // language's set member, so its pages are
+                // that language's list in full and in its
+                // own order — 1 page or 3, every one is a
+                // full member. (The retired assembly capped
+                // the span at 8 and split the card into a
+                // big left page plus right thumbnails read
+                // off the counterpart version.)
                 let tile_pages: Vec<usize> = if ver.is_object() {
                     let total = i(&ver, "page_count").max(0) as usize;
-                    (0..total.clamp(1, 8)).collect()
+                    if total == 0 {
+                        vec![0]
+                    } else {
+                        (0..total).collect()
+                    }
                 } else {
                     Vec::new()
                 };
+                // The cover column's width adapts to the
+                // list's length: one page stays compact,
+                // three pages spread to three tile columns,
+                // and the right column keeps its floor.
+                let row_cover_width = {
+                    let n = tile_pages.len().max(1);
+                    let cols = n.min(3) as f32;
+                    let want = cols * 188.0 + (cols - 1.0) * thumb_gap;
+                    let max_w = (card_inner_width - column_gap - 240.0).max(240.0);
+                    want.clamp(240.0, max_w)
+                };
+
                 let mut marks: Vec<EntryCardMark> = Vec::new();
                 // 草稿 badge (merge model, user ruling
                 // 2026-12-05 01:29): the version this card
@@ -2594,7 +2620,7 @@ impl App {
                         line: Vec::new(),
                     },
                     card_inner_width,
-                    cover_width,
+                    row_cover_width,
                     column_gap,
                     thumb_gap,
                     Some(EntryCardLive {

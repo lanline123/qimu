@@ -32,6 +32,24 @@ impl Store {
         if ver.status != "draft" && ver.status != "working" {
             return Err("只有草稿版本可以调整页序".into());
         }
+        self.reorder_pages_in_place(&ver, page_ids)
+    }
+
+    /// The in-place page reorder itself: the stored
+    /// fragment is rebuilt from the page packages in the
+    /// new order, pages and their aligned scripts move
+    /// together, and binding slots addressing this
+    /// version's pages are remapped through the same
+    /// permutation. Shared by the draft door above and
+    /// the version-set member door
+    /// (`reorder_member_pages`), which differ only in
+    /// the statuses they admit — the write is identical.
+    pub(crate) fn reorder_pages_in_place(
+        &self,
+        ver: &VersionRec,
+        page_ids: &[String],
+    ) -> SResult<VersionRec> {
+        let version_id = ver.id.as_str();
         let cur: Vec<String> = ver.pages.iter().map(|p| p.id.clone()).collect();
         if cur.iter().any(|id| id.is_empty()) {
             return Err("该草稿的页面尚未实体化，无法调整页序".into());

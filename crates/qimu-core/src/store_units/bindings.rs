@@ -327,290 +327,59 @@ impl Store {
         Ok(rows)
     }
 
-    /// The bound-language digest of one unit (user ruling
-    /// 2026-12-02: language labels follow bindings — a label
-    /// shows for a language only when a page is bound in it):
-    /// for every version of the unit, the OTHER languages
-    /// its pages are bound to. Attribution runs by PAGE
-    /// ENTITY (verlabel round 2): a row is filed under the
-    /// anchor version of its filing moment and never
-    /// migrates when a successor version is published, so
-    /// keying the digest by the rows' version ids lost the
-    /// labels on every seed and successor card; a version
-    /// wears a row when either end's page entity sits in
-    /// its page list, and an end whose row carries no page
-    /// id keeps the version-id attribution, restricted to
-    /// this unit's versions (a foreign end earns its entry
-    /// in its own unit's digest by the same rule). Both
-    /// directions of each row count (a binding links the pair
-    /// whichever end the row was written from); missing-
-    /// translation marks (kind = "missing", to_slot = -1) are
-    /// not bindings and never contribute. Each language
-    /// appears once per version, in binding-creation order
-    /// (list_related_page_bindings' created_ms order). The
-    /// row set is the RELATED one: a cross-unit binding is
-    /// filed under its source unit, and the target unit's
-    /// digest must still name the target's versions — with
-    /// owned rows only, the target side of every cross-unit
-    /// link was missing here just as it was on the faces.
-    /// Rides both unit_json payloads as `bound_langs`, so
-    /// surfaces that never fetch per-unit bindings (the #30
-    /// wall card) read the same sets the #31 faces compute
-    /// from the rows. The forward language read matches the
-    /// client's, including the verlabel round 3 stamp rule:
-    /// a row stamp equal to the anchor version's own current
-    /// language counts as unstamped (a frozen batch45
-    /// backfill value) and the far version's current
-    /// language is resolved live; #105's grouping read
-    /// (binding_group_lang) is a different read and keeps
-    /// trusting the stamp as filed.
-    /// Rows are the digest's ONLY source (user ruling
-    /// 2026-12-05, retiring the 2026-12-03 16:45 sibling
-    /// lines): the block-level sibling pass that used to
-    /// name the languages of the unit's other standing
-    /// versions is gone — a version's entry names exactly
-    /// the languages its real binding rows reach, so a
-    /// version with no rows has no entry at all. The
-    /// client's mirror read (bound_langs_of's version
-    /// face) applies the same rows-only rule, so both
-    /// surfaces keep naming the same sets.
+    /// The bound-language digest of one unit (version-set
+    /// model, user ruling 2026-12-05 15:56): for every
+    /// NUMBERED version of the unit, the languages of the
+    /// OTHER members of its version set — the versions of
+    /// the same unit carrying the same number (see
+    /// `bound_version_set`). A version whose set holds no
+    /// other language earns no entry, and an unnumbered
+    /// version (a draft) earns none either: membership is
+    /// the number, and drafts carry none. The languages
+    /// are the members' own effective languages
+    /// (`binding_lang_of`), the version's own excluded,
+    /// each named once, in the block's standing version
+    /// order. Page-binding rows play no part: they stopped
+    /// defining membership when the set model landed, and
+    /// this digest reads numbers only.
     pub fn bound_langs_by_version(
         &self,
         unit_id: &str,
     ) -> SResult<Vec<(String, Vec<String>)>> {
-        let rows = self.list_related_page_bindings(unit_id)?;
-        // This unit's versions keyed by the page entities
-        // they hold — the yardstick of the page-entity
-        // attribution described above.
-        let mut page_owners: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        let mut unit_versions: Vec<String> = Vec::new();
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT v.id FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id=?1 ORDER BY v.created_ms ASC, v.id ASC")
-                .map_err(db_err)?;
-            let ids = stmt
-                .query_map(params![unit_id], |r| r.get::<_, String>(0))
-                .map_err(db_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(db_err)?;
-            drop(stmt);
-            for vid in ids {
-                if let Ok(v) = self.get_version(&vid) {
-                    for p in &v.pages {
-                        if !p.id.is_empty() {
-                            page_owners
-                                .entry(p.id.clone())
-                                .or_default()
-                                .push(vid.clone());
-                        }
-                    }
-                }
-                unit_versions.push(vid);
-            }
-        }
-        // The versions one end of a row attributes to: the
-        // holders of its page entity, or — for an end whose
-        // row carries no page id — the version it was filed
-        // under, when that version is this unit's own.
-        let page_hits = |page_id: &str, filed_version: &str| -> Vec<String> {
-            if page_id.is_empty() {
-                if unit_versions.iter().any(|v| v == filed_version) {
-                    vec![filed_version.to_string()]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                page_owners.get(page_id).cloned().unwrap_or_default()
-            }
-        };
-        let mut lang_cache: std::collections::HashMap<String, Option<String>> =
-            std::collections::HashMap::new();
+        let block = self.block_versions(unit_id);
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
-        // One version's language, cached — the read the
-        // row pass below resolves through.
-        let resolve = |cache: &mut std::collections::HashMap<String, Option<String>>,
-                       id: &str|
-         -> Option<String> {
-            if let Some(hit) = cache.get(id) {
-                return hit.clone();
-            }
-            // Per-version language model (user ruling
-            // 2026-12-03): a version's language is its
-            // own row's lang; the rendition's birth
-            // language is only the empty-stamp fallback.
-            let lang = self.get_version(id).ok().and_then(|v| {
-                if v.lang.is_empty() {
-                    self.get_rendition(&v.rendition_id)
-                        .ok()
-                        .map(|r| r.lang)
-                } else {
-                    Some(v.lang)
-                }
-            });
-            cache.insert(id.to_string(), lang.clone());
-            lang
-        };
-        for row in &rows {
-            if row.kind == "missing" || row.to_slot < 0 {
+        for (v, own) in &block {
+            if v.semver.is_empty() {
                 continue;
             }
-            // Forward contributions first (this unit's
-            // versions holding the row's from page); the
-            // reverse contributions skip any version the
-            // forward end already claimed for this row —
-            // the same forward precedence the client's
-            // bound_langs_of reads when both ends of a row
-            // sit in one version.
-            let fwd_nears = page_hits(&row.from_page_id, &row.from_version_id);
-            let rev_nears = page_hits(&row.to_page_id, &row.to_version_id);
-            let mut contributions: Vec<(&str, &str, bool)> = Vec::new();
-            for near in &fwd_nears {
-                contributions.push((near.as_str(), row.to_version_id.as_str(), true));
-            }
-            for near in &rev_nears {
-                if !fwd_nears.contains(near) {
-                    contributions
-                        .push((near.as_str(), row.from_version_id.as_str(), false));
+            let mut langs: Vec<String> = Vec::new();
+            for (m, m_lang) in &block {
+                if m.id == v.id || m.semver != v.semver {
+                    continue;
+                }
+                if m_lang != own && !langs.contains(m_lang) {
+                    langs.push(m_lang.clone());
                 }
             }
-            for (near, far, forward) in contributions {
-                let Some(near_lang) = resolve(&mut lang_cache, near) else {
-                    continue;
-                };
-                // Forward (this version is the anchor the
-                // binding is filed from): the row's own
-                // attribution is the filed language when set
-                // — the same rule the client's bound_langs_of
-                // reads; the reverse direction keeps the far
-                // anchor's own version language. verlabel
-                // round 3: a forward stamp naming the anchor
-                // version's OWN current language carries no
-                // attribution — the batch45 backfill froze
-                // stock rows at the target rendition's birth
-                // language before per-version marking
-                // existed and never re-checked — so it is
-                // read as unstamped and the far version's
-                // current language is resolved instead. Any
-                // other stamp, including a deliberate #105
-                // rebind attribution, is read exactly as
-                // filed. Such a frozen stamp contributes
-                // nothing today (the own-language exclusion
-                // below drops it), so this can only add
-                // languages to the digest, never remove one.
-                let far_resolved = if forward
-                    && !row.lang.is_empty()
-                    && crate::store::lang_code_of(&row.lang)
-                        != crate::store::lang_code_of(&near_lang)
-                {
-                    Some(row.lang.clone())
-                } else {
-                    resolve(&mut lang_cache, far)
-                };
-                let Some(far_lang) = far_resolved else {
-                    continue;
-                };
-                // Code-normalized comparisons, as in the
-                // client helper: the attribution is a code,
-                // a rendition's lang may be a display name.
-                if far_lang.is_empty()
-                    || crate::store::lang_code_of(&far_lang)
-                        == crate::store::lang_code_of(&near_lang)
-                {
-                    continue;
-                }
-                let entry = match out.iter_mut().find(|(id, _)| id == near) {
-                    Some(e) => e,
-                    None => {
-                        out.push((near.to_string(), Vec::new()));
-                        out.last_mut().expect("just pushed")
-                    }
-                };
-                if !entry
-                    .1
-                    .iter()
-                    .any(|l| crate::store::lang_code_of(l) == crate::store::lang_code_of(&far_lang))
-                {
-                    entry.1.push(far_lang);
-                }
+            if !langs.is_empty() {
+                out.push((v.id.clone(), langs));
             }
         }
         Ok(out)
     }
 
-    /// Delete one page-binding row — the #105 unbind write,
-    /// and the only live unbind entry in core: destruction
-    /// cascades (delete_version, unit purge) delete rows
-    /// together with their versions and never come through
-    /// here, and undo replays its own SQL, so the renumber
-    /// below can never fire inside a restore.
-    ///
-    /// Unbind renumber (user model 2026-12-05 13:31; scope
-    /// ruling 13:46 — new unbinds only, no stock migration):
-    /// numbers are unique per module and a shared number
-    /// means a binding set, so when this deletion makes a
-    /// version LEAVE the set it belonged to while another
-    /// member of that set still holds its number, the
-    /// departed version takes a fresh module-unique number
-    /// and the set keeps the old one. Departure is judged
-    /// per endpoint of the deleted row, counterpart (to)
-    /// side first: when a set splits in two, the side judged
-    /// first renumbers and the other side then finds its
-    /// number unshared and keeps it — exactly one new number
-    /// is minted. "Leaves the set" is judged on the whole
-    /// version: it must share no page binding with any
-    /// former set member once this row is gone, so a
-    /// per-page unbind renumbers only when the version's
-    /// LAST shared row is deleted; a version whose number
-    /// no former member still holds keeps it. Missing-
-    /// translation marks never link a set and never trigger
-    /// any of this. Entry pointers name version rows by id
-    /// and never move — only the departed row's number
-    /// changes, with a renumber-ledger record.
+    /// Delete one page-binding row. Rows are no longer
+    /// what binding IS (version-set model, user ruling
+    /// 2026-12-05 15:56): membership lives in version
+    /// numbers, so deleting a row changes no membership
+    /// and renumbers nothing — the unbind renumber that
+    /// used to ride this delete moved to
+    /// `unbind_version_from_set`, the version-level
+    /// unbind. What still comes through here: the
+    /// cross-unit borrowing section's row removal, the
+    /// missing-mark removal, and destruction cascades
+    /// that clear a version's rows with it.
     pub fn delete_page_binding(&self, unit_id: &str, binding_id: &str) -> SResult<()> {
-        // The delete and a possible renumber land together
-        // or not at all (the delete_version transaction
-        // guard pattern): join an ambient transaction when
-        // there is one, own one otherwise.
-        let tx = if self.conn.is_autocommit() {
-            Some(self.conn.unchecked_transaction().map_err(db_err)?)
-        } else {
-            None
-        };
-        let outcome = self.delete_page_binding_inner(unit_id, binding_id);
-        match (outcome, tx) {
-            (Ok(()), Some(tx)) => {
-                tx.commit().map_err(db_err)?;
-                Ok(())
-            }
-            (Ok(()), None) => Ok(()),
-            (Err(e), _) => Err(e),
-        }
-    }
-
-    fn delete_page_binding_inner(&self, unit_id: &str, binding_id: &str) -> SResult<()> {
-        let row = self
-            .list_page_bindings(unit_id)?
-            .into_iter()
-            .find(|b| b.id == binding_id)
-            .ok_or_else(|| "页绑定不存在".to_string())?;
-        // The endpoints' binding sets, captured BEFORE the
-        // delete — after it, the departed side's former set
-        // is no longer computable from the anchor.
-        let links_set = row.kind != "missing" && row.to_slot >= 0;
-        let mut endpoints: Vec<String> = Vec::new();
-        if links_set {
-            for vid in [&row.to_version_id, &row.from_version_id] {
-                if !endpoints.contains(vid) {
-                    endpoints.push(vid.clone());
-                }
-            }
-        }
-        let former: Vec<Vec<VersionRec>> = endpoints
-            .iter()
-            .map(|vid| self.bound_version_set(vid))
-            .collect();
         let n = self
             .conn
             .execute(
@@ -621,59 +390,23 @@ impl Store {
         if n == 0 {
             return Err("页绑定不存在".into());
         }
-        for (vid, former_set) in endpoints.iter().zip(former.iter()) {
-            self.renumber_departed_after_unbind(vid, former_set)?;
-        }
         Ok(())
     }
 
-    /// The unbind renumber of ONE endpoint version (see
-    /// `delete_page_binding`): if the version has left its
-    /// former binding set and a former member still holds
-    /// its number, mint it a fresh module-unique number in
-    /// its own unit. Anything else — still a set member,
-    /// unnumbered, or the number already unshared — keeps
-    /// the number it has.
-    fn renumber_departed_after_unbind(
+    /// Move one version onto a new number, with the
+    /// renumber-ledger record every number change leaves
+    /// (the A+B ledger, user model 2026-12-05 13:31):
+    /// the row's semver and its major/minor/patch columns
+    /// move together, and one `version_renumbers` row
+    /// names the from/to and the reason. Callers judge
+    /// WHETHER a move is due; this is only the write.
+    fn renumber_version_to(
         &self,
         version_id: &str,
-        former_set: &[VersionRec],
+        from_semver: &str,
+        cand: crate::semver::SemVer,
+        reason: &str,
     ) -> SResult<()> {
-        let cur = match self.get_version(version_id) {
-            Ok(v) => v,
-            Err(_) => return Ok(()),
-        };
-        if cur.semver.is_empty() {
-            return Ok(());
-        }
-        let now_set = self.bound_version_set(version_id);
-        let still_member = now_set.iter().any(|m| {
-            m.id != version_id && former_set.iter().any(|f| f.id == m.id)
-        });
-        if still_member {
-            return Ok(());
-        }
-        // Live re-read of the former members' numbers: in a
-        // two-way split the side judged first has already
-        // taken its new number by the time the second side
-        // is judged, so the second side finds its number
-        // unshared and keeps it.
-        let still_held = former_set
-            .iter()
-            .filter(|f| f.id != version_id)
-            .any(|f| {
-                self.get_version(&f.id)
-                    .map(|v| v.semver == cur.semver)
-                    .unwrap_or(false)
-            });
-        if !still_held {
-            return Ok(());
-        }
-        let cand = self.next_unit_number(
-            &cur.rendition_id,
-            crate::semver::Increment::Minor,
-            Some(version_id),
-        )?;
         self.conn
             .execute(
                 "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
@@ -692,14 +425,155 @@ impl Store {
                 params![
                     new_id("rnm"),
                     version_id,
-                    cur.semver,
+                    from_semver,
                     cand.to_string(),
-                    "解绑后脱离绑定集，改占模块内新号",
+                    reason,
                     now_ms()
                 ],
             )
             .map_err(db_err)?;
         Ok(())
+    }
+
+    /// Bind one version INTO a version set (version-set
+    /// model, user ruling 2026-12-05 15:56): the version
+    /// takes the anchor version's number, whole — its
+    /// entire page list becomes its language's list of
+    /// the set the number names, in its own page order.
+    /// No page pairing is written; membership IS the
+    /// shared number. The gates keep a set well-formed:
+    /// both versions must belong to the named unit; the
+    /// anchor must carry a number (a set is a number);
+    /// the joining version must be numbered itself (a
+    /// draft joins by formalizing through the matched
+    /// channel, never by a bare renumber); the two
+    /// versions must speak different languages, and no
+    /// member of the anchor's set may already speak the
+    /// joining version's language (one version per
+    /// language per set). Joining is idempotent: a
+    /// version already carrying the anchor's number is
+    /// already in, and its row is returned untouched.
+    /// The number change and its ledger record land
+    /// together or not at all.
+    pub fn bind_version_into_set(
+        &self,
+        unit_id: &str,
+        version_id: &str,
+        anchor_version_id: &str,
+    ) -> SResult<VersionRec> {
+        let version = self.get_version(version_id)?;
+        let anchor = self.get_version(anchor_version_id)?;
+        for v in [&version, &anchor] {
+            let r = self.get_rendition(&v.rendition_id)?;
+            if r.unit_id != unit_id {
+                return Err("版本不属于该内容块".into());
+            }
+        }
+        if anchor.semver.is_empty() {
+            return Err("锚点版本尚未定号，无法绑定入集".into());
+        }
+        if version.id == anchor.id || version.semver == anchor.semver {
+            return Ok(version);
+        }
+        if version.semver.is_empty()
+            || version.status == "draft"
+            || version.status == "working"
+        {
+            return Err("草稿版本不能直接入集，请先转正".into());
+        }
+        let v_lang = self.binding_lang_of(version_id);
+        let a_lang = self.binding_lang_of(anchor_version_id);
+        if v_lang == a_lang {
+            return Err("同语言版本不能绑入同一版本集".into());
+        }
+        let set = self.bound_version_set(anchor_version_id);
+        if set
+            .iter()
+            .any(|m| m.id != version_id && self.binding_lang_of(&m.id) == v_lang)
+        {
+            return Err("该版本集已有此语言的版本".into());
+        }
+        let cand = crate::semver::SemVer::parse(&anchor.semver)
+            .map_err(|e| e.to_string())?;
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = self.renumber_version_to(
+            version_id,
+            &version.semver,
+            cand,
+            "绑定入集，与锚点版本同号",
+        );
+        match (outcome, tx) {
+            (Ok(()), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                self.get_version(version_id)
+            }
+            (Ok(()), None) => self.get_version(version_id),
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    /// Unbind one version FROM its version set
+    /// (version-set model, user ruling 2026-12-05
+    /// 15:56): the version leaves by taking a fresh
+    /// module-unique number (`next_unit_number`, the
+    /// A+B mint), and the set keeps the old one — the
+    /// mirror of the renumber that used to ride the
+    /// last row's deletion in `delete_page_binding`,
+    /// now spoken at the level the model speaks:
+    /// versions, not pages. A version whose number no
+    /// other version of the unit holds is already out
+    /// and is returned untouched, as is an unnumbered
+    /// one. Entry pointers name version rows by id and
+    /// never move — only the departed row's number
+    /// changes, with a renumber-ledger record.
+    pub fn unbind_version_from_set(
+        &self,
+        unit_id: &str,
+        version_id: &str,
+    ) -> SResult<VersionRec> {
+        let version = self.get_version(version_id)?;
+        let rend = self.get_rendition(&version.rendition_id)?;
+        if rend.unit_id != unit_id {
+            return Err("版本不属于该内容块".into());
+        }
+        if version.semver.is_empty() {
+            return Ok(version);
+        }
+        let shared = self
+            .bound_version_set(version_id)
+            .iter()
+            .any(|m| m.id != version_id);
+        if !shared {
+            return Ok(version);
+        }
+        let cand = self.next_unit_number(
+            &version.rendition_id,
+            crate::semver::Increment::Minor,
+            Some(version_id),
+        )?;
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = self.renumber_version_to(
+            version_id,
+            &version.semver,
+            cand,
+            "解绑出集，改占模块内新号",
+        );
+        match (outcome, tx) {
+            (Ok(()), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                self.get_version(version_id)
+            }
+            (Ok(()), None) => self.get_version(version_id),
+            (Err(e), _) => Err(e),
+        }
     }
 
     /// Re-file one binding under another language (the #105
@@ -885,244 +759,6 @@ impl Store {
         first
     }
 
-    /// The page entity one end of a binding row names: the
-    /// stored page id, or — for an end whose row carries
-    /// none (a row the Store::open alignment could not
-    /// resolve) — the page sitting at the row's filed
-    /// (version, slot), the deterministic resolution the
-    /// alignment pass itself uses. Empty when neither
-    /// resolves.
-    fn binding_end_page(&self, row: &PageBindingRec, from: bool) -> String {
-        let (stored, vid, slot) = if from {
-            (&row.from_page_id, &row.from_version_id, row.from_slot)
-        } else {
-            (&row.to_page_id, &row.to_version_id, row.to_slot)
-        };
-        if !stored.is_empty() {
-            return stored.clone();
-        }
-        if slot < 0 {
-            return String::new();
-        }
-        self.get_version(vid)
-            .ok()
-            .and_then(|v| v.pages.get(slot as usize).map(|p| p.id.clone()))
-            .unwrap_or_default()
-    }
-
-    /// The far language of a binding row read FORWARD (the
-    /// anchor page is the row's from end) — the
-    /// `bound_langs_by_version` digest's forward rule,
-    /// shared verbatim: the row's filed attribution counts
-    /// when it names a language other than the anchor
-    /// version's own (a deliberate #105 rebind is read
-    /// exactly as filed); a stamp naming the anchor's own
-    /// language is a frozen backfill value and reads as
-    /// unstamped, so the far version's current language
-    /// resolves live instead. The reverse read never
-    /// consults the stamp: it is the from version's own
-    /// effective language (`binding_lang_of`).
-    fn binding_far_lang_forward(&self, row: &PageBindingRec) -> String {
-        let stamp = crate::store::lang_code_of(&row.lang);
-        let anchor = self.binding_lang_of(&row.from_version_id);
-        if !stamp.is_empty() && stamp != anchor {
-            stamp
-        } else {
-            self.binding_lang_of(&row.to_version_id)
-        }
-    }
-
-    /// The counterpart entity one page's binding rows name
-    /// for a target language, or None: the per-page scan of
-    /// `lang_switch_resolve`'s direct pass, factored out
-    /// for the backtrack. The reading rules are the direct
-    /// pass's own (missing marks are not bindings; forward
-    /// ends read the filed stamp under the
-    /// frozen-backfill rule, reverse ends read the from
-    /// version's own language; the first matching row in
-    /// related order wins). No availability noting happens
-    /// here: the available-language union is the direct
-    /// pass's business alone, so a language reachable only
-    /// through history never enters it (line A2 caliber).
-    fn binding_counterpart_for(
-        &self,
-        rows: &[PageBindingRec],
-        pid: &str,
-        target: &str,
-    ) -> Option<String> {
-        if pid.is_empty() || target.is_empty() {
-            return None;
-        }
-        for row in rows.iter() {
-            if row.kind == "missing" || row.to_slot < 0 {
-                continue;
-            }
-            let from_pid = self.binding_end_page(row, true);
-            let to_pid = self.binding_end_page(row, false);
-            let (far_pid, far_lang) = if from_pid == pid {
-                (to_pid, self.binding_far_lang_forward(row))
-            } else if to_pid == pid {
-                (from_pid, self.binding_lang_of(&row.from_version_id))
-            } else {
-                continue;
-            };
-            if !far_pid.is_empty() && far_lang == target {
-                return Some(far_pid);
-            }
-        }
-        None
-    }
-
-    /// Version-history backtrack for one page with no
-    /// direct counterpart in the target language (line A2,
-    /// user ruling 2026-12-03 14:41): find the nearest
-    /// earlier state of the page that WAS bound into the
-    /// target language and borrow its counterpart. A
-    /// page's earlier states are determined from the
-    /// standing records, in this order:
-    /// (1) slot succession — the page entity sitting at
-    /// this page's slot in an older version of the source
-    /// rendition, versions newest-first (created_ms order,
-    /// the honest recency axis: semver can be renumbered
-    /// by dragging, creation cannot). Only versions OLDER
-    /// than the source version are states; trashed
-    /// versions do not count (trashed reads as deleted
-    /// until restored, the home resolver's caliber), while
-    /// draft / working states do (bindings are routinely
-    /// made against them in #31).
-    /// (2) merge lineage — the page entities merged into
-    /// this page (`page_aliases` losers, most recently
-    /// merged first), the record `merge_pages` keeps; and
-    /// a candidate entity is also read through its own
-    /// merge winner (`page_alias_target`), because rows
-    /// filed after a merge name the winner while rows
-    /// filed before name the loser.
-    /// The first state with a binding into the target
-    /// language lends its counterpart and the walk stops —
-    /// even if that counterpart later proves to have no
-    /// published home, the walk never punches through to
-    /// an older binding. Returns the counterpart page
-    /// entity and the ancestor entity whose binding was
-    /// used. Best-effort like the rest of the resolver:
-    /// any read failure just narrows the walk.
-    fn backtrack_counterpart(
-        &self,
-        rows: &[PageBindingRec],
-        src: &VersionRec,
-        pid: &str,
-        target: &str,
-    ) -> Option<(String, String)> {
-        let mut candidates: Vec<String> = Vec::new();
-        let mut seen: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        seen.insert(pid.to_string());
-        // (1) Slot succession over the source rendition's
-        // older versions, newest first.
-        if let Some(slot) = src.pages.iter().position(|p| &p.id == pid) {
-            let trashed = self.trashed_ids("version").unwrap_or_default();
-            let history: Vec<(String, String)> = {
-                let mut out = Vec::new();
-                if let Ok(mut stmt) = self.conn.prepare(
-                    "SELECT id, pages_json FROM versions \
-                     WHERE rendition_id=?1 \
-                     ORDER BY created_ms DESC, id DESC",
-                ) {
-                    if let Ok(mapped) = stmt.query_map(
-                        rusqlite::params![src.rendition_id],
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, String>(1)?,
-                            ))
-                        },
-                    ) {
-                        for row in mapped {
-                            if let Ok(pair) = row {
-                                out.push(pair);
-                            }
-                        }
-                    }
-                }
-                out
-            };
-            let mut past_src = false;
-            for (vid, pages_json) in &history {
-                if vid == &src.id {
-                    past_src = true;
-                    continue;
-                }
-                if !past_src || trashed.contains(vid) {
-                    continue;
-                }
-                let pages = match serde_json::from_str::<
-                    Vec<crate::store::PageInfo>,
-                >(pages_json)
-                {
-                    Ok(pages) => pages,
-                    Err(_) => continue,
-                };
-                if let Some(info) = pages.get(slot) {
-                    if seen.insert(info.id.clone()) {
-                        candidates.push(info.id.clone());
-                    }
-                }
-            }
-        }
-        // (2) Merge predecessors of this page.
-        {
-            let mut losers: Vec<String> = Vec::new();
-            if let Ok(mut stmt) = self.conn.prepare(
-                "SELECT loser_id FROM page_aliases \
-                 WHERE winner_id=?1 \
-                 ORDER BY created_ms DESC, loser_id ASC",
-            ) {
-                if let Ok(mapped) = stmt.query_map(
-                    rusqlite::params![pid],
-                    |row| row.get::<_, String>(0),
-                ) {
-                    for row in mapped {
-                        if let Ok(loser) = row {
-                            losers.push(loser);
-                        }
-                    }
-                }
-            }
-            for loser in losers {
-                if seen.insert(loser.clone()) {
-                    candidates.push(loser);
-                }
-            }
-        }
-        for cand in &candidates {
-            if let Some(q) =
-                self.binding_counterpart_for(rows, cand, target)
-            {
-                return Some((q, cand.clone()));
-            }
-            if let Ok(Some(winner)) = self.page_alias_target(cand) {
-                if winner != *cand && !winner.is_empty() {
-                    if let Some(q) =
-                        self.binding_counterpart_for(rows, &winner, target)
-                    {
-                        return Some((q, cand.clone()));
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// The versions of one unit as the block-level
-    /// language derivations read them (block-pair line,
-    /// user ruling 2026-12-03 16:45): every standing
-    /// version — the trash overlay excluded, trashed
-    /// reads as deleted — paired with its effective
-    /// language code (`binding_lang_of`), newest number
-    /// first (major / minor / patch / created_ms, the
-    /// version wall's own axis). Best-effort like the
-    /// rest of the resolver: a read failure yields an
-    /// empty list and the derivations riding on it
-    /// simply find nothing.
     fn block_versions(&self, unit_id: &str) -> Vec<(VersionRec, String)> {
         if unit_id.is_empty() {
             return Vec::new();
@@ -1164,138 +800,47 @@ impl Store {
         out
     }
 
-    /// The counterpart evidence that vetoes the Kept
-    /// shortcut in `lang_switch_resolve` (user ruling
-    /// 2026-12-03): the fed version's effective language
-    /// already equals the target, so the switch would
-    /// keep the entry as-is without ever consulting the
-    /// bindings — but the version's stamp can disagree
-    /// with its pages' content (a version born in a
-    /// target-language rendition holding source-language
-    /// pages wears the target stamp), and a counterpart
-    /// the user actually made must not be silenced by
-    /// that disagreement. Existence-only, over the
-    /// entry's own pages; any one page suffices:
-    /// (1) a direct binding row naming a DIFFERENT page
-    /// entity for the target language, read by the
-    /// resolver's own rules (`binding_counterpart_for` —
-    /// missing marks never count);
-    /// (2) a version-history state of the page that was
-    /// bound into the target language (the A2 walk,
-    /// `backtrack_counterpart`), again landing on a
-    /// different entity.
-    /// A third layer — a block-level positional
-    /// counterpart — stood here until the 2026-12-05
-    /// 01:37 ruling: entry resolution reads explicit
-    /// bindings only, so a same-block version is not
-    /// evidence. A page is never its own counterpart:
-    /// identity pairings are not evidence under any layer.
-    fn has_counterpart_evidence(
-        &self,
-        rows: &[PageBindingRec],
-        src: &VersionRec,
-        page_ids: &[String],
-        target: &str,
-    ) -> bool {
-        if target.is_empty() {
-            return false;
-        }
-        for pid in page_ids {
-            if let Some(q) = self.binding_counterpart_for(rows, pid, target) {
-                if q != *pid {
-                    return true;
-                }
-            }
-            if let Some((q, _)) =
-                self.backtrack_counterpart(rows, src, pid, target)
-            {
-                if q != *pid {
-                    return true;
-                }
-            }
-            // The block-positional layer that used to
-            // stand here is gone (user ruling 2026-12-05
-            // 01:37): a same-block version in the target
-            // language is not counterpart evidence for an
-            // entry — only bindings are.
-        }
-        false
-    }
-
-    /// The explicit binding set of one version (解绑模型，
-    /// user ruling 2026-12-05 01:37): the connected
-    /// component of the version-level binding graph — two
-    /// versions are members of one set when a chain of
-    /// page-binding rows links them (missing-translation
-    /// marks are not bindings and never link). Binding and
-    /// unbinding change NOTHING but this membership: an
-    /// entry's version pointer never moves, and after an
-    /// unbind splits a set, every entry stays by identity
-    /// on the side of the version it references. (The one
-    /// write an unbind adds beyond membership is a NUMBER:
-    /// a version that leaves its set while a former member
-    /// still holds its number takes a fresh module-unique
-    /// number — see `delete_page_binding`. Pointers name
-    /// rows, never numbers, so entries are untouched by
-    /// it.) Entry
-    /// resolution reads THIS set and nothing else — the
-    /// block-level positional derivation is not a
-    /// substitute path for entries (it survives only on
-    /// the published faces' own selection model, which is
-    /// a separate standing ruling). The walk crosses unit
-    /// borders the way the rows do (a cross-unit binding
-    /// files under its source unit, so a neighbour in
-    /// another unit pulls that unit's related rows in).
-    /// The anchor itself is always a member; a version
-    /// with no binding rows is its own singleton set.
+    /// The version set of one version (version-set
+    /// model, user ruling 2026-12-05 15:56): the
+    /// versions of the anchor's MODULE carrying the
+    /// anchor's NUMBER — same module, same number is
+    /// membership, nothing else is. A set is one
+    /// language's page list per member: each member
+    /// version stands in the set whole, with its own
+    /// pages in its own order, and the languages' page
+    /// counts need not agree. Binding and unbinding
+    /// change NOTHING but this membership (they are
+    /// renumbers — see `bind_version_into_set` /
+    /// `unbind_version_from_set`): an entry's version
+    /// pointer never moves, and after an unbind splits
+    /// a set, every entry stays by identity on the side
+    /// of the version it references. Page-binding rows
+    /// define no part of this: they are the borrowing /
+    /// grouping layer's storage and are never read for
+    /// membership. An unnumbered version (a draft) is
+    /// its own singleton set, and the anchor itself is
+    /// always a member.
     pub fn bound_version_set(&self, version_id: &str) -> Vec<VersionRec> {
         let anchor = match self.get_version(version_id) {
             Ok(v) => v,
             Err(_) => return Vec::new(),
         };
-        let anchor_unit = self
+        if anchor.semver.is_empty() {
+            return vec![anchor];
+        }
+        let unit_id = self
             .get_rendition(&anchor.rendition_id)
             .map(|r| r.unit_id)
             .unwrap_or_default();
-        let mut members: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        members.insert(version_id.to_string());
-        let mut visited_units: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        let mut unit_queue: Vec<String> = vec![anchor_unit];
-        while let Some(unit_id) = unit_queue.pop() {
-            if unit_id.is_empty() || !visited_units.insert(unit_id.clone()) {
-                continue;
-            }
-            let rows = self
-                .list_related_page_bindings(&unit_id)
-                .unwrap_or_default();
-            for row in &rows {
-                if row.kind == "missing" || row.to_slot < 0 {
-                    continue;
-                }
-                let (a, b) = (&row.from_version_id, &row.to_version_id);
-                let linked = members.contains(a) || members.contains(b);
-                if !linked {
-                    continue;
-                }
-                for vid in [a, b] {
-                    if members.insert(vid.clone()) {
-                        if let Ok(v) = self.get_version(vid) {
-                            if let Ok(r) = self.get_rendition(&v.rendition_id) {
-                                if !visited_units.contains(&r.unit_id) {
-                                    unit_queue.push(r.unit_id);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let mut out: Vec<VersionRec> = members
-            .iter()
-            .filter_map(|id| self.get_version(id).ok())
+        let mut out: Vec<VersionRec> = self
+            .block_versions(&unit_id)
+            .into_iter()
+            .map(|(v, _)| v)
+            .filter(|v| v.semver == anchor.semver)
             .collect();
+        if !out.iter().any(|v| v.id == anchor.id) {
+            out.push(anchor);
+        }
         out.sort_by(|a, b| {
             a.created_ms
                 .cmp(&b.created_ms)
@@ -1552,49 +1097,33 @@ impl Store {
     }
 
     /// Whole-index / whole-showroom language switching
-    /// (langswitch line A, user ruling 2026-12-03): resolve
-    /// a batch of entry page sets against one target
-    /// language. Counterparts resolve from the EXPLICIT
-    /// bindings only (user ruling 2026-12-05 01:37: entry
-    /// resolution reads the binding set, never a
-    /// positional derivation): (1) the page bindings
-    /// themselves; (2) the version-history backtrack over
-    /// those bindings (line A2). When neither layer lands
-    /// the entry and its binding set holds no published
-    /// member in the target language, the entry falls back
-    /// to the set's BASE version (see
-    /// `switch_base_fallback`) under the missing mark. The
+    /// (version-set model, user ruling 2026-12-05
+    /// 15:56): resolve a batch of entry page sets
+    /// against one target language. An entry presents
+    /// through its version SET (`bound_version_set` —
+    /// the versions of its module carrying its number):
+    /// the set's member in the target language lends
+    /// the entry its ENTIRE page list, in the member's
+    /// own page order — page counts need not agree
+    /// across languages (a one-page Chinese member and
+    /// a three-page English member are both full
+    /// members; there is no per-page pairing and no
+    /// positional correspondence anywhere in this
+    /// resolution). The switched form is one Locked
+    /// entry on the member version excerpting all of
+    /// the member's pages. When the set holds no
+    /// PUBLISHED member in the target language, the
+    /// entry falls back to the set's BASE version (see
+    /// `switch_base_fallback`) under the missing mark;
+    /// with no base either, the entry stands in its own
+    /// language with every page named missing. The
     /// available-language union names the entries' own
-    /// languages and every language a binding row reaches.
-    /// Each item names the version its entry
-    /// currently resolves or is pinned to, plus the
-    /// entry's page entity ids when it excerpts a subset.
-    /// Per page, the counterpart for the target language
-    /// is read off the source unit's RELATED binding rows
-    /// (both directions, page-entity attribution — the
-    /// digest's caliber, so same-unit and cross-unit
-    /// bindings both count, the case #105's single-page
-    /// swap cannot reach); the first matching row in
-    /// related order (binding creation order) wins. The
-    /// counterpart page then lands on its standing home
-    /// (`resolve_page_home`: published versions only, so a
-    /// counterpart that lives only in a historical version
-    /// pins THAT version, never the block's latest). A page
-    /// with NO direct counterpart falls to the
-    /// version-history backtrack (`backtrack_counterpart`,
-    /// line A2): the nearest earlier state of the same
-    /// slot / page lineage that WAS bound into the target
-    /// language lends its counterpart, and the pair says
-    /// so (`backtracked` / `via_page_id`); a page carrying
-    /// an explicit missing mark for the target language
-    /// never backtracks — the mark is the standing
-    /// declaration about that page, newer than any history.
-    /// A page no binding layer reaches stays missing —
-    /// there is no positional derivation anymore (the
-    /// 2026-12-05 set model retired it); the entry-level
-    /// base fallback above is the only soft landing.
+    /// languages and every language of their sets —
+    /// a language the module merely HOLDS, unbound, is
+    /// not switchable surface for an entry, and an
+    /// unbound version is never named by a presentation.
     /// An item flagged `follow_latest` never reaches
-    /// that walk (pin-by-number model, user ruling
+    /// the set walk (pin-by-number model, user ruling
     /// 2026-12-05 13:51): a follow-latest entry presents
     /// the target language's OWN line head of its module
     /// (see `language_line_head`) — zh head 2.3, en head
@@ -1603,22 +1132,16 @@ impl Store {
     /// language moves — and when the module holds no
     /// version in the target language, the
     /// highest-ranked head it does hold stands in under
-    /// the missing mark, in the base fallback's result
-    /// shape. Bindings neither grant nor gate any of it.
-    /// An entry switches whole or not at all — its switched
-    /// form is one Locked entry on the shared home
-    /// version — and a page with no counterpart, or whose
-    /// counterpart has no published home, keeps the whole
-    /// entry in its own language and is named in
-    /// `missing_pages`; no item ever fails the batch.
-    /// The kept shortcut (the fed version's own language
-    /// already is the target) is vetoed by counterpart
-    /// evidence (`has_counterpart_evidence`): a stamp can
-    /// disagree with its pages, and a bound counterpart
-    /// must never be short-circuited unheard. Best-effort
-    /// throughout, like the home resolver: a
-    /// read failure degrades the affected page or item,
-    /// never the call. See `LangSwitchEntryResult` for the
+    /// the missing mark. Set membership neither grants
+    /// nor gates any of it. The kept shortcut (the fed
+    /// version's own language already is the target) is
+    /// vetoed when the set holds ANOTHER member in the
+    /// target language: a version's stamp can disagree
+    /// with its pages, and the set's genuine
+    /// target-language member must never be
+    /// short-circuited unheard. Best-effort throughout:
+    /// a read failure degrades the affected item, never
+    /// the call. See `LangSwitchEntryResult` for the
     /// state vocabulary the client faces consume.
     pub fn lang_switch_resolve(
         &self,
@@ -1628,10 +1151,6 @@ impl Store {
         let target = crate::store::lang_code_of(target_lang);
         let mut available: Vec<String> = Vec::new();
         let mut results: Vec<LangSwitchEntryResult> = Vec::new();
-        let mut rows_cache: std::collections::HashMap<String, Vec<PageBindingRec>> =
-            std::collections::HashMap::new();
-        let mut home_cache: std::collections::HashMap<String, Option<PageHome>> =
-            std::collections::HashMap::new();
         for item in items {
             let src = match self.get_version(&item.version_id) {
                 Ok(v) => v,
@@ -1654,16 +1173,14 @@ impl Store {
             let own_lang = self.binding_lang_of(&src.id);
             note_available(&mut available, &own_lang);
             // The union names bound languages only (user
-            // ruling 2026-12-05 01:37): a language the
-            // block merely HOLDS, with no binding row
-            // reaching it, is not switchable surface for
-            // an entry. What names a language here: the
-            // entry's own, every language of its explicit
-            // BINDING SET (the set is the entry's
-            // counterpart truth), and — in the homes loop
-            // below — the language of every home a page
-            // actually lands on, backtrack borrowings
-            // included.
+            // ruling 2026-12-05 01:37, restated for the
+            // version-set model 2026-12-05): a language
+            // the module merely HOLDS, unbound — no set
+            // membership reaching it — is not switchable
+            // surface for an entry. What names a language
+            // here: the entry's own and every language of
+            // its version SET (the set is the entry's
+            // counterpart truth).
             for member in self.bound_version_set(&src.id) {
                 let member_lang = self.binding_lang_of(&member.id);
                 note_available(&mut available, &member_lang);
@@ -1695,36 +1212,33 @@ impl Store {
                 .into_iter()
                 .filter(|p| !p.is_empty())
                 .collect();
-            // The Kept shortcut — with the counterpart-
-            // evidence veto (user ruling 2026-12-03): the
-            // shortcut reads the fed version's own
-            // effective language alone, and a version's
-            // stamp can disagree with its pages (a version
-            // born in a target-language rendition can hold
+            // The Kept shortcut — with the set veto
+            // (user ruling 2026-12-03, restated for the
+            // version-set model 2026-12-05): the shortcut
+            // reads the fed version's own effective
+            // language alone, and a version's stamp can
+            // disagree with its pages (a version born in
+            // a target-language rendition can hold
             // source-language pages and still wear the
-            // target stamp), so a standing counterpart
-            // must not be short-circuited away unheard.
-            // When any of the entry's pages carries
-            // counterpart evidence for the target
-            // language (`has_counterpart_evidence`), the
-            // entry falls through to the full resolution
-            // below; the shortcut stands only when the
-            // resolution provably has nothing to reach.
-            // The check runs on would-be-kept items only
-            // and is existence-only; the no-target
-            // harvest probe never vetoes.
+            // target stamp), so the set's genuine member
+            // in the target language must not be
+            // short-circuited away unheard. When the
+            // version's SET holds another member whose
+            // language IS the target, the entry falls
+            // through to the set resolution below; the
+            // shortcut stands only when the set has no
+            // other member in the target language. The
+            // check runs on would-be-kept items only, and
+            // the no-target harvest probe never vetoes.
             let mut keep = target.is_empty() || target == own_lang;
             if keep && !target.is_empty() {
-                let evidence = {
-                    let rows = rows_cache
-                        .entry(src_unit.clone())
-                        .or_insert_with(|| {
-                            self.list_related_page_bindings(&src_unit)
-                                .unwrap_or_default()
-                        });
-                    self.has_counterpart_evidence(rows, &src, &page_ids, &target)
-                };
-                if evidence {
+                let veto = self
+                    .bound_version_set(&src.id)
+                    .iter()
+                    .any(|m| {
+                        m.id != src.id && self.binding_lang_of(&m.id) == target
+                    });
+                if veto {
                     keep = false;
                 }
             }
@@ -1914,236 +1428,135 @@ impl Store {
                     _ => {}
                 }
             }
-            let rows = rows_cache.entry(src_unit.clone()).or_insert_with(|| {
-                self.list_related_page_bindings(&src_unit).unwrap_or_default()
-            });
-            // Per page: the counterpart entity the bindings
-            // name for the target language (first matching
-            // row wins), every bound language noted for the
-            // union, and the explicit missing marks. A page
-            // with no direct counterpart and no missing mark
-            // falls to the version-history backtrack, which
-            // notes the ancestor entity it borrowed from in
-            // `vias` (aligned with the other vectors).
-            let mut counterparts: Vec<Option<String>> = Vec::new();
-            let mut marks: Vec<bool> = Vec::new();
-            let mut vias: Vec<Option<String>> = Vec::new();
-            for pid in &page_ids {
-                let mut counterpart: Option<String> = None;
-                let mut marked_missing = false;
-                for row in rows.iter() {
-                    if row.kind == "missing" || row.to_slot < 0 {
-                        if self.binding_end_page(row, true) == *pid
-                            && crate::store::lang_code_of(
-                                &self.binding_group_lang(row),
-                            ) == target
-                        {
-                            marked_missing = true;
-                        }
-                        continue;
-                    }
-                    let from_pid = self.binding_end_page(row, true);
-                    let to_pid = self.binding_end_page(row, false);
-                    let (far_pid, far_lang) = if from_pid == *pid {
-                        (to_pid, self.binding_far_lang_forward(row))
-                    } else if to_pid == *pid {
-                        (from_pid, self.binding_lang_of(&row.from_version_id))
+            // Set presentation (version-set model, user
+            // ruling 2026-12-05 15:56): the entry's set
+            // lends it the target language's member
+            // version WHOLE — the member's entire page
+            // list, in the member's own order, is the
+            // presentation, and the switched form is one
+            // Locked entry on the member excerpting all
+            // of its pages. There is no per-page pairing:
+            // the display pairs below run positionally
+            // across the two lists only so the faces can
+            // show correspondence; they carry no
+            // membership meaning, and a member with more
+            // pages than the source simply presents them
+            // all (the excerpt is the member's full
+            // list). Only a PUBLISHED member lands — a
+            // draft member counts for set labels, but
+            // presentation stands on published pages;
+            // among several published members in the
+            // target language (a stock anomaly), the
+            // newest stands.
+            let set = self.bound_version_set(&src.id);
+            let member = set
+                .iter()
+                .filter(|m| {
+                    m.id != src.id
+                        && m.status == "normal"
+                        && self.binding_lang_of(&m.id) == target
+                })
+                .max_by(|a, b| {
+                    a.created_ms
+                        .cmp(&b.created_ms)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .cloned();
+            if let Some(member) = member {
+                let home = PageHome {
+                    unit_id: src_unit.clone(),
+                    rendition_id: member.rendition_id.clone(),
+                    version_id: member.id.clone(),
+                    semver: member.semver.clone(),
+                    page_count: member.page_count,
+                };
+                let excerpt: Vec<String> = member
+                    .pages
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let pairs = page_ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, pid)| LangSwitchPair {
+                        from_page_id: pid.clone(),
+                        to_page_id: member
+                            .pages
+                            .get(i)
+                            .map(|p| p.id.clone())
+                            .unwrap_or_default(),
+                        to_slot: if i < member.pages.len() {
+                            i as i64
+                        } else {
+                            -1
+                        },
+                        marked_missing: false,
+                        backtracked: false,
+                        via_page_id: String::new(),
+                    })
+                    .collect();
+                let entry = crate::model::IndexEntry {
+                    unit_id: crate::model::Id(src_unit.clone()),
+                    rendition_id: crate::model::Id(member.rendition_id.clone()),
+                    lang: target.clone(),
+                    policy: crate::model::EntryPolicy::Locked {
+                        version_id: crate::model::Id(member.id.clone()),
+                    },
+                    locked_semver: Some(member.semver.clone()),
+                    excerpt_slots: if excerpt.is_empty() {
+                        None
                     } else {
-                        continue;
-                    };
-                    if far_pid.is_empty() {
-                        continue;
-                    }
-                    note_available(&mut available, &far_lang);
-                    if far_lang == target && counterpart.is_none() {
-                        counterpart = Some(far_pid);
-                    }
-                }
-                let mut via: Option<String> = None;
-                if counterpart.is_none() && !marked_missing {
-                    if let Some((q, ancestor)) =
-                        self.backtrack_counterpart(rows, &src, pid, &target)
-                    {
-                        counterpart = Some(q);
-                        via = Some(ancestor);
-                    }
-                }
-                // No third layer (user ruling 2026-12-05
-                // 01:37): a page no binding row — direct or
-                // historical — speaks for has NO counterpart
-                // for entry resolution, however the block
-                // around it is populated. The entry-level
-                // base-version fallback below is the only
-                // landing left, and it is a set fact, not a
-                // positional guess.
-                counterparts.push(counterpart);
-                marks.push(marked_missing);
-                vias.push(via);
-            }
-            // Land each counterpart on its standing home,
-            // aligned with the counterparts vector.
-            let mut homes: Vec<Option<PageHome>> = Vec::new();
-            for q in &counterparts {
-                let h = match q {
-                    Some(q) => home_cache
-                        .entry(q.clone())
-                        .or_insert_with(|| self.resolve_page_home(q, &[]))
-                        .clone(),
-                    None => None,
+                        Some(excerpt)
+                    },
+                    provisional: None,
                 };
-                // A landed home names its language for the
-                // union: the entry can be presented in it,
-                // whether the page reached it by a direct
-                // row or by the backtrack's borrowing.
-                if let Some(h) = &h {
-                    let home_lang = self.binding_lang_of(&h.version_id);
-                    note_available(&mut available, &home_lang);
-                }
-                homes.push(h);
-            }
-            let mut missing_pages: Vec<String> = Vec::new();
-            let mut pairs: Vec<LangSwitchPair> = Vec::new();
-            for (i, pid) in page_ids.iter().enumerate() {
-                let usable = counterparts[i].is_some() && homes[i].is_some();
-                if !usable {
-                    missing_pages.push(pid.clone());
-                }
-                let (to_pid, to_slot) = match (&counterparts[i], &homes[i]) {
-                    (Some(q), Some(h)) => {
-                        let slot = self
-                            .get_version(&h.version_id)
-                            .ok()
-                            .and_then(|v| {
-                                v.pages.iter().position(|p| &p.id == q)
-                            })
-                            .map(|n| n as i64)
-                            .unwrap_or(-1);
-                        (q.clone(), slot)
-                    }
-                    (Some(q), None) => (q.clone(), -1),
-                    _ => (String::new(), -1),
-                };
-                pairs.push(LangSwitchPair {
-                    from_page_id: pid.clone(),
-                    to_page_id: to_pid,
-                    to_slot,
-                    marked_missing: marks[i],
-                    backtracked: vias[i].is_some(),
-                    via_page_id: vias[i].clone().unwrap_or_default(),
-                });
-            }
-            if !missing_pages.is_empty() {
-                // Base-version fallback (user ruling
-                // 2026-12-05 01:37): the set holds no
-                // published member in the target language,
-                // so the entry presents the set's base
-                // version under the missing mark instead of
-                // standing bare. The state stays "missing" —
-                // the face's mark vocabulary is unchanged —
-                // but the result now carries the fallback's
-                // home and presentation entry.
-                if let Some((home, entry, fb_pairs, uncovered)) =
-                    self.switch_base_fallback(&src, &page_ids, &target)
-                {
-                    results.push(LangSwitchEntryResult {
-                        state: "missing".into(),
-                        entry: Some(entry),
-                        home: Some(home),
-                        pairs: fb_pairs,
-                        missing_pages: uncovered,
-                        scattered: false,
-                    });
-                    continue;
-                }
                 results.push(LangSwitchEntryResult {
-                    state: "missing".into(),
-                    entry: None,
-                    home: None,
+                    state: "bound".into(),
+                    entry: Some(entry),
+                    home: Some(home),
                     pairs,
-                    missing_pages,
+                    missing_pages: Vec::new(),
                     scattered: false,
                 });
                 continue;
             }
-            // Every page has a counterpart with a published
-            // home: the entry switches only when they all
-            // cohabit the first page's home version.
-            let cand = homes[0].clone().unwrap_or(PageHome {
-                unit_id: String::new(),
-                rendition_id: String::new(),
-                version_id: String::new(),
-                semver: String::new(),
-                page_count: 0,
-            });
-            let cand_pages: Vec<String> = self
-                .get_version(&cand.version_id)
-                .map(|v| v.pages.iter().map(|p| p.id.clone()).collect())
-                .unwrap_or_default();
-            let cohabit = !cand.version_id.is_empty()
-                && counterparts.iter().all(|q| {
-                    q.as_ref()
-                        .is_some_and(|q| cand_pages.iter().any(|p| p == q))
-                });
-            if !cohabit {
-                // Scattered across homes: the same base
-                // fallback question as the plain missing
-                // case (it answers only when the set holds
-                // no published member in the target
-                // language at all — a scattered landing
-                // means some member DOES stand there, so
-                // this normally declines and the scattered
-                // result stands).
-                if let Some((home, entry, fb_pairs, uncovered)) =
-                    self.switch_base_fallback(&src, &page_ids, &target)
-                {
-                    results.push(LangSwitchEntryResult {
-                        state: "missing".into(),
-                        entry: Some(entry),
-                        home: Some(home),
-                        pairs: fb_pairs,
-                        missing_pages: uncovered,
-                        scattered: false,
-                    });
-                    continue;
-                }
+            // No published member in the target language:
+            // the set's base version stands in under the
+            // missing mark (the A+B baseline order, see
+            // `switch_base_fallback`); with no base
+            // either, the entry keeps its own pages with
+            // every one of them named missing.
+            if let Some((home, entry, fb_pairs, uncovered)) =
+                self.switch_base_fallback(&src, &page_ids, &target)
+            {
                 results.push(LangSwitchEntryResult {
                     state: "missing".into(),
-                    entry: None,
-                    home: None,
-                    pairs,
-                    missing_pages: Vec::new(),
-                    scattered: true,
+                    entry: Some(entry),
+                    home: Some(home),
+                    pairs: fb_pairs,
+                    missing_pages: uncovered,
+                    scattered: false,
                 });
                 continue;
             }
-            for pair in pairs.iter_mut() {
-                if !pair.to_page_id.is_empty() {
-                    pair.to_slot = cand_pages
-                        .iter()
-                        .position(|p| p == &pair.to_page_id)
-                        .map(|n| n as i64)
-                        .unwrap_or(-1);
-                }
-            }
-            let entry = crate::model::IndexEntry {
-                unit_id: crate::model::Id(cand.unit_id.clone()),
-                rendition_id: crate::model::Id(cand.rendition_id.clone()),
-                lang: target.clone(),
-                policy: crate::model::EntryPolicy::Locked {
-                    version_id: crate::model::Id(cand.version_id.clone()),
-                },
-                locked_semver: Some(cand.semver.clone()),
-                excerpt_slots: Some(
-                    counterparts.iter().filter_map(|q| q.clone()).collect(),
-                ),
-                provisional: None,
-            };
+            let pairs = page_ids
+                .iter()
+                .map(|pid| LangSwitchPair {
+                    from_page_id: pid.clone(),
+                    to_page_id: String::new(),
+                    to_slot: -1,
+                    marked_missing: false,
+                    backtracked: false,
+                    via_page_id: String::new(),
+                })
+                .collect();
             results.push(LangSwitchEntryResult {
-                state: "bound".into(),
-                entry: Some(entry),
-                home: Some(cand),
+                state: "missing".into(),
+                entry: None,
+                home: None,
                 pairs,
-                missing_pages: Vec::new(),
+                missing_pages: page_ids.clone(),
                 scattered: false,
             });
         }

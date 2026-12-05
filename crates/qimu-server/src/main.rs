@@ -1081,6 +1081,18 @@ async fn main() {
             "/v1/units/:id/page-bindings/:bid/meta",
             post(update_page_binding_meta),
         )
+        .route(
+            "/v1/units/:id/versions/:vid/bind",
+            post(bind_version_into_set),
+        )
+        .route(
+            "/v1/units/:id/versions/:vid/unbind",
+            post(unbind_version_from_set),
+        )
+        .route(
+            "/v1/versions/:id/reorder-member-pages",
+            post(reorder_member_pages),
+        )
         .route("/v1/search", get(search))
         .route("/v1/indexes", get(list_indexes).post(create_index))
         .route("/v1/index-graphs", get(index_graphs))

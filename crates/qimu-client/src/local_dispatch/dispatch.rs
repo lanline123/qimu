@@ -38,6 +38,7 @@ fn heavy_arm(method: &str, path: &str) -> bool {
         && p.starts_with("/v1/versions/")
         && (p.ends_with("/edit-pages")
             || p.ends_with("/reorder-pages")
+            || p.ends_with("/reorder-member-pages")
             || p.ends_with("/remove-pages")
             || p.ends_with("/insert-pages")))
         || (method == "POST"
@@ -999,6 +1000,34 @@ impl LocalStore {
                     store.delete_page_binding(id, bid)?;
                     Ok(json!({ "ok": true }))
                 }
+                ("POST", ["v1", "units", id, "versions", vid, "bind"]) => {
+                    // Version-set bind (server
+                    // bind_version_into_set twin, version-set
+                    // model 2026-12-05): the named version
+                    // joins the anchor version's set WHOLE,
+                    // taking the anchor's number; no page
+                    // pairing is written.
+                    let store = self.store.lock().unwrap();
+                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
+                    let anchor =
+                        str_field(&body, "anchor_version_id").unwrap_or_default();
+                    let v = store.bind_version_into_set(id, vid, &anchor)?;
+                    Ok(json!({
+                        "version": serde_json::to_value(&v).unwrap_or(Value::Null),
+                    }))
+                }
+                ("POST", ["v1", "units", id, "versions", vid, "unbind"]) => {
+                    // Version-set unbind (server
+                    // unbind_version_from_set twin): the
+                    // named version leaves its set by taking
+                    // a fresh module-unique number.
+                    let store = self.store.lock().unwrap();
+                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
+                    let v = store.unbind_version_from_set(id, vid)?;
+                    Ok(json!({
+                        "version": serde_json::to_value(&v).unwrap_or(Value::Null),
+                    }))
+                }
                 ("POST", ["v1", "units", id, "page-bindings", bid, "meta"]) => {
                     // #105 binding maintenance (user ruling
                     // 2026-12-02): re-bind （换绑 — rewrite the
@@ -1383,6 +1412,32 @@ impl LocalStore {
                         &page_ids,
                         &self.owner.display_name,
                     )?;
+                    Ok(json!({
+                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
+                    }))
+                }
+                ("POST", ["v1", "versions", id, "reorder-member-pages"]) => {
+                    // #105 rail drag (server reorder_member_pages
+                    // twin): the dragged order persists as the
+                    // member version's OWN page order, published
+                    // or not — the set's presentation follows at
+                    // once. Like the reorder arm, a version this
+                    // library does not hold falls through to REST.
+                    let store = self.store.lock().unwrap();
+                    if store.get_version(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let page_ids: Vec<String> = body
+                        .get("page_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|x| x.as_str().unwrap_or("").to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    edit_lock_gate(&store, id, "调整页面顺序")?;
+                    let ver = store.reorder_member_pages(id, &page_ids)?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                     }))

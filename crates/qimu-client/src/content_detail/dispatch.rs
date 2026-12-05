@@ -458,6 +458,15 @@ impl App {
             } => {
                 self.apply_missing_mark(unit_id, &from_version_id, from_slot, &to_version_id);
             }
+            DetailAct::BindVersionSet {
+                target_version_id,
+                anchor_version_id,
+            } => {
+                self.bind_version_into_set_ui(unit_id, &target_version_id, &anchor_version_id);
+            }
+            DetailAct::UnbindVersionSet { target_version_id } => {
+                self.unbind_version_from_set_ui(unit_id, &target_version_id);
+            }
             DetailAct::PublishDraft {
                 version_id,
                 note,

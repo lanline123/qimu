@@ -1,52 +1,36 @@
 //! Whole-language switch resolution coverage
-//! (langswitch line A, user ruling 2026-12-03): the batch
-//! counterpart resolution an index / showroom switches
-//! by. Counterparts come from the page bindings ONLY —
-//! never from guessing a rendition's language — and land
-//! on the counterpart page's standing home (the public
-//! `resolve_page_home`: published versions, single-page
-//! wrapper first, then earliest created), so a
-//! counterpart that lives only in a historical version
-//! pins THAT version. An entry whose pages cannot all
-//! land stays in its own language and names the pages.
+//! (version-set model, user ruling 2026-12-05 15:56):
+//! the batch counterpart resolution an index / showroom
+//! switches by. An entry presents through its version
+//! SET — the versions of its module carrying its number:
+//! the set's member in the target language lends the
+//! entry its ENTIRE page list in its own order (page
+//! counts need not agree), and the switched form is one
+//! Locked entry on the member. Page-binding rows define
+//! no part of this: they are never read for membership,
+//! the version-history backtrack that once borrowed
+//! counterparts through them is retired with the pairing
+//! model, and a cross-unit row never joins two modules'
+//! versions into a set. With no published member in the
+//! target language, the entry falls back to the set's
+//! base version under the missing mark, or stands in its
+//! own language naming every page missing. The
+//! available-language union names the entries' own
+//! languages and their sets' languages — never a
+//! language the module merely holds unbound.
 //!
 //! Seeding follows the stock-rows pattern: the first
 //! open builds the schema, rows go in through raw SQL,
-//! bindings are then written through the real binding
-//! APIs, and the resolution runs on a reopened store.
+//! and the resolution runs on a reopened store.
 //!
-//! The A2 section below covers the version-history
-//! backtrack (user ruling 2026-12-03 14:41): a page with
-//! no binding of its own borrows the counterpart of the
-//! nearest earlier state of its slot / page lineage that
-//! was bound; never-bound stays missing, an explicit
-//! missing mark blocks the walk, and the walk stops at
-//! the nearest bound state without punching through.
-//!
-//! The block-pair section at the end ORIGINALLY covered
-//! the block-level positional fallback (user ruling
-//! 2026-12-03 16:45). That layer is RETIRED by the
-//! binding-set model (user ruling 2026-12-05 01:37):
-//! entry resolution reads explicit binding sets only —
-//! a page no binding row speaks for has no counterpart,
-//! however the block around it is populated, and the
-//! available-language union names the entry's own
-//! language, its binding set's languages, and the
-//! languages of the homes its pages actually land on —
-//! never a language the block merely holds. The section
-//! below now pins THAT caliber against the same
-//! fixtures the positional layer was proven on.
-//!
-//! The kept-veto section at the end covers the
-//! counterpart-evidence veto on the kept shortcut
-//! (user ruling 2026-12-03): a version whose stamp
-//! disagrees with its pages (born in a target-language
-//! rendition, holding source-language pages) no longer
-//! keeps unheard when a binding stands against it; a
-//! merely positional counterpart is no longer evidence
-//! (2026-12-05 set model), so a version whose only
-//! would-be counterpart is positional keeps exactly as
-//! a genuine target-language entry does.
+//! The kept-veto section at the end covers the set veto
+//! on the kept shortcut (user ruling 2026-12-03, restated
+//! for the set model): a version whose stamp disagrees
+//! with its pages (born in a target-language rendition,
+//! holding source-language pages) no longer keeps
+//! unheard when its set holds another member in the
+//! target language; with no such member it keeps exactly
+//! as a genuine target-language entry does.
 
 use qimu_core::store::{LangSwitchItem, Store};
 use qimu_core::EntryPolicy;
@@ -121,10 +105,10 @@ fn same_unit_counterpart_binds_and_lands_home() {
         ),
     );
     let store = Store::open(&root).unwrap();
-    store
-        .add_page_binding("u1", "v-zh", 0, "v-en", 0, "manual", "tester")
-        .unwrap();
 
+    // No binding row is written anywhere: the two
+    // versions share the number 1.0.0, and that shared
+    // number IS the binding (the set).
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     assert_eq!(out.lang, "en");
     assert_eq!(out.available_langs, vec!["zh".to_string(), "en".to_string()]);
@@ -150,7 +134,7 @@ fn same_unit_counterpart_binds_and_lands_home() {
     assert!(r.missing_pages.is_empty());
     assert!(!r.scattered);
 
-    // The reverse direction reads the same row from its
+    // The reverse direction reads the same set from its
     // other end: the English version switches back to the
     // Chinese home.
     let back = store.lang_switch_resolve(&[item("v-en")], "zh");
@@ -170,7 +154,7 @@ fn same_unit_counterpart_binds_and_lands_home() {
 }
 
 #[test]
-fn cross_unit_counterpart_binds() {
+fn cross_unit_counterpart_never_joins_a_set() {
     let root = temp_root("cross");
     seed(
         &root,
@@ -190,24 +174,25 @@ fn cross_unit_counterpart_binds() {
         .add_cross_page_binding("u1", "v-zh2", 0, "v-en2", 0, "pg_c_en", "tester")
         .unwrap();
 
+    // A set is per-module (version-set model): the
+    // English version carries the same number but lives
+    // in ANOTHER module, so it is no member of this
+    // entry's set, and the cross-unit borrowing row —
+    // which still exists for the borrowing layer —
+    // creates no membership. The entry stays missing.
     let out = store.lang_switch_resolve(&[item("v-zh2")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en2");
-    let entry = r.entry.as_ref().unwrap();
-    assert_eq!(entry.unit_id.0, "u2");
-    assert_eq!(entry.rendition_id.0, "r-en2");
-    assert!(matches!(
-        &entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == "v-en2"
-    ));
-    assert_eq!(r.pairs[0].to_page_id, "pg_c_en");
+    assert_eq!(r.state, "missing");
+    assert!(r.entry.is_none());
+    assert!(r.home.is_none());
+    assert_eq!(r.missing_pages, vec!["pg_c".to_string()]);
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn unbound_and_marked_pages_report_missing() {
+fn member_with_fewer_pages_binds_its_whole_list() {
     let root = temp_root("missing");
     seed(
         &root,
@@ -222,43 +207,40 @@ fn unbound_and_marked_pages_report_missing() {
         ),
     );
     let store = Store::open(&root).unwrap();
-    // pg_d is explicitly marked as having no English
-    // counterpart; pg_e was simply never bound.
-    store
-        .add_page_binding("u1", "v-zh3", 0, "v-en3", -1, "missing", "tester")
-        .unwrap();
 
+    // The English member holds ONE page against the
+    // Chinese version's two — under the set model that
+    // is a complete binding, not a partial one: the
+    // entry switches whole onto the member, the excerpt
+    // is the member's full (single-page) list, and no
+    // page reports missing. The second display pair
+    // simply has no positional partner.
     let out = store.lang_switch_resolve(&[item("v-zh3")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "missing");
-    assert!(r.entry.is_none());
-    assert!(r.home.is_none());
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en3");
+    let entry = r.entry.as_ref().unwrap();
     assert_eq!(
-        r.missing_pages,
-        vec!["pg_d".to_string(), "pg_e".to_string()]
+        entry.excerpt_slots.as_deref(),
+        Some(&["pg_d_en".to_string()][..])
     );
+    assert!(r.missing_pages.is_empty());
     assert_eq!(r.pairs.len(), 2);
-    assert!(r.pairs[0].marked_missing, "the marked page says so");
-    assert!(!r.pairs[1].marked_missing, "the unbound page does not");
-    assert!(r.pairs.iter().all(|p| p.to_page_id.is_empty()));
-    // The marked page itself contributes nothing and
-    // stays missing — and the union names NO English
-    // (binding-set model, user ruling 2026-12-05
-    // 01:37): the block HOLDS an English version
-    // (v-en3), but no binding row reaches it — the
-    // only row naming it is the missing mark, which is
-    // a declaration of absence, not set membership —
-    // and no page lands there, so English is not
-    // switchable surface for this entry. (Under the
-    // retired block harvest this assert read
-    // [zh, en].)
-    assert_eq!(out.available_langs, vec!["zh".to_string()]);
+    assert_eq!(r.pairs[0].to_page_id, "pg_d_en");
+    assert_eq!(r.pairs[0].to_slot, 0);
+    assert!(!r.pairs[0].marked_missing);
+    assert_eq!(r.pairs[1].to_page_id, "");
+    assert_eq!(r.pairs[1].to_slot, -1);
+    assert_eq!(
+        out.available_langs,
+        vec!["zh".to_string(), "en".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn counterpart_living_only_in_a_historical_version_pins_it() {
+fn cross_unit_home_resolves_but_never_switches() {
     let root = temp_root("history");
     seed(
         &root,
@@ -280,33 +262,33 @@ fn counterpart_living_only_in_a_historical_version_pins_it() {
         .add_cross_page_binding("u1", "v-zh4", 0, "v-e-old", 0, "pg_f_en", "tester")
         .unwrap();
 
-    // The generalized public resolver itself: pg_f_en
-    // lives only in the historical 1.0.0 — that version
+    // The generalized public resolver itself is
+    // unchanged by the set model: pg_f_en lives only in
+    // the historical 1.0.0 of ITS module — that version
     // is its home, never the block's latest.
     let home = store.resolve_page_home("pg_f_en", &[]).unwrap();
     assert_eq!(home.version_id, "v-e-old");
     assert_eq!(home.unit_id, "u3");
 
+    // But a switch never crosses modules: the English
+    // versions belong to u3, not to this entry's module,
+    // so they are no set members and the entry stays
+    // missing — the cross row lends the borrowing layer
+    // a reference, never a presentation.
     let out = store.lang_switch_resolve(&[item("v-zh4")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-e-old");
-    let entry = r.entry.as_ref().unwrap();
-    assert!(matches!(
-        &entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == "v-e-old"
-    ));
-    assert_eq!(entry.locked_semver.as_deref(), Some("1.0.0"));
-    assert_eq!(r.pairs[0].to_page_id, "pg_f_en");
-    assert_eq!(r.pairs[0].to_slot, 0);
+    assert_eq!(r.state, "missing");
+    assert!(r.entry.is_none());
+    assert!(r.home.is_none());
+    assert_eq!(r.missing_pages, vec!["pg_f".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-// ---------- A2: version-history backtrack ----------
+// ---------- A2 retired: no backtrack, no borrowing ----------
 
 #[test]
-fn backtrack_borrows_nearest_bound_state() {
+fn bound_history_alone_never_lands_a_switch() {
     let root = temp_root("bt-nearest");
     seed(
         &root,
@@ -327,8 +309,13 @@ fn backtrack_borrows_nearest_bound_state() {
         ),
     );
     let store = Store::open(&root).unwrap();
-    // Both earlier states of the slot were bound; the
-    // current page (pg_a3) never was.
+    // Both earlier states of the Chinese line were bound
+    // by rows to English versions — under the pairing
+    // model the current version (1.2.0) borrowed the
+    // nearest one's counterpart through the backtrack.
+    // The set model retires the backtrack: v-a3's set is
+    // itself alone (no English version carries 1.2.0),
+    // so the entry stays missing and names its page.
     store
         .add_page_binding("u1", "v-a1", 0, "v-e1", 0, "manual", "tester")
         .unwrap();
@@ -338,43 +325,20 @@ fn backtrack_borrows_nearest_bound_state() {
 
     let out = store.lang_switch_resolve(&[item("v-a3")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    // The NEAREST bound state (pg_a2 in 1.1.0) lends its
-    // counterpart — not the older pg_a1 binding.
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-e2");
-    let entry = r.entry.as_ref().unwrap();
-    assert!(matches!(
-        &entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == "v-e2"
-    ));
-    assert_eq!(
-        entry.excerpt_slots.as_deref(),
-        Some(&["pg_a2_en".to_string()][..])
-    );
-    assert_eq!(r.pairs[0].from_page_id, "pg_a3");
-    assert_eq!(r.pairs[0].to_page_id, "pg_a2_en");
-    assert!(r.pairs[0].backtracked, "the hit came from history");
-    assert_eq!(r.pairs[0].via_page_id, "pg_a2");
-    assert!(!r.pairs[0].marked_missing);
-    // The union names English because the entry's page
-    // actually LANDS there: a home a page reaches —
-    // by a direct row or, as here, by the backtrack's
-    // borrowing — names its language (binding-set
-    // model, user ruling 2026-12-05 01:37). It is the
-    // landing that speaks, not the block: the standing
-    // English versions v-e1 / v-e2 merely existing in
-    // the block would name nothing by themselves (the
-    // retired block harvest did exactly that).
-    assert_eq!(
-        out.available_langs,
-        vec!["zh".to_string(), "en".to_string()]
-    );
+    assert_eq!(r.state, "missing");
+    assert!(r.entry.is_none());
+    assert!(r.home.is_none());
+    assert_eq!(r.missing_pages, vec!["pg_a3".to_string()]);
+    assert!(r.pairs[0].to_page_id.is_empty());
+    assert!(!r.pairs[0].backtracked);
+    assert!(r.pairs[0].via_page_id.is_empty());
+    assert_eq!(out.available_langs, vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn backtrack_never_bound_stays_missing() {
+fn never_bound_stays_missing() {
     let root = temp_root("bt-never");
     seed(
         &root,
@@ -402,7 +366,7 @@ fn backtrack_never_bound_stays_missing() {
 }
 
 #[test]
-fn backtrack_marked_missing_blocks_the_walk() {
+fn page_stays_missing_without_a_set_member() {
     let root = temp_root("bt-marked");
     seed(
         &root,
@@ -419,10 +383,11 @@ fn backtrack_marked_missing_blocks_the_walk() {
         ),
     );
     let store = Store::open(&root).unwrap();
-    // The older state WAS bound — but the current page
-    // carries an explicit missing mark for English, and
-    // the mark is the standing declaration about it: no
-    // backtrack may override it.
+    // Rows and a missing mark stand against the older
+    // state; the current version (1.1.0) has no English
+    // set member, so it stays missing on its own —
+    // nothing is borrowed and no mark needs to block
+    // anything.
     store
         .add_page_binding("u1", "v-c1", 0, "v-ec", 0, "manual", "tester")
         .unwrap();
@@ -434,7 +399,6 @@ fn backtrack_marked_missing_blocks_the_walk() {
     let r = &out.entries[0];
     assert_eq!(r.state, "missing");
     assert_eq!(r.missing_pages, vec!["pg_c2".to_string()]);
-    assert!(r.pairs[0].marked_missing);
     assert!(r.pairs[0].to_page_id.is_empty());
     assert!(!r.pairs[0].backtracked);
     drop(store);
@@ -442,7 +406,7 @@ fn backtrack_marked_missing_blocks_the_walk() {
 }
 
 #[test]
-fn backtrack_stops_at_nearest_bound_state_without_home() {
+fn rows_to_a_draft_counterpart_land_nowhere() {
     let root = temp_root("bt-stop");
     seed(
         &root,
@@ -469,35 +433,25 @@ fn backtrack_stops_at_nearest_bound_state_without_home() {
     store
         .add_page_binding("u1", "v-d2", 0, "v-ed2", 0, "manual", "tester")
         .unwrap();
-    drop(store);
-    // The nearest bound state's counterpart loses its
-    // only published home: it now lives in a draft only.
-    let conn = Connection::open(root.join("qimu.db")).unwrap();
-    conn.execute(
-        "UPDATE versions SET status='draft' WHERE id='v-ed2'",
-        rusqlite::params![],
-    )
-    .unwrap();
-    drop(conn);
-    let store = Store::open(&root).unwrap();
 
+    // v-d3 (1.2.0) has no English set member; the rows
+    // against its line's earlier states name nothing for
+    // it — the pair is empty, unborrowed, and the entry
+    // names its page missing.
     let out = store.lang_switch_resolve(&[item("v-d3")], "en");
     let r = &out.entries[0];
-    // The walk stopped at pg_d2's binding: its counterpart
-    // is named (with no home), and the older pg_d1
-    // binding — which HAS a home — is never reached.
     assert_eq!(r.state, "missing");
     assert_eq!(r.missing_pages, vec!["pg_d3".to_string()]);
-    assert_eq!(r.pairs[0].to_page_id, "pg_d2_en");
+    assert!(r.pairs[0].to_page_id.is_empty());
     assert_eq!(r.pairs[0].to_slot, -1);
-    assert!(r.pairs[0].backtracked);
-    assert_eq!(r.pairs[0].via_page_id, "pg_d2");
+    assert!(!r.pairs[0].backtracked);
+    assert!(r.pairs[0].via_page_id.is_empty());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn backtrack_uses_merge_predecessor_binding() {
+fn merge_lineage_alone_never_switches() {
     let root = temp_root("bt-merge");
     seed(
         &root,
@@ -515,23 +469,22 @@ fn backtrack_uses_merge_predecessor_binding() {
         ),
     );
     let store = Store::open(&root).unwrap();
-    // pg_mold was bound at slot 1 of the old version and
-    // later merged into pg_m. pg_m itself was never
-    // bound, and its own slot history (slot 0: pg_x)
-    // holds no binding either — only the merge lineage
-    // reaches the old binding.
+    // pg_mold was bound and later merged into pg_m; the
+    // pairing model let pg_m borrow that binding through
+    // the merge lineage. The set model reads membership
+    // only: v-new (1.1.0) has no English member, so the
+    // entry stays missing.
     store
         .add_page_binding("u1", "v-old", 1, "v-em", 0, "manual", "tester")
         .unwrap();
 
     let out = store.lang_switch_resolve(&[item("v-new")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "bound");
-    assert_eq!(r.home.as_ref().unwrap().version_id, "v-em");
-    assert_eq!(r.pairs[0].from_page_id, "pg_m");
-    assert_eq!(r.pairs[0].to_page_id, "pg_m_en");
-    assert!(r.pairs[0].backtracked);
-    assert_eq!(r.pairs[0].via_page_id, "pg_mold");
+    assert_eq!(r.state, "missing");
+    assert_eq!(r.missing_pages, vec!["pg_m".to_string()]);
+    assert!(r.pairs[0].to_page_id.is_empty());
+    assert!(!r.pairs[0].backtracked);
+    assert!(r.pairs[0].via_page_id.is_empty());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -550,21 +503,18 @@ fn unbound_same_block_pair_stays_missing() {
              {}
              {}",
             version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1", "pg_2"], "zh"),
-            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_1e", "pg_2e"], "en"),
+            version_sql("v-en", "r-en", "2.0.0", 2, &["pg_1e", "pg_2e"], "en"),
         ),
     );
     let store = Store::open(&root).unwrap();
 
-    // Zero binding rows: under the binding-set model
-    // (user ruling 2026-12-05 01:37) the same-slot
-    // English pages are NOT counterparts — no row
-    // speaks for them — so the entry stays in its own
-    // language and names both pages. (The retired
-    // positional layer switched this fixture whole
-    // onto v-en.) The version's set is itself alone,
-    // so the base fallback has nothing to offer and no
-    // home is named; the union names only the entry's
-    // own language.
+    // The English version stands in the same module at
+    // the same slots — but at ANOTHER number (2.0.0), so
+    // it is no member of this version's set: the entry
+    // stays in its own language and names both pages.
+    // The set is itself alone, so the base fallback has
+    // nothing to offer and no home is named; the union
+    // names only the entry's own language.
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     assert_eq!(out.available_langs, vec!["zh".to_string()]);
     let r = &out.entries[0];
@@ -584,7 +534,7 @@ fn unbound_same_block_pair_stays_missing() {
 }
 
 #[test]
-fn no_number_preference_without_bindings() {
+fn set_member_is_the_same_number_version() {
     let root = temp_root("bp-number");
     seed(
         &root,
@@ -604,22 +554,23 @@ fn no_number_preference_without_bindings() {
     );
     let store = Store::open(&root).unwrap();
 
+    // Three English versions stand in the module; the
+    // one carrying the source's number (2.0.0) IS the
+    // set member and lends its whole list — neither the
+    // line's newest nor its oldest is consulted.
     let out = store.lang_switch_resolve(&[item("v-zh2")], "en");
     let r = &out.entries[0];
-    // Three English versions stand in the block — the
-    // source's own number (2.0.0) among them — but no
-    // binding row names any of them: under the set
-    // model there is no positional same-number
-    // preference to land by, and the entry stays
-    // missing. (The retired layer landed on v-e2 by
-    // the shared number.)
-    assert_eq!(r.state, "missing");
-    assert!(r.home.is_none());
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-e2");
+    let entry = r.entry.as_ref().unwrap();
     assert_eq!(
-        r.missing_pages,
-        vec!["pg_a".to_string(), "pg_b".to_string()]
+        entry.excerpt_slots.as_deref(),
+        Some(&["pg_a2e".to_string(), "pg_b2e".to_string()][..])
     );
-    assert_eq!(out.available_langs, vec!["zh".to_string()]);
+    assert_eq!(
+        out.available_langs,
+        vec!["zh".to_string(), "en".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -680,16 +631,15 @@ fn unbound_pages_all_report_missing_no_overflow_clamp() {
              {}
              {}",
             version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1", "pg_2", "pg_3"], "zh"),
-            version_sql("v-en", "r-en", "1.0.0", 2, &["pg_1e", "pg_2e"], "en"),
+            version_sql("v-en", "r-en", "2.0.0", 2, &["pg_1e", "pg_2e"], "en"),
         ),
     );
     let store = Store::open(&root).unwrap();
 
-    // No bindings at all: EVERY page reports missing —
-    // the in-range pages pair with nothing either (the
-    // retired layer paired pages 1–2 positionally and
-    // named only the overflowing page 3). There is no
-    // overflow question left to clamp: unbound is
+    // The English version carries another number, so
+    // nothing is bound: EVERY page reports missing — the
+    // in-range pages pair with nothing either. There is
+    // no overflow question left to clamp: unbound is
     // unbound, at every slot.
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     let r = &out.entries[0];
@@ -706,7 +656,7 @@ fn unbound_pages_all_report_missing_no_overflow_clamp() {
 }
 
 #[test]
-fn explicit_binding_pairs_only_its_own_page() {
+fn set_presentation_ignores_pairing_rows() {
     let root = temp_root("bp-explicit");
     seed(
         &root,
@@ -721,37 +671,34 @@ fn explicit_binding_pairs_only_its_own_page() {
         ),
     );
     let store = Store::open(&root).unwrap();
-    // Page 1 is explicitly bound to the English page at
-    // slot 1 — not its positional partner.
+    // A stock pairing row claims page 1 belongs with the
+    // English page at slot 1. Under the set model the
+    // row defines nothing: the two versions share the
+    // number, the entry switches whole onto the member,
+    // and the display pairs run positionally — page 1
+    // with pg_1e, NOT with the row's pg_2e.
     store
         .add_page_binding("u1", "v-zh", 0, "v-en", 1, "manual", "tester")
         .unwrap();
 
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     let r = &out.entries[0];
-    // The explicit row pairs its own page — to the
-    // English page at slot 1, exactly as written. The
-    // second page has no row: under the set model it
-    // pairs with NOTHING (the retired layer paired it
-    // positionally with the same pg_2e), so the entry
-    // as a whole stays missing, naming that page. The
-    // set {v-zh, v-en} holds a published English
-    // member, so the base fallback does not fire and
-    // no home is named.
-    assert_eq!(r.state, "missing");
-    assert!(r.home.is_none());
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
+    let entry = r.entry.as_ref().unwrap();
     assert_eq!(
-        r.pairs[0].to_page_id, "pg_2e",
-        "the row pairs its page as written"
+        entry.excerpt_slots.as_deref(),
+        Some(&["pg_1e".to_string(), "pg_2e".to_string()][..])
     );
-    assert!(r.pairs[1].to_page_id.is_empty());
-    assert_eq!(r.missing_pages, vec!["pg_2".to_string()]);
+    assert_eq!(r.pairs[0].to_page_id, "pg_1e");
+    assert_eq!(r.pairs[1].to_page_id, "pg_2e");
+    assert!(r.missing_pages.is_empty());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn block_positional_marked_missing_stays_missing() {
+fn missing_mark_row_no_longer_blocks_a_set_member() {
     let root = temp_root("bp-marked");
     seed(
         &root,
@@ -766,25 +713,27 @@ fn block_positional_marked_missing_stays_missing() {
         ),
     );
     let store = Store::open(&root).unwrap();
-    // An explicit missing mark is the standing
-    // declaration about this page: the positional
-    // fallback may not override it either.
+    // A stock missing-mark row stands against the page.
+    // Under the set model the mark defines nothing: the
+    // shared number binds, and the entry switches whole
+    // onto the member.
     store
         .add_page_binding("u1", "v-zh", 0, "v-en", -1, "missing", "tester")
         .unwrap();
 
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     let r = &out.entries[0];
-    assert_eq!(r.state, "missing");
-    assert_eq!(r.missing_pages, vec!["pg_1".to_string()]);
-    assert!(r.pairs[0].marked_missing);
-    assert!(r.pairs[0].to_page_id.is_empty());
+    assert_eq!(r.state, "bound");
+    assert_eq!(r.home.as_ref().unwrap().version_id, "v-en");
+    assert!(r.missing_pages.is_empty());
+    assert_eq!(r.pairs[0].to_page_id, "pg_1e");
+    assert!(!r.pairs[0].marked_missing);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn kept_probe_names_only_own_and_bound_languages() {
+fn kept_probe_names_own_and_set_languages() {
     let root = temp_root("bp-probe");
     seed(
         &root,
@@ -801,36 +750,38 @@ fn kept_probe_names_only_own_and_bound_languages() {
     let store = Store::open(&root).unwrap();
 
     // The harvest-only probe (no target) learns the
-    // entry's own language and its binding set's —
-    // nothing else. English stands in this block but
-    // no binding row names it, so it is NOT offered
-    // (the retired block harvest offered it).
+    // entry's own language and its set's: the English
+    // version shares the number, so it IS a member and
+    // its language is offered. (An English version at
+    // another number would name nothing.)
     let out = store.lang_switch_resolve(&[item("v-zh")], "");
     assert_eq!(out.entries[0].state, "kept");
-    assert_eq!(out.available_langs, vec!["zh".to_string()]);
+    assert_eq!(
+        out.available_langs,
+        vec!["zh".to_string(), "en".to_string()]
+    );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 // ----------------------------------------------------------------
-// Kept-shortcut veto (user ruling 2026-12-03): the fed
+// Kept-shortcut veto (user ruling 2026-12-03, restated
+// for the version-set model 2026-12-05): the fed
 // version's effective language is read off its stamp
 // alone, and a version born in a target-language
 // rendition can hold source-language pages under that
 // stamp. The plain shortcut kept such an entry without
-// ever consulting its bindings — the user's "明明都绑
-// 定了" case. Standing counterpart evidence (a direct
-// binding or a bound earlier state) vetoes the
-// shortcut and the entry resolves in full; a genuine
-// target-language entry with no such evidence keeps
-// exactly as before. A block-level positional
-// counterpart was evidence too until the binding-set
-// model retired the positional layer (user ruling
-// 2026-12-05 01:37) — it vetoes nothing now.
+// ever looking further — the user's "明明都绑定了"
+// case. Under the set model the veto is membership:
+// another version of the same module carrying the SAME
+// number and speaking the target language vetoes the
+// shortcut and the entry resolves onto that member; a
+// genuine target-language entry whose set holds no
+// other target-language member keeps exactly as before.
 // ----------------------------------------------------------------
 
 #[test]
-fn kept_vetoed_by_binding_when_stamp_disagrees_with_content() {
+fn kept_vetoed_by_set_member_when_stamp_disagrees_with_content() {
     let root = temp_root("kept-veto-binding");
     seed(
         &root,
@@ -842,7 +793,7 @@ fn kept_vetoed_by_binding_when_stamp_disagrees_with_content() {
              {}
              {}
              {}",
-            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_z1"], "zh"),
+            version_sql("v-zh", "r-zh", "2.0.0", 1, &["pg_z1"], "zh"),
             version_sql("v-fake", "r-en", "1.0.0", 2, &["pg_z1"], "en"),
             version_sql("v-en", "r-en-b", "1.0.0", 3, &["pg_e1"], "en"),
         ),
@@ -851,24 +802,21 @@ fn kept_vetoed_by_binding_when_stamp_disagrees_with_content() {
     // v-fake was born in the English rendition and
     // wears the en stamp, but the page it holds is the
     // Chinese page — the same entity the Chinese
-    // version holds. That page, as it stands inside
-    // v-fake, is bound to the genuine English page.
-    store
-        .add_page_binding("u1", "v-fake", 0, "v-en", 0, "manual", "tester")
-        .unwrap();
+    // version holds. Its set is {v-fake, v-en}: the
+    // genuine English version carries the same number.
+    // (The Chinese version holds the same page entity
+    // too, but at its own number 2.0.0 — no member.)
 
     // The fed version's own language reads en, so the
     // plain shortcut would keep the entry unheard; the
-    // standing binding vetoes it and the entry switches
-    // onto the genuine English version.
+    // set member vetoes it and the entry switches onto
+    // the genuine English version.
     let out = store.lang_switch_resolve(&[item("v-fake")], "en");
     // The union names the version's own language and
-    // its binding set's: v-fake's set is {v-fake, v-en},
-    // both English. Chinese stands in the block (v-zh
-    // holds the same page entity) but no binding path
-    // reaches it from this version, so it is not
-    // switchable surface (the retired block harvest
-    // named it).
+    // its set's: v-fake's set is {v-fake, v-en}, both
+    // English. Chinese stands in the module (v-zh holds
+    // the same page entity) but at another number, so
+    // it is not switchable surface.
     assert_eq!(out.available_langs, vec!["en".to_string()]);
     let r = &out.entries[0];
     assert_eq!(r.state, "bound");
@@ -896,20 +844,19 @@ fn kept_stands_when_the_only_counterpart_is_positional() {
              {}
              {}",
             version_sql("v-fake", "r-en-a", "1.0.0", 1, &["pg_z1"], "en"),
-            version_sql("v-en", "r-en-b", "1.0.0", 2, &["pg_e1"], "en"),
+            version_sql("v-en", "r-en-b", "2.0.0", 2, &["pg_e1"], "en"),
         ),
     );
     let store = Store::open(&root).unwrap();
 
-    // No binding rows at all. The block holds a second,
-    // distinct English line whose page at the same slot
-    // is a different entity — but under the binding-set
-    // model (user ruling 2026-12-05 01:37) a positional
-    // counterpart is NOT evidence: nothing vetoes the
-    // kept shortcut, and the entry stands in its own
-    // (stamped) language with identity pairs. (The
-    // retired positional layer vetoed the shortcut and
-    // landed this fixture on v-en.)
+    // The module holds a second, distinct English line
+    // whose page at the same slot is a different entity
+    // — but it carries ANOTHER number, so it is no set
+    // member and NOT evidence: nothing vetoes the kept
+    // shortcut, and the entry stands in its own
+    // (stamped) language with identity pairs. (Under
+    // the retired pairing/positional layers this
+    // fixture landed on v-en.)
     let out = store.lang_switch_resolve(&[item("v-fake")], "en");
     let r = &out.entries[0];
     assert_eq!(r.state, "kept");

@@ -530,10 +530,11 @@ impl App {
     /// the module switch button and the priority entry
     /// default, user ruling 2026-12-02): swap the light's
     /// stage to the target language's version — landing on
-    /// the bound counterpart of the current page when a
-    /// binding links the pair (either direction: after a
-    /// swap the stored rows run stage-ward), else the same
-    /// slot clamped — and record the choice on the light.
+    /// the same slot clamped to the target's list (the
+    /// version-set model has no per-page counterpart to
+    /// land on: the two lists are independent, and the
+    /// position is the only correspondence a swap keeps)
+    /// — and record the choice on the light.
     /// The rail then re-derives from the stage version (the
     /// frame derivation reads the stage version's rendition),
     /// so the stage language builds no module and the page's
@@ -551,33 +552,12 @@ impl App {
             self.msg = tr("尚无此语言版本，无法切换").to_string();
             return;
         };
-        let from_vid = s(&light.version, "id");
         let from_slot = light.slot as i64;
-        let to_vid = s(&target.version, "id");
         let pages = i(&target.version, "page_count").max(0) as usize;
         if pages == 0 {
             return;
         }
-        let link = light.bindings.iter().find(|b| {
-            s(b, "kind") != "missing"
-                && ((s(b, "from_version_id") == from_vid
-                    && i(b, "from_slot") == from_slot
-                    && s(b, "to_version_id") == to_vid)
-                    || (s(b, "to_version_id") == from_vid
-                        && i(b, "to_slot") == from_slot
-                        && s(b, "from_version_id") == to_vid))
-        });
-        let landing = link
-            .map(|b| {
-                if s(b, "from_version_id") == from_vid {
-                    i(b, "to_slot")
-                } else {
-                    i(b, "from_slot")
-                }
-            })
-            .map(|v| v.max(0) as usize)
-            .unwrap_or(from_slot.max(0) as usize)
-            .min(pages - 1);
+        let landing = (from_slot.max(0) as usize).min(pages - 1);
         light.pages = light_pages_of(&target.version);
         let home = {
             let c = lang_code_of(&light.cur_lang);

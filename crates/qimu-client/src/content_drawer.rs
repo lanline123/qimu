@@ -24,6 +24,11 @@ pub(super) struct DrawerPageRef {
     pub unit_id: String,
     pub unit_name: String,
     pub version_id: String,
+    /// The version's number, carried so the bind session
+    /// can read set membership off it (version-set model,
+    /// user ruling 2026-12-05 15:56): same unit + same
+    /// non-empty number as the anchor version IS bound.
+    pub semver: String,
     pub slot: usize,
     pub page_id: String,
     pub lang: String,
@@ -193,6 +198,7 @@ pub(super) fn collect_drawer_pages(
                     unit_id: unit_id.clone(),
                     unit_name: unit_name.clone(),
                     version_id: version_id.clone(),
+                    semver: s(&version, "semver"),
                     slot,
                     page_id,
                     lang: lang.clone(),
@@ -1288,6 +1294,30 @@ pub(super) fn bind_pick_page_state(
     page: &DrawerPageRef,
 ) -> BindPickPageState {
     if page.unit_id == light.unit_id {
+        // Version-set membership first (version-set model,
+        // user ruling 2026-12-05 15:56): the anchor's own
+        // version is inert (a version does not join itself);
+        // a version already carrying the anchor's number is
+        // in the set — Bound, never picked twice; an
+        // OTHER-language version outside the set is
+        // Selectable as a whole-version join (the confirm
+        // renumbers it in, it does not write page rows).
+        // What remains — same-language pages — keeps the
+        // standing row read below: grouping is a row act,
+        // not a set act.
+        let anchor_id = s(&light.version, "id");
+        let anchor_semver = s(&light.version, "semver");
+        if page.version_id == anchor_id {
+            return BindPickPageState::Occupied;
+        }
+        if !anchor_semver.is_empty() && page.semver == anchor_semver {
+            return BindPickPageState::Bound;
+        }
+        if !page.lang.is_empty()
+            && lang_code_of(&page.lang) != lang_code_of(&light.cur_lang)
+        {
+            return BindPickPageState::Selectable;
+        }
         let request = PageBindingRequest {
             unit_id: light.unit_id.clone(),
             from_version_id: s(&light.version, "id"),
@@ -1358,6 +1388,7 @@ fn bind_stock_pages(unit_id: &str, unit_name: &str, detail: &Value) -> Vec<Drawe
                     unit_id: unit_id.to_string(),
                     unit_name: unit_name.to_string(),
                     version_id: version_id.clone(),
+                    semver: s(version, "semver"),
                     slot,
                     page_id: if page_id.is_empty() {
                         format!("{version_id}#{slot}")
@@ -1629,6 +1660,7 @@ impl App {
                 unit_id: unit_id.to_string(),
                 unit_name: unit_name.clone(),
                 version_id: version_id.clone(),
+                semver: s(&version, "semver"),
                 slot,
                 page_id: if page_id.is_empty() {
                     format!("{version_id}#{slot}")
@@ -1739,25 +1771,103 @@ impl App {
         let from_version_id = s(&light.version, "id");
         let from_slot = light.slot as i64;
         // 卷入即转正 (user ruling 2026-12-03, both draft
-        // forms): every row this batch writes names the
+        // forms): every write this batch makes names the
         // anchor page's version — a draft anchor (working
         // or numbered) formalizes in place FIRST, so the
-        // bindings reference the formal version. A failed
-        // formalization refuses the whole batch with the
-        // hook's own toast; the confirm still returns to
-        // the light. The picked pages need nothing: both
-        // pick faces stock only published versions.
+        // set joins and rows reference the formal version.
+        // A failed formalization refuses the whole batch
+        // with the hook's own toast; the confirm still
+        // returns to the light.
         if !self.formalize_working_version(&unit_id, &from_version_id) {
             return;
         }
+        // The anchor's number as it stands NOW (the
+        // formalize above may have just minted it): read
+        // from a fresh detail, falling back to the light's
+        // snapshot when the read fails.
+        let anchor_semver = self
+            .call_work("GET", &format!("/v1/units/{unit_id}"), None)
+            .ok()
+            .and_then(|detail| {
+                rendition_rows(&detail)
+                    .iter()
+                    .flat_map(|row| {
+                        row.working
+                            .iter()
+                            .chain(row.versions.iter())
+                            .chain(row.latest.iter())
+                    })
+                    .find(|v| s(v, "id") == from_version_id)
+                    .map(|v| s(v, "semver"))
+            })
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| s(&light.version, "semver"));
+
+        // The partition (version-set model, user ruling
+        // 2026-12-05 15:56): a same-unit page of ANOTHER
+        // language is not a page bind at all — its whole
+        // VERSION joins the anchor's set (the core
+        // renumbers it onto the anchor's number, or the
+        // matched formalize puts the number on a draft).
+        // Everything else keeps the standing row write:
+        // same-language pages group by row, cross-unit
+        // pages borrow by row.
+        let mut set_versions: Vec<String> = Vec::new();
+        let mut row_pages: Vec<DrawerPageRef> = Vec::new();
+        for page in pages {
+            let other_lang = lang_code_of(&page.lang) != lang_code_of(anchor_lang);
+            if page.unit_id == unit_id
+                && page.version_id != from_version_id
+                && other_lang
+            {
+                if !set_versions.contains(&page.version_id) {
+                    set_versions.push(page.version_id.clone());
+                }
+            } else {
+                row_pages.push(page.clone());
+            }
+        }
+        let mut joined = 0usize;
+        let mut join_failed = 0usize;
+        let mut first_error = String::new();
+        for version_id in &set_versions {
+            let num = self.formalize_bind_version(
+                &unit_id,
+                version_id,
+                Some((&unit_id, &from_version_id)),
+                Some(&anchor_semver),
+            );
+            match num {
+                Some(n) if n == anchor_semver => joined += 1,
+                Some(_) => match self.call_work(
+                    "POST",
+                    &format!("/v1/units/{unit_id}/versions/{version_id}/bind"),
+                    Some(json!({ "anchor_version_id": from_version_id })),
+                ) {
+                    Ok(_) => joined += 1,
+                    Err(error) => {
+                        join_failed += 1;
+                        if first_error.is_empty() {
+                            first_error = error;
+                        }
+                    }
+                },
+                None => {
+                    join_failed += 1;
+                    if first_error.is_empty() {
+                        first_error = tr("草稿转正失败").to_string();
+                    }
+                }
+            }
+        }
+
         let before_ids: Vec<String> = self
             .fetch_page_bindings(&unit_id)
             .map(|rows| rows.iter().map(|b| s(b, "id")).collect())
             .unwrap_or_default();
         let mut grouped = 0usize;
         let mut bound = 0usize;
-        let mut first_error = String::new();
-        for page in pages {
+        for page in &row_pages {
             let same_lang = lang_code_of(&page.lang) == lang_code_of(anchor_lang);
             let mut body = json!({
                 "from_version_id": from_version_id,
@@ -1812,9 +1922,36 @@ impl App {
                 }
             }
         }
-        let failed = pages.len() - landed;
-        if pages.len() == 1 && landed == 1 {
-            let page = &pages[0];
+        let failed = row_pages.len() - landed + join_failed;
+        if joined > 0 || join_failed > 0 {
+            // The set-join summary: whole versions in,
+            // counted as versions — the row counts ride
+            // along when the batch mixed both acts.
+            let mut parts: Vec<String> = Vec::new();
+            if joined > 0 {
+                parts.push(format!("{joined} 个版本整版入集"));
+            }
+            if grouped > 0 {
+                parts.push(format!("成组 {grouped} 页"));
+            }
+            if bound > 0 {
+                parts.push(format!("绑定 {bound} 页"));
+            }
+            if failed > 0 {
+                parts.push(format!("{failed} 项失败"));
+            }
+            self.msg = if parts.is_empty() {
+                craft_i18n::fmt(
+                    tr("绑定失败：{error}"),
+                    &[("error", first_error.as_str())],
+                )
+            } else {
+                format!("已{}。", parts.join("、"))
+            };
+            return;
+        }
+        if row_pages.len() == 1 && landed == 1 {
+            let page = &row_pages[0];
             self.msg = if page.unit_id == unit_id {
                 craft_i18n::fmt(
                     tr("已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页。"),

@@ -1,21 +1,17 @@
-//! verlabel round 3 regression coverage: stock binding
-//! rows whose frozen values predate the current read
-//! rules. Two stock-row diseases, one per fix:
-//!
-//! * the row's `lang` stamp was frozen by the batch45
-//!   backfill at the anchor version's own language (the
-//!   far version was only marked afterwards) — the
-//!   bound-language digest must read such a stamp as
-//!   unstamped and resolve the far version's current
-//!   language, while a stamp naming any other language
-//!   (a deliberate #105 rebind attribution) is still
-//!   read exactly as filed;
-//! * the row's stored page ids went stale (the page at
-//!   the recorded slot has changed since) — Store::open's
-//!   alignment pass rewrites an end only when the
-//!   (version, slot) resolution is deterministic and
-//!   disagrees, leaves unresolvable ends byte-identical,
-//!   and writes nothing on a second open.
+//! Stock binding rows under the version-set model
+//! (user ruling 2026-12-05 15:56): the bound-language
+//! digest reads NO page_bindings rows — membership is
+//! the shared number — so the stock-row diseases the
+//! rows-only era guarded (a `lang` stamp frozen at the
+//! anchor's own language by the batch45 backfill, a
+//! deliberate #105 rebind attribution) can no longer
+//! leak into the labels: the digest names exactly the
+//! set's languages, stamps and rows notwithstanding.
+//! The rows' own hygiene still stands: Store::open's
+//! alignment pass rewrites a stored page id only when
+//! the (version, slot) resolution is deterministic and
+//! disagrees, leaves unresolvable ends byte-identical,
+//! and writes nothing on a second open.
 //!
 //! Seeding follows the store.rs unit tests' pattern:
 //! the first open builds the schema, rows go in through
@@ -98,49 +94,33 @@ fn digest_entry(store: &Store, version_id: &str) -> Vec<String> {
 }
 
 #[test]
-fn frozen_own_language_stamp_reads_as_unstamped() {
+fn frozen_own_language_stamp_no_longer_feeds_the_digest() {
     let root = temp_root("stamp");
     seed_store(&root);
-    // The stock-row shape of channel B: the row was bound
-    // while the English version was still unmarked, so
-    // the backfill froze the stamp at the anchor's own
-    // 'zh'; the far version has since been marked 'en'.
+    // The stock-row shape of channel B: the row's stamp
+    // was frozen at the anchor's own 'zh' by the
+    // backfill. The digest ignores the row entirely:
+    // v-zh wears 'en' because v-en carries its number
+    // (1.0.0), and v-en wears 'zh' the same way.
     insert_binding(&root, "b1", "v-zh", 0, "pg_zh1", "v-en", 0, "pg_en1", "zh");
     let store = Store::open(&root).unwrap();
     assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
-    // The reverse direction is the pre-existing read and
-    // stays: the English version wears the Chinese label.
     assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn deliberate_rebind_stamp_is_read_as_filed() {
+fn a_deliberate_rebind_stamp_contributes_nothing() {
     let root = temp_root("rebind");
     seed_store(&root);
-    // A stamp naming a language that is neither the
-    // anchor's own nor the far version's is a deliberate
-    // attribution (#105 rebind): read exactly as filed.
+    // A stamp naming a third language was, in the
+    // rows-only era, a deliberate attribution read
+    // exactly as filed. Under the set model the row
+    // contributes nothing: the digest names the set's
+    // languages only — 'en' from the member, never the
+    // filed 'ja'.
     insert_binding(&root, "b1", "v-zh", 0, "pg_zh1", "v-en", 0, "pg_en1", "ja");
-    let store = Store::open(&root).unwrap();
-    // The row's contribution is the stamp as filed
-    // ("ja") — read as unstamped it would have resolved
-    // the far version's "en" instead and "ja" would be
-    // lost. Nothing else stands behind it: the digest
-    // names rows only since the sibling layer retired
-    // (user ruling 2026-12-05), so the block merely
-    // holding v-en adds no "en" here.
-    assert_eq!(digest_entry(&store, "v-zh"), vec!["ja".to_string()]);
-    drop(store);
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
-fn empty_stamp_still_resolves_the_far_language() {
-    let root = temp_root("unstamped");
-    seed_store(&root);
-    insert_binding(&root, "b1", "v-zh", 0, "pg_zh1", "v-en", 0, "pg_en1", "");
     let store = Store::open(&root).unwrap();
     assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
     drop(store);
@@ -148,18 +128,28 @@ fn empty_stamp_still_resolves_the_far_language() {
 }
 
 #[test]
-fn no_lines_stand_in_the_digest_without_any_rows() {
+fn empty_stamp_row_changes_nothing() {
+    let root = temp_root("unstamped");
+    seed_store(&root);
+    insert_binding(&root, "b1", "v-zh", 0, "pg_zh1", "v-en", 0, "pg_en1", "");
+    let store = Store::open(&root).unwrap();
+    assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
+    assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn set_members_label_each_other_without_any_rows() {
     let root = temp_root("sibling");
     seed_store(&root);
     let store = Store::open(&root).unwrap();
-    // No binding rows at all: neither version wears the
-    // other's language. The block-level sibling layer
-    // that used to credit it (block-pair line, user
-    // ruling 2026-12-03 16:45) retired with the
-    // rows-only caliber (user ruling 2026-12-05) — the
-    // digest names real binding rows and nothing else.
-    assert_eq!(digest_entry(&store, "v-zh"), Vec::<String>::new());
-    assert_eq!(digest_entry(&store, "v-en"), Vec::<String>::new());
+    // No binding rows at all — and both versions are
+    // labeled, because they share the number 1.0.0:
+    // under the set model the shared number IS the
+    // binding, and the digest is computed from it.
+    assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
+    assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -420,126 +420,62 @@ fn page_side_hit(
     }
 }
 
-/// The languages bound to one page (`slot` = Some) or to a
-/// whole version's pages (`slot` = None) — the label set of
-/// the language-label-follows-bindings ruling (user ruling
-/// 2026-12-02): a language shows only when a real binding
-/// links this page / version to a page of that language.
-/// Both directions of a row count (the same read
-/// apply_main_swap makes: after a swap the stored rows run
-/// stage-ward); missing-translation marks are not bindings
-/// and never contribute. The version's own language is
-/// excluded (callers render it first, as the standing own
-/// label); the rest keep binding-creation order — the rows
-/// arrive in created_ms order from the bindings read.
-/// MERGE HOOKUP (batch45, both lines landed): in the
-/// FORWARD direction (this page is the anchor the binding
-/// is filed from) the language is the row's own
-/// attribution (`lang`) when set — a re-bind in #105
-/// re-files the row, and the anchor's labels follow the
-/// filing; while unset it falls back to the bound page's
-/// own (version) language, the pre-attribution read. On
-/// the VERSION face a stamp equal to the anchor version's
-/// own current language also counts as unset (verlabel
-/// round 3: the batch45 backfill froze such stamps before
-/// per-version marking existed — see the stamp read in
-/// the body). The
-/// REVERSE direction (this page is the bound-to end) keeps
-/// reading the far anchor's own (version) language — the
-/// attribution is the anchor side's filing, not the far
-/// page's mark. The VERSION face (slot = None) attributes
-/// a row to a version by PAGE ENTITY, not by the version
-/// id the row was filed under (verlabel round 2, see
-/// page_side_hit): rows never migrate on publish, so id
-/// matching showed the labels only on the filing version's
-/// card while the page face — reading the shown version —
-/// kept them. A version wears a row when either end's
-/// page entity sits in its page list; the core digest
-/// (Store::bound_langs_by_version) applies the same rule.
-/// The page face (Some(slot)) keeps the exact
-/// version-id + slot match for its row read. Callers re-sort the set by the global
-/// language priority list (sort_langs_by_priority); the
-/// core digest (Store::bound_langs_by_version) applies the
-/// same forward rule and keeps creation order. Rows are
-/// the ONLY source on both faces (user ruling 2026-12-05,
-/// retiring the 2026-12-03 block-pair display line): the
-/// block-level sibling pass on the version face and the
-/// block-level positional derivation on the page face are
-/// gone — a language the block merely HOLDS earns no
-/// label here, so a formalized foreign draft wears no
-/// bound labels until a real row binds it, exactly as
-/// #105's per-page state (page_bind_state) reads it.
+/// The languages bound to one version — the label set
+/// of the version-set model (user ruling 2026-12-05
+/// 15:56): a language shows when another version of the
+/// same module carries the SAME NUMBER as this one —
+/// set membership is the number, and the set is the
+/// binding. The members' own languages (each version's
+/// stamped language, its row's birth language standing
+/// in — `version_lang_raw`) are read off the frame
+/// detail's rendition rows, the version's own language
+/// excluded, each named once. An unnumbered version (a
+/// draft) belongs to no set and wears no labels.
+/// Page-binding rows play no part: they stopped
+/// defining membership when the set model landed, so
+/// the `bindings` argument is accepted only to keep
+/// the call sites' shape (they already hold the rows
+/// for the borrowing layer) and is never read; the
+/// `slot` argument is likewise vestigial — the page
+/// face and the version face are the same face now,
+/// because membership is per-version, not per-page.
+/// Callers re-sort the set by the global language
+/// priority list (sort_langs_by_priority); the core
+/// digest (Store::bound_langs_by_version) applies the
+/// same number rule.
 pub(super) fn bound_langs_of(
-    bindings: &[Value],
+    _bindings: &[Value],
     detail: &Value,
-    units: &[Value],
+    _units: &[Value],
     version_id: &str,
-    slot: Option<i64>,
+    _slot: Option<i64>,
 ) -> Vec<String> {
-    let own = version_lang_of(detail, units, version_id).unwrap_or_default();
-    // The version face's yardstick (slot = None): this
-    // version's page entity list from the frame detail.
-    // The page face (Some slot) never reads it — its match
-    // below stays version id + slot, exactly as before.
-    let page_ids: Option<Vec<String>> = match slot {
-        None => detail_version_page_ids(detail, version_id),
-        Some(_) => None,
-    };
-    let mut out: Vec<String> = Vec::new();
-    for b in bindings {
-        if s(b, "kind") == "missing" || i(b, "to_slot") < 0 {
-            continue;
+    let mut own_semver = String::new();
+    let mut own_lang = String::new();
+    let mut members: Vec<(String, String)> = Vec::new();
+    for row in rendition_rows(detail) {
+        for v in row
+            .working
+            .iter()
+            .chain(row.latest.iter())
+            .chain(row.versions.iter())
+        {
+            let lang = version_lang_raw(&row, v);
+            if s(v, "id") == version_id {
+                own_semver = s(v, "semver");
+                own_lang = lang.clone();
+            }
+            members.push((s(v, "semver"), lang));
         }
-        let (from_hit, to_hit) = match slot {
-            Some(sl) => (
-                s(b, "from_version_id") == version_id && i(b, "from_slot") == sl,
-                s(b, "to_version_id") == version_id && i(b, "to_slot") == sl,
-            ),
-            None => (
-                page_side_hit(b, "from_page_id", "from_version_id", version_id, &page_ids),
-                page_side_hit(b, "to_page_id", "to_version_id", version_id, &page_ids),
-            ),
-        };
-        let (far, filed) = if from_hit {
-            (s(b, "to_version_id"), s(b, "lang"))
-        } else if to_hit {
-            (s(b, "from_version_id"), String::new())
-        } else {
-            continue;
-        };
-        // verlabel round 3 (version face only): a filed
-        // stamp naming the anchor version's OWN current
-        // language carries no attribution — the batch45
-        // backfill stamped stock rows from the target
-        // rendition's birth language before per-version
-        // marking existed and never re-checked, so a row
-        // bound before its far version was marked keeps a
-        // stamp frozen at the anchor's language and reads
-        // as a same-language row forever. Read such a stamp
-        // as unstamped and resolve the far version's
-        // current language live. Stamps naming any other
-        // language — including a deliberate #105 rebind
-        // attribution — are read exactly as filed, and the
-        // page face (Some slot) keeps the plain filed read.
-        // A stamp frozen at the own language contributes
-        // nothing today (the exclusion below drops it), so
-        // this can only add labels, never remove one.
-        let stamp_counts = !filed.is_empty()
-            && !(slot.is_none() && lang_code_of(&filed) == lang_code_of(&own));
-        let lang = if stamp_counts {
-            filed
-        } else {
-            let Some(lang) = version_lang_of(detail, units, &far) else {
-                continue;
-            };
-            lang
-        };
-        // The exclusion / dedupe compare language CODES:
-        // the attribution is stored as a code while a
-        // rendition's lang may still carry a display name —
-        // compared raw, the same language in two forms
-        // would wear two labels (or its own label twice).
-        if lang_code_of(&lang) != lang_code_of(&own)
+    }
+    if own_semver.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (semver, lang) in members {
+        if semver == own_semver
+            && !lang.is_empty()
+            && lang_code_of(&lang) != lang_code_of(&own_lang)
             && !out.iter().any(|l| lang_code_of(l) == lang_code_of(&lang))
         {
             out.push(lang);
@@ -721,23 +657,20 @@ impl App {
 
 impl App {
     // ------------------------------------------------------------
-    // Bind panel (SPEC §5, bindPanelHtml @2751): --panel fill,
-    // 1px --line border, radius 6, 14px padding, directly below
-    // the wall. Title, a segctl language switch whose labels
-    // carry the bind status, the candidate grid (targetPagesFor
-    // = the target rendition's latest version's pages), and the
-    // action row. Candidate click follows tryPageBind: the
-    // already-bound candidate only reports; an occupied one
-    // goes through the move-confirm overlay; otherwise it binds
-    // — and the panel stays OPEN until the bind actually lands
-    // (it closes inside apply_page_binding, SPEC §5). When the
-    // page is marked missing for the language, the candidate
-    // area is replaced by the missing banner. When the target
-    // language has NO version yet, the candidates are generated
-    // from the source pages in the prototype's own form
-    // (targetPagesFor's no-target branch) — but a client
-    // binding must address a real target version, so clicking
-    // one only reports that; see the REPORT （差 15).
+    // Bind panel (version-set model, user ruling 2026-12-05
+    // 15:56): the old per-page pairing panel is retired. A
+    // language binds by VERSION: the selected language's
+    // representative version joins the shown version's set
+    // whole (same number), and leaves by taking a fresh
+    // number. The panel therefore shows one state per
+    // language — in the set / not in the set / no version —
+    // and one bind or unbind action for the selected
+    // language. It no longer offers page candidates, page
+    // occupation, move-bind confirmation, or a per-page
+    // missing mark: none of those are membership semantics
+    // under the set model. The panel state still carries the
+    // page it was opened from, but that page no longer
+    // chooses a counterpart; the whole version is the unit.
     // ------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
     pub(super) fn unit_bind_panel_ui(
@@ -753,18 +686,21 @@ impl App {
             return;
         };
         let version_id = s(&shown.version, "id");
+        let shown_semver = s(&shown.version, "semver");
         let page_count = i(&shown.version, "page_count").max(0) as usize;
         if panel.page >= page_count {
             st.bind_panel = None;
             return;
         }
-        let pi = panel.page;
         let lang = panel.lang.clone();
         let target = targets.iter().find(|t| t.lang == lang).cloned();
-        let cur_state = target.as_ref().map(|t| {
-            page_bind_state(&st.bindings, &version_id, pi, &s(&t.version, "id"))
-        });
-        let is_missing = matches!(cur_state, Some(PageBindState::Missing(_)));
+        let target_semver = target
+            .as_ref()
+            .map(|t| s(&t.version, "semver"))
+            .unwrap_or_default();
+        let in_set = !shown_semver.is_empty()
+            && !target_semver.is_empty()
+            && target_semver == shown_semver;
         ui.add_space(12.0);
         egui::Frame::NONE
             .fill(palette_color(PANEL_BG))
@@ -772,18 +708,21 @@ impl App {
             .corner_radius(6)
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
+                let title = if shown_semver.is_empty() {
+                    "当前草稿 · 绑定其他语言版本（整版入集）".to_string()
+                } else {
+                    format!("版本 {shown_semver} · 绑定其他语言版本（整版入集）")
+                };
+                ui.label(egui::RichText::new(title).size(15.0).strong());
+                ui.add_space(6.0);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "第 {} 页「{}」· 绑定其他语言的对应页",
-                        pi + 1,
-                        page_title(&shown.version, pi)
-                    ))
-                    .size(15.0)
-                    .strong(),
+                    egui::RichText::new(
+                        "绑定按版本整体入集：目标版本的全部页面就是该语言清单，页数可以不同，不再逐页配对。",
+                    )
+                    .size(12.5)
+                    .color(palette_color(TEXT_WEAK)),
                 );
                 ui.add_space(10.0);
-                // .segctl: --panel2 container, 2px inset, buttons
-                // 26px tall; the selected one steps to --panel3.
                 egui::Frame::NONE
                     .fill(palette_color(HOVER_BG))
                     .stroke(egui::Stroke::new(1.0, palette_color(SEPARATOR)))
@@ -795,21 +734,20 @@ impl App {
                             ui.spacing_mut().button_padding = egui::vec2(12.0, 0.0);
                             for code in lang_codes {
                                 let suffix = match targets.iter().find(|t| &t.lang == code) {
-                                    Some(t) => match page_bind_state(
-                                        &st.bindings,
-                                        &version_id,
-                                        pi,
-                                        &s(&t.version, "id"),
-                                    ) {
-                                        PageBindState::Bound(b) => {
-                                            format!(" · 已绑第 {} 页", i(&b, "to_slot") + 1)
+                                    Some(t) => {
+                                        let semver = s(&t.version, "semver");
+                                        if !shown_semver.is_empty()
+                                            && !semver.is_empty()
+                                            && semver == shown_semver
+                                        {
+                                            " · 已入集"
+                                        } else {
+                                            " · 未入集"
                                         }
-                                        PageBindState::Missing(_) => " · 缺译".to_string(),
-                                        PageBindState::Unbound => String::new(),
-                                    },
-                                    None => String::new(),
+                                    }
+                                    None => " · 无版本",
                                 };
-                                let active = *code == lang;
+                                let active = code == &lang;
                                 let btn = egui::Button::new(
                                     egui::RichText::new(format!(
                                         "{}{}",
@@ -840,181 +778,88 @@ impl App {
                             }
                         });
                     });
-                if is_missing {
-                    ui.add_space(10.0);
-                    egui::Frame::NONE
-                        .fill(CHIP_ORANGE_BG)
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            palette_color(CHIP_ORANGE_FG),
-                        ))
-                        .corner_radius(6)
-                        .inner_margin(egui::Margin {
-                            left: 12,
-                            right: 12,
-                            top: 10,
-                            bottom: 10,
-                        })
-                        .show(ui, |ui| {
+                ui.add_space(12.0);
+                match &target {
+                    Some(t) => {
+                        let target_pages = i(&t.version, "page_count").max(0);
+                        let target_label = if target_semver.is_empty() {
+                            "草稿（未定号）".to_string()
+                        } else {
+                            format!("版本 {target_semver}")
+                        };
+                        let state = if in_set {
+                            "已与当前版本同号入集"
+                        } else {
+                            "尚未入集"
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · 共 {} 页 · {}",
+                                target_label,
+                                target_pages,
+                                state
+                            ))
+                            .size(13.5)
+                            .strong(),
+                        );
+                        if s(&t.version, "status") == "draft"
+                            || s(&t.version, "status") == "working"
+                        {
+                            ui.add_space(4.0);
                             ui.label(
-                                egui::RichText::new("已标缺译 / 无对应页")
-                                    .size(13.0)
-                                    .strong(),
+                                egui::RichText::new(
+                                    "入集时将先把该草稿转正，并直接采用当前版本的号。",
+                                )
+                                .size(12.5)
+                                .color(palette_color(TEXT_WEAK)),
                             );
-                        });
-                } else {
-                    // Candidate grid: .bind-cands (prototype
-                    // @687), repeat(auto-fill, minmax(170px, 1fr)),
-                    // gap 8 — column count derived from the width
-                    // with the same minmax semantics, rows laid
-                    // out explicitly, card height following
-                    // the wrapped text （差 28).
-                    let saved_spacing = ui.spacing().item_spacing;
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-                    let avail_w = ui.available_width();
-                    let cols = (((avail_w + 8.0) / (170.0 + 8.0)).floor() as usize).max(1);
-                    let card_w = (avail_w - (cols - 1) as f32 * 8.0) / cols as f32;
-                    ui.add_space(10.0);
-                    match &target {
-                        Some(t) => {
-                            let target_id = s(&t.version, "id");
-                            let cand_pages = i(&t.version, "page_count").max(0) as usize;
-                            for row_start in (0..cand_pages).step_by(cols) {
-                                ui.horizontal(|ui| {
-                                    for ci in row_start..(row_start + cols).min(cand_pages) {
-                                        self.bind_candidate_ui(
-                                            ui, st, shown, t, &target_id, pi, ci, card_w,
-                                            acts,
-                                        );
-                                    }
-                                });
-                            }
                         }
-                        None => {
-                            // No version in this language yet:
-                            // the prototype generates candidates
-                            // from the SOURCE pages. They render
-                            // in the same form; a click reports
-                            // the honest state, because a client
-                            // binding must address a real target
-                            // version （差 15, REPORT).
-                            for row_start in (0..page_count).step_by(cols) {
-                                ui.horizontal(|ui| {
-                                    for ci in row_start..(row_start + cols).min(page_count) {
-                                        // Same .bind-cand form as the
-                                        // real candidates, height
-                                        // following the wrapped text
-                                        // （差 28).
-                                        let painter = ui.painter().clone();
-                                        let wrap_w = (card_w - 20.0).max(40.0);
-                                        let g1 = painter.layout(
-                                            format!(
-                                                "第 {} 页 · {}",
-                                                ci + 1,
-                                                page_title(&shown.version, ci)
-                                            ),
-                                            egui::FontId::new(
-                                                13.0,
-                                                egui::FontFamily::Proportional,
-                                            ),
-                                            palette_color(TEXT_MAIN),
-                                            wrap_w,
-                                        );
-                                        let g2 = painter.layout(
-                                            page_desc(&shown.version, ci),
-                                            egui::FontId::new(
-                                                11.5,
-                                                egui::FontFamily::Proportional,
-                                            ),
-                                            palette_color(TEXT_FAINT),
-                                            wrap_w,
-                                        );
-                                        let card_h =
-                                            9.0 + g1.size().y + 3.0 + g2.size().y + 9.0;
-                                        let (rect, resp) = ui.allocate_exact_size(
-                                            egui::vec2(card_w, card_h),
-                                            egui::Sense::click(),
-                                        );
-                                        let (fill, stroke) = if resp.hovered() {
-                                            (
-                                                palette_color(PANEL_BG),
-                                                egui::Stroke::new(1.5, ACCENT),
-                                            )
-                                        } else {
-                                            (
-                                                palette_color(PANEL_BG),
-                                                egui::Stroke::new(1.5, palette_color(LINE_34)),
-                                            )
-                                        };
-                                        painter.rect_filled(rect, 6.0, fill);
-                                        painter.rect_stroke(
-                                            rect,
-                                            6.0,
-                                            stroke,
-                                            egui::StrokeKind::Inside,
-                                        );
-                                        let g1_h = g1.size().y;
-                                        painter.galley(
-                                            egui::pos2(rect.min.x + 10.0, rect.min.y + 9.0),
-                                            g1,
-                                            palette_color(TEXT_MAIN),
-                                        );
-                                        painter.galley(
-                                            egui::pos2(
-                                                rect.min.x + 10.0,
-                                                rect.min.y + 9.0 + g1_h + 3.0,
-                                            ),
-                                            g2,
-                                            palette_color(TEXT_FAINT),
-                                        );
-                                        if resp.clicked() {
-                                            self.msg = format!(
-                                                "尚无{}版本，暂时没有可绑定的对应页。",
-                                                lang_display_name(&lang)
-                                            );
-                                        }
-                                    }
-                                });
-                            }
+                        if shown_semver.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "当前版本尚未定号，入集时将先转正定号。",
+                                )
+                                .size(12.5)
+                                .color(palette_color(TEXT_WEAK)),
+                            );
                         }
                     }
-                    ui.spacing_mut().item_spacing = saved_spacing;
+                    None => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "尚无{}版本，暂时没有可入集的版本。",
+                                lang_display_name(&lang)
+                            ))
+                            .size(13.5)
+                            .strong(),
+                        );
+                    }
                 }
-                // .bind-acts: the row under the candidates.
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if let Some(PageBindState::Bound(b)) = &cur_state {
-                        if btn_default(ui, &format!("解绑{}", lang_display_name(&lang)))
+                    if let Some(t) = &target {
+                        let target_id = s(&t.version, "id");
+                        if in_set {
+                            if btn_default(
+                                ui,
+                                &format!("解绑{}版本（出集）", lang_display_name(&lang)),
+                            )
                             .clicked()
-                        {
-                            acts.push(DetailAct::Unbind {
-                                binding_id: s(b, "id"),
-                                ok_msg: format!(
-                                    "已解绑：第 {} 页 · {}",
-                                    pi + 1,
-                                    lang_display_name(&lang)
-                                ),
-                            });
-                        }
-                    }
-                    if is_missing {
-                        if btn_default(ui, "取消缺译标记").clicked() {
-                            if let Some(PageBindState::Missing(b)) = &cur_state {
-                                acts.push(DetailAct::Unbind {
-                                    binding_id: s(b, "id"),
-                                    ok_msg: format!(
-                                        "已取消缺译标记（第 {} 页）。",
-                                        pi + 1
-                                    ),
+                            {
+                                acts.push(DetailAct::UnbindVersionSet {
+                                    target_version_id: target_id,
                                 });
                             }
-                        }
-                    } else if let Some(t) = &target {
-                        if btn_default(ui, "标缺译 / 无对应页").clicked() {
-                            acts.push(DetailAct::MarkMissing {
-                                from_version_id: version_id.clone(),
-                                from_slot: pi as i64,
-                                to_version_id: s(&t.version, "id"),
+                        } else if btn_default(
+                            ui,
+                            &format!("绑入{}版本（整版入集）", lang_display_name(&lang)),
+                        )
+                        .clicked()
+                        {
+                            acts.push(DetailAct::BindVersionSet {
+                                target_version_id: target_id,
+                                anchor_version_id: version_id.clone(),
                             });
                         }
                     }
@@ -1023,114 +868,6 @@ impl App {
                     }
                 });
             });
-    }
-
-    /// One real candidate card of the bind panel (the target
-    /// rendition's latest version's pages): current binding in
-    /// accent on accent-soft, occupation noted on the second
-    /// line — whose text is the candidate page's own 说明，
-    /// falling back to the SOURCE page's 说明 when the target
-    /// page has none (prototype targetPagesFor: cp.d || p.d).
-    #[allow(clippy::too_many_arguments)]
-    fn bind_candidate_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        st: &UnitState,
-        shown: &UnitVersion,
-        target: &UnitVersion,
-        target_id: &str,
-        pi: usize,
-        ci: usize,
-        card_w: f32,
-        acts: &mut Vec<DetailAct>,
-    ) {
-        let cand = PageBindingRequest {
-            unit_id: st.unit_id.clone(),
-            from_version_id: s(&shown.version, "id"),
-            from_slot: pi as i64,
-            to_version_id: target_id.to_string(),
-            to_slot: ci as i64,
-        };
-        let is_cur = exact_binding(&st.bindings, &cand).is_some();
-        let owner = occupied_binding(&st.bindings, &cand).map(|b| i(&b, "from_slot"));
-        // .bind-cand: 2px --line border (the current one accent
-        // on accent-soft), radius 6, 9/10 padding, two lines —
-        // and the card's height FOLLOWS the wrapped text
-        // (DIFFERENCES 差 28): both lines are laid out with
-        // wrapping at the inner width and the card is as tall
-        // as they need, never a fixed 58 with overflow.
-        let painter = ui.painter().clone();
-        let wrap_w = (card_w - 20.0).max(40.0);
-        let line1 = format!("第 {} 页 · {}", ci + 1, page_title(&target.version, ci));
-        let g1 = painter.layout(
-            line1,
-            egui::FontId::new(13.0, egui::FontFamily::Proportional),
-            palette_color(TEXT_MAIN),
-            wrap_w,
-        );
-        let cand_desc = page_desc(&target.version, ci);
-        let mut line2 = if cand_desc.is_empty() {
-            page_desc(&shown.version, ci)
-        } else {
-            cand_desc
-        };
-        if is_cur {
-            line2.push_str(" · 当前绑定");
-        } else if let Some(owner_slot) = owner {
-            line2.push_str(&format!(
-                " · 已绑在中文第 {} 页，点选将移动绑定",
-                owner_slot + 1
-            ));
-        }
-        let g2 = painter.layout(
-            line2,
-            egui::FontId::new(11.5, egui::FontFamily::Proportional),
-            palette_color(TEXT_FAINT),
-            wrap_w,
-        );
-        let card_h = 9.0 + g1.size().y + 3.0 + g2.size().y + 9.0;
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
-        let hovered = resp.hovered();
-        let (fill, stroke) = if is_cur {
-            (SEL_BG, egui::Stroke::new(1.5, ACCENT))
-        } else if hovered {
-            (palette_color(PANEL_BG), egui::Stroke::new(1.5, ACCENT))
-        } else {
-            (
-                palette_color(PANEL_BG),
-                egui::Stroke::new(1.5, palette_color(LINE_34)),
-            )
-        };
-        painter.rect_filled(rect, 6.0, fill);
-        painter.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
-        let g1_h = g1.size().y;
-        painter.galley(
-            egui::pos2(rect.min.x + 10.0, rect.min.y + 9.0),
-            g1,
-            palette_color(TEXT_MAIN),
-        );
-        painter.galley(
-            egui::pos2(rect.min.x + 10.0, rect.min.y + 9.0 + g1_h + 3.0),
-            g2,
-            palette_color(TEXT_FAINT),
-        );
-        if resp.clicked() {
-            if is_cur {
-                self.msg = format!(
-                    "第 {} 页已经绑在{}第 {} 页上了。",
-                    pi + 1,
-                    lang_display_name(&target.lang),
-                    ci + 1
-                );
-            } else {
-                // The panel is NOT closed here: it closes when
-                // the bind lands (apply_page_binding) or when
-                // the user 收起s it — an occupied candidate's
-                // confirm overlay must find it still open
-                // underneath (SPEC §5).
-                acts.push(DetailAct::Bind(cand));
-            }
-        }
     }
 }
 
@@ -1596,6 +1333,98 @@ impl App {
         }
     }
 
+    /// Version-set bind from a client face (version-set
+    /// model, user ruling 2026-12-05 15:56): the target
+    /// version joins the anchor version's set WHOLE. The
+    /// anchor formalizes first when it is still a draft;
+    /// a draft target then formalizes through the matched
+    /// channel, which puts the anchor's number on it —
+    /// that number change IS the join. A published target
+    /// whose number still differs goes through the core
+    /// bind route, which renumbers it onto the anchor's
+    /// number and records the move in the renumber ledger.
+    /// No page pairing row is written at any step.
+    pub(super) fn bind_version_into_set_ui(
+        &mut self,
+        unit_id: &str,
+        target_version_id: &str,
+        anchor_version_id: &str,
+    ) {
+        if target_version_id == anchor_version_id {
+            self.msg = "目标版本就是当前版本，无需入集。".into();
+            return;
+        }
+        let Some(anchor_num) =
+            self.formalize_bind_version(unit_id, anchor_version_id, None, None)
+        else {
+            return;
+        };
+        if anchor_num.is_empty() {
+            self.msg = "锚点版本尚未定号，无法绑定入集。".into();
+            return;
+        }
+        let Some(target_num) = self.formalize_bind_version(
+            unit_id,
+            target_version_id,
+            Some((unit_id, anchor_version_id)),
+            Some(&anchor_num),
+        ) else {
+            return;
+        };
+        if target_num != anchor_num {
+            if let Err(error) = self.call_work(
+                "POST",
+                &format!("/v1/units/{unit_id}/versions/{target_version_id}/bind"),
+                Some(json!({ "anchor_version_id": anchor_version_id })),
+            ) {
+                self.msg = format!("入集失败：{error}");
+                return;
+            }
+        }
+        let lang = self.target_lang_name(unit_id, anchor_version_id, target_version_id);
+        self.msg = format!("已绑定：{lang}版本已整版入集（同号 {anchor_num}）。");
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id == unit_id {
+                st.bind_panel = None;
+            }
+        }
+        self.reload_unit_detail_if_open(unit_id);
+        self.changed(Change::Units);
+    }
+
+    /// Version-set unbind from a client face: the named
+    /// version leaves its set by taking a fresh
+    /// module-unique number (core
+    /// `unbind_version_from_set`); the set keeps the old
+    /// number, and no page pairing row is touched.
+    pub(super) fn unbind_version_from_set_ui(&mut self, unit_id: &str, version_id: &str) {
+        match self.call_work(
+            "POST",
+            &format!("/v1/units/{unit_id}/versions/{version_id}/unbind"),
+            None,
+        ) {
+            Ok(resp) => {
+                let new_num = resp
+                    .get("version")
+                    .map(|v| s(v, "semver"))
+                    .unwrap_or_default();
+                self.msg = if new_num.is_empty() {
+                    "已解绑：该版本已出集。".into()
+                } else {
+                    format!("已解绑：该版本已出集，新号 {new_num}。")
+                };
+                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                    if st.unit_id == unit_id {
+                        st.bind_panel = None;
+                    }
+                }
+                self.reload_unit_detail_if_open(unit_id);
+                self.changed(Change::Units);
+            }
+            Err(error) => self.msg = format!("出集失败：{error}"),
+        }
+    }
+
     /// The unit's current binding rows, through the same
     /// call_work channel every binding write uses.
     pub(super) fn fetch_page_bindings(&mut self, unit_id: &str) -> Result<Vec<Value>, String> {
@@ -1865,38 +1694,42 @@ mod tests {
     }
 
     #[test]
-    fn page_face_labels_come_from_rows_only() {
-        // No #105 click has happened, so the bindings read
-        // is empty: under the rows-only caliber (user
-        // ruling 2026-12-05, retiring the block-pair
-        // display line) NO page wears a foreign label —
-        // the block merely HOLDING a published English
-        // version pairs nothing by slot any more, and the
-        // draft-only Japanese line earns nothing either.
-        // The version face reads the same way: no sibling
-        // pass credits the block's other versions.
+    fn labels_come_from_the_set_number_not_rows() {
+        // The absorbed fixture (zh 1.0.0, en 2.0.0, ja
+        // draft): the English version stands in the block
+        // under a DIFFERENT number, so it is in no set
+        // with the Chinese version and no face wears a
+        // label — and a pairing row changes nothing,
+        // because rows no longer label anything.
         let detail = absorbed_block_detail();
         for slot in 0..3 {
             let langs = bound_langs_of(&[], &detail, &[], "v-zh", Some(slot));
             assert!(
                 langs.is_empty(),
-                "slot {slot} wears no label without a row: {langs:?}"
+                "slot {slot} wears no label across numbers: {langs:?}"
             );
         }
-        let face = bound_langs_of(&[], &detail, &[], "v-zh", None);
+        let bindings = vec![json!({
+            "id": "b",
+            "from_version_id": "v-zh",
+            "from_slot": 0,
+            "to_version_id": "v-en",
+            "to_slot": 0,
+            "lang": "en"
+        })];
+        let face = bound_langs_of(&bindings, &detail, &[], "v-zh", None);
         assert!(
             face.is_empty(),
-            "the version face wears no sibling label: {face:?}"
+            "a row alone labels nothing under the set model: {face:?}"
         );
     }
 
     #[test]
-    fn page_face_labels_stop_where_the_rows_stop() {
-        // One explicit row binds slot 0 only: that page
-        // wears the label, the later pages wear nothing —
-        // a published counterpart with fewer pages no
-        // longer extends (or bounds) the label set by
-        // position.
+    fn set_member_wears_labels_without_any_row() {
+        // zh 1.0.0 + en 1.0.0: same number, one set — both
+        // faces wear each other's language with NO row
+        // anywhere; the page face and the version face
+        // agree, because membership is per-version.
         let detail = json!({"renditions": [
             {"rendition": {"id": "r-zh", "lang": "zh"}, "versions": [
                 {"id": "v-zh", "status": "normal", "semver": "1.0.0", "page_count": 4}
@@ -1905,153 +1738,74 @@ mod tests {
                 {"id": "v-en", "status": "normal", "semver": "1.0.0", "page_count": 2}
             ]}
         ]});
-        let bindings = vec![json!({
-            "id": "b",
-            "from_version_id": "v-zh",
-            "from_slot": 0,
-            "to_version_id": "v-en",
-            "to_slot": 0,
-            "lang": "en"
-        })];
-        let first = bound_langs_of(&bindings, &detail, &[], "v-zh", Some(0));
+        for slot in 0..4 {
+            let langs = bound_langs_of(&[], &detail, &[], "v-zh", Some(slot));
+            assert_eq!(
+                langs.iter().filter(|l| lang_code_of(l) == "en").count(),
+                1,
+                "slot {slot} wears the set label exactly once: {langs:?}"
+            );
+        }
+        let back = bound_langs_of(&[], &detail, &[], "v-en", None);
         assert!(
-            first.iter().any(|l| lang_code_of(l) == "en"),
-            "the bound page wears its row's label: {first:?}"
-        );
-        for slot in 1..4 {
-            let langs = bound_langs_of(&bindings, &detail, &[], "v-zh", Some(slot));
-            assert!(
-                langs.is_empty(),
-                "slot {slot} has no row and wears no label: {langs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn page_face_missing_mark_is_not_a_label() {
-        // A missing-translation mark is not a binding: it
-        // contributes no label on its own page — and with
-        // the positional derivation retired there is no
-        // derived label left for it to veto, so the
-        // unmarked pages wear nothing either.
-        let detail = absorbed_block_detail();
-        let bindings = vec![json!({
-            "id": "m",
-            "from_version_id": "v-zh",
-            "from_slot": 1,
-            "to_version_id": "v-en",
-            "to_slot": -1,
-            "kind": "missing",
-            "lang": "en"
-        })];
-        for slot in 0..3 {
-            let langs = bound_langs_of(&bindings, &detail, &[], "v-zh", Some(slot));
-            assert!(
-                langs.is_empty(),
-                "slot {slot} wears no label off a mark: {langs:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn page_face_row_label_appears_exactly_once() {
-        // An explicit row (the #105 click) names English
-        // for this page: the label set holds it exactly
-        // once — the row read is the only source now.
-        let detail = absorbed_block_detail();
-        let bindings = vec![json!({
-            "id": "b",
-            "from_version_id": "v-zh",
-            "from_slot": 0,
-            "to_version_id": "v-en",
-            "to_slot": 0,
-            "lang": "en"
-        })];
-        let langs = bound_langs_of(&bindings, &detail, &[], "v-zh", Some(0));
-        assert_eq!(
-            langs.iter().filter(|l| lang_code_of(l) == "en").count(),
-            1,
-            "the row's label stands exactly once: {langs:?}"
+            back.iter().any(|l| lang_code_of(l) == "zh"),
+            "the English member wears Chinese back: {back:?}"
         );
     }
 
     #[test]
-    fn formalized_foreign_version_wears_no_labels_until_a_row_binds_it() {
-        // The 2026-12-05 regression: a Chinese block with
-        // several published versions and an English
-        // version that has just been formalized (formalize
-        // writes no binding rows — on this face it is
-        // simply a published English version standing in
-        // the block). No page of any Chinese version may
-        // wear an English label, and no version face may
-        // wear a sibling label, until a real row binds a
-        // pair; the one bound pair then labels exactly its
-        // own two versions.
+    fn formalized_foreign_version_labels_by_its_number() {
+        // A Chinese block with several published versions
+        // and an English version that formalized taking
+        // 1.0.0: only v-zh1 (the 1.0.0 holder) is its set
+        // mate — it alone wears the English label, the
+        // English version wears Chinese back, and the
+        // other Chinese versions wear nothing. No rows
+        // are involved at any point.
         let detail = json!({"renditions": [
             {"rendition": {"id": "r-zh", "lang": "zh"}, "versions": [
-                {"id": "v-zh1", "status": "normal", "semver": "1.0.0", "page_count": 2,
-                 "pages": [{"id": "pg-zh1a"}, {"id": "pg-zh1b"}]},
-                {"id": "v-zh2", "status": "normal", "semver": "2.0.0", "page_count": 2,
-                 "pages": [{"id": "pg-zh2a"}, {"id": "pg-zh2b"}]},
-                {"id": "v-zh3", "status": "normal", "semver": "3.0.0", "page_count": 2,
-                 "pages": [{"id": "pg-zh3a"}, {"id": "pg-zh3b"}]}
+                {"id": "v-zh1", "status": "normal", "semver": "1.0.0", "page_count": 2},
+                {"id": "v-zh2", "status": "normal", "semver": "2.0.0", "page_count": 2},
+                {"id": "v-zh3", "status": "normal", "semver": "3.0.0", "page_count": 2}
             ]},
             {"rendition": {"id": "r-en", "lang": "en"}, "versions": [
-                {"id": "v-en", "status": "normal", "semver": "1.0.0", "page_count": 2,
-                 "pages": [{"id": "pg-ena"}, {"id": "pg-enb"}]}
+                {"id": "v-en", "status": "normal", "semver": "1.0.0", "page_count": 2}
             ]}
         ]});
-        for vid in ["v-zh1", "v-zh2", "v-zh3"] {
-            for slot in 0..2 {
-                let langs = bound_langs_of(&[], &detail, &[], vid, Some(slot));
-                assert!(
-                    langs.is_empty(),
-                    "{vid} page {slot} wears no label before any row: {langs:?}"
-                );
-            }
+        let mate = bound_langs_of(&[], &detail, &[], "v-zh1", None);
+        assert!(
+            mate.iter().any(|l| lang_code_of(l) == "en"),
+            "the number mate wears English: {mate:?}"
+        );
+        let back = bound_langs_of(&[], &detail, &[], "v-en", None);
+        assert!(
+            back.iter().any(|l| lang_code_of(l) == "zh"),
+            "the English version wears Chinese back: {back:?}"
+        );
+        for vid in ["v-zh2", "v-zh3"] {
             let face = bound_langs_of(&[], &detail, &[], vid, None);
             assert!(
                 face.is_empty(),
-                "{vid} wears no sibling label before any row: {face:?}"
+                "{vid} stays unlabeled — only the set mate labels: {face:?}"
             );
         }
-        // One real row: v-zh2 page 0 <-> v-en page 0.
-        let bindings = vec![json!({
-            "id": "b",
-            "from_version_id": "v-zh2",
-            "from_slot": 0,
-            "from_page_id": "pg-zh2a",
-            "to_version_id": "v-en",
-            "to_slot": 0,
-            "to_page_id": "pg-ena",
-            "lang": "en"
-        })];
-        let bound_page = bound_langs_of(&bindings, &detail, &[], "v-zh2", Some(0));
+    }
+
+    #[test]
+    fn unnumbered_version_wears_no_labels() {
+        // The absorbed fixture's Japanese draft carries no
+        // number: it belongs to no set, wears no labels,
+        // and lends none.
+        let detail = absorbed_block_detail();
+        let face = bound_langs_of(&[], &detail, &[], "v-ja-draft", None);
         assert!(
-            bound_page.iter().any(|l| lang_code_of(l) == "en"),
-            "the bound page wears the English label: {bound_page:?}"
+            face.is_empty(),
+            "a draft wears no set labels: {face:?}"
         );
-        let unbound_page = bound_langs_of(&bindings, &detail, &[], "v-zh2", Some(1));
+        let zh = bound_langs_of(&[], &detail, &[], "v-zh", None);
         assert!(
-            unbound_page.is_empty(),
-            "the unbound page of the same version wears nothing: {unbound_page:?}"
+            !zh.iter().any(|l| lang_code_of(l) == "ja"),
+            "the draft lends no label either: {zh:?}"
         );
-        let face2 = bound_langs_of(&bindings, &detail, &[], "v-zh2", None);
-        assert!(
-            face2.iter().any(|l| lang_code_of(l) == "en"),
-            "the bound version's card wears English: {face2:?}"
-        );
-        let face_en = bound_langs_of(&bindings, &detail, &[], "v-en", None);
-        assert!(
-            face_en.iter().any(|l| lang_code_of(l) == "zh"),
-            "the English version's card wears Chinese back: {face_en:?}"
-        );
-        for vid in ["v-zh1", "v-zh3"] {
-            let face = bound_langs_of(&bindings, &detail, &[], vid, None);
-            assert!(
-                face.is_empty(),
-                "{vid} stays unlabeled — only the bound pair labels: {face:?}"
-            );
-        }
     }
 }

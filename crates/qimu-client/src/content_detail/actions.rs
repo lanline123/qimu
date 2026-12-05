@@ -17,6 +17,17 @@ pub(crate) enum DetailAct {
         from_slot: i64,
         to_version_id: String,
     },
+    /// Version-set bind: the target version joins the shown
+    /// (anchor) version's set whole, by number.
+    BindVersionSet {
+        target_version_id: String,
+        anchor_version_id: String,
+    },
+    /// Version-set unbind: the target version leaves its set
+    /// by taking a fresh module-unique number.
+    UnbindVersionSet {
+        target_version_id: String,
+    },
     /// A numbered draft's publish (its card's inline input).
     PublishDraft {
         version_id: String,

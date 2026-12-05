@@ -26,6 +26,35 @@ impl Store {
         }
     }
 
+    /// Reorder a version-set MEMBER version's pages in
+    /// place (the #105 rail drag, version-set model,
+    /// user ruling 2026-12-05 15:56): the rail shows the
+    /// member version's page list, and dragging sorts
+    /// THAT list — the new order persists as the
+    /// version's own page order, so the set's
+    /// presentation follows at once. This differs from
+    /// the governed entry above (the #101 wall, where a
+    /// published version's drag seeds a working draft):
+    /// the rail drag is a list-ordering act on the set,
+    /// not a content edit, so it lands on the member
+    /// version itself, published or not. The write is
+    /// the draft path's own machinery
+    /// (`reorder_pages_in_place`) without its
+    /// draft-only gate.
+    pub fn reorder_member_pages(
+        &self,
+        version_id: &str,
+        page_ids: &[String],
+    ) -> SResult<VersionRec> {
+        let ver = self.get_version(version_id)?;
+        match ver.status.as_str() {
+            "draft" | "working" | "normal" => {
+                self.reorder_pages_in_place(&ver, page_ids)
+            }
+            _ => Err("该版本不可调整页序".into()),
+        }
+    }
+
     /// Insert the pages of `fragment` into a DRAFT version's
     /// page sequence at `at` (clamped to the sequence; the
     /// paste channel's landing, phase 1 of the paste/insert

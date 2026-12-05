@@ -394,10 +394,13 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
     fn version_sql(
         id: &str,
         rendition: &str,
+        semver: &str,
         created_ms: i64,
         pages: &[&str],
         lang: &str,
     ) -> String {
+        let (maj, rest) = semver.split_once('.').unwrap();
+        let (min, pat) = rest.split_once('.').unwrap();
         let pages_json: Vec<String> = pages
             .iter()
             .map(|p| {
@@ -405,7 +408,7 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
             })
             .collect();
         format!(
-            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES('{id}', '{rendition}', '1.0.0', 1, 0, 0, 1, 'tester', '', {created_ms}, '', {}, '[{}]', 'normal', '{lang}');",
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES('{id}', '{rendition}', '{semver}', {maj}, {min}, {pat}, 1, 'tester', '', {created_ms}, '', {}, '[{}]', 'normal', '{lang}');",
             pages.len(),
             pages_json.join(",")
         )
@@ -422,9 +425,9 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
              {}
              {}
              {}",
-            version_sql("v-zh", "r-zh", 1, &["pg_1", "pg_2"], "zh"),
-            version_sql("v-en", "r-en", 2, &["pg_1e", "pg_2e"], "en"),
-            version_sql("v-ja", "r-ja", 3, &["pg_1j"], "ja"),
+            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_1", "pg_2"], "zh"),
+            version_sql("v-en", "r-en", "2.0.0", 2, &["pg_1e", "pg_2e"], "en"),
+            version_sql("v-ja", "r-ja", "3.0.0", 3, &["pg_1j"], "ja"),
         ))
         .unwrap();
         drop(conn);
@@ -436,11 +439,10 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
         follow_latest: false,
     };
 
-    // No bindings anywhere: switching zh -> en is
-    // MISSING with no home — the retired positional
-    // derivation would have paired the same-block rows.
-    // (The version's binding set is itself alone, so
-    // the base fallback has nothing to offer either.)
+    // No shared numbers anywhere (1.0.0 / 2.0.0 /
+    // 3.0.0 stand apart): switching zh -> en is MISSING
+    // with no home. (The version's set is itself alone,
+    // so the base fallback has nothing to offer either.)
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     assert_eq!(out.entries[0].state, "missing");
     assert!(
@@ -450,10 +452,10 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
     );
     assert_eq!(out.available_langs, vec!["zh".to_string()]);
 
-    // Bind zh <-> en page by page: both directions
-    // switch as bound.
-    store.add_page_binding("u1", "v-zh", 0, "v-en", 0, "manual", "tester").unwrap();
-    store.add_page_binding("u1", "v-zh", 1, "v-en", 1, "manual", "tester").unwrap();
+    // Bind en into zh's set (the version takes the
+    // set's number): both directions switch as bound.
+    store.bind_version_into_set("u1", "v-en", "v-zh").unwrap();
+    assert_eq!(store.get_version("v-en").unwrap().semver, "1.0.0");
     let out = store.lang_switch_resolve(&[item("v-zh")], "en");
     assert_eq!(out.entries[0].state, "bound");
     assert_eq!(out.entries[0].home.as_ref().unwrap().version_id, "v-en");
@@ -461,13 +463,14 @@ fn bound_pair_switches_unbound_pair_does_not_and_base_fallback_names_the_base() 
     assert_eq!(back.entries[0].state, "bound");
     assert_eq!(back.entries[0].home.as_ref().unwrap().version_id, "v-zh");
 
-    // Bind ja into the set (one page): the set is now
-    // {v-zh, v-en, v-ja}. A language with no member (fr)
-    // falls back to the set's BASE version — v-zh, the
-    // earliest in the default base order — presented as
-    // a missing result carrying the base home, its entry
-    // locked to the base, its pairs marked missing.
-    store.add_page_binding("u1", "v-zh", 0, "v-ja", 0, "manual", "tester").unwrap();
+    // Bind ja into the set the same way: the set is
+    // now {v-zh, v-en, v-ja}. A language with no member
+    // (fr) falls back to the set's BASE version — v-zh,
+    // the earliest in the default base order —
+    // presented as a missing result carrying the base
+    // home, its entry locked to the base, its pairs
+    // marked missing.
+    store.bind_version_into_set("u1", "v-ja", "v-zh").unwrap();
     let out = store.lang_switch_resolve(&[item("v-en")], "fr");
     let r = &out.entries[0];
     assert_eq!(r.state, "missing");

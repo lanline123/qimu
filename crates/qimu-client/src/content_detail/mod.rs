@@ -204,5 +204,46 @@ mod tests {
         let using = row_using_version(&row, &uk_order()).expect("published row");
         assert_eq!(s(&using, "id"), "zh1");
     }
+
+    // ---- module-global in-use (user ruling 2026-12-05
+    // 16:06): the pick is ONE version for the whole
+    // module, however many rendition rows it spans ----
+
+    // Key ① across rows: a higher foreign number on
+    // another row never displaces the priority language.
+    #[test]
+    fn unit_using_is_global_across_rows() {
+        let rows = vec![
+            uk_row(vec![uk_ver("zh1", "1.0.0", "normal", "zh")], None),
+            uk_row(vec![uk_ver("en9", "9.0.0", "normal", "en")], None),
+        ];
+        let using = unit_using_version(&rows, &uk_order()).expect("published module");
+        assert_eq!(s(&using, "id"), "zh1");
+    }
+
+    // Key ② across rows: a use marker stored on ANOTHER
+    // row, naming a published version of the top
+    // language, governs the module's one pick.
+    #[test]
+    fn unit_using_marker_in_another_row_governs() {
+        let rows = vec![
+            uk_row(vec![uk_ver("zh2", "2.0.0", "normal", "zh")], None),
+            uk_row(vec![uk_ver("zh1", "1.0.0", "normal", "zh")], Some("zh1")),
+        ];
+        let using = unit_using_version(&rows, &uk_order()).expect("published module");
+        assert_eq!(s(&using, "id"), "zh1");
+    }
+
+    // Key ③ across rows: with no marker, the highest
+    // number of the top language wins across rows.
+    #[test]
+    fn unit_using_highest_number_across_rows() {
+        let rows = vec![
+            uk_row(vec![uk_ver("zh1", "1.0.0", "normal", "zh")], None),
+            uk_row(vec![uk_ver("zh3", "3.0.0", "normal", "zh")], None),
+        ];
+        let using = unit_using_version(&rows, &uk_order()).expect("published module");
+        assert_eq!(s(&using, "id"), "zh3");
+    }
 }
 

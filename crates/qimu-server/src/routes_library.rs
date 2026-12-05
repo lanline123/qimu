@@ -2186,6 +2186,84 @@ pub(crate) async fn delete_page_binding(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct VersionSetBindReq {
+    anchor_version_id: String,
+}
+
+/// POST /v1/units/:id/versions/:vid/bind — version-set
+/// bind (version-set model, user ruling 2026-12-05
+/// 15:56): the named version joins the anchor version's
+/// set WHOLE, taking the anchor's number; no page
+/// pairing is written. The response is the version as
+/// it now stands (its new number on it).
+pub(crate) async fn bind_version_into_set(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, vid)): Path<(String, String)>,
+    Json(req): Json<VersionSetBindReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        store.get_unit(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let v = store
+        .bind_version_into_set(&id, &vid, &req.anchor_version_id)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": v })))
+}
+
+/// POST /v1/units/:id/versions/:vid/unbind — version-set
+/// unbind: the named version leaves its set by taking a
+/// fresh module-unique number; the set keeps the old
+/// one. The response is the version as it now stands.
+pub(crate) async fn unbind_version_from_set(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, vid)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        store.get_unit(&id).map_err(|_| not_found())?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let v = store
+        .unbind_version_from_set(&id, &vid)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": v })))
+}
+
+/// POST /v1/versions/:id/reorder-member-pages — the
+/// #105 rail drag (version-set model): the dragged
+/// order persists as the member version's OWN page
+/// order (core `Store::reorder_member_pages`), so the
+/// set's presentation follows at once. The request body
+/// is reorder's (the version's page ids in the new
+/// order); the response's version holds the new order.
+pub(crate) async fn reorder_member_pages(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ReorderPagesReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let unit = {
+        let store = st.store.lock().unwrap();
+        version_unit(&store, &id)?
+    };
+    need_cap(&st, &user, &unit.group_id, "publish")?;
+    let store = st.store.lock().unwrap();
+    let ver = store
+        .reorder_member_pages(&id, &req.page_ids)
+        .map_err(bad)?;
+    Ok(Json(json!({ "version": ver })))
+}
+
 pub(crate) async fn get_version(
     State(st): State<St>,
     headers: HeaderMap,

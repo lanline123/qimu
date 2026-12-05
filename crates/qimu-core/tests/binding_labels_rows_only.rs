@@ -1,14 +1,17 @@
-//! Rows-only bound-language digest (user ruling
-//! 2026-12-05, retiring the 2026-12-03 block-pair display
-//! line): the digest behind the version cards'
-//! language labels names a language for a version ONLY
-//! when a real page_bindings row ties that version to a
-//! page of that language. The regression shape is the
-//! formalize incident: a Chinese block with several
-//! published versions and an English version that has
-//! just been formalized — formalize writes no binding
-//! rows, so no Chinese version may wear an English
-//! label until a row actually binds a pair.
+//! Set-based bound-language digest (version-set
+//! model, user ruling 2026-12-05 15:56): the digest
+//! behind the version cards' language labels names a
+//! language for a version when another version of the
+//! SAME module carries the SAME number and speaks that
+//! language — the shared number is the binding.
+//! Page-binding rows define nothing here: a stock row
+//! neither grants nor withholds a label. The regression
+//! shape is the formalize incident restated: a Chinese
+//! block with several published versions and an English
+//! version formalized at its OWN number wears no
+//! Chinese label, while one that takes a Chinese
+//! version's number joins that set and labels both
+//! ways at once.
 //!
 //! Seeding follows binding_label_stock_rows.rs' pattern:
 //! the first open builds the schema, rows go in through
@@ -68,26 +71,25 @@ fn digest_entry(store: &Store, version_id: &str) -> Vec<String> {
 }
 
 #[test]
-fn digest_names_nothing_without_rows() {
+fn digest_names_set_members_by_number_without_rows() {
     let root = temp_root("norows");
     seed_store(&root);
     let store = Store::open(&root).unwrap();
-    // The block HOLDS an English version; that alone
-    // labels nothing — no version wears a foreign
-    // language until a row binds it.
-    for vid in ["v-zh1", "v-zh2", "v-zh3", "v-en"] {
-        assert_eq!(
-            digest_entry(&store, vid),
-            Vec::<String>::new(),
-            "{vid} must wear no label without a binding row"
-        );
-    }
+    // No binding rows anywhere. The English version
+    // carries 1.0.0 — the Chinese v-zh1's number — so
+    // the two form a set and label each other; the
+    // Chinese 2.0.0 / 3.0.0 stand at their own numbers
+    // and wear nothing.
+    assert_eq!(digest_entry(&store, "v-zh1"), vec!["en".to_string()]);
+    assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
+    assert_eq!(digest_entry(&store, "v-zh2"), Vec::<String>::new());
+    assert_eq!(digest_entry(&store, "v-zh3"), Vec::<String>::new());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn one_real_row_labels_exactly_its_pair() {
+fn a_pairing_row_labels_nothing() {
     let root = temp_root("onerow");
     seed_store(&root);
     let conn = Connection::open(root.join("qimu.db")).unwrap();
@@ -98,13 +100,15 @@ fn one_real_row_labels_exactly_its_pair() {
     .unwrap();
     drop(conn);
     let store = Store::open(&root).unwrap();
-    assert_eq!(digest_entry(&store, "v-zh2"), vec!["en".to_string()]);
+    // The row ties v-zh2 to v-en, but rows define no
+    // membership: v-zh2 (2.0.0, its own number) stays
+    // unlabeled, and the labels that exist come from
+    // the 1.0.0 set alone.
+    assert_eq!(digest_entry(&store, "v-zh2"), Vec::<String>::new());
+    assert_eq!(digest_entry(&store, "v-zh1"), vec!["en".to_string()]);
     assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
-    // The sibling Chinese versions hold the same block
-    // and the same pages' language — but no row names
-    // them, so they stay unlabeled.
-    assert_eq!(digest_entry(&store, "v-zh1"), Vec::<String>::new());
     assert_eq!(digest_entry(&store, "v-zh3"), Vec::<String>::new());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
+

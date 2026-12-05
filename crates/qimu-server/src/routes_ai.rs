@@ -308,17 +308,11 @@ pub(crate) fn run_translate(
             "draft",
         )
         .map_err(bad)?;
-    for i in 0..prep.src_version.page_count {
-        let _ = store.add_page_binding(
-            &prep.unit_id,
-            &prep.src_version.id,
-            i,
-            &version.id,
-            i,
-            "ai",
-            &prep.author,
-        );
-    }
+    // No pairing rows at a translation's birth
+    // (version-set model, user ruling 2026-12-05 15:56):
+    // rows no longer define membership; the draft joins
+    // the source's set only by formalizing matched (the
+    // number), and its provenance lives in its note.
     Ok(json!({
         "version": version,
         "rendition_id": rend.id,
@@ -334,7 +328,7 @@ pub(crate) fn run_translate(
 
 /// Translate one version into a target language: creates (or reuses)
 /// the target rendition and publishes a DRAFT 1.0.0 whose provenance
-/// is recorded in the note and in `ai` page bindings (§3.13/§3.15).
+/// is recorded in its note (§3.13/§3.15).
 pub(crate) async fn translate_unit(
     State(st): State<St>,
     headers: HeaderMap,

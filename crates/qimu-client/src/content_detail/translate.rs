@@ -1199,17 +1199,15 @@ fn run_local_translate(
         &new_bytes,
         "draft",
     )?;
-    for i in 0..src_version.page_count {
-        let _ = store.add_page_binding(
-            unit_id,
-            &src_version.id,
-            i,
-            &version.id,
-            i,
-            "ai",
-            &author,
-        );
-    }
+    // No pairing rows are written at a translation's
+    // birth (version-set model, user ruling 2026-12-05
+    // 15:56): the retired loop filed one positional "ai"
+    // row per page, but rows no longer define membership
+    // anywhere. The draft joins the source's set only
+    // when it formalizes through the matched channel
+    // (taking the set's number); until then it stands as
+    // its own unnumbered draft, and its provenance lives
+    // in its note above.
     // Review mark (user ruling 2026-12-04): a version born
     // from AI translation carries the machine mark from
     // birth — the pure reminder bit the 人工复核 seat later

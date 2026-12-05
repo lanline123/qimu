@@ -126,7 +126,7 @@ impl App {
                             .is_empty()
                         })
                         .unwrap_or(false);
-                    if has_pages || crate::content_detail::resolve_unit_bar_version(st).is_some() {
+                    if has_pages || crate::content_detail::resolve_unit_bar_version(st, &self.lang_priority_codes()).is_some() {
                         return Some(UnitExportCtx::Unit);
                     }
                 }
@@ -326,7 +326,8 @@ impl App {
                 ));
             }
         }
-        let (t, _non_latest) = crate::content_detail::resolve_unit_bar_version(st)?;
+        let (t, _non_latest) =
+            crate::content_detail::resolve_unit_bar_version(st, &self.lang_priority_codes())?;
         Some((
             vec![UnitPagesSpec {
                 unit_id: st.unit_id.clone(),

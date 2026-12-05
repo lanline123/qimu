@@ -426,7 +426,8 @@ impl App {
                     }
                 }
                 ContentFrame::Unit(st) => {
-                    super::content_detail::resolve_unit_bar_version(st).and_then(|(t, non_latest)| {
+                    super::content_detail::resolve_unit_bar_version(st, &self.lang_priority_codes())
+                        .and_then(|(t, non_latest)| {
                         let page_count = i(&t.version, "page_count");
                         if page_count < 1 {
                             return None;

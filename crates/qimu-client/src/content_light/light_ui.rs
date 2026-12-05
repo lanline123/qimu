@@ -99,6 +99,17 @@ impl App {
         self.refresh_light_projection(&mut light);
         let mut request = None;
         let mut unbind = None;
+        // A set unbind settled by the rail drag resolve
+        // (version-set model): the member version dragged
+        // to the rail-foot zone leaves its set by number;
+        // the epilogue runs the version-level unbind.
+        let mut unbind_version: Option<String> = None;
+        // A member-list reorder settled by the rail drag
+        // resolve: (member version, from index, insertion
+        // index); the epilogue resolves the version's page
+        // ids and persists the permuted order as the
+        // version's own page order.
+        let mut rail_reorder: Option<(String, usize, usize)> = None;
         // The language-module card clicked this frame
         // (target version + slot), recorded by the render
         // pass and applied to the light's module selection
@@ -461,51 +472,30 @@ impl App {
                 target: Some(t.clone()),
             });
         }
-        // Module order (phase 2): the global list order is
-        // the base; with bound-only membership every module
-        // on the rail is bound, so no partition is needed —
+        // Module order: the global list order is the
+        // base; with bound-only membership every module on
+        // the rail is bound, so no partition is needed —
         // the rail simply follows the list order.
-        // Rail membership (user ruling 2026-12-05,
-        // superseding the 2026-12-03 "bound OR the block
-        // holds a published version" rule): a language keeps
-        // a module ONLY when a real binding row runs between
-        // the stage version and the module's target version
-        // — draft or published makes no difference; a
-        // language line the block merely holds earns no
-        // module without a row. A language with no binding
-        // row builds no module; it is reached through the
-        // 新增语言 panel instead, whose rows (every listed
-        // language without a module, plus any target
-        // language the list does not name) jump straight
-        // into the bind pick, and the module appears once
-        // the first binding lands. Inside a module that IS
-        // on the rail, its unbound pages still render as
-        // unbound cards, ready to bind — membership is
-        // per-module (one row is enough), presentation
-        // stays per-page. Bound is also the status line's
-        // own measure, and since the rows-only caliber
-        // (user ruling 2026-12-05, retiring the block-pair
-        // display line) it is an explicit binding row
-        // between the stage version and the module's target
-        // version and nothing else (in either direction
-        // while a main-language swap is live — the stored
-        // rows may run stage-ward); the block-level
-        // positional derivation that used to ride on top of
-        // it is gone, so a formalized foreign version no
-        // longer counts its pages as bound by slot. The
-        // cards' own bound marks stay row-only as well (the
-        // drag unbind and the click-bind are the manual
-        // valves on stored rows); only the status line, its
-        // count, and rail membership read the predicate.
+        // Rail membership (user rulings 2026-12-05 15:54 +
+        // 15:56, the version-set model): a language keeps a
+        // module ONLY when its target version is a member
+        // of the stage version's SET — same module, same
+        // number (see rail_set_bound). Draft or published
+        // makes no difference to the seat itself; a
+        // language the block merely holds, unbound, earns
+        // no module. A language with no set member builds
+        // no module; it is reached through the 新增语言
+        // panel instead, whose rows jump straight into the
+        // bind pick, and the module appears once the first
+        // version joins the set. Inside a module that IS
+        // on the rail, the member version's pages render
+        // as plain cards — membership is per-version now,
+        // so there are no unbound page cards inside a
+        // bound module: every page of the member is a full
+        // member of the language's list.
         {
-            let cur_vid = s(&light.version, "id");
             let bound_of = |m: &LangModule| -> bool {
-                rail_pair_bound(
-                    &light.bindings,
-                    &cur_vid,
-                    m.target.as_ref().map(|t| s(&t.version, "id")).as_deref(),
-                    light.main_lang.is_some(),
-                )
+                rail_set_bound(&light.version, m.target.as_ref())
             };
             modules.retain(|m| bound_of(m));
         }
@@ -1679,32 +1669,18 @@ impl App {
                                     }
                                     let module_top = ui.cursor().min.y;
                                     let bound_count = module.target.as_ref().map_or(0, |t| {
-                                        let tid = s(&t.version, "id");
-                                        let cur_vid = s(&light.version, "id");
-                                        // The count is the row
-                                        // count alone (rows-only
-                                        // caliber, user ruling
-                                        // 2026-12-05): the
-                                        // positional derivation
-                                        // that used to add its
-                                        // uncovered stage slots
-                                        // on top is retired, so
-                                        // the status line and the
-                                        // rail's bound predicate
-                                        // read the same stored
-                                        // rows and never disagree.
-                                        light
-                                            .bindings
-                                            .iter()
-                                            .filter(|b| {
-                                                (s(b, "from_version_id") == cur_vid
-                                                    && s(b, "to_version_id") == tid)
-                                                    || (light.main_lang.is_some()
-                                                        && s(b, "from_version_id") == tid
-                                                        && s(b, "to_version_id")
-                                                            == cur_vid)
-                                            })
-                                            .count()
+                                        // The count is the member
+                                        // version's LIST length
+                                        // (version-set model): the
+                                        // language's list is the
+                                        // member's whole page list,
+                                        // so the status line counts
+                                        // pages, never pairing rows.
+                                        if rail_set_bound(&light.version, Some(t)) {
+                                            i(&t.version, "page_count").max(0) as usize
+                                        } else {
+                                            0
+                                        }
                                     });
                                     let status = match &module.target {
                                         None => tr("尚无此语言版本").to_string(),
@@ -1904,53 +1880,6 @@ impl App {
                                                 if slot > 0 {
                                                     ui.add_space(6.0);
                                                 }
-                                                let candidate = PageBindingRequest {
-                                                    unit_id: light.unit_id.clone(),
-                                                    from_version_id: s(&light.version, "id"),
-                                                    from_slot: light.slot as i64,
-                                                    to_version_id: target_id.clone(),
-                                                    to_slot: slot as i64,
-                                                };
-                                                let mut exact =
-                                                    exact_binding(&light.bindings, &candidate);
-                                                let mut occupied =
-                                                    occupied_binding(&light.bindings, &candidate);
-                                                if light.main_lang.is_some() {
-                                                    // Main swap live: the
-                                                    // stored rows may run
-                                                    // in the reverse
-                                                    // direction (written
-                                                    // while the page's own
-                                                    // language was the
-                                                    // stage). A pair linked
-                                                    // either way is the
-                                                    // same correspondence:
-                                                    // it reads as bound
-                                                    // here, never as a
-                                                    // fresh candidate, so
-                                                    // the swap cannot mint
-                                                    // a duplicate reverse
-                                                    // binding.
-                                                    let reversed = PageBindingRequest {
-                                                        unit_id: light.unit_id.clone(),
-                                                        from_version_id: target_id.clone(),
-                                                        from_slot: slot as i64,
-                                                        to_version_id: s(&light.version, "id"),
-                                                        to_slot: light.slot as i64,
-                                                    };
-                                                    if exact.is_none() {
-                                                        exact = exact_binding(
-                                                            &light.bindings,
-                                                            &reversed,
-                                                        );
-                                                    }
-                                                    if occupied.is_none() {
-                                                        occupied = occupied_binding(
-                                                            &light.bindings,
-                                                            &reversed,
-                                                        );
-                                                    }
-                                                }
                                                 // The standard card itself
                                                 // (user ruling 2026-12-03):
                                                 // the rail's module cards
@@ -2007,34 +1936,19 @@ impl App {
                                                         variant: CardVariant::Normal,
                                                     },
                                                     |_app, ui| {
-                                                        if !cand_desc.is_empty()
-                                                            || occupied.is_some()
-                                                        {
+                                                        if !cand_desc.is_empty() {
                                                             card_tag_row(ui, None, |ui| {
-                                                                if !cand_desc.is_empty()
-                                                                {
-                                                                    chip(
-                                                                        ui,
-                                                                        &desc_line(
-                                                                            &cand_desc,
-                                                                            26,
-                                                                        ),
-                                                                        palette_color(
-                                                                            ACCENT_DEEP,
-                                                                        ),
-                                                                        CHIP_BLUE_BG,
-                                                                    );
-                                                                }
-                                                                if occupied.is_some() {
-                                                                    chip(
-                                                                        ui,
-                                                                        tr("已被其他页占用"),
-                                                                        palette_color(
-                                                                            CHIP_ORANGE_FG,
-                                                                        ),
-                                                                        CHIP_ORANGE_BG,
-                                                                    );
-                                                                }
+                                                                chip(
+                                                                    ui,
+                                                                    &desc_line(
+                                                                        &cand_desc,
+                                                                        26,
+                                                                    ),
+                                                                    palette_color(
+                                                                        ACCENT_DEEP,
+                                                                    ),
+                                                                    CHIP_BLUE_BG,
+                                                                );
                                                             });
                                                         }
                                                     },
@@ -2086,10 +2000,6 @@ impl App {
                                                                 target_id.clone(),
                                                                 slot as i64,
                                                             ));
-                                                            if exact.is_none() {
-                                                                request =
-                                                                    Some(candidate.clone());
-                                                            }
                                                         }
                                                     }
                                                 }
@@ -2132,8 +2042,8 @@ impl App {
                                                                         .clone(),
                                                                     to_slot: slot as i64,
                                                                     lang: module.code.clone(),
-                                                                    bound: exact.is_some(),
-                                                                    occupied: occupied.is_some(),
+                                                                    bound: true,
+                                                                    occupied: false,
                                                                 },
                                                                 title: card_title.clone(),
                                                                 gate: LongPressGate::start(
@@ -2150,7 +2060,7 @@ impl App {
                                                     to_version_id: target_id.clone(),
                                                     to_slot: slot as i64,
                                                     card_rect,
-                                                    exact: exact.is_some(),
+                                                    exact: true,
                                                 });
                                             }
                                         }
@@ -2241,7 +2151,75 @@ impl App {
                             bound,
                             ..
                         } => {
-                            if *bound {
+                            // A bound drag from a language
+                            // module card is a SET gesture now
+                            // (version-set model): its target
+                            // version is one of the light's own
+                            // module targets. The rail-foot
+                            // zone unbinds the VERSION (it
+                            // leaves the set by number); a drop
+                            // back inside its own module
+                            // reorders the member's page list.
+                            // A bound drag whose target is NOT
+                            // a module target is the cross
+                            // section's card — it still carries
+                            // a borrowing ROW, and its zone
+                            // drop deletes that row exactly as
+                            // before.
+                            let is_member = light
+                                .targets
+                                .iter()
+                                .any(|t| s(&t.version, "id") == *to_version_id);
+                            if *bound && is_member {
+                                if let Some(pos) = pos {
+                                    let mut in_zone = false;
+                                    if let Some((zx, zw, zb)) = side_zone {
+                                        let zone = egui::Rect::from_min_max(
+                                            egui::pos2(zx, zb - 44.0),
+                                            egui::pos2(zx + zw, zb - 8.0),
+                                        );
+                                        in_zone = zone.contains(pos);
+                                    }
+                                    if in_zone {
+                                        unbind_version =
+                                            Some(to_version_id.clone());
+                                    } else {
+                                        let own_module = module_rects
+                                            .iter()
+                                            .find(|(code, _)| code == lang)
+                                            .map(|(_, r)| *r);
+                                        if own_module
+                                            .is_some_and(|r| r.contains(pos))
+                                        {
+                                            let from = *to_slot as usize;
+                                            let hits: Vec<&BindCardHit> =
+                                                card_hits
+                                                    .iter()
+                                                    .filter(|h| {
+                                                        h.to_version_id
+                                                            == *to_version_id
+                                                    })
+                                                    .collect();
+                                            let new_idx = hits
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(i2, h)| {
+                                                    *i2 != from
+                                                        && h.card_rect.center().y
+                                                            < pos.y
+                                                })
+                                                .count();
+                                            if new_idx != from {
+                                                rail_reorder = Some((
+                                                    to_version_id.clone(),
+                                                    from,
+                                                    new_idx,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if *bound {
                                 if let (Some(pos), Some((zx, zw, zb))) =
                                     (pos, side_zone)
                                 {
@@ -3021,6 +2999,66 @@ impl App {
             self.delete_page_binding(&light.unit_id, &s(&binding, "id"));
             self.refresh_light_bindings(&mut light);
         }
+        if let Some(version_id) = unbind_version {
+            // Set unbind (version-set model): the member
+            // version leaves the set by number — no row is
+            // deleted, the set keeps the old number.
+            self.unbind_version_from_set_ui(&light.unit_id, &version_id);
+            self.refresh_light_bindings(&mut light);
+        }
+        if let Some((version_id, from_idx, new_idx)) = rail_reorder {
+            // Member-list reorder (version-set model): the
+            // dragged order persists as the member version's
+            // OWN page order, so the set's presentation
+            // follows at once. The version's page ids are
+            // resolved from a fresh detail read; the write
+            // goes through the member reorder route (the
+            // core rebuilds the version's fragment in the
+            // new order).
+            let mut landed = false;
+            if let Ok(detail) =
+                self.call_work("GET", &format!("/v1/units/{}", light.unit_id), None)
+            {
+                let mut ids: Vec<String> = Vec::new();
+                for row in rendition_rows(&detail) {
+                    for v in row
+                        .working
+                        .iter()
+                        .chain(row.versions.iter())
+                        .chain(row.latest.iter())
+                    {
+                        if s(v, "id") == version_id {
+                            ids = v
+                                .get("pages")
+                                .and_then(Value::as_array)
+                                .map(|ps| ps.iter().map(|p| s(p, "id")).collect())
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+                if from_idx < ids.len() && !ids.iter().any(|id| id.is_empty()) {
+                    let moved = ids.remove(from_idx);
+                    let at = new_idx.min(ids.len());
+                    ids.insert(at, moved);
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/versions/{version_id}/reorder-member-pages"),
+                        Some(json!({ "page_ids": ids })),
+                    ) {
+                        Ok(_) => landed = true,
+                        Err(e) => {
+                            self.msg = format!("调整清单顺序失败：{e}");
+                        }
+                    }
+                }
+            }
+            if landed {
+                self.msg = tr("已调整该语言清单顺序").to_string();
+                self.reload_unit_detail_if_open(&light.unit_id);
+                self.changed(Change::Units);
+            }
+            self.refresh_light_bindings(&mut light);
+        }
         // Binding maintenance (user ruling 2026-12-02): the
         // cross section's cut / paste actions land here.
         if cross_acts.cancel_cut {
@@ -3290,30 +3328,23 @@ impl App {
     }
 }
 
-/// Rail membership's bound test (user ruling 2026-12-05):
-/// a language module stays on the #105 rail only when a
-/// stored binding row runs between the stage version and
-/// the module's target version — in either direction while
-/// a main-language swap is live (the stored rows may run
-/// stage-ward). Nothing else earns the seat: not a
-/// published version in the block, not a draft — bound is
-/// bound, and the target's status is never consulted here.
-/// A module without a target version is never bound.
-fn rail_pair_bound(
-    bindings: &[Value],
-    cur_vid: &str,
-    target_vid: Option<&str>,
-    swapped: bool,
-) -> bool {
-    let Some(tid) = target_vid else {
+/// Rail membership's bound test (user rulings
+/// 2026-12-05 15:54 + 15:56, the version-set model): a
+/// language module stays on the #105 rail only when the
+/// module's target version is a member of the stage
+/// version's SET — the target carries the stage
+/// version's number. Nothing else earns the seat: not a
+/// published version in the block, not a pairing row —
+/// bound is same-number, and the target's status is
+/// never consulted here. A module without a target
+/// version, or a stage version without a number, is
+/// never bound.
+fn rail_set_bound(stage_version: &Value, target: Option<&UnitVersion>) -> bool {
+    let Some(t) = target else {
         return false;
     };
-    bindings.iter().any(|b| {
-        (s(b, "from_version_id") == cur_vid && s(b, "to_version_id") == tid)
-            || (swapped
-                && s(b, "from_version_id") == tid
-                && s(b, "to_version_id") == cur_vid)
-    })
+    let stage_num = s(stage_version, "semver");
+    !stage_num.is_empty() && s(&t.version, "semver") == stage_num
 }
 
 #[cfg(test)]
@@ -3321,42 +3352,44 @@ mod rail_membership_tests {
     use super::*;
     use serde_json::json;
 
-    fn row(from: &str, to: &str) -> Value {
-        json!({ "from_version_id": from, "to_version_id": to, "kind": "pair" })
+    fn stage(semver: &str) -> Value {
+        json!({ "id": "v-stage", "semver": semver, "page_count": 1 })
     }
 
-    /// 未绑不上栏: an unbound language earns no rail seat.
-    /// The predicate reads rows only, so a target the block
-    /// holds — published or draft alike — with no row to
-    /// the stage version is simply not bound; the target's
-    /// status never enters the test.
+    fn target(semver: &str, pages: i64) -> UnitVersion {
+        UnitVersion {
+            rendition_id: "r-en".to_string(),
+            form: "std".to_string(),
+            lang: "en".to_string(),
+            version: json!({ "id": "v-en", "semver": semver, "page_count": pages }),
+        }
+    }
+
+    /// 未绑不上栏: an unbound language earns no rail seat —
+    /// a target with a different number (or no target, or
+    /// an unnumbered stage) is simply not in the set,
+    /// however many pages or pairing rows it may have.
     #[test]
     fn unbound_target_is_not_bound() {
-        let bindings = vec![row("v-other", "v-third")];
-        assert!(!rail_pair_bound(&bindings, "v-stage", Some("v-en"), false));
-        assert!(!rail_pair_bound(&[], "v-stage", Some("v-en"), false));
-        assert!(!rail_pair_bound(&bindings, "v-stage", None, false));
+        assert!(!rail_set_bound(&stage("1.0.0"), Some(&target("2.0.0", 3))));
+        assert!(!rail_set_bound(&stage("1.0.0"), None));
+        assert!(!rail_set_bound(&stage(""), Some(&target("1.0.0", 1))));
+        assert!(!rail_set_bound(&stage("1.0.0"), Some(&target("", 1))));
     }
 
-    /// 已绑在栏: one real row between the stage version and
-    /// the target seats the module.
+    /// 已绑在栏: a target carrying the stage version's
+    /// number is a set member and seats the module.
     #[test]
     fn a_bound_module_is_bound() {
-        let bindings = vec![row("v-stage", "v-en")];
-        assert!(rail_pair_bound(&bindings, "v-stage", Some("v-en"), false));
+        assert!(rail_set_bound(&stage("1.0.0"), Some(&target("1.0.0", 1))));
     }
 
-    /// 部分页未绑仍在栏: membership is per-module — a
-    /// module bound on a single page (its other pages
-    /// unbound) still counts as bound; the predicate never
-    /// asks how many rows there are. The reverse direction
-    /// counts only while a main-language swap is live.
+    /// 页数不等仍在栏: membership is per-version — the
+    /// member's page count need not match the stage's
+    /// (the acceptance shape: a 1-page Chinese stage and
+    /// a 3-page English member are both full members).
     #[test]
-    fn partially_bound_module_is_bound() {
-        let bindings = vec![row("v-stage", "v-en")];
-        assert!(rail_pair_bound(&bindings, "v-stage", Some("v-en"), false));
-        let reversed = vec![row("v-en", "v-stage")];
-        assert!(!rail_pair_bound(&reversed, "v-stage", Some("v-en"), false));
-        assert!(rail_pair_bound(&reversed, "v-stage", Some("v-en"), true));
+    fn member_with_different_page_count_is_bound() {
+        assert!(rail_set_bound(&stage("1.0.0"), Some(&target("1.0.0", 3))));
     }
 }

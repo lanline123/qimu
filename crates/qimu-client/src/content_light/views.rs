@@ -21,7 +21,7 @@ impl App {
             st.notes_edit_failed = None;
             st.deck_view = view;
             if view == UnitDeckView::Notes {
-                seed_unit_notes(st);
+                seed_unit_notes(st, &self.lang_priority_codes());
             }
         }
     }
@@ -93,7 +93,8 @@ impl App {
         // No leading add_space(20) (user ruling 2026-12-01):
         // the gap under the header is the std_title B segment
         // composed in unit_header_ui, on this face too.
-        let Some((uv, _)) = resolve_unit_bar_version(st) else {
+        let order = self.lang_priority_codes();
+        let Some((uv, _)) = resolve_unit_bar_version(st, &order) else {
             ui.label(egui::RichText::new("暂无可查看的版本").color(palette_color(TEXT_WEAK)));
             return;
         };
@@ -147,6 +148,7 @@ impl App {
                         unit_id: st.unit_id.clone(),
                         unit_name: String::new(),
                         version_id: version_id.clone(),
+                        semver: s(&version, "semver"),
                         slot,
                         page_id: key.clone(),
                         lang: String::new(),
