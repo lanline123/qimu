@@ -1,7 +1,7 @@
 //! Local-first dispatch for the canonical module/version/page/index model.
 use super::*;
 use super::payload::b64_field;
-use qimu_core::module_model::{ModuleIndexEntry, VersionKind, VersionMergeRequest};
+use qimu_core::module_model::{ModuleIndexEntry, ModuleMergeRequest, VersionKind, VersionMergeRequest};
 use qimu_core::semver::Increment;
 
 pub(super) fn dispatch(
@@ -244,6 +244,13 @@ pub(super) fn dispatch(
                 let outcome = store.merge_module_versions(&req)?;
                 Ok(json!({ "outcome": outcome }))
             }
+            ("POST", ["v1", "modules", "merge"]) => {
+                let req: ModuleMergeRequest = serde_json::from_value(body.clone())
+                    .map_err(|e| format!("模块合并请求无效：{e}"))?;
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.merge_module(&req)?;
+                Ok(json!({ "outcome": outcome }))
+            }
             ("GET", ["v1", "module-indexes"]) => {
                 let store = local.store.lock().unwrap();
                 Ok(json!({ "indexes": store.list_module_indexes()? }))
@@ -451,6 +458,64 @@ mod tests {
         assert_eq!(formal_subject_2_after["kind"], "formal");
         assert_eq!(formal_subject_2_after["number"], formal_number_2);
         assert!(!final_versions.iter().any(|v| v["id"] == formal_source_2["id"]));
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_merge_route_transfers_versions_as_drafts_and_dissolves_source() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module_a = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Target module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let a_id = module_a["id"].as_str().unwrap();
+        let module_b = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Source module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let b_id = module_b["id"].as_str().unwrap();
+
+        // Both modules own a formal 1.0.0 — legal while they are
+        // separate modules, and exactly the collision a naive transfer
+        // would produce.
+        let a_draft = call(&local, "POST", &["v1","modules",a_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let a_formal = call(&local, "POST", &["v1","module-versions",a_draft["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        assert_eq!(a_formal["number"], "1.0.0");
+        let b_draft = call(&local, "POST", &["v1","modules",b_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let b_formal = call(&local, "POST", &["v1","module-versions",b_draft["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        assert_eq!(b_formal["number"], "1.0.0");
+        let b_extra_draft = call(&local, "POST", &["v1","modules",b_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+
+        let outcome = call(&local, "POST", &["v1","modules","merge"], "", json!({
+            "source_module_id": b_id, "target_module_id": a_id
+        }))["outcome"].clone();
+        assert_eq!(outcome["dissolved_module_id"], b_id);
+        assert_eq!(outcome["target_module_id"], a_id);
+        assert_eq!(outcome["demoted_formal_count"], 1);
+        assert_eq!(outcome["transferred_version_ids"].as_array().unwrap().len(), 2);
+
+        // The source module is gone.
+        let gone = dispatch(&local, "GET", &["v1","modules",b_id], "", &json!({}))
+            .expect("canonical route is claimed");
+        assert!(gone.is_err(), "a dissolved module must not be readable");
+
+        // A's own formal version is untouched; B's versions arrived as
+        // drafts of A with their numbers surrendered — no collision.
+        let a_after = call(&local, "GET", &["v1","modules",a_id], "", json!({}));
+        let versions = a_after["versions"].as_array().unwrap();
+        let a_formal_after = versions.iter().find(|v| v["id"] == a_formal["id"]).unwrap();
+        assert_eq!(a_formal_after["kind"], "formal");
+        assert_eq!(a_formal_after["number"], "1.0.0");
+        for transferred in [&b_formal, &b_extra_draft] {
+            let row = versions.iter().find(|v| v["id"] == transferred["id"]).unwrap();
+            assert_eq!(row["kind"], "draft");
+            assert_eq!(row["number"], Value::Null);
+        }
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

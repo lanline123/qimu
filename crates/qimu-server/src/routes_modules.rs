@@ -103,6 +103,12 @@ pub(crate) struct ModuleVersionMergeReq {
     consumed_version_ids: Vec<String>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ModuleMergeReq {
+    source_module_id: String,
+    target_module_id: String,
+}
+
 pub(crate) fn module_for_access(st: &St, user: &UserRec, module_id: &str, cap: &str) -> Result<qimu_core::module_model::Module, (StatusCode, Json<Value>)> {
     let module = {
         let store = st.store.lock().unwrap();
@@ -636,6 +642,26 @@ pub(crate) async fn merge_module_versions_v2(
         .merge_module_versions(&VersionMergeRequest {
             subject_version_id: req.subject_version_id,
             consumed_version_ids: req.consumed_version_ids,
+        })
+        .map_err(bad)?;
+    Ok(Json(json!({ "outcome": outcome })))
+}
+
+pub(crate) async fn merge_modules_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModuleMergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    // A module merge dissolves the source module and rewrites the
+    // target's version set: publish rights on both modules are
+    // required, mirroring the version merge's per-module checks.
+    module_for_access(&st, &user, &req.source_module_id, "publish")?;
+    module_for_access(&st, &user, &req.target_module_id, "publish")?;
+    let outcome = st.store.lock().unwrap()
+        .merge_module(&qimu_core::module_model::ModuleMergeRequest {
+            source_module_id: req.source_module_id,
+            target_module_id: req.target_module_id,
         })
         .map_err(bad)?;
     Ok(Json(json!({ "outcome": outcome })))

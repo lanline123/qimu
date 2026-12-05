@@ -116,6 +116,28 @@ pub struct VersionRestoreOutcome {
     pub original_number: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleMergeRequest {
+    /// The module that is dissolved; every one of its versions moves.
+    pub source_module_id: String,
+    /// The module that survives and absorbs the source's versions.
+    pub target_module_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleMergeOutcome {
+    pub target_module_id: String,
+    pub dissolved_module_id: String,
+    /// Every transferred version identity, in the source's version order.
+    /// Identities never change; only ownership and kind do.
+    pub transferred_version_ids: Vec<String>,
+    /// Source formal versions that surrendered their number and became
+    /// drafts during the transfer.
+    pub demoted_formal_count: usize,
+    /// Index branch heads that received a re-anchor commit.
+    pub reanchored_branch_count: usize,
+}
+
 /// Install the canonical normalized model. Idempotent and safe to run on every open.
 pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -1212,6 +1234,173 @@ pub fn merge_versions(
         consumed_version_ids:plan.consumed_version_ids,
         merged_language_count:languages,
         merged_page_count:pages,
+    })
+}
+
+/// Module-merge counterpart of `reanchor_index_branch_heads`: every
+/// active branch head carrying an entry for the dissolved source module
+/// receives a replacement commit in which those entries belong to the
+/// target module. Follow-latest entries re-anchor to the target module:
+/// their stored version ID becomes the target's current latest active
+/// formal version when one exists, so the stored head matches what
+/// read-time resolution yields; when the target has no active formal
+/// version the transferred version ID is kept and resolution falls back
+/// to it. Fixed entries convert to follow-latest in place (ruling
+/// 2026-12-06 00:12): a fixed entry may only pin a formal version, and
+/// the transferred version arrives as a draft, so the entry keeps its
+/// identity and position but switches policy and anchors exactly like a
+/// follow-latest entry — the same conversion deletion applies when a
+/// pinned version stops being formal. Historical commits are never
+/// rewritten.
+fn reanchor_index_branch_heads_for_module(
+    tx: &rusqlite::Transaction<'_>,
+    source_module_id: &str,
+    target_module_id: &str,
+) -> rusqlite::Result<usize> {
+    let target_latest_id = latest_active_formal_version(tx, target_module_id)?.map(|version| version.id);
+    let mut stmt = tx.prepare(
+        "SELECT index_id,name,head_commit_id FROM module_index_branches
+         WHERE head_commit_id IS NOT NULL ORDER BY index_id,name"
+    )?;
+    let branches = stmt.query_map([], |r| Ok((
+        r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?
+    )))?.collect::<Result<Vec<_>,_>>()?;
+    drop(stmt);
+
+    let mut changed_branches = 0usize;
+    for (index_id, branch, head_id) in branches {
+        let mut entry_stmt = tx.prepare(
+            "SELECT position,module_id,version_id,language,policy_json,entry_json
+             FROM module_index_entries WHERE commit_id=?1 ORDER BY position"
+        )?;
+        let rows = entry_stmt.query_map(params![head_id], |r| Ok((
+            r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,
+            r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?
+        )))?.collect::<Result<Vec<_>,_>>()?;
+        drop(entry_stmt);
+
+        if !rows.iter().any(|row| row.1 == source_module_id) { continue; }
+        let commit_id = crate::auth::new_id("ic");
+        tx.execute(
+            "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
+             VALUES(?1,?2,?3,?4,'system','模块合并：引用重锚定',?5)",
+            params![commit_id,index_id,branch,head_id,crate::auth::now_ms()],
+        )?;
+        for (position,module_id,version_id,language,policy_json,entry_json) in rows {
+            let (new_module,new_version,new_policy,new_payload) = if module_id != source_module_id {
+                (module_id,version_id,policy_json,entry_json)
+            } else {
+                let mut payload: serde_json::Value = serde_json::from_str(&entry_json)
+                    .map_err(|_| rusqlite::Error::InvalidParameterName("stored index entry JSON is invalid".into()))?;
+                let object = payload.as_object_mut()
+                    .ok_or_else(|| rusqlite::Error::InvalidParameterName("stored index entry must be an object".into()))?;
+                object.insert("module_id".into(),serde_json::Value::String(target_module_id.to_string()));
+                let anchored = target_latest_id.clone().unwrap_or_else(|| version_id.clone());
+                object.insert("version_id".into(),serde_json::Value::String(anchored.clone()));
+                // A fixed entry may only pin a formal version. The
+                // transferred version arrives as a draft, so a fixed
+                // entry anchored at the source module converts to
+                // follow-latest in place — same entry, same position —
+                // and anchors exactly like a native follow-latest entry
+                // (ruling 2026-12-06 00:12). Follow-latest entries keep
+                // their stored policy untouched.
+                let new_policy = if entry_policy_is_latest(&policy_json) {
+                    policy_json
+                } else {
+                    "{\"mode\":\"latest\"}".to_string()
+                };
+                (target_module_id.to_string(),anchored,new_policy,payload.to_string())
+            };
+            tx.execute(
+                "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![commit_id,position,new_module,new_version,language,new_policy,new_payload],
+            )?;
+        }
+        tx.execute(
+            "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
+            params![index_id,branch,commit_id],
+        )?;
+        changed_branches += 1;
+    }
+    Ok(changed_branches)
+}
+
+/// Atomically merge a whole module into another module (rulings
+/// 2026-12-05 23:30 and 23:52). Every version of the source module —
+/// drafts, active formal versions and consumed tombstones alike —
+/// changes ownership to the target module with its identity unchanged,
+/// and every transferred version becomes a draft: formal versions
+/// surrender their numbers (the numbers are released, never carried
+/// over and never renumbered), so the target module's own versions,
+/// numbers, active formal set and follow-latest target are completely
+/// untouched and no number collision can arise. Consumption mappings
+/// reference version IDs only, so they transfer implicitly with the
+/// version set — both endpoints move together and no chain breaks.
+/// Language contents, page groups and page references are keyed by
+/// version ID and move with their versions. Index branch heads that
+/// reference the source module are re-anchored in the same transaction
+/// (see `reanchor_index_branch_heads_for_module`); historical commits
+/// keep resolving by version ID. The source module row is dissolved
+/// last. The "at least one active formal version" invariant governs
+/// versions inside a living module; a module that ceases to exist is
+/// not subject to it, and the target's formal set never shrinks here.
+pub fn merge_modules(
+    conn: &mut Connection,
+    request: &ModuleMergeRequest,
+) -> rusqlite::Result<ModuleMergeOutcome> {
+    if request.source_module_id == request.target_module_id {
+        return Err(rusqlite::Error::InvalidParameterName("a module cannot be merged into itself".into()));
+    }
+    let tx = conn.transaction()?;
+    get_module(&tx, &request.target_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    get_module(&tx, &request.source_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+
+    // Snapshot the source version set in its established order. The set
+    // includes consumed tombstones: they are versions of the source
+    // module and transfer with everything else.
+    let transferred_version_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id"
+        )?;
+        let rows = stmt.query_map(params![request.source_module_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    // Demote before moving: once every source version is a draft, the
+    // active-formal-number uniqueness triggers have nothing to conflict
+    // with in the target module.
+    let demoted_formal_count = tx.execute(
+        "UPDATE module_versions SET kind='draft', number=NULL
+         WHERE module_id=?1 AND kind='formal'",
+        params![request.source_module_id],
+    )?;
+
+    // Append the transferred set after the target's existing versions,
+    // preserving the source's relative order.
+    let position_base: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
+        params![request.target_module_id], |r| r.get(0),
+    )?;
+    for (offset, version_id) in transferred_version_ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE module_versions SET module_id=?2, position=?3 WHERE id=?1",
+            params![version_id, request.target_module_id, position_base + offset as i64],
+        )?;
+    }
+
+    let reanchored_branch_count = reanchor_index_branch_heads_for_module(
+        &tx, &request.source_module_id, &request.target_module_id,
+    )?;
+
+    tx.execute("DELETE FROM modules WHERE id=?1", params![request.source_module_id])?;
+    tx.commit()?;
+    Ok(ModuleMergeOutcome {
+        target_module_id: request.target_module_id.clone(),
+        dissolved_module_id: request.source_module_id.clone(),
+        transferred_version_ids,
+        demoted_formal_count,
+        reanchored_branch_count,
     })
 }
 
@@ -2393,6 +2582,244 @@ mod tests {
         assert_eq!(source_page_owner,"source-group");
     }
 
+
+    #[test]
+    fn module_merge_transfers_every_version_as_draft_and_dissolves_source() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES
+            ('b-100','mod-b','formal','1.0.0',2,0),
+            ('b-150','mod-b','formal','1.5.0',3,1),
+            ('b-draft','mod-b','draft',NULL,4,2),
+            ('b-110','mod-b','formal','1.1.0',5,3)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES
+            ('a-formal-zh','a-formal','zh'),('b-100-zh','b-100','zh'),
+            ('b-150-zh','b-150','zh'),('b-110-zh','b-110','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES
+            ('a-formal-group','a-formal-zh'),('b-100-group','b-100-zh'),
+            ('b-150-group','b-150-zh'),('b-110-group','b-110-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES
+            ('page-a','hash-a','A'),('page-b100','hash-b100','B100'),
+            ('page-b150','hash-b150','B150'),('page-b110','hash-b110','B110')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES
+            ('ref-a','a-formal-group','page-a',0),('ref-b100','b-100-group','page-b100',0),
+            ('ref-b150','b-150-group','page-b150',0),('ref-b110','b-110-group','page-b110',0)",[]).unwrap();
+        // Give B a consumed tombstone before the module merge: b-110 is
+        // consumed into b-150 inside B.
+        merge_versions(&mut conn,&VersionMergeRequest{
+            subject_version_id:"b-150".into(),consumed_version_ids:vec!["b-110".into()]
+        }).unwrap();
+        assert_eq!(resolve_version_id(&conn,"b-110").unwrap(),"b-150");
+
+        let outcome=merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-b".into(),target_module_id:"mod-a".into()
+        }).unwrap();
+        assert_eq!(outcome.dissolved_module_id,"mod-b");
+        assert_eq!(outcome.target_module_id,"mod-a");
+        assert_eq!(outcome.transferred_version_ids,vec!["b-100","b-150","b-draft","b-110"]);
+        assert_eq!(outcome.demoted_formal_count,3);
+        assert!(get_module(&conn,"mod-b").unwrap().is_none());
+        assert!(get_module(&conn,"mod-a").unwrap().is_some());
+
+        // Every transferred version — tombstone included — now belongs
+        // to A as a draft with no number.
+        for id in ["b-100","b-150","b-draft","b-110"] {
+            let version=get_version(&conn,id).unwrap().unwrap();
+            assert_eq!(version.module_id,"mod-a", "{id} must belong to the target module");
+            assert_eq!(version.kind,VersionKind::Draft, "{id} must become a draft");
+            assert_eq!(version.number,None, "{id} must surrender its number");
+        }
+        // The consumption chain moved with the set and still resolves.
+        assert_eq!(resolve_version_id(&conn,"b-110").unwrap(),"b-150");
+        // Content moved with the versions.
+        assert_eq!(list_pages(&conn,"b-100","zh").unwrap().iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),vec!["page-b100"]);
+        assert_eq!(list_pages(&conn,"b-150","zh").unwrap().iter().map(|p|p.id.as_str()).collect::<Vec<_>>(),vec!["page-b150","page-b110"]);
+
+        // A is completely untouched: its formal version, its number and
+        // its follow-latest target are exactly as before.
+        let a_formal=get_version(&conn,"a-formal").unwrap().unwrap();
+        assert_eq!(a_formal.kind,VersionKind::Formal);
+        assert_eq!(a_formal.number.as_deref(),Some("2.0.0"));
+        assert_eq!(latest_active_formal_version(&conn,"mod-a").unwrap().unwrap().id,"a-formal");
+        let listed=list_versions(&conn,"mod-a").unwrap();
+        assert!(listed.iter().any(|v|v.id=="a-formal"&&v.kind==VersionKind::Formal));
+        for id in ["b-100","b-150","b-draft"] {
+            assert!(listed.iter().any(|v|v.id==id&&v.kind==VersionKind::Draft), "{id} must be listed as a draft of A");
+        }
+        assert!(!listed.iter().any(|v|v.id=="b-110"), "consumed tombstones stay unlisted");
+    }
+
+    #[test]
+    fn module_merge_converts_fixed_entries_to_latest_and_reanchors_them() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0),('b-100','mod-b','formal','1.0.0',2,0)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('b-100-zh','b-100','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('b-100-group','b-100-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages(id,content_hash,title) VALUES('page-b100','hash-b100','B100')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES('ref-b100','b-100-group','page-b100',0)",[]).unwrap();
+        let index=create_index(&mut conn,"Fixed index").unwrap();
+        let first_commit=commit_index_entries(&mut conn,&index,"main","tester","pin b-100",&[
+            ModuleIndexEntry{version_id:"b-100".into(),language:"zh".into(),policy_json:"{\"mode\":\"locked\"}".into(),entry_json:"{}".into()},
+        ]).unwrap();
+
+        let outcome=merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-b".into(),target_module_id:"mod-a".into()
+        }).unwrap();
+        assert_eq!(outcome.reanchored_branch_count,1);
+        let head=get_index_branch_head(&conn,&index,"main").unwrap().unwrap();
+        assert_ne!(head,first_commit,"the branch head must advance to a re-anchor commit");
+
+        // Ruling 2026-12-06 00:12: a fixed entry may only pin a formal
+        // version, and b-100 arrives in A as a draft — so the entry
+        // converts to follow-latest in place and re-anchors to A. The
+        // entry itself is preserved (same position, same language);
+        // only its policy, module and stored version change.
+        let stored=read_index_entries(&conn,&head).unwrap();
+        assert_eq!(stored.len(),1);
+        assert!(entry_policy_is_latest(&stored[0].policy_json),
+            "the fixed entry must convert to a follow-latest policy, got {}",stored[0].policy_json);
+        assert_eq!(stored[0].version_id,"a-formal");
+        assert_eq!(stored[0].language,"zh");
+        let payload:serde_json::Value=serde_json::from_str(&stored[0].entry_json).unwrap();
+        assert_eq!(payload["module_id"],"mod-a");
+        assert_eq!(payload["version_id"],"a-formal");
+        // Read-time resolution agrees: the converted entry now follows
+        // A's latest active formal version.
+        let resolved=read_index_entries_resolved(&conn,&head).unwrap();
+        assert_eq!(resolved[0].version_id,"a-formal");
+        // The transferred version itself kept its identity and content;
+        // it is the index entry's policy that changed, not the version.
+        assert_eq!(list_pages(&conn,"b-100","zh").unwrap()[0].title,"B100");
+
+        // History is not rewritten: the original commit still stores
+        // the fixed entry under the dissolved module, policy intact.
+        let historical=read_index_entries(&conn,&first_commit).unwrap();
+        assert!(!entry_policy_is_latest(&historical[0].policy_json),
+            "the historical commit must keep its fixed policy");
+        let historical_payload:serde_json::Value=serde_json::from_str(&historical[0].entry_json).unwrap();
+        assert_eq!(historical_payload["module_id"],"mod-b");
+        assert_eq!(historical_payload["version_id"],"b-100");
+    }
+
+    #[test]
+    fn module_merge_reanchors_latest_entries_to_the_target_module() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0),('b-150','mod-b','formal','1.5.0',2,0)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('a-formal-zh','a-formal','zh'),('b-150-zh','b-150','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('a-formal-group','a-formal-zh'),('b-150-group','b-150-zh')",[]).unwrap();
+        let index=create_index(&mut conn,"Latest index").unwrap();
+        commit_index_entries(&mut conn,&index,"main","tester","follow b",&[
+            ModuleIndexEntry{version_id:"b-150".into(),language:"zh".into(),policy_json:"{\"mode\":\"latest\"}".into(),entry_json:"{}".into()},
+        ]).unwrap();
+
+        let outcome=merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-b".into(),target_module_id:"mod-a".into()
+        }).unwrap();
+        assert_eq!(outcome.reanchored_branch_count,1);
+        let head=get_index_branch_head(&conn,&index,"main").unwrap().unwrap();
+        // Stored head is re-anchored to the target module and its
+        // current latest formal version; resolution agrees.
+        let stored=read_index_entries(&conn,&head).unwrap();
+        let payload:serde_json::Value=serde_json::from_str(&stored[0].entry_json).unwrap();
+        assert_eq!(payload["module_id"],"mod-a");
+        assert_eq!(payload["version_id"],"a-formal");
+        let resolved=read_index_entries_resolved(&conn,&head).unwrap();
+        assert_eq!(resolved[0].version_id,"a-formal");
+    }
+
+    #[test]
+    fn failed_module_merge_rolls_back_everything() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0),('b-100','mod-b','formal','1.0.0',2,0)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('b-100-zh','b-100','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('b-100-group','b-100-zh')",[]).unwrap();
+        let index=create_index(&mut conn,"Rollback index").unwrap();
+        commit_index_entries(&mut conn,&index,"main","tester","follow b",&[
+            ModuleIndexEntry{version_id:"b-100".into(),language:"zh".into(),policy_json:"{\"mode\":\"latest\"}".into(),entry_json:"{}".into()},
+        ]).unwrap();
+        let head_before=get_index_branch_head(&conn,&index,"main").unwrap().unwrap();
+        // Inject a failure at the final step: dissolving the source
+        // module. Demotion, transfer and re-anchoring happen earlier in
+        // the same transaction and must all roll back with it.
+        conn.execute(
+            "CREATE TRIGGER reject_source_module_delete BEFORE DELETE ON modules
+             WHEN OLD.id='mod-b' BEGIN SELECT RAISE(ABORT,'injected module merge failure'); END",[]
+        ).unwrap();
+
+        let result=merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-b".into(),target_module_id:"mod-a".into()
+        });
+        assert!(result.is_err());
+        assert!(get_module(&conn,"mod-b").unwrap().is_some());
+        let b100=get_version(&conn,"b-100").unwrap().unwrap();
+        assert_eq!(b100.module_id,"mod-b");
+        assert_eq!(b100.kind,VersionKind::Formal);
+        assert_eq!(b100.number.as_deref(),Some("1.0.0"));
+        assert_eq!(get_index_branch_head(&conn,&index,"main").unwrap().unwrap(),head_before);
+        let resolved=read_index_entries_resolved(&conn,&head_before).unwrap();
+        assert_eq!(resolved[0].version_id,"b-100");
+    }
+
+    #[test]
+    fn module_merge_of_empty_source_module_simply_dissolves_it() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0)",[]).unwrap();
+        let outcome=merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-b".into(),target_module_id:"mod-a".into()
+        }).unwrap();
+        assert!(outcome.transferred_version_ids.is_empty());
+        assert_eq!(outcome.demoted_formal_count,0);
+        assert_eq!(outcome.reanchored_branch_count,0);
+        assert!(get_module(&conn,"mod-b").unwrap().is_none());
+        let a_formal=get_version(&conn,"a-formal").unwrap().unwrap();
+        assert_eq!(a_formal.kind,VersionKind::Formal);
+        assert_eq!(a_formal.number.as_deref(),Some("2.0.0"));
+    }
+
+    #[test]
+    fn module_merge_releases_source_numbers_for_reuse_in_target() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0),('b-100','mod-b','formal','1.0.0',2,0)",[]).unwrap();
+        merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-b".into(),target_module_id:"mod-a".into()
+        }).unwrap();
+        // B's surrendered number is free again inside A: a brand-new
+        // formal version of A may take it (the uniqueness triggers only
+        // guard active formal numbers).
+        conn.execute("INSERT INTO module_versions VALUES('a-reused','mod-a','formal','1.0.0',9,9)",[]).unwrap();
+        let reused=get_version(&conn,"a-reused").unwrap().unwrap();
+        assert_eq!(reused.kind,VersionKind::Formal);
+        assert_eq!(reused.number.as_deref(),Some("1.0.0"));
+        // Number generation in A still continues from A's own highest
+        // active formal number, unaffected by the transfer.
+        let draft=create_version(&conn,"mod-a",VersionKind::Draft,None).unwrap();
+        let formal=formalize_version(&mut conn,&draft.id,Increment::Patch).unwrap();
+        assert_eq!(formal.number.as_deref(),Some("2.0.1"));
+    }
+
+    #[test]
+    fn module_merge_rejects_self_and_missing_modules() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-formal','mod-a','formal','2.0.0',1,0)",[]).unwrap();
+        assert!(merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-a".into(),target_module_id:"mod-a".into()
+        }).is_err());
+        assert!(merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"missing".into(),target_module_id:"mod-a".into()
+        }).is_err());
+        assert!(merge_modules(&mut conn,&ModuleMergeRequest{
+            source_module_id:"mod-a".into(),target_module_id:"missing".into()
+        }).is_err());
+        assert!(get_module(&conn,"mod-a").unwrap().is_some());
+        assert_eq!(get_version(&conn,"a-formal").unwrap().unwrap().kind,VersionKind::Formal);
+    }
 
     #[test]
     fn draft_formalization_is_explicit_and_numbers_remain_unique() {
@@ -3742,6 +4169,13 @@ impl crate::store::Store {
         request: &VersionMergeRequest,
     ) -> Result<VersionMergeOutcome, String> {
         merge_versions(&mut self.conn, request).map_err(|e| e.to_string())
+    }
+
+    pub fn merge_module(
+        &mut self,
+        request: &ModuleMergeRequest,
+    ) -> Result<ModuleMergeOutcome, String> {
+        merge_modules(&mut self.conn, request).map_err(|e| e.to_string())
     }
 
     pub fn create_module_index(&mut self, name: &str) -> Result<String, String> {
