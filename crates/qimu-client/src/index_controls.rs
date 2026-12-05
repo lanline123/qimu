@@ -1869,8 +1869,11 @@ fn section_header_extras(folders: &[Value], key: &str) -> (Option<String>, usize
 }
 
 /// Group overview indexes into folder sections (with active/history splitting
-/// and inline history toggle support) plus the author's separated private
-/// `我的未公开` sink section (spec §§5.5-5.6). `visible_folders`
+/// and inline history toggle support). Every scoped index
+/// lands in its folder's section — the separated private
+/// sink this function used to split out was removed (user
+/// ruling 2026-12-05: a server-era shape the local library
+/// could never reach). `visible_folders`
 /// is the caller's folder-admission set (the filter
 /// anchor's subtree; `None` admits every folder): an
 /// admitted index folder that no item bucketed under
@@ -1882,20 +1885,9 @@ pub(super) fn partition_overview_indexes(
     folders: &[Value],
     controls: &IndexOverviewControls,
     hist_open: &std::collections::HashSet<String>,
-    my_name: &str,
     priority: &[String],
     visible_folders: Option<&std::collections::HashSet<String>>,
-) -> (Vec<IndexFolderSection>, Vec<Value>) {
-    let is_my_private = |x: &Value| {
-        IndexScope::of(x) == IndexScope::Private
-            && !my_name.is_empty()
-            && s(x, "maintainer") == my_name
-    };
-    let mut unpub: Vec<Value> = scoped_items
-        .iter()
-        .filter(|x| is_my_private(x) && controls.matches(x))
-        .cloned()
-        .collect();
+) -> Vec<IndexFolderSection> {
     let mut buckets: Vec<(String, String, Vec<Value>)> = Vec::new();
     // Bucket lookup by key (the linear find rescanned every
     // bucket per item) and the section label — the folder's
@@ -1903,7 +1895,7 @@ pub(super) fn partition_overview_indexes(
     // once per distinct folder, not once per item.
     let mut bucket_at: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
-    for item in scoped_items.iter().filter(|x| !is_my_private(x)) {
+    for item in scoped_items.iter() {
         let folder_id = s(item, "folder_id");
         let key = if folder_id.is_empty() {
             "__root__".to_string()
@@ -1955,7 +1947,6 @@ pub(super) fn partition_overview_indexes(
             (!main_pairs.contains(&(fid, id)), seat == 0, seat)
         });
     };
-    sort_main_first(&mut unpub);
     let mut sections = Vec::new();
     for (key, label, mut list) in buckets {
         sort_main_first(&mut list);
@@ -2095,7 +2086,7 @@ pub(super) fn partition_overview_indexes(
         None if sec.key == "__root__" => (2, 0),
         None => (1, 0),
     });
-    (sections, unpub)
+    sections
 }
 
 /// Effective slide count for one index entry (uses `excerpt_slots.len()` when
@@ -2114,7 +2105,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn overview_partitions_folders_history_toggle_and_my_private_sink() {
+    fn overview_partitions_folders_and_history_toggle() {
         let folders = vec![
             json!({"id": "f1", "name": "公司介绍", "scope": "index", "main_index_id": "idx2"}),
             json!({"id": "f2", "name": "华东", "parent_id": "f1", "scope": "index"}),
@@ -2128,16 +2119,19 @@ mod tests {
         ];
         let controls = IndexOverviewControls::default();
         let closed = HashSet::new();
-        let (sections, unpub) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[], None);
-        assert_eq!(unpub.len(), 1);
-        assert_eq!(s(&unpub[0], "id"), "idx5");
+        let sections = partition_overview_indexes(&items, &folders, &controls, &closed, &[], None);
         assert_eq!(sections.len(), 2);
         assert_eq!(sections[0].label, "公司介绍");
-        assert_eq!(sections[0].active_count, 2);
+        // The private index (idx5, scope private) lands in
+        // its folder's section like every other index —
+        // the separated unpublished sink was removed (user
+        // ruling 2026-12-05), so it counts and cards here.
+        assert_eq!(sections[0].active_count, 3);
         assert_eq!(sections[0].history_count, 1);
         // main index sorted first, history hidden while collapsed
         assert_eq!(s(&sections[0].cards[0], "id"), "idx2");
-        assert_eq!(sections[0].cards.len(), 2);
+        assert_eq!(sections[0].cards.len(), 3);
+        assert_eq!(s(&sections[0].cards[2], "id"), "idx5");
         // The section label is the folder's OWN name with
         // its tree depth (group headers take the #30 form,
         // user ruling 2026-12-05) — not the resolved path
@@ -2148,9 +2142,9 @@ mod tests {
 
         let mut open = HashSet::new();
         open.insert("f1".to_string());
-        let (sections_open, _) = partition_overview_indexes(&items, &folders, &controls, &open, "Alice", &[], None);
-        assert_eq!(sections_open[0].cards.len(), 3);
-        assert_eq!(s(&sections_open[0].cards[2], "id"), "idx3");
+        let sections_open = partition_overview_indexes(&items, &folders, &controls, &open, &[], None);
+        assert_eq!(sections_open[0].cards.len(), 4);
+        assert_eq!(s(&sections_open[0].cards[3], "id"), "idx3");
     }
 
     #[test]
@@ -2170,7 +2164,7 @@ mod tests {
         ];
         let controls = IndexOverviewControls::default();
         let closed = HashSet::new();
-        let (sections, _) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[], None);
+        let sections = partition_overview_indexes(&items, &folders, &controls, &closed, &[], None);
         let keys: Vec<&str> = sections.iter().map(|sec| sec.key.as_str()).collect();
         assert_eq!(keys, ["f1", "f2", "f3"]);
         assert_eq!(sections[1].cards.len(), 0);
@@ -2182,12 +2176,11 @@ mod tests {
         let mut admitted = HashSet::new();
         admitted.insert("f1".to_string());
         admitted.insert("f2".to_string());
-        let (narrowed, _) = partition_overview_indexes(
+        let narrowed = partition_overview_indexes(
             &items,
             &folders,
             &controls,
             &closed,
-            "Alice",
             &[],
             Some(&admitted),
         );
@@ -2214,7 +2207,7 @@ mod tests {
         ];
         let controls = IndexOverviewControls::default();
         let closed = HashSet::new();
-        let (sections, _) = partition_overview_indexes(&items, &folders, &controls, &closed, "Alice", &[], None);
+        let sections = partition_overview_indexes(&items, &folders, &controls, &closed, &[], None);
         let keys: Vec<&str> = sections.iter().map(|sec| sec.key.as_str()).collect();
         assert_eq!(keys, ["f1", "gone", "__root__"]);
         assert!(!sections[0].headless);

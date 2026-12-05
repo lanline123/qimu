@@ -147,8 +147,7 @@ pub(super) enum IndexDetailAction {
 /// table generations (every landing that replaces the
 /// folders / indexes tables bumps its generation — see
 /// App::folders_gen), the overview controls, the history
-/// toggles, the sidebar folder filter and the reader's own
-/// name (the private sink is maintainer-shaped). While a
+/// toggles and the sidebar folder filter. While a
 /// cached partition's key equals the freshly built one, the
 /// partition is reused verbatim: the display order's inputs
 /// are exactly these, so a key hit is a proof nothing the
@@ -160,12 +159,11 @@ pub(super) struct OverviewPartitionKey {
     controls: IndexOverviewControls,
     hist_open: std::collections::HashSet<String>,
     filter: Option<String>,
-    my_name: String,
 }
 
 /// The overview's display partition, computed once per key:
-/// the folder sections and the unpublished sink (the
-/// partition's own output), the display order the Shift
+/// the folder sections (the partition's own output), the
+/// display order the Shift
 /// ranges and the deck bar read, and the folders table's
 /// main-index pairs for the card tag row. Before this cache
 /// existed, index_overview recomputed all of it on every
@@ -176,7 +174,6 @@ pub(super) struct OverviewPartitionKey {
 pub(super) struct OverviewPartitionCache {
     key: OverviewPartitionKey,
     sections: Vec<index_controls::IndexFolderSection>,
-    unpub: Vec<Value>,
     order: Vec<String>,
     main_pairs: std::collections::HashSet<(String, String)>,
 }
@@ -211,8 +208,7 @@ pub(super) struct OverviewState {
     /// Folder-section regions of the current frame: (home
     /// folder, region from the section header's top to its
     /// grid's end) — the shared seam target's block fallback
-    /// reads them, as on the content wall. The unpublished
-    /// sink contributes no block: it is not a folder group.
+    /// reads them, as on the content wall.
     pub(super) block_rects: Vec<(Option<String>, egui::Rect)>,
     /// The overview card drag's in-progress long press (the
     /// content wall's CardPress pattern, on the shared
@@ -233,8 +229,7 @@ pub(super) struct OverviewState {
     pub(super) partition_cache: Option<OverviewPartitionCache>,
     /// Measured card-row heights for the overview's row
     /// virtualization, keyed by the card height's bit
-    /// pattern (the outer and the sink grids calibrate
-    /// separately through their own heights): a row of
+    /// pattern: a row of
     /// unmeasured height builds for real — the content
     /// wall's measured-first discipline — and a measured
     /// row outside the visible band is replaced by an

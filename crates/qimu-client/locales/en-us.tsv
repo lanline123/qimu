@@ -564,7 +564,6 @@
 	开始演示	Start presenting
 	待拆分	To be split
 	我的	Mine
-	我的未公开	My private
 	打开详情	Open details
 	指定成员	Specified members
 	改号	Renumber
@@ -600,7 +599,6 @@
 	{lang} · 已绑定 ↔ 第 {page} 页（点击解绑）	{lang} · Bound ↔ page {page} (click to unbind)
 	{lang} · 未绑定（点击绑定到第 {page} 页）	{lang} · Unbound (click to bind to page {page})
 	{lang} · 第 {page} 页	{lang} · Page {page}
-	· {n} 份（仅自己可见）	· {n} items (visible only to me)
 	单击选择 · 再点取消	Click to select · click again to deselect
 	双击打开编辑 · {maintainer} · {scope} · {time}	Double-click to edit · {maintainer} · {scope} · {time}
 	将所选两页合并为同一页	Merge the two selected pages into one page

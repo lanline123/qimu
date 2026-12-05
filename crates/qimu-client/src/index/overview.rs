@@ -901,7 +901,6 @@ impl App {
         &self,
         hist_open: &std::collections::HashSet<String>,
         filter: &Option<String>,
-        my_name: &str,
     ) -> OverviewPartitionKey {
         OverviewPartitionKey {
             indexes_gen: self.indexes_gen,
@@ -909,7 +908,6 @@ impl App {
             controls: self.index.overview_controls.clone(),
             hist_open: hist_open.clone(),
             filter: filter.clone(),
-            my_name: my_name.to_string(),
         }
     }
 
@@ -922,9 +920,8 @@ impl App {
         &self,
         ov: &mut OverviewState,
         filter: &Option<String>,
-        my_name: &str,
     ) {
-        let key = self.overview_partition_key(&ov.hist_open, filter, my_name);
+        let key = self.overview_partition_key(&ov.hist_open, filter);
         if ov
             .partition_cache
             .as_ref()
@@ -940,25 +937,22 @@ impl App {
             .filter(|x| self.index.overview_controls.matches_scope(x))
             .cloned()
             .collect();
-        let (sections, unpub) = index_controls::partition_overview_indexes(
+        let sections = index_controls::partition_overview_indexes(
             &scoped_items,
             &self.folders,
             &self.index.overview_controls,
             &ov.hist_open,
-            my_name,
             &self.lang_priority_codes(),
             folder_set.as_ref(),
         );
         let order: Vec<String> = sections
             .iter()
             .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
-            .chain(unpub.iter().map(|x| s(x, "id")))
             .collect();
         let main_pairs = index_controls::main_index_pairs(&self.folders);
         ov.partition_cache = Some(OverviewPartitionCache {
             key,
             sections,
-            unpub,
             order,
             main_pairs,
         });
@@ -967,8 +961,8 @@ impl App {
     /// The #20 overview grid's display order (index ids):
     /// the same list index_overview builds for its
     /// Shift+click ranges — the folder sections' cards in
-    /// render order, then the unpublished sink's; in the
-    /// relationships face (#21) the filtered items in list
+    /// render order; in the relationships face (#21)
+    /// the filtered items in list
     /// order. The deck bar's wall export reads it to run a
     /// multi-selection in the order the user sees (user
     /// ruling 2026-12-02).
@@ -1001,12 +995,7 @@ impl App {
         // which is also the cold path before the overview's
         // first frame).
         if let IndexFrame::Overview(ov) = self.index.stack.top() {
-            let my_name = self
-                .user
-                .as_ref()
-                .map(|u| s(u, "display_name"))
-                .unwrap_or_default();
-            let key = self.overview_partition_key(hist_open, &filter, &my_name);
+            let key = self.overview_partition_key(hist_open, &filter);
             if let Some(cache) = &ov.partition_cache {
                 if cache.key == key {
                     return cache.order.clone();
@@ -1020,24 +1009,17 @@ impl App {
             .filter(|x| self.index.overview_controls.matches_scope(x))
             .cloned()
             .collect();
-        let my_name = self
-            .user
-            .as_ref()
-            .map(|u| s(u, "display_name"))
-            .unwrap_or_default();
-        let (sections, unpub) = index_controls::partition_overview_indexes(
+        let sections = index_controls::partition_overview_indexes(
             &scoped_items,
             &self.folders,
             &self.index.overview_controls,
             hist_open,
-            &my_name,
             &self.lang_priority_codes(),
             folder_set.as_ref(),
         );
         sections
             .iter()
             .flat_map(|sec| sec.cards.iter().map(|x| s(x, "id")))
-            .chain(unpub.iter().map(|x| s(x, "id")))
             .collect()
     }
 
@@ -1148,8 +1130,7 @@ impl App {
     }
 
     /// Index overview: folder-grouped standard cards + inline per-folder
-    /// history toggle + separated bottom `我的未公开` sink (spec §§5.5-5.6).
-    /// No title bar tops this page (user ruling 2026-11-30:
+    /// history toggle. No title bar tops this page (user ruling 2026-11-30:
     /// the page_title_bar that carried the overview title,
     /// folder scope and in-scope count was removed; the
     /// standard part itself stays for #7c's backbar).
@@ -1297,12 +1278,12 @@ impl App {
         // mid-render changes the key, so the restored entry
         // simply misses on the next frame, exactly when the
         // pre-cache code would have recomputed too.
-        self.fill_overview_partition(ov, &filter, &my_name);
+        self.fill_overview_partition(ov, &filter);
         let cache = ov
             .partition_cache
             .take()
             .expect("partition cache filled above");
-        if cache.sections.is_empty() && cache.unpub.is_empty() {
+        if cache.sections.is_empty() {
             ov.partition_cache = Some(cache);
             ov.selected = None;
             ov.multi.clear();
@@ -1311,11 +1292,10 @@ impl App {
         }
         let active_only = self.index.overview_controls.is_active_only();
         // Display order for Shift+click ranges: the
-        // sections' cards in render order, then the
-        // unpublished sink's — the partition's own order.
+        // sections' cards in render order — the
+        // partition's own order.
         let order: &[String] = &cache.order;
         let sections = &cache.sections;
-        let unpub = &cache.unpub;
         let main_pairs = &cache.main_pairs;
         // Row virtualization (the content wall's FLOW
         // discipline, on this wall's constant row height):
@@ -1332,8 +1312,7 @@ impl App {
         let total_cards: usize = sections
             .iter()
             .map(|sec| sec.cards.len())
-            .sum::<usize>()
-            + unpub.len();
+            .sum::<usize>();
         let virt = total_cards >= FLOW_VIRTUALIZE_MIN;
         let mut open = None;
         egui::ScrollArea::vertical()
@@ -1640,95 +1619,6 @@ impl App {
                     ),
                 ));
                 ui.add_space(4.0);
-            }
-            if !unpub.is_empty() {
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(palette_color(CHIP_GRAY_BG))
-                    .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::same(12))
-                    .show(ui, |ui| {
-                        let unpub_hdr = ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(tr("我的未公开"))
-                                    .strong()
-                                    .size(13.5)
-                                    .color(palette_color(TEXT_MAIN)),
-                            );
-                            ui.label(
-                                egui::RichText::new(craft_i18n::fmt(
-                                    tr("· {n} 份（仅自己可见）"),
-                                    &[("n", unpub.len().to_string().as_str())],
-                                ))
-                                    .size(12.0)
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
-                        });
-                        ov.card_rects.push(unpub_hdr.response.rect);
-                        ui.add_space(6.0);
-                        // This frame's content width is narrower
-                        // than the scroll area's by the frame's
-                        // own footprint (12+12 margins + 2×1.0
-                        // stroke ring — ui.available_width()
-                        // here already reflects it): size its
-                        // grid from THIS width, with the same
-                        // ring back-out as the outer grid, so the
-                        // frame's painted right edge lands on
-                        // the title bar's line too.
-                        let inner_avail = ui.available_width();
-                        let inner_card_w =
-                            ((inner_avail + 12.0) / per_row - 15.0)
-                                .floor()
-                                .max(3.0);
-                        let inner_card_h = inner_card_w * 9.0 / 16.0 + CARD_BODY_H;
-                        for row in unpub.chunks(per_row_n) {
-                            // The sink's rows virtualize on
-                            // the same band and discipline as
-                            // the sections', calibrated on the
-                            // sink's own card height.
-                            let top = ui.cursor().min.y;
-                            let known_h =
-                                ov.row_h_cal.get(&inner_card_h.to_bits()).copied();
-                            let spacer = virt && known_h.is_some_and(|h| {
-                                !band.intersects(egui::Rect::from_min_size(
-                                    egui::pos2(band.min.x, top),
-                                    egui::vec2(band.width(), h),
-                                ))
-                            });
-                            if spacer {
-                                let h = known_h
-                                    .expect("spacer implies a measured height");
-                                ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), h),
-                                    egui::Sense::hover(),
-                                );
-                            } else {
-                                ui.horizontal_top(|ui| {
-                                    for x in row {
-                                        if let Some(hit) = self.render_index_overview_card(
-                                            ui,
-                                            ov,
-                                            x,
-                                            inner_card_w,
-                                            inner_card_h,
-                                            order,
-                                            &my_name,
-                                            main_pairs,
-                                        ) {
-                                            open = Some(hit);
-                                        }
-                                    }
-                                });
-                                let measured =
-                                    ui.cursor().min.y - top - row_gap;
-                                if measured > 0.0 {
-                                    ov.row_h_cal
-                                        .insert(inner_card_h.to_bits(), measured);
-                                }
-                            }
-                        }
-                    });
             }
             // Blank click clears the selection (the
             // shared wall model).
