@@ -223,7 +223,7 @@ pub struct ModuleIndexEntry {
     pub entry_json: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleIndexCommit {
     pub id: String,
     pub index_id: String,
