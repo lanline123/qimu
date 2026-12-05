@@ -552,7 +552,7 @@ impl App {
                             }
                         }
                     });
-                    if ui.input(|i| i.pointer.any_released()) {
+                    if cols[1].input(|i| i.pointer.any_released()) {
                         self.content.module_drag_payload = None;
                     }
                 } else {
