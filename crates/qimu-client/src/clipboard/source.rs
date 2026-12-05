@@ -81,9 +81,27 @@ pub(crate) struct PendingCut {
 /// copy assigns its own only after its store landed),
 /// and a paste consults it only when the fragment's page
 /// sequence still equals the record's.
+///
+/// Since the paste-language fix (user ruling 2026-12-05)
+/// a whole-block CUT registers the same record with
+/// `cut` set, so a cut fragment's pastes can attribute
+/// each page's source language exactly like a copy's.
+/// The flag keeps the two gestures apart where they
+/// must stay apart: the #31 copy language split
+/// (copy_bind_split) is a COPY gesture — it binds the
+/// source pages into the anchor and leaves the source
+/// standing — so it declines a cut record outright,
+/// and the cut's pages land through the standing paste
+/// paths like any unattributed fragment's, only with
+/// their language attributed.
 #[derive(Clone)]
 pub(crate) struct ClipCopySource {
     pub pages: Vec<(String, String, String)>,
+    /// True when the registering gesture was a cut
+    /// (clip_copy_units with cut set): the record then
+    /// serves language attribution only, never the
+    /// copy split.
+    pub cut: bool,
 }
 
 /// The sorted id set of binding rows that name any of
@@ -176,15 +194,27 @@ impl App {
                 }
             })
             .filter(|f| !f.is_empty());
+        // Paste-language fix (user ruling 2026-12-05):
+        // every split block holds pages of this one
+        // version, so each is born in that version's own
+        // effective language, not the publish default.
+        let src_lang = self
+            .local
+            .as_ref()
+            .and_then(|l| l.version_lang(&vid));
         let total = singles.len();
         let mut made = 0usize;
         let mut created: Vec<String> = Vec::new();
         for (idx, one) in singles.iter().enumerate() {
             let pname = clip_page_name(one, idx);
             let Ok(b) = one.to_bytes() else { continue };
-            if let Some(nid) =
-                self.publish_bytes_as_unit_to(&b, &pname, "解除组合", folder.clone())
-            {
+            if let Some(nid) = self.publish_bytes_as_unit_to(
+                &b,
+                &pname,
+                "解除组合",
+                folder.clone(),
+                src_lang.as_deref(),
+            ) {
                 made += 1;
                 created.push(nid);
             }
@@ -336,17 +366,26 @@ impl App {
                 if !self.clip_store(&bytes, &label, false, "in_app") {
                     return false;
                 }
-                if !cut {
-                    // Copy provenance (user ruling
-                    // 2026-12-02 23:28): each block
-                    // contributes its resolved version's
-                    // pages, in the fragment's order (the
-                    // same resolution clip_bytes_from_units
-                    // assembled from). The record stands
-                    // only when the rebuilt sequence equals
-                    // the stored fragment's own — any
-                    // mismatch registers nothing and the
-                    // fragment pastes unsplit, as before.
+                // Provenance (user ruling 2026-12-02
+                // 23:28): each block contributes its
+                // resolved version's pages, in the
+                // fragment's order (the same resolution
+                // clip_bytes_from_units assembled from).
+                // The record stands only when the rebuilt
+                // sequence equals the stored fragment's
+                // own — any mismatch registers nothing and
+                // the fragment pastes unsplit, as before.
+                // Registered for a CUT as well as a copy
+                // since the paste-language fix (user
+                // ruling 2026-12-05): the record is built
+                // here, while the sources still stand —
+                // the trash loop below does not retire it
+                // (only a clip_store does) — and it carries
+                // the gesture's cut flag, so the copy
+                // split can decline it while the paste
+                // landings still attribute each page's
+                // source language from it.
+                {
                     let mut pages: Vec<(String, String, String)> = Vec::new();
                     let mut exact = true;
                     for uid in unit_ids {
@@ -374,9 +413,12 @@ impl App {
                         let want: Vec<String> =
                             pages.iter().map(|(id, _, _)| id.clone()).collect();
                         if fragment_page_ids(&bytes).as_deref() == Some(&want[..]) {
-                            self.clip_copy_source = Some(ClipCopySource { pages });
+                            self.clip_copy_source =
+                                Some(ClipCopySource { pages, cut });
                         }
                     }
+                }
+                if !cut {
                     return true;
                 }
                 // Per-unit trash outcomes are counted, not
@@ -488,6 +530,7 @@ impl App {
                                             )
                                         })
                                         .collect(),
+                                    cut: false,
                                 });
                             }
                         }
@@ -526,6 +569,43 @@ impl App {
             return None;
         }
         Some(record.clone())
+    }
+
+    /// The standing provenance's per-page source
+    /// languages for the CURRENT fragment, in fragment
+    /// order (paste-language fix, user ruling 2026-12-05):
+    /// each page's language is its source version's
+    /// effective language (the local store's version_lang,
+    /// the same read the page-move path takes), resolved
+    /// once per distinct source version. None = no
+    /// provenance stands for this fragment (host captures,
+    /// deck copies, a record retired by a later store) —
+    /// the paste then attributes nothing and the publish
+    /// keeps its standing default. A page whose source
+    /// version no longer resolves carries None in its
+    /// slot; the rest still attribute. Serves copy and
+    /// cut records alike: attribution is the one use a
+    /// cut record is for.
+    pub(crate) fn clip_source_page_langs(
+        &self,
+        bytes: &[u8],
+    ) -> Option<Vec<Option<String>>> {
+        let record = self.clip_copy_source_validate(bytes)?;
+        let local = self.local.as_ref()?;
+        let mut by_version: Vec<(String, Option<String>)> = Vec::new();
+        let mut out: Vec<Option<String>> = Vec::with_capacity(record.pages.len());
+        for (_, _, vid) in &record.pages {
+            let lang = match by_version.iter().find(|(v, _)| v == vid) {
+                Some((_, l)) => l.clone(),
+                None => {
+                    let l = local.version_lang(vid);
+                    by_version.push((vid.clone(), l.clone()));
+                    l
+                }
+            };
+            out.push(lang);
+        }
+        Some(out)
     }
 
     /// Register a deferred cut over the selected pages
@@ -911,9 +991,29 @@ impl App {
                     self.unit_name(&unit_ids[0]),
                     unit_ids.len()
                 );
-                if let Some(new_id) =
-                    self.publish_bytes_as_unit(&bytes, &name, "组合新建")
-                {
+                // Paste-language fix (user ruling
+                // 2026-12-05): the combined block is born
+                // in its sources' language — each block
+                // contributes the version
+                // clip_bytes_from_units resolved for it;
+                // the whole-form decision (unanimous, else
+                // the lead block's) is the paste landings'
+                // shared one.
+                let src_langs: Vec<Option<String>> = unit_ids
+                    .iter()
+                    .map(|uid| {
+                        self.resolve_published_version(uid).and_then(|vid| {
+                            self.local.as_ref().and_then(|l| l.version_lang(&vid))
+                        })
+                    })
+                    .collect();
+                let lang = paste_group_lang(&src_langs);
+                if let Some(new_id) = self.publish_bytes_as_unit(
+                    &bytes,
+                    &name,
+                    "组合新建",
+                    lang.as_deref(),
+                ) {
                     self.say(format!("已组合为新模块「{name}」"));
                     // Undo (Ctrl+Z): the created block files
                     // into the trash (see UndoAction::CreatedUnits).

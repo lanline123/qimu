@@ -272,6 +272,19 @@ impl App {
         anchor: &CutBindAnchor,
     ) -> Option<CopySplitRest> {
         let record = self.clip_copy_source_validate(bytes)?;
+        if record.cut {
+            // The split is a COPY gesture (paste-language
+            // fix, user ruling 2026-12-05): a cut now
+            // registers provenance too, but only so its
+            // pastes can attribute source languages — the
+            // source blocks are in the recycle bin, and
+            // binding their pages into the anchor (with
+            // the formalization that rides along) is not
+            // the cut's meaning. The standing paste path
+            // below takes the fragment whole, as it did
+            // before cuts registered anything.
+            return None;
+        }
         let open_detail = self.unit_detail_snapshot(open_unit_id)?;
         let (anchor_vid, anchor_ids, anchor_lang) = match anchor {
             CutBindAnchor::Seam {

@@ -18,5 +18,5 @@ mod moves;
 
 pub(super) use store::{clip_fragment_path, clip_meta_path, clip_page_name, load_clip_meta, read_key_file, key_hex, cache_key, encrypt_bytes, decrypt_bytes, paste_log};
 pub(super) use capture::{ClipTake, ClipResume, CaptureGate, CLIP_CAPTURE_TIMEOUT, ClipMiss, probe_has_host_slides};
-pub(super) use plan::{PasteLanding, PasteRoute, fragment_page_fps, fragment_page_ids, DupHit, single_page_fp, paste_page_dup_say, paste_group_dup_say, GroupPastePlan, seq_has_run, version_page_ids};
+pub(super) use plan::{PasteLanding, PasteRoute, fragment_page_fps, fragment_page_ids, DupHit, single_page_fp, paste_page_dup_say, paste_group_dup_say, paste_group_lang, GroupPastePlan, seq_has_run, version_page_ids};
 pub(super) use source::{CutSource, PendingCut, ClipCopySource};

@@ -164,6 +164,15 @@ impl App {
         name: &str,
     ) -> Option<String> {
         let (folder, before) = self.wall_paste_seat();
+        // Paste-language fix (user ruling 2026-12-05): the
+        // group's language is read off the ORIGINAL
+        // fragment's provenance before the duplicate plan
+        // below filters pages out of it — filtering removes
+        // copies of pages the library already holds and
+        // does not change what language the group speaks.
+        let group_lang = self
+            .clip_source_page_langs(bytes)
+            .and_then(|v| paste_group_lang(&v));
         // Duplicate guard (paste dedup, DESIGN §6 + ruling
         // 2026-12-02 10:39): the group lands filtered of its
         // duplicate pages — the plan has already persisted
@@ -194,6 +203,7 @@ impl App {
             name,
             "剪贴板整组成块",
             folder.clone(),
+            group_lang.as_deref(),
         )?;
         let created = vec![uid.clone()];
         let move_failed = self.seat_created_units(&created, &folder, &before);

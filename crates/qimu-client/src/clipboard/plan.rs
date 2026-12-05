@@ -143,6 +143,21 @@ pub(crate) fn paste_group_dup_say(total: usize, dup: usize) -> String {
     }
 }
 
+/// The ONE language a whole-form paste publishes under
+/// (paste-language fix, user ruling 2026-12-05): a group
+/// birth creates a single version, so it can carry only
+/// one language. The input is the fragment's per-page
+/// source languages in fragment order (None where a
+/// page's source could not be attributed). Unanimous
+/// known languages give that language; a mixed group
+/// takes its FIRST page's known language — the group's
+/// lead source, the same source the combined block takes
+/// its name from. No known language at all gives None,
+/// and the landing keeps the standing default.
+pub(crate) fn paste_group_lang(page_langs: &[Option<String>]) -> Option<String> {
+    page_langs.iter().flatten().next().cloned()
+}
+
 /// What a whole-form paste should publish under the
 /// duplicate guard (DESIGN §6, ruling 2026-12-02 10:39).
 pub(crate) enum GroupPastePlan {
@@ -423,6 +438,14 @@ impl App {
             .map(|(idx, one)| self.dup_hit_for_single(one, &clip_page_name(one, idx)))
             .collect();
         let hits: Vec<DupHit> = pre_hits.iter().flatten().cloned().collect();
+        // Paste-language fix (user ruling 2026-12-05): the
+        // standing provenance's per-page source languages,
+        // in fragment order — each block is born in the
+        // language of the version its page came from. No
+        // provenance (host captures, deck copies) leaves
+        // every page unattributed and the publish keeps
+        // its standing default.
+        let src_langs = self.clip_source_page_langs(bytes);
         let mut created = Vec::new();
         let mut failed = 0usize;
         for (idx, one) in singles.iter().enumerate() {
@@ -434,11 +457,17 @@ impl App {
                 failed += 1;
                 continue;
             };
+            let lang = src_langs
+                .as_ref()
+                .and_then(|v| v.get(idx))
+                .cloned()
+                .flatten();
             match self.publish_bytes_as_unit_to(
                 &b,
                 &name,
                 "剪贴板逐页成块",
                 folder.clone(),
+                lang.as_deref(),
             ) {
                 Some(nid) => created.push(nid),
                 None => failed += 1,
@@ -496,6 +525,11 @@ impl App {
             }
         };
         let total = singles.len();
+        // Paste-language fix (user ruling 2026-12-05): as in
+        // paste_pages_as_blocks, each block is born in its
+        // page's source version language when the standing
+        // provenance attributes one.
+        let src_langs = self.clip_source_page_langs(bytes);
         let mut refs = Vec::new();
         let mut failed = 0usize;
         for (idx, one) in singles.iter().enumerate() {
@@ -504,9 +538,18 @@ impl App {
                 failed += 1;
                 continue;
             };
-            let Some(uid) =
-                self.publish_bytes_as_unit_to(&b, &name, "剪贴板逐页成块", None)
-            else {
+            let lang = src_langs
+                .as_ref()
+                .and_then(|v| v.get(idx))
+                .cloned()
+                .flatten();
+            let Some(uid) = self.publish_bytes_as_unit_to(
+                &b,
+                &name,
+                "剪贴板逐页成块",
+                None,
+                lang.as_deref(),
+            ) else {
                 failed += 1;
                 continue;
             };
@@ -974,5 +1017,38 @@ impl App {
             ClipTake::Pending => {}
             ClipTake::Empty(miss) => self.say_clip_miss(&miss),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paste_group_lang;
+
+    fn langs(v: &[Option<&str>]) -> Vec<Option<String>> {
+        v.iter().map(|o| o.map(str::to_string)).collect()
+    }
+
+    /// Whole-form language decision (paste-language fix,
+    /// user ruling 2026-12-05): unanimous known languages
+    /// give that language, a mixed group takes its first
+    /// page's known language, and a group with no
+    /// attributed page at all keeps the standing default
+    /// (None) — the host-capture shape.
+    #[test]
+    fn group_lang_unanimous_mixed_and_unknown() {
+        assert_eq!(
+            paste_group_lang(&langs(&[Some("en"), Some("en")])),
+            Some("en".to_string())
+        );
+        assert_eq!(
+            paste_group_lang(&langs(&[Some("en"), Some("zh")])),
+            Some("en".to_string())
+        );
+        assert_eq!(
+            paste_group_lang(&langs(&[None, Some("ja"), Some("en")])),
+            Some("ja".to_string())
+        );
+        assert_eq!(paste_group_lang(&langs(&[None, None])), None);
+        assert_eq!(paste_group_lang(&[]), None);
     }
 }

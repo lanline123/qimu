@@ -261,6 +261,12 @@ impl App {
                 .collect();
             let hits: Vec<DupHit> =
                 pre_hits.iter().flatten().cloned().collect();
+            // Paste-language fix (user ruling 2026-12-05):
+            // per-page source languages off the standing
+            // provenance, as in paste_pages_as_blocks —
+            // each block is born in its page's source
+            // version language.
+            let src_langs = self.clip_source_page_langs(&bytes);
             let mut made = 0usize;
             let mut failed = 0usize;
             for (idx, one) in singles.iter().enumerate() {
@@ -272,9 +278,17 @@ impl App {
                     failed += 1;
                     continue;
                 };
-                if let Some(nid) =
-                    self.publish_bytes_as_unit(&b, &name, "剪贴板逐页成块")
-                {
+                let lang = src_langs
+                    .as_ref()
+                    .and_then(|v| v.get(idx))
+                    .cloned()
+                    .flatten();
+                if let Some(nid) = self.publish_bytes_as_unit(
+                    &b,
+                    &name,
+                    "剪贴板逐页成块",
+                    lang.as_deref(),
+                ) {
                     made += 1;
                     created.push(nid);
                 } else {
@@ -301,6 +315,14 @@ impl App {
             } else {
                 source.clone()
             };
+            // Paste-language fix (user ruling 2026-12-05):
+            // the group's language comes off the ORIGINAL
+            // fragment's provenance (the filtered arm below
+            // publishes a subset of it), through the shared
+            // whole-form decision.
+            let group_lang = self
+                .clip_source_page_langs(&bytes)
+                .and_then(|v| paste_group_lang(&v));
             // The duplicate guard (paste dedup, DESIGN §6 +
             // ruling 2026-12-02 10:39): the group lands
             // filtered of its duplicate pages — the plan has
@@ -312,6 +334,7 @@ impl App {
                         &bytes,
                         &name,
                         "剪贴板整组成块",
+                        group_lang.as_deref(),
                     ) {
                         created.push(nid);
                         // Through say() (pastefix2b): this success
@@ -330,6 +353,7 @@ impl App {
                         &kept,
                         &name,
                         "剪贴板整组成块",
+                        group_lang.as_deref(),
                     ) {
                         created.push(nid);
                         self.say(paste_group_dup_say(total, hits.len()));

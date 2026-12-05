@@ -194,7 +194,8 @@ impl App {
                 return;
             }
         };
-        if let Some(uid) = self.publish_bytes_as_unit(&bytes, "未命名模块", "剪贴板粘贴新建")
+        if let Some(uid) =
+            self.publish_bytes_as_unit(&bytes, "未命名模块", "剪贴板粘贴新建", None)
         {
             // Undo (Ctrl+Z): the pasted block files into the
             // trash (see UndoAction::CreatedUnits).
@@ -214,13 +215,30 @@ impl App {
     /// as its first version. Shared by 粘贴新建 and every clipboard
     /// paste path. Returns the new unit id; failures land in
     /// `self.msg`.
-    pub(crate) fn publish_bytes_as_unit(&mut self, bytes: &[u8], name: &str, note: &str) -> Option<String> {
+    ///
+    /// `lang` is the source version's effective language when the
+    /// fragment came from an in-app version (paste-language fix,
+    /// user ruling 2026-12-05): the new block is then born in
+    /// that language — its `lead_lang` at creation and the
+    /// publish's rendition language both take it, so the first
+    /// version row is stamped with the language its pages
+    /// actually speak. None keeps the standing default verbatim
+    /// (no lead_lang in the create body, "zh" at publish): the
+    /// host-capture and fixture routes have no in-app source to
+    /// attribute, and their landing must not change.
+    pub(crate) fn publish_bytes_as_unit(
+        &mut self,
+        bytes: &[u8],
+        name: &str,
+        note: &str,
+        lang: Option<&str>,
+    ) -> Option<String> {
         let folder = self
             .content
             .folder_filter
             .clone()
             .filter(|f| !f.is_empty());
-        self.publish_bytes_as_unit_to(bytes, name, note, folder)
+        self.publish_bytes_as_unit_to(bytes, name, note, folder, lang)
     }
 
     /// publish_bytes_as_unit with an explicit home folder
@@ -233,16 +251,20 @@ impl App {
         name: &str,
         note: &str,
         folder_id: Option<String>,
+        lang: Option<&str>,
     ) -> Option<String> {
-        let created = self.call_work(
-            "POST",
-            "/v1/units",
-            Some(json!({
-                "name": name,
-                "group_id": self.content.import_group,
-                "folder_id": folder_id,
-            })),
-        );
+        let mut create_body = json!({
+            "name": name,
+            "group_id": self.content.import_group,
+            "folder_id": folder_id,
+        });
+        if let Some(l) = lang {
+            // The block's lead language is its source's: names
+            // and fallbacks keyed on the lead language then
+            // agree with the version line born below.
+            create_body["lead_lang"] = json!(l);
+        }
+        let created = self.call_work("POST", "/v1/units", Some(create_body));
         let uid = match created {
             Ok(v) => {
                 if !s(&v, "id").is_empty() {
@@ -275,7 +297,7 @@ impl App {
             Some(json!({
                 "data_base64": b64e(bytes),
                 "form": "标准",
-                "lang": "zh",
+                "lang": lang.unwrap_or("zh"),
                 "bump": "minor",
                 "note": note,
             })),

@@ -449,7 +449,19 @@ impl App {
             } else {
                 source
             };
-            let Some(nid) = self.publish_bytes_as_unit(bytes, &name, "剪贴板整组成块") else {
+            // Paste-language fix (user ruling 2026-12-05):
+            // the whole-form block is born in its source
+            // group's language, off the fragment's standing
+            // provenance (the shared whole-form decision).
+            let group_lang = self
+                .clip_source_page_langs(bytes)
+                .and_then(|v| paste_group_lang(&v));
+            let Some(nid) = self.publish_bytes_as_unit(
+                bytes,
+                &name,
+                "剪贴板整组成块",
+                group_lang.as_deref(),
+            ) else {
                 return;
             };
             // Resolve the new block's list item into its
@@ -697,11 +709,18 @@ impl App {
             } else {
                 source.clone()
             };
+            // Paste-language fix (user ruling 2026-12-05):
+            // as in the detail landing, the whole-form
+            // block is born in its source group's language.
+            let group_lang = self
+                .clip_source_page_langs(bytes)
+                .and_then(|v| paste_group_lang(&v));
             let Some(uid) = self.publish_bytes_as_unit_to(
                 bytes,
                 &block_name,
                 "剪贴板整组成块",
                 None,
+                group_lang.as_deref(),
             ) else {
                 // The publish left the failure in self.msg.
                 return;
