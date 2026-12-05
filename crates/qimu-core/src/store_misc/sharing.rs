@@ -337,6 +337,15 @@ impl Store {
                 Err(_) => false,
             },
             None => false,
+        } || match &item.canon_index_id {
+            // Canonical anchor (line SR1-a): the canonical
+            // index's group is the item's source for visibility,
+            // exactly as the legacy source index's group is.
+            Some(id) => match self.get_module_index(id) {
+                Ok(Some(index)) => self.can_see_group(user, &index.group_id)?,
+                _ => false,
+            },
+            None => false,
         };
         if item.submitted_by == user.id {
             return Ok(item.source_index_id.is_none() || source_visible);

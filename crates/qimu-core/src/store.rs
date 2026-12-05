@@ -1900,6 +1900,21 @@ pub struct ShowroomRec {
     /// those under 「未分类」.
     #[serde(default)]
     pub folder_id: Option<String>,
+    /// Canonical anchor (line SR1-a): the module index this
+    /// item publishes, when the item was pushed from a
+    /// canonical index. Rows carrying it present through the
+    /// canonical pin board + unified resolution chain; the
+    /// legacy `source_index_id` / `commit_id` pair stays empty
+    /// for them, and legacy rows keep this pair empty. New
+    /// publishes write exactly one anchor kind.
+    #[serde(default)]
+    pub canon_index_id: Option<String>,
+    /// The module-index commit the canonical anchor froze at
+    /// publish time (the commit the item's pin board was set
+    /// from). Read-time presentation prefers the pin board;
+    /// this commit is the anchor's fallback read source.
+    #[serde(default)]
+    pub canon_commit_id: Option<String>,
 }
 
 /// One recorded publication decision for a module (relay-model
@@ -2475,7 +2490,7 @@ CREATE TABLE IF NOT EXISTS index_tags(id TEXT PRIMARY KEY, index_id TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, branch TEXT NOT NULL, commit_id TEXT NOT NULL, tag TEXT, user_id TEXT NOT NULL, created_ms INTEGER NOT NULL, deck_hash TEXT NOT NULL, page_count INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'personal', deck_id TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT);
+CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT, canon_index_id TEXT, canon_commit_id TEXT);
 CREATE TABLE IF NOT EXISTS showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
 CREATE TABLE IF NOT EXISTS unit_publications(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, version_id TEXT NOT NULL DEFAULT '', page_id TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, owner_id TEXT NOT NULL, decided_by TEXT NOT NULL, decided_ms INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'live');
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
@@ -2728,6 +2743,8 @@ impl Store {
             ("index_tags", "seq_fp", "TEXT NOT NULL DEFAULT ''"),
             ("index_commits", "merge_parent_id", "TEXT"),
             ("showroom", "folder_id", "TEXT"),
+            ("showroom", "canon_index_id", "TEXT"),
+            ("showroom", "canon_commit_id", "TEXT"),
             ("folders", "dept_id", "TEXT"),
             ("submissions", "folder_id", "TEXT"),
             ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),

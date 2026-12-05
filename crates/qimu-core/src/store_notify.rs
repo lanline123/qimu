@@ -496,7 +496,7 @@ impl Store {
     pub fn get_showroom_any(&self, id: &str) -> SResult<Option<ShowroomRec>> {
         self.conn
             .query_row(
-                "SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id FROM showroom WHERE id=?1",
+                "SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom WHERE id=?1",
                 params![id],
                 |r| {
                     Ok(ShowroomRec {
@@ -513,6 +513,8 @@ impl Store {
                         reviewed_by: r.get(10)?,
                         reviewed_ms: r.get(11)?,
                         folder_id: r.get(12)?,
+                        canon_index_id: r.get(13)?,
+                        canon_commit_id: r.get(14)?,
                     })
                 },
             )

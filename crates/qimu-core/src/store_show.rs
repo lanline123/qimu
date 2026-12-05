@@ -407,6 +407,8 @@ impl Store {
             review_note: String::new(),
             reviewed_by: String::new(),
             reviewed_ms: 0,
+            canon_index_id: None,
+            canon_commit_id: None,
         };
         self.conn
             .execute(
@@ -422,6 +424,68 @@ impl Store {
                     rec.created_ms,
                     rec.scope,
                     rec.folder_id
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(rec)
+    }
+
+    /// Insert a showroom item anchored on a canonical module
+    /// index (line SR1-a): the item publishes the index commit
+    /// frozen in `canon_commit_id`, and its presentation reads
+    /// the index's canonical pin board through the unified
+    /// resolution chain — the legacy source/commit pair stays
+    /// empty and NO legacy `showroom_pins` rows are written
+    /// (the canonical counterpart is `module_index_pins`, set
+    /// by the caller through `Store::set_module_index_pins`).
+    /// The two anchor kinds are mutually exclusive by
+    /// construction: a row carries one or neither, never both.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_showroom_canonical(
+        &self,
+        title: &str,
+        intro: &str,
+        canon_index_id: &str,
+        canon_commit_id: &str,
+        submitted_by: &str,
+        state: &str,
+        folder_id: Option<&str>,
+        scope: &str,
+    ) -> SResult<ShowroomRec> {
+        let id = new_id("shr");
+        let rec = ShowroomRec {
+            id: id.clone(),
+            title: title.into(),
+            intro: intro.into(),
+            source_index_id: None,
+            commit_id: None,
+            submitted_by: submitted_by.into(),
+            state: state.into(),
+            created_ms: now_ms(),
+            scope: scope.to_string(),
+            folder_id: folder_id.map(|s| s.to_string()),
+            review_note: String::new(),
+            reviewed_by: String::new(),
+            reviewed_ms: 0,
+            canon_index_id: Some(canon_index_id.to_string()),
+            canon_commit_id: Some(canon_commit_id.to_string()),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO showroom(id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, folder_id, canon_index_id, canon_commit_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    rec.id,
+                    rec.title,
+                    rec.intro,
+                    rec.source_index_id,
+                    rec.commit_id,
+                    rec.submitted_by,
+                    rec.state,
+                    rec.created_ms,
+                    rec.scope,
+                    rec.folder_id,
+                    rec.canon_index_id,
+                    rec.canon_commit_id
                 ],
             )
             .map_err(db_err)?;
@@ -534,7 +598,7 @@ impl Store {
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id FROM showroom ORDER BY created_ms DESC")
+            .prepare("SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom ORDER BY created_ms DESC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -552,6 +616,8 @@ impl Store {
                     reviewed_by: r.get(10)?,
                     reviewed_ms: r.get(11)?,
                     folder_id: r.get(12)?,
+                    canon_index_id: r.get(13)?,
+                    canon_commit_id: r.get(14)?,
                 })
             })
             .map_err(db_err)?

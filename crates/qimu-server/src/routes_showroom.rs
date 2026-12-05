@@ -151,6 +151,16 @@ pub(crate) struct ShowroomReq {
     title: String,
     intro: Option<String>,
     source_index_id: Option<String>,
+    /// Canonical anchor (line SR1-a): the module index being
+    /// published, when the push comes from a canonical index.
+    /// Wins over `source_index_id` when both are sent; the
+    /// item then anchors on the module index + its pin board
+    /// and no legacy pins are written.
+    canon_index_id: Option<String>,
+    /// The module-index commit to freeze the canonical
+    /// anchor at. Absent = the index's main-branch head at
+    /// submit time.
+    canon_commit_id: Option<String>,
     published_tag_id: Option<String>,
     /// The push summary's confirmed resolution: one version id
     /// per entry of the published tag's commit, in entry order —
@@ -201,7 +211,56 @@ pub(crate) async fn submit_showroom(
     Json(req): Json<ShowroomReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    let source_group = match &req.source_index_id {
+    // Canonical anchor (line SR1-a): resolve and validate the
+    // module index + the commit to freeze BEFORE the legacy
+    // path runs; a request carrying one publishes through the
+    // canonical pin board and never touches the legacy pins.
+    // The capability check runs outside the store lock, like
+    // the legacy source-group check below (need_cap locks the
+    // store itself).
+    let canon_anchor: Option<(String, String)> = match req
+        .canon_index_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(index_id) => {
+            let (group_id, commit_id) = {
+                let store = st.store.lock().unwrap();
+                let index = store
+                    .get_module_index(index_id)
+                    .map_err(bad)?
+                    .ok_or_else(not_found)?;
+                let commit_id = match req.canon_commit_id.as_deref().filter(|s| !s.is_empty()) {
+                    Some(cid) => {
+                        let commit = store
+                            .get_module_index_commit(cid)
+                            .map_err(bad)?
+                            .ok_or_else(not_found)?;
+                        if commit.index_id != index.id {
+                            return Err(bad("推送的提交不属于该索引".to_string()));
+                        }
+                        commit.id
+                    }
+                    None => store
+                        .get_module_index_branch_head(index_id, "main")
+                        .map_err(bad)?
+                        .ok_or_else(|| {
+                            bad("请先在索引中提交内容，再推送到演示厅".to_string())
+                        })?,
+                };
+                (index.group_id, commit_id)
+            };
+            need_cap(&st, &user, &group_id, "publish")?;
+            Some((index_id.to_string(), commit_id))
+        }
+        None => None,
+    };
+    let legacy_source = if canon_anchor.is_some() {
+        None
+    } else {
+        req.source_index_id.as_deref()
+    };
+    let source_group = match legacy_source {
         Some(id) => {
             let store = st.store.lock().unwrap();
             Some(store.get_index(id).map_err(|_| not_found())?.group_id)
@@ -211,8 +270,8 @@ pub(crate) async fn submit_showroom(
     if let Some(group_id) = &source_group {
         need_cap(&st, &user, group_id, "publish")?;
     }
-    let store = st.store.lock().unwrap();
-    let commit_id = match &req.source_index_id {
+    let mut store = st.store.lock().unwrap();
+    let commit_id = match legacy_source {
         Some(iid) => {
             showroom_source_commit(&store, iid, req.published_tag_id.as_deref()).map_err(bad)?
         }
@@ -327,21 +386,49 @@ pub(crate) async fn submit_showroom(
     let initial_state = store
         .review_initial_state(&scope, &user)
         .map_err(bad)?;
-    let rec = store
-        .insert_showroom(
-            &req.title,
-            req.intro.as_deref().unwrap_or(""),
-            req.source_index_id.as_deref(),
-            (!commit_id.is_empty()).then_some(commit_id.as_str()),
-            &user.id,
-            &initial_state,
-            folder_id,
-            &scope,
-        )
-        .map_err(bad)?;
-    if !pins.is_empty() {
-        store.set_showroom_pins(&rec.id, &commit_id, &pins).map_err(bad)?;
-    }
+    let rec = match &canon_anchor {
+        Some((index_id, canon_commit_id)) => {
+            let rec = store
+                .insert_showroom_canonical(
+                    &req.title,
+                    req.intro.as_deref().unwrap_or(""),
+                    index_id,
+                    canon_commit_id,
+                    &user.id,
+                    &initial_state,
+                    folder_id,
+                    &scope,
+                )
+                .map_err(bad)?;
+            // The canonical publish freeze: the index's pin
+            // board now holds this commit's resolved versions
+            // (the same board the #20.1.3 published face
+            // reads). No legacy showroom_pins are written for
+            // a canon-anchored item — the board IS its pins.
+            store
+                .set_module_index_pins(index_id, canon_commit_id)
+                .map_err(bad)?;
+            rec
+        }
+        None => {
+            let rec = store
+                .insert_showroom(
+                    &req.title,
+                    req.intro.as_deref().unwrap_or(""),
+                    req.source_index_id.as_deref(),
+                    (!commit_id.is_empty()).then_some(commit_id.as_str()),
+                    &user.id,
+                    &initial_state,
+                    folder_id,
+                    &scope,
+                )
+                .map_err(bad)?;
+            if !pins.is_empty() {
+                store.set_showroom_pins(&rec.id, &commit_id, &pins).map_err(bad)?;
+            }
+            rec
+        }
+    };
     // Message center: a reference-style submission also
     // enters the approval queue — notify the gate's
     // reviewer set. Best-effort.
@@ -518,6 +605,25 @@ pub(crate) async fn list_showroom(
                 value["reviewed_by"] = json!(name);
             }
             value["resolved_entries"] = json!(entries);
+            // Canonical anchor (line SR1-a): a canon-anchored
+            // item presents through the index's pin board +
+            // unified resolution chain — the same read the
+            // #20.1.3 published face serves, in the caller's
+            // presented language when one was named (the
+            // chain's own base-language order covers the
+            // fallback, so the legacy `top` parameter has no
+            // canonical counterpart). Legacy items carry no
+            // `canon_entries` key at all.
+            if let Some(canon_index_id) = &item.canon_index_id {
+                let store = st.store.lock().unwrap();
+                if let Ok(canon_entries) = store.read_showroom_canon_entries(
+                    canon_index_id,
+                    item.canon_commit_id.as_deref(),
+                    present.map(|(lang, _)| lang),
+                ) {
+                    value["canon_entries"] = json!(canon_entries);
+                }
+            }
             value
         })
         .collect::<Vec<_>>();
@@ -562,10 +668,25 @@ pub(crate) async fn review_showroom(
         .ok_or_else(not_found)?;
     // The decision-moment version snapshot for the review
     // trail: the item's pinned version set, exactly what
-    // the reviewer saw.
-    let versions_json =
-        serde_json::to_string(&store.showroom_pins(&id).map_err(bad)?)
-            .unwrap_or_else(|_| "[]".to_string());
+    // the reviewer saw. A canon-anchored item's pin set is
+    // the index's canonical pin board (line SR1-a).
+    let versions_json = match &prior.canon_index_id {
+        Some(index_id) => serde_json::to_string(
+            &store
+                .list_module_index_pins(index_id)
+                .map_err(bad)?
+                .map(|set| {
+                    set.pins
+                        .iter()
+                        .map(|pin| pin.version_id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        )
+        .unwrap_or_else(|_| "[]".to_string()),
+        None => serde_json::to_string(&store.showroom_pins(&id).map_err(bad)?)
+            .unwrap_or_else(|_| "[]".to_string()),
+    };
     let make_event = |gate: &str, decision: &str, note: &str| ReviewEvent {
         id: qimu_core::auth::new_id("rev"),
         subject_kind: "showroom".to_string(),

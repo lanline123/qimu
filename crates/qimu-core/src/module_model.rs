@@ -8738,6 +8738,34 @@ impl crate::store::Store {
             .map_err(|e| e.to_string())
     }
 
+    /// The canonical presentation of a showroom item anchored
+    /// on a module index (line SR1-a): the index's pin board
+    /// read through the unified resolution chain — literally
+    /// the same read the #20.1.3 published face serves
+    /// (`read_module_index_pins_resolved_for_language`), so a
+    /// published deck and the published index face can never
+    /// disagree. When the index carries no pin board (an
+    /// anchor written without a publish freeze), the anchored
+    /// commit's resolved read stands in — the same chain, one
+    /// rung down — and with neither board nor commit the
+    /// presentation is empty.
+    pub fn read_showroom_canon_entries(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        requested_language: Option<&str>,
+    ) -> Result<Vec<ModuleIndexEntry>, String> {
+        if self.list_module_index_pins(index_id)?.is_some() {
+            return self.read_module_index_pins_resolved_for_language(index_id, requested_language);
+        }
+        match commit_id {
+            Some(commit_id) => {
+                self.read_module_index_entries_resolved_for_language(commit_id, requested_language)
+            }
+            None => Ok(Vec::new()),
+        }
+    }
+
 
 
 }
