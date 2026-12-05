@@ -394,9 +394,8 @@ impl App {
         // language, when one exists. The candidate set is
         // what replaces the old single-target segctl rail;
         // which candidates reach the rail is the membership
-        // filter below (user ruling 2026-12-03: bound
-        // languages, and languages the block holds a
-        // published version in).
+        // filter below (user ruling 2026-12-05: bound
+        // languages only).
         // The current page's own language, as a CODE: the
         // derivations above hand back the rendition row's raw
         // `lang` string, which is not guaranteed code-form (it
@@ -463,66 +462,52 @@ impl App {
             });
         }
         // Module order (phase 2): the global list order is
-        // the base; modules with bound pages come first as a
-        // stable partition — group-internal order stays the
-        // list order (bound measured by the same predicate
-        // the module status line uses).
-        // Rail membership (user ruling 2026-12-03,
-        // revising the 2026-12-02 bound-only rule): a
-        // language keeps a module when the current page is
-        // bound into it OR when the block itself holds a
-        // published version in it — a language line the
-        // block holds earns its module without any binding
-        // row (its pages then render as unbound cards under
-        // the module, ready to bind). A language with
-        // neither — nothing bound, no published version in
-        // the block — builds no module; it is reached
-        // through the 新增语言 panel instead, whose rows
-        // jump straight into the bind pick. Bound keeps its
-        // two other jobs: it orders the rail (bound modules
-        // first, the phase-2 partition above) and drives
-        // the module status line. Bound is the status
-        // line's own measure, and since the rows-only
-        // caliber (user ruling 2026-12-05, retiring the
-        // block-pair display line) it is an explicit binding
-        // row between the stage version and the module's
-        // target version and nothing else (in either
-        // direction while a main-language swap is live —
-        // the stored rows may run stage-ward); the
-        // block-level positional derivation that used to
-        // ride on top of it is gone, so a formalized foreign
-        // version no longer counts its pages as bound by
-        // slot. The cards' own bound marks stay row-only as
-        // well (the drag unbind and the click-bind are the
-        // manual valves on stored rows); only the status
-        // line, its count, and the rail order read the
-        // predicate. The published half of membership reads
-        // the target's status: binding_targets represents
-        // each language group by a published version whenever
-        // the group holds one, so a normal target stands
-        // exactly for "the block holds a published version in
-        // this language".
+        // the base; with bound-only membership every module
+        // on the rail is bound, so no partition is needed —
+        // the rail simply follows the list order.
+        // Rail membership (user ruling 2026-12-05,
+        // superseding the 2026-12-03 "bound OR the block
+        // holds a published version" rule): a language keeps
+        // a module ONLY when a real binding row runs between
+        // the stage version and the module's target version
+        // — draft or published makes no difference; a
+        // language line the block merely holds earns no
+        // module without a row. A language with no binding
+        // row builds no module; it is reached through the
+        // 新增语言 panel instead, whose rows (every listed
+        // language without a module, plus any target
+        // language the list does not name) jump straight
+        // into the bind pick, and the module appears once
+        // the first binding lands. Inside a module that IS
+        // on the rail, its unbound pages still render as
+        // unbound cards, ready to bind — membership is
+        // per-module (one row is enough), presentation
+        // stays per-page. Bound is also the status line's
+        // own measure, and since the rows-only caliber
+        // (user ruling 2026-12-05, retiring the block-pair
+        // display line) it is an explicit binding row
+        // between the stage version and the module's target
+        // version and nothing else (in either direction
+        // while a main-language swap is live — the stored
+        // rows may run stage-ward); the block-level
+        // positional derivation that used to ride on top of
+        // it is gone, so a formalized foreign version no
+        // longer counts its pages as bound by slot. The
+        // cards' own bound marks stay row-only as well (the
+        // drag unbind and the click-bind are the manual
+        // valves on stored rows); only the status line, its
+        // count, and rail membership read the predicate.
         {
             let cur_vid = s(&light.version, "id");
             let bound_of = |m: &LangModule| -> bool {
-                m.target.as_ref().is_some_and(|t| {
-                    let tid = s(&t.version, "id");
-                    light.bindings.iter().any(|b| {
-                        (s(b, "from_version_id") == cur_vid
-                            && s(b, "to_version_id") == tid)
-                            || (light.main_lang.is_some()
-                                && s(b, "from_version_id") == tid
-                                && s(b, "to_version_id") == cur_vid)
-                    })
-                })
+                rail_pair_bound(
+                    &light.bindings,
+                    &cur_vid,
+                    m.target.as_ref().map(|t| s(&t.version, "id")).as_deref(),
+                    light.main_lang.is_some(),
+                )
             };
-            let holds_published = |m: &LangModule| -> bool {
-                m.target
-                    .as_ref()
-                    .is_some_and(|t| s(&t.version, "status") == "normal")
-            };
-            modules.sort_by_key(|m| if bound_of(m) { 0 } else { 1 });
-            modules.retain(|m| bound_of(m) || holds_published(m));
+            modules.retain(|m| bound_of(m));
         }
         // The block's language-line count under the
         // effective-language caliber (each version's own
@@ -1483,13 +1468,14 @@ impl App {
                                             // Listed languages with
                                             // no module on the rail
                                             // (rail membership, user
-                                            // ruling 2026-12-03):
-                                            // nothing bound in them
-                                            // and no published
-                                            // version of theirs in
-                                            // the block, so this
-                                            // panel is their bind
-                                            // door — a row carries the
+                                            // ruling 2026-12-05:
+                                            // bound only): nothing
+                                            // bound in them, whether
+                                            // or not the block holds
+                                            // a version of theirs
+                                            // (draft or published),
+                                            // so this panel is their
+                                            // bind door — a row carries the
                                             // module "+" gestures from
                                             // another seat (single
                                             // click, deferred, into
@@ -1498,11 +1484,15 @@ impl App {
                                             // #30 wall pick; user
                                             // ruling 2026-12-03);
                                             // once a binding lands,
-                                            // or a published version
-                                            // of the language joins
-                                            // the block, the module
-                                            // appears.
-                                            let unbound_listed: Vec<(String, String)> =
+                                            // the module appears.
+                                            // Target languages the
+                                            // list does not name get
+                                            // the same rows appended
+                                            // below — the block
+                                            // holding their versions
+                                            // must not strand them
+                                            // without a door.
+                                            let mut unbound_listed: Vec<(String, String)> =
                                                 self.content_language_pairs()
                                                     .into_iter()
                                                     .filter(|(code, _)| {
@@ -1512,6 +1502,22 @@ impl App {
                                                                 .any(|m| &m.code == code)
                                                     })
                                                     .collect();
+                                            for t in &light.targets {
+                                                if lang_code_of(&t.lang) == bind_cur_lang
+                                                    || modules
+                                                        .iter()
+                                                        .any(|m| m.code == t.lang)
+                                                    || unbound_listed
+                                                        .iter()
+                                                        .any(|(c, _)| *c == t.lang)
+                                                {
+                                                    continue;
+                                                }
+                                                unbound_listed.push((
+                                                    t.lang.clone(),
+                                                    lang_display_name(&t.lang),
+                                                ));
+                                            }
                                             if !unbound_listed.is_empty() {
                                                 ui.label(
                                                     egui::RichText::new(tr("尚未绑定"))
@@ -1624,13 +1630,31 @@ impl App {
                                 // ---- Language modules ----
                                 if modules.is_empty() {
                                     // The D5 residue: the hint survives
-                                    // only when there is no other
-                                    // language to build a module for.
+                                    // only when there is nothing on
+                                    // the rail. Under bound-only
+                                    // membership (user ruling
+                                    // 2026-12-05) an empty rail means
+                                    // nothing is bound yet — the block
+                                    // may well hold other languages,
+                                    // which then wait behind the
+                                    // 新增语言 panel; the hint names
+                                    // the binding state in that case,
+                                    // and only a block with no other
+                                    // language at all keeps the old
+                                    // words.
                                     ui.add_space(10.0);
+                                    let any_other = light
+                                        .targets
+                                        .iter()
+                                        .any(|t| lang_code_of(&t.lang) != bind_cur_lang);
                                     ui.label(
-                                        egui::RichText::new("暂无其他语言版本")
-                                            .size(13.0)
-                                            .color(palette_color(TEXT_FAINT)),
+                                        egui::RichText::new(if any_other {
+                                            "尚无已绑定的语言"
+                                        } else {
+                                            "暂无其他语言版本"
+                                        })
+                                        .size(13.0)
+                                        .color(palette_color(TEXT_FAINT)),
                                     );
                                 }
                                 for (mi, module) in modules.iter().enumerate() {
@@ -2937,16 +2961,18 @@ impl App {
                 // The click's seat must still exist: a
                 // module of that code in the rail, or —
                 // for a pending registered by an unbound
-                // panel row — the language still listed,
+                // panel row — the language still listed or
+                // still named by one of the block's targets,
                 // still not the stage's own, and still
                 // without a module (the panel's own
                 // unbound filter, recomputed here).
                 let seat_alive = modules.iter().any(|m| m.code == pending.code)
                     || (pending.code != bind_cur_lang
-                        && self
+                        && (self
                             .content_language_pairs()
                             .iter()
-                            .any(|(code, _)| *code == pending.code));
+                            .any(|(code, _)| *code == pending.code)
+                            || light.targets.iter().any(|t| t.lang == pending.code)));
                 let retire = pending.page_index != light.index
                     || pending.version_id != s(&light.version, "id")
                     || !seat_alive
@@ -3261,5 +3287,76 @@ impl App {
         };
         self.overlays.pop();
         self.open_page_editor(&unit, &light.version, light.slot);
+    }
+}
+
+/// Rail membership's bound test (user ruling 2026-12-05):
+/// a language module stays on the #105 rail only when a
+/// stored binding row runs between the stage version and
+/// the module's target version — in either direction while
+/// a main-language swap is live (the stored rows may run
+/// stage-ward). Nothing else earns the seat: not a
+/// published version in the block, not a draft — bound is
+/// bound, and the target's status is never consulted here.
+/// A module without a target version is never bound.
+fn rail_pair_bound(
+    bindings: &[Value],
+    cur_vid: &str,
+    target_vid: Option<&str>,
+    swapped: bool,
+) -> bool {
+    let Some(tid) = target_vid else {
+        return false;
+    };
+    bindings.iter().any(|b| {
+        (s(b, "from_version_id") == cur_vid && s(b, "to_version_id") == tid)
+            || (swapped
+                && s(b, "from_version_id") == tid
+                && s(b, "to_version_id") == cur_vid)
+    })
+}
+
+#[cfg(test)]
+mod rail_membership_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn row(from: &str, to: &str) -> Value {
+        json!({ "from_version_id": from, "to_version_id": to, "kind": "pair" })
+    }
+
+    /// 未绑不上栏: an unbound language earns no rail seat.
+    /// The predicate reads rows only, so a target the block
+    /// holds — published or draft alike — with no row to
+    /// the stage version is simply not bound; the target's
+    /// status never enters the test.
+    #[test]
+    fn unbound_target_is_not_bound() {
+        let bindings = vec![row("v-other", "v-third")];
+        assert!(!rail_pair_bound(&bindings, "v-stage", Some("v-en"), false));
+        assert!(!rail_pair_bound(&[], "v-stage", Some("v-en"), false));
+        assert!(!rail_pair_bound(&bindings, "v-stage", None, false));
+    }
+
+    /// 已绑在栏: one real row between the stage version and
+    /// the target seats the module.
+    #[test]
+    fn a_bound_module_is_bound() {
+        let bindings = vec![row("v-stage", "v-en")];
+        assert!(rail_pair_bound(&bindings, "v-stage", Some("v-en"), false));
+    }
+
+    /// 部分页未绑仍在栏: membership is per-module — a
+    /// module bound on a single page (its other pages
+    /// unbound) still counts as bound; the predicate never
+    /// asks how many rows there are. The reverse direction
+    /// counts only while a main-language swap is live.
+    #[test]
+    fn partially_bound_module_is_bound() {
+        let bindings = vec![row("v-stage", "v-en")];
+        assert!(rail_pair_bound(&bindings, "v-stage", Some("v-en"), false));
+        let reversed = vec![row("v-en", "v-stage")];
+        assert!(!rail_pair_bound(&reversed, "v-stage", Some("v-en"), false));
+        assert!(rail_pair_bound(&reversed, "v-stage", Some("v-en"), true));
     }
 }
