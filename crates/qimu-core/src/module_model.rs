@@ -2040,7 +2040,7 @@ impl crate::store::Store {
     ) -> Result<Page, String> {
         append_imported_page(
             &mut self.conn, version_id, language, page_id, content_hash, title, description
-        ).map_err(db_err)
+        ).map_err(|e| e.to_string())
     }
 
     pub fn append_module_page(
