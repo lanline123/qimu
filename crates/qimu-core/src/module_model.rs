@@ -1291,6 +1291,68 @@ impl crate::store::Store {
         create_index(&mut self.conn, name).map_err(|e| e.to_string())
     }
 
+
+    pub fn update_module_record(&self, module_id: &str, name: &str, description: &str) -> Result<(), String> {
+        update_module(&self.conn, module_id, name, description).map_err(|e| e.to_string())
+    }
+
+    pub fn get_module_version(&self, version_id: &str) -> Result<Option<ModuleVersion>, String> {
+        get_version(&self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    pub fn get_resolved_module_version(&self, version_id: &str) -> Result<Option<ModuleVersion>, String> {
+        get_resolved_version(&self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_pages(&self, version_id: &str, language: &str) -> Result<Vec<Page>, String> {
+        list_pages(&self.conn, version_id, language).map_err(|e| e.to_string())
+    }
+
+    pub fn update_module_page(
+        &self,
+        page_id: &str,
+        content_hash: &str,
+        title: &str,
+        description: &str,
+    ) -> Result<(), String> {
+        update_page(&self.conn, page_id, content_hash, title, description).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_module_page(&mut self, page_id: &str) -> Result<(), String> {
+        delete_page(&mut self.conn, page_id).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_module_language(&mut self, version_id: &str, language: &str) -> Result<(), String> {
+        delete_language(&mut self.conn, version_id, language).map_err(|e| e.to_string())
+    }
+
+    pub fn add_module_group_correspondence(
+        &self,
+        left_group_id: &str,
+        right_group_id: &str,
+        relation: &str,
+    ) -> Result<(), String> {
+        add_group_correspondence(&self.conn, left_group_id, right_group_id, relation)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_module_version(&mut self, version_id: &str) -> Result<(), String> {
+        delete_version(&mut self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    pub fn create_module_index_branch(
+        &self,
+        index_id: &str,
+        branch: &str,
+        from_branch: Option<&str>,
+    ) -> Result<(), String> {
+        create_index_branch(&self.conn, index_id, branch, from_branch).map_err(|e| e.to_string())
+    }
+
+    pub fn read_module_index_entries(&self, commit_id: &str) -> Result<Vec<ModuleIndexEntry>, String> {
+        read_index_entries(&self.conn, commit_id).map_err(|e| e.to_string())
+    }
+
     pub fn commit_module_index_entries(
         &mut self,
         index_id: &str,
