@@ -1167,7 +1167,7 @@ impl App {
 
     /// Entry-op commits (user ruling 2026-12-05 12:43):
     /// the third standing opening in the switched view —
-    /// 保持最新 / 删除 / 模块更换 / 更换版本 (含版本快捷条)
+    /// 保持最新 / 版本锁定 / 删除 / 模块更换 / 更换版本 (含版本快捷条)
     /// act on the language-neutral entry sequence itself,
     /// so they commit while switched, and on success they
     /// owe the same switch re-application the insert and
@@ -1715,16 +1715,62 @@ impl App {
                                             return;
                                         }
                                     } else {
-                                        let follow_resp = ui.add(
-                                            egui::Button::new(
-                                                egui::RichText::new(&follow_label)
-                                                    .size(11.5)
-                                                    .color(egui::Color32::WHITE),
+                                        // Follow-latest stands
+                                        // ACTIVE — and the pill
+                                        // is the toggle's other
+                                        // half (user report
+                                        // 2026-12-05): clicking
+                                        // it locks the version
+                                        // in use right now —
+                                        // the version this card
+                                        // presents (`ver`: the
+                                        // row's own resolution
+                                        // on the base view; the
+                                        // presented counterpart
+                                        // / that language's
+                                        // line head / the
+                                        // fallback home while
+                                        // switched). The commit
+                                        // set is built from the
+                                        // ORIGINAL entries —
+                                        // the same discipline
+                                        // as the 保持最新 click
+                                        // above — and pinning
+                                        // the presented row
+                                        // pins its number (user
+                                        // ruling 2026-12-05
+                                        // 13:51), exactly the
+                                        // quick strip's
+                                        // switched-pick
+                                        // semantics.
+                                        let cur_id = s(&ver, "id");
+                                        let cur_semver = s(&ver, "semver");
+                                        let follow_resp = ui
+                                            .add_enabled(
+                                                !read_only && !cur_id.is_empty(),
+                                                egui::Button::new(
+                                                    egui::RichText::new(&follow_label)
+                                                        .size(11.5)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(ACCENT)
+                                                .corner_radius(5),
                                             )
-                                            .fill(ACCENT)
-                                            .corner_radius(5),
-                                        );
+                                            .on_hover_text("锁定当前版本");
                                         blocked_rects.push(follow_resp.rect);
+                                        if follow_resp.clicked() {
+                                            if let Some(es) = entry_lock_current(
+                                                live.entries,
+                                                pos,
+                                                &cur_id,
+                                                &cur_semver,
+                                            ) {
+                                                *action = Some(IndexDetailAction::Commit(
+                                                    es, "版本锁定",
+                                                ));
+                                            }
+                                            return;
+                                        }
                                     }
                                     let version_resp = ui
                                         .add_enabled(
@@ -2410,10 +2456,31 @@ impl App {
                 // starts borrowing the frame mutably.
                 let switch_mark = st.switch_marks.get(pos).copied();
                 let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
-                let locked = entry
-                    .get("policy")
-                    .map(|p| p.get("locked").is_some())
-                    .unwrap_or(false);
+                // The card's policy state — its lock
+                // chip — reads the ORIGINAL entry, never
+                // this row's presentation entry (the read
+                // side of the 2026-12-05 12:43 discipline,
+                // completed 2026-12-05): core's switch
+                // resolution synthesizes Locked{presented}
+                // for every landing, so the state read off
+                // a switched row would paint a follow-
+                // latest entry as locked forever (its
+                // 保持最新 click lands, the repaint restores
+                // the false lock), and a locked entry's
+                // chip would quote the presented number
+                // instead of its own. Positions are 1:1
+                // between the views, so the base entry and
+                // its own resolution address the row this
+                // card paints.
+                let base_entry = entries.get(pos).cloned().unwrap_or(json!({}));
+                let own_resolved = detail
+                    .get("resolved_entries")
+                    .and_then(|r| r.as_array())
+                    .and_then(|arr| arr.get(pos))
+                    .and_then(|re| re.get("resolved"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let (locked, lock_semver) = entry_policy_view(&base_entry, &own_resolved);
                 let eff_pages = index_controls::entry_effective_pages(&entry, &ver);
                 let rid = s(&entry, "rendition_id");
                 // #20.1.1 language narrowing (user ruling
@@ -2441,12 +2508,6 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                let lock_semver = entry
-                    .get("locked_semver")
-                    .and_then(|x| x.as_str())
-                    .filter(|v| !v.is_empty())
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| s(&ver, "semver"));
                 let mut marks: Vec<EntryCardMark> = Vec::new();
                 // 草稿 badge (merge model, user ruling
                 // 2026-12-05 01:29): the version this card

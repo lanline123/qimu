@@ -1180,6 +1180,72 @@ pub(super) fn entry_follow_latest(entries: &[Value], pos: usize) -> Option<Vec<V
     Some(es)
 }
 
+/// The 版本锁定 commit's entry set — the dual of
+/// `entry_follow_latest`: the entry at `pos` in the
+/// ORIGINAL entry set locks onto the version it is
+/// using right now. `version_id` / `semver` name the
+/// version the wall presents for the row (its own
+/// resolution on the base view; the presented
+/// counterpart / that language's line head / the
+/// base-language fallback home while switched). The
+/// write shape is `switch_entry_version`'s, over the
+/// base rows in both views: pinning the row pins its
+/// NUMBER (user ruling 2026-12-05 13:51), exactly the
+/// quick strip's switched-pick semantics. No version
+/// in use (empty id) builds nothing.
+pub(super) fn entry_lock_current(
+    entries: &[Value],
+    pos: usize,
+    version_id: &str,
+    semver: &str,
+) -> Option<Vec<Value>> {
+    if pos >= entries.len() || version_id.is_empty() {
+        return None;
+    }
+    let mut es = entries.to_vec();
+    es[pos]["policy"] = json!({ "locked": { "version_id": version_id } });
+    es[pos]["locked_semver"] = json!(semver);
+    Some(es)
+}
+
+/// The wall's policy feed for one card: whether the
+/// entry stands locked, and the lock chip's version —
+/// BOTH read from the ORIGINAL entry (the
+/// entry_policy_view rule, user ruling 2026-11-30;
+/// read side completed 2026-12-05), never from a
+/// switched row's presentation entry. Core's switch
+/// resolution synthesizes `Locked{presented version}`
+/// for every landing, so a follow-latest entry read
+/// off its presentation would wear a lock it does not
+/// hold (the false lock), and a locked entry's chip
+/// read off its presentation would quote the
+/// presented number instead of its own. The stored
+/// `locked_semver` is the chip's version;
+/// `own_resolved` — the BASE row's own resolved
+/// version — is its only fallback.
+pub(super) fn entry_policy_view(entry: &Value, own_resolved: &Value) -> (bool, String) {
+    let locked = entry
+        .get("policy")
+        .map(|p| p.get("locked").is_some())
+        .unwrap_or(false);
+    if !locked {
+        return (false, String::new());
+    }
+    let semver = entry
+        .get("locked_semver")
+        .and_then(|x| x.as_str())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| {
+            own_resolved
+                .get("semver")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        });
+    (true, semver)
+}
+
 /// The 删除条目 commit's entry set: the original entry
 /// set without the row at `pos` (the same base-row
 /// discipline as `entry_follow_latest`).
@@ -1403,6 +1469,90 @@ mod line_narrow_tests {
         assert_eq!(es[1], base_entries()[1]);
         assert_eq!(es[2], base_entries()[2]);
         assert!(entry_follow_latest(&base_entries(), 3).is_none());
+    }
+
+    #[test]
+    fn lock_current_commit_lands_on_the_base_row() {
+        // Switched-view 版本锁定 (the toggle's other
+        // half, 2026-12-05): the commit set is built
+        // from the ORIGINAL entries — the follow-latest
+        // row at pos locks onto the version in use
+        // (here the presented counterpart's row id and
+        // number: pinning the row pins its number), its
+        // unit / rendition identity never moves, and
+        // the sibling rows are verbatim. No version in
+        // use builds nothing.
+        let es = entry_lock_current(&base_entries(), 1, "en9", "9.9.9").expect("in range");
+        assert_eq!(
+            es[1]["policy"],
+            serde_json::json!({"locked": {"version_id": "en9"}})
+        );
+        assert_eq!(es[1]["locked_semver"], serde_json::json!("9.9.9"));
+        assert_eq!(es[1]["unit_id"], serde_json::json!("u_b"));
+        assert_eq!(es[1]["rendition_id"], serde_json::json!("r_b"));
+        assert_eq!(es[0], base_entries()[0]);
+        assert_eq!(es[2], base_entries()[2]);
+        assert!(entry_lock_current(&base_entries(), 3, "en9", "9.9.9").is_none());
+        assert!(entry_lock_current(&base_entries(), 1, "", "").is_none());
+    }
+
+    #[test]
+    fn policy_toggle_round_trips_both_ways() {
+        // The toggle's two halves are exact duals over
+        // the base rows: follow → lock the current
+        // version → follow again restores the row's
+        // follow shape (policy and cleared lock label),
+        // and lock → follow → lock re-pins the version
+        // in use.
+        let base = base_entries();
+        let locked = entry_lock_current(&base, 1, "zh2", "2.0.0").expect("in range");
+        let followed = entry_follow_latest(&locked, 1).expect("in range");
+        assert_eq!(followed[1], base[1]);
+        let followed0 = entry_follow_latest(&base, 0).expect("in range");
+        let relocked = entry_lock_current(&followed0, 0, "zh1", "1.0.0").expect("in range");
+        assert_eq!(relocked[0], base[0]);
+    }
+
+    #[test]
+    fn policy_view_reads_the_base_entry_under_switched_rows() {
+        // The card's lock state under a switched row
+        // set (2026-12-05): core's switch resolution
+        // synthesizes Locked{presented} for the
+        // PRESENTED entry, but the wall feeds the card
+        // from the ORIGINAL entry — a follow-latest
+        // base entry reads unlocked (no false lock),
+        // whatever its presentation claims.
+        let base = base_entries();
+        let own = serde_json::json!({"id": "zh2", "semver": "2.0.0"});
+        assert_eq!(entry_policy_view(&base[1], &own), (false, String::new()));
+        // A locked base entry's chip shows its OWN
+        // stored number — not the number of the version
+        // its own row happens to resolve to today, and
+        // never a presented counterpart's.
+        assert_eq!(
+            entry_policy_view(&base[0], &own),
+            (true, "1.0.0".to_string())
+        );
+        assert_eq!(
+            entry_policy_view(&base[2], &Value::Null),
+            (true, "2.0.0".to_string())
+        );
+        // A locked entry with no stored label falls
+        // back to its own resolution's number — the
+        // base row's version, not a switched row's.
+        let bare = serde_json::json!({
+            "unit_id": "u_x", "rendition_id": "r_x", "lang": "zh",
+            "policy": {"locked": {"version_id": "x1"}},
+            "locked_semver": null, "excerpt_slots": null,
+        });
+        assert_eq!(
+            entry_policy_view(&bare, &own),
+            (true, "2.0.0".to_string())
+        );
+        assert_eq!(
+            entry_policy_view(&bare, &Value::Null),
+            (true, String::new())
+        );
     }
 
     #[test]
