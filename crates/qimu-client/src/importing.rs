@@ -1145,6 +1145,33 @@ impl App {
         self.act_import_ppt_into_lang(folder_id, None);
     }
 
+    /// 导入 PPT from the index wall into an explicit INDEX
+    /// folder (the #20 empty-folder placeholder's import
+    /// button): the same picker and the same pipeline, with
+    /// the drop-on-#20 landing threaded by
+    /// import_ppt_path_scoped (user ruling 2026-12-02) —
+    /// the deck's blocks land folder-less (未分类) and its
+    /// auto-built index files into THIS index folder. The
+    /// guards are the standing picker's own (identity, the
+    /// one-at-a-time latch); no second import road opens —
+    /// the scoped call below is the very call a drop on
+    /// this folder in #20 runs.
+    pub(super) fn act_import_ppt_for_index(&mut self, index_folder_id: String) {
+        if !self.need_identity_local("导入 PPT") {
+            return;
+        }
+        if self.importing.is_some() {
+            self.msg = "正在导入，请稍候…".into();
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("PowerPoint", &["pptx"])
+            .pick_file()
+        {
+            self.import_ppt_path_scoped(path, None, Some(index_folder_id), None, false);
+        }
+    }
+
     /// 导入为{语言} (user ruling 2026-12-01): the import
     /// button's right-click form — the identical picker and
     /// pipeline as the single-click import, with the deck's

@@ -1315,6 +1315,13 @@ impl App {
             .sum::<usize>();
         let virt = total_cards >= FLOW_VIRTUALIZE_MIN;
         let mut open = None;
+        // The empty-folder placeholder's button intents,
+        // collected during the section render and spent
+        // after it (below): the actions navigate away or
+        // open the system file picker, neither of which
+        // belongs inside the scroll render.
+        let mut empty_new: Option<String> = None;
+        let mut empty_import: Option<String> = None;
         egui::ScrollArea::vertical()
             // No horizontal auto-shrink (the fork egui default
             // is [true, true]): for a vertical-only area the
@@ -1485,6 +1492,84 @@ impl App {
                 // block region below spans the whole grid
                 // even where virtualization skipped the cards.
                 let mut grid_bottom = sec_hdr.bottom();
+                // An empty real folder's placeholder (user
+                // ruling 2026-12-05, the #30 form — the
+                // content wall's empty-folder frame): a
+                // one-card frame in the first card slot
+                // under the group header, carrying the two
+                // create entries for THIS folder — 新建索引
+                // starts the create pick homed here, 导入
+                // PPT runs the picker import whose built
+                // index files here. Only the standing
+                // grouped wall shows it: never under a
+                // filter anchor, never for the pseudo
+                // buckets (「根目录」 is the key check; a
+                // dangling-folder bucket can never reach
+                // the counts below — a bucketed section
+                // whose items all filtered out is dropped
+                // by the partition, and an all-history one
+                // carries its history count), and only when
+                // the folder holds no index at all. The
+                // frame is not a card: it registers no drag
+                // geometry and no display-order seat; its
+                // rect joins card_rects only so a press on
+                // it never reads as a blank click.
+                if filter.is_none()
+                    && sec.key != "__root__"
+                    && sec.cards.is_empty()
+                    && sec.active_count == 0
+                    && sec.history_count == 0
+                {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(card_w, card_h),
+                        egui::Sense::hover(),
+                    );
+                    ov.card_rects.push(rect);
+                    ui.painter().rect_stroke(
+                        rect,
+                        6.0,
+                        egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
+                        egui::StrokeKind::Middle,
+                    );
+                    let mut want_new = false;
+                    let mut want_import = false;
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(rect),
+                        |ui| {
+                            ui.with_layout(
+                                egui::Layout::top_down(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space((rect.height() - 28.0) / 2.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if btn_primary(ui, tr("新建索引")).clicked() {
+                                            want_new = true;
+                                        }
+                                        if btn_default(ui, tr("导入 PPT")).clicked() {
+                                            want_import = true;
+                                        }
+                                    });
+                                },
+                            );
+                        },
+                    );
+                    // The button scope must not size this
+                    // block (the #30 placeholder's lesson,
+                    // its collapsed-placeholder bug): the
+                    // scope's placer advance would pull the
+                    // cursor back up into the frame, so
+                    // re-assert the frame's own advance —
+                    // the placeholder occupies exactly one
+                    // card height in the flow.
+                    ui.advance_cursor_after_rect(rect);
+                    if want_new {
+                        empty_new = Some(sec.key.clone());
+                    }
+                    if want_import {
+                        empty_import = Some(sec.key.clone());
+                    }
+                    grid_bottom = grid_bottom.max(rect.bottom());
+                }
                 for row in sec.cards.chunks(per_row_n) {
                     let top = ui.cursor().min.y;
                     let known_h = ov.row_h_cal.get(&card_h.to_bits()).copied();
@@ -1631,6 +1716,23 @@ impl App {
         // (and for the deck bar's display-order read below
         // this render in the same frame).
         ov.partition_cache = Some(cache);
+        // The empty-folder placeholder's buttons, spent now
+        // that the render is done. 新建索引 stands the
+        // sidebar in the clicked folder first — the standing
+        // folder IS the create's home in act_new_index's
+        // capture — and 导入 PPT runs the index-landing
+        // picker import for it. Either supersedes a card
+        // open collected this frame: one click cannot
+        // honestly produce both.
+        if let Some(fid) = empty_new {
+            self.index.overview_folder = Some(fid);
+            self.act_new_index();
+            return None;
+        }
+        if let Some(fid) = empty_import {
+            self.act_import_ppt_for_index(fid);
+            return None;
+        }
         open
     }
 
