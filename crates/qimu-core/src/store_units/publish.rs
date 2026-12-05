@@ -111,22 +111,35 @@ impl Store {
     /// here, through this one rule shared by
     /// `publish_working_draft` and `publish_draft`).
     ///
-    /// Bump mode: the base is the line's head normal number,
-    /// else the highest numbered non-working row's number,
-    /// else 0.0.0; the candidate is the base bumped by the
-    /// selected segment (default minor), skipping numbers any
-    /// row of the rendition already holds.
+    /// Bump mode (independent formalization): the MODULE's
+    /// next number — the highest number held anywhere in the
+    /// draft's unit, across all its renditions, bumped by the
+    /// selected segment (default minor) and skipped past any
+    /// number the unit already holds (`next_unit_number`).
+    /// Numbers are unique per module (user model 2026-12-05
+    /// 13:31): one number names exactly one version set, so a
+    /// new independent version takes a number no version of
+    /// the module carries. The base used to be the draft's
+    /// own rendition line (each line numbered independently);
+    /// the scope widened to the module on 2026-12-05, for new
+    /// assignments only — stock minted under the line scope
+    /// keeps its numbers (ruling 2026-12-05 13:46).
     ///
     /// Matched mode (`match_version_id`, binding same-number):
     /// the number is the counterpart's, verbatim — no bump, no
-    /// skip-ahead. The only same-rendition holder the gate
-    /// admits is the counterpart itself; a counterpart without
-    /// a number is refused (the caller formalizes the
-    /// counterpart first and retries).
+    /// skip-ahead: bound counterparts share one number while
+    /// the binding stands, the one sanctioned sharing under
+    /// module-unique numbers. The gate admits holders that
+    /// belong to the counterpart's binding set (they ARE the
+    /// set the number names) and refuses an unrelated holder
+    /// on any rendition the set touches, the draft's own
+    /// included; holders on renditions the set does not touch
+    /// are old-scope stock and do not block a binding. A
+    /// counterpart without a number is refused (the caller
+    /// formalizes the counterpart first and retries).
     fn publish_number(
         &self,
         rend_id: &str,
-        versions: &[VersionRec],
         bump: Option<&str>,
         match_version_id: Option<&str>,
         self_id: &str,
@@ -141,74 +154,83 @@ impl Store {
                 return Err("绑定对偶尚未定号，无法同号定稿".into());
             }
             let cand = SemVer::parse(&partner.semver)?;
-            let holders: Vec<String> = self
-                .conn
-                .prepare(
-                    "SELECT id FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id<>?5",
-                )
-                .map_err(db_err)?
-                .query_map(
-                    params![
-                        rend_id,
-                        semver_part(cand.major),
-                        semver_part(cand.minor),
-                        semver_part(cand.patch),
-                        self_id,
-                    ],
-                    |r| r.get::<_, String>(0),
-                )
-                .map_err(db_err)?
-                .collect::<Result<Vec<String>, _>>()
-                .map_err(db_err)?;
-            if holders.iter().any(|h| h != partner_id) {
-                return Err(format!("该形态版本已存在版本号 {cand}，不能重复使用"));
+            let set = self.bound_version_set(partner_id);
+            let set_ids: HashSet<&str> =
+                set.iter().map(|v| v.id.as_str()).collect();
+            let mut rend_ids: Vec<&str> =
+                set.iter().map(|v| v.rendition_id.as_str()).collect();
+            if !rend_ids.contains(&rend_id) {
+                rend_ids.push(rend_id);
+            }
+            for rid in rend_ids {
+                let holders: Vec<String> = self
+                    .conn
+                    .prepare(
+                        "SELECT id FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id<>?5",
+                    )
+                    .map_err(db_err)?
+                    .query_map(
+                        params![
+                            rid,
+                            semver_part(cand.major),
+                            semver_part(cand.minor),
+                            semver_part(cand.patch),
+                            self_id,
+                        ],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<String>, _>>()
+                    .map_err(db_err)?;
+                if holders.iter().any(|h| !set_ids.contains(h.as_str())) {
+                    return Err(format!("该内容块已存在版本号 {cand}，不能重复使用"));
+                }
             }
             return Ok(cand);
         }
-        let base_sv = versions
-            .iter()
-            .find(|v| v.status == "normal")
-            .map(|v| v.semver.clone())
-            .or_else(|| {
-                versions
-                    .iter()
-                    .find(|v| v.status != "working" && !v.semver.is_empty())
-                    .map(|v| v.semver.clone())
-            })
-            .and_then(|s| SemVer::parse(&s).ok())
-            .unwrap_or(SemVer::new(0, 0, 0));
-        let mut cand = base_sv.bumped(inc);
-        // The candidate must be free across ALL rows of the
-        // rendition.
-        let mut guard = 0;
-        while self.check_semver_free(rend_id, cand, Some(self_id)).is_err() {
-            cand = cand.bumped(inc);
-            guard += 1;
-            if guard > 10000 {
-                return Err("版本号分配失败".into());
-            }
-        }
-        Ok(cand)
+        self.next_unit_number(rend_id, inc, Some(self_id))
     }
 
     /// The base row for an endpoint's "next number" preview /
-    /// assignment: the highest NUMBERED normal-or-draft row of
-    /// the rendition, in list order. Since drafts are
-    /// unnumbered (2026-12-03), this is in practice the highest
+    /// assignment: the row holding the highest NUMBERED
+    /// version of the MODULE the rendition belongs to — any
+    /// rendition of the unit. Since drafts are unnumbered
+    /// (2026-12-03), this is in practice the module's highest
     /// published row; it exists so number computations never
     /// parse an unnumbered row's empty semver (the old
     /// `latest_version`-based computation broke exactly there
-    /// once a line's newest row was an unnumbered draft).
+    /// once a line's newest row was an unnumbered draft). The
+    /// scope is the module, not the rendition, since numbers
+    /// became module-unique (2026-12-05): the endpoints that
+    /// bump this base and insert the result must start from
+    /// the module's highest number, or the insert's own
+    /// free-number gate (`check_semver_free`, same scope)
+    /// would refuse what the preview promised.
     pub fn next_number_base(
         &self,
         rendition_id: &str,
     ) -> SResult<Option<VersionRec>> {
-        Ok(self
-            .list_versions(rendition_id)?
-            .into_iter()
-            .find(|v| {
-                (v.status == "normal" || v.status == "draft") && !v.semver.is_empty()
-            }))
+        let Some(max) = self.unit_max_semver(rendition_id)? else {
+            return Ok(None);
+        };
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT v.id FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = (SELECT unit_id FROM renditions WHERE id = ?1) AND v.major = ?2 AND v.minor = ?3 AND v.patch = ?4 ORDER BY v.created_ms DESC, v.rowid DESC LIMIT 1",
+                params![
+                    rendition_id,
+                    semver_part(max.major),
+                    semver_part(max.minor),
+                    semver_part(max.patch)
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match id {
+            Some(id) => Ok(Some(self.get_version(&id)?)),
+            None => Ok(None),
+        }
     }
 
     /// Run a numbering write as one atomic, cross-process
@@ -272,12 +294,13 @@ impl Store {
     /// counterpart already carries a number, the draft takes
     /// the counterpart's number verbatim instead of bumping —
     /// bound counterparts share one number while the binding
-    /// stands. This is the ONE sanctioned exception to
-    /// per-rendition number uniqueness: the clash gate below
-    /// admits a same-rendition holder of the number only when
-    /// that holder IS the counterpart, and every other
-    /// numbering path (insert, renumber, bump publish) keeps
-    /// refusing duplicates through check_semver_free. A
+    /// stands. This is the ONE sanctioned sharing under
+    /// module-unique numbers (2026-12-05): the gate in
+    /// `publish_number` admits a holder of the number only
+    /// when that holder belongs to the counterpart's binding
+    /// set, and every other numbering path (insert, renumber,
+    /// bump publish) keeps refusing duplicates through
+    /// check_semver_free. A
     /// counterpart without a number (still an unnumbered
     /// working draft itself) is refused here — the caller
     /// formalizes the counterpart first and retries.
@@ -312,7 +335,6 @@ impl Store {
             };
             let cand = self.publish_number(
                 &rend_id,
-                &versions,
                 bump,
                 match_version_id,
                 version_id,
@@ -356,7 +378,7 @@ impl Store {
     /// 2026-12-03), so the row takes its number HERE, at
     /// publish time, by the one rule both draft forms publish
     /// by (`publish_number`): the selected segment bumped over
-    /// the line's published head — or, with `match_version_id`,
+    /// the module's highest held number — or, with `match_version_id`,
     /// the binding counterpart's number verbatim (binding
     /// same-number, the formalize-on-involvement path). The
     /// old keep-the-preallocated-number path is gone with the
@@ -382,10 +404,8 @@ impl Store {
                 return Err("只有草稿版本可以发布".into());
             }
             let rend_id = ver.rendition_id.clone();
-            let versions = self.list_versions(&rend_id)?;
             let cand = self.publish_number(
                 &rend_id,
-                &versions,
                 bump,
                 match_version_id,
                 version_id,
@@ -486,7 +506,7 @@ impl Store {
             let Some(k) = line.iter().position(|v| v.id == base.id) else {
                 return Err("插入基点不在版本线内".into());
             };
-            let inserted = if base.semver.is_empty() {
+            let mut inserted = if base.semver.is_empty() {
                 // An unnumbered draft as the drop base (drafts
                 // carry no number since 2026-12-03): the inserted
                 // number anchors on the nearest older numbered row
@@ -497,6 +517,16 @@ impl Store {
                     .map_err(|_| "基点版本编号无效".to_string())?
                     .bumped(crate::semver::Increment::Minor)
             };
+            // Module-unique numbers (2026-12-05): the seam's
+            // number and every number the cascade lands must
+            // also skip the numbers the module's OTHER
+            // renditions hold. The cascade's own line is no
+            // obstacle — the plan vacates it — but a foreign
+            // line's number is occupied for good.
+            let foreign = self.unit_foreign_numbers(&rend_id)?;
+            while foreign.contains(&inserted) {
+                inserted = inserted.bumped(crate::semver::Increment::Minor);
+            }
             let mut last = inserted;
             let mut plan: Vec<(String, SemVer, SemVer)> = Vec::new();
             for v in line[..k].iter().rev() {
@@ -508,7 +538,7 @@ impl Store {
                 let from = SemVer::parse(&v.semver)
                     .map_err(|_| "版本线编号无效".to_string())?;
                 let mut nv = from.bumped(crate::semver::Increment::Minor);
-                while nv <= last {
+                while nv <= last || foreign.contains(&nv) {
                     nv = nv.bumped(crate::semver::Increment::Minor);
                 }
                 plan.push((v.id.clone(), from, nv));
@@ -763,7 +793,7 @@ impl Store {
             // the oldest NUMBERED row's number:
             // unnumbered drafts may sit at the tail now
             // and hold no number to take.
-            let inserted = if base_version_id.is_some() {
+            let mut inserted = if base_version_id.is_some() {
                 if base_semver.is_empty() {
                     self.seam_insert_number(&line, k)?
                 } else {
@@ -780,6 +810,18 @@ impl Store {
                 SemVer::parse(&tail.semver)
                     .map_err(|_| "基点版本编号无效".to_string())?
             };
+            // Module-unique numbers (2026-12-05): as in
+            // insert_working_at, the seam's number and the
+            // cascade's landings skip the numbers the module's
+            // other renditions hold. At the tail this can move
+            // the new version off the oldest row's own number
+            // when a foreign line already carries it (old-scope
+            // stock); the whole line then shifts up over the
+            // skipped number instead of duplicating it.
+            let foreign = self.unit_foreign_numbers(rendition_id)?;
+            while foreign.contains(&inserted) {
+                inserted = inserted.bumped(crate::semver::Increment::Minor);
+            }
             let mut last = inserted;
             let mut plan: Vec<(String, SemVer, SemVer)> = Vec::new();
             for v in line[..k].iter().rev() {
@@ -791,7 +833,7 @@ impl Store {
                 let from = SemVer::parse(&v.semver)
                     .map_err(|_| "版本线编号无效".to_string())?;
                 let mut nv = from.bumped(crate::semver::Increment::Minor);
-                while nv <= last {
+                while nv <= last || foreign.contains(&nv) {
                     nv = nv.bumped(crate::semver::Increment::Minor);
                 }
                 plan.push((v.id.clone(), from, nv));

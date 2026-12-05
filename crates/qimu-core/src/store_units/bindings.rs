@@ -539,7 +539,78 @@ impl Store {
         Ok(out)
     }
 
+    /// Delete one page-binding row — the #105 unbind write,
+    /// and the only live unbind entry in core: destruction
+    /// cascades (delete_version, unit purge) delete rows
+    /// together with their versions and never come through
+    /// here, and undo replays its own SQL, so the renumber
+    /// below can never fire inside a restore.
+    ///
+    /// Unbind renumber (user model 2026-12-05 13:31; scope
+    /// ruling 13:46 — new unbinds only, no stock migration):
+    /// numbers are unique per module and a shared number
+    /// means a binding set, so when this deletion makes a
+    /// version LEAVE the set it belonged to while another
+    /// member of that set still holds its number, the
+    /// departed version takes a fresh module-unique number
+    /// and the set keeps the old one. Departure is judged
+    /// per endpoint of the deleted row, counterpart (to)
+    /// side first: when a set splits in two, the side judged
+    /// first renumbers and the other side then finds its
+    /// number unshared and keeps it — exactly one new number
+    /// is minted. "Leaves the set" is judged on the whole
+    /// version: it must share no page binding with any
+    /// former set member once this row is gone, so a
+    /// per-page unbind renumbers only when the version's
+    /// LAST shared row is deleted; a version whose number
+    /// no former member still holds keeps it. Missing-
+    /// translation marks never link a set and never trigger
+    /// any of this. Entry pointers name version rows by id
+    /// and never move — only the departed row's number
+    /// changes, with a renumber-ledger record.
     pub fn delete_page_binding(&self, unit_id: &str, binding_id: &str) -> SResult<()> {
+        // The delete and a possible renumber land together
+        // or not at all (the delete_version transaction
+        // guard pattern): join an ambient transaction when
+        // there is one, own one otherwise.
+        let tx = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction().map_err(db_err)?)
+        } else {
+            None
+        };
+        let outcome = self.delete_page_binding_inner(unit_id, binding_id);
+        match (outcome, tx) {
+            (Ok(()), Some(tx)) => {
+                tx.commit().map_err(db_err)?;
+                Ok(())
+            }
+            (Ok(()), None) => Ok(()),
+            (Err(e), _) => Err(e),
+        }
+    }
+
+    fn delete_page_binding_inner(&self, unit_id: &str, binding_id: &str) -> SResult<()> {
+        let row = self
+            .list_page_bindings(unit_id)?
+            .into_iter()
+            .find(|b| b.id == binding_id)
+            .ok_or_else(|| "页绑定不存在".to_string())?;
+        // The endpoints' binding sets, captured BEFORE the
+        // delete — after it, the departed side's former set
+        // is no longer computable from the anchor.
+        let links_set = row.kind != "missing" && row.to_slot >= 0;
+        let mut endpoints: Vec<String> = Vec::new();
+        if links_set {
+            for vid in [&row.to_version_id, &row.from_version_id] {
+                if !endpoints.contains(vid) {
+                    endpoints.push(vid.clone());
+                }
+            }
+        }
+        let former: Vec<Vec<VersionRec>> = endpoints
+            .iter()
+            .map(|vid| self.bound_version_set(vid))
+            .collect();
         let n = self
             .conn
             .execute(
@@ -550,6 +621,84 @@ impl Store {
         if n == 0 {
             return Err("页绑定不存在".into());
         }
+        for (vid, former_set) in endpoints.iter().zip(former.iter()) {
+            self.renumber_departed_after_unbind(vid, former_set)?;
+        }
+        Ok(())
+    }
+
+    /// The unbind renumber of ONE endpoint version (see
+    /// `delete_page_binding`): if the version has left its
+    /// former binding set and a former member still holds
+    /// its number, mint it a fresh module-unique number in
+    /// its own unit. Anything else — still a set member,
+    /// unnumbered, or the number already unshared — keeps
+    /// the number it has.
+    fn renumber_departed_after_unbind(
+        &self,
+        version_id: &str,
+        former_set: &[VersionRec],
+    ) -> SResult<()> {
+        let cur = match self.get_version(version_id) {
+            Ok(v) => v,
+            Err(_) => return Ok(()),
+        };
+        if cur.semver.is_empty() {
+            return Ok(());
+        }
+        let now_set = self.bound_version_set(version_id);
+        let still_member = now_set.iter().any(|m| {
+            m.id != version_id && former_set.iter().any(|f| f.id == m.id)
+        });
+        if still_member {
+            return Ok(());
+        }
+        // Live re-read of the former members' numbers: in a
+        // two-way split the side judged first has already
+        // taken its new number by the time the second side
+        // is judged, so the second side finds its number
+        // unshared and keeps it.
+        let still_held = former_set
+            .iter()
+            .filter(|f| f.id != version_id)
+            .any(|f| {
+                self.get_version(&f.id)
+                    .map(|v| v.semver == cur.semver)
+                    .unwrap_or(false)
+            });
+        if !still_held {
+            return Ok(());
+        }
+        let cand = self.next_unit_number(
+            &cur.rendition_id,
+            crate::semver::Increment::Minor,
+            Some(version_id),
+        )?;
+        self.conn
+            .execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
+                params![
+                    version_id,
+                    cand.to_string(),
+                    semver_part(cand.major),
+                    semver_part(cand.minor),
+                    semver_part(cand.patch)
+                ],
+            )
+            .map_err(db_err)?;
+        self.conn
+            .execute(
+                "INSERT INTO version_renumbers(id, version_id, from_semver, to_semver, reason, by, at_ms) VALUES(?1,?2,?3,?4,?5,'',?6)",
+                params![
+                    new_id("rnm"),
+                    version_id,
+                    cur.semver,
+                    cand.to_string(),
+                    "解绑后脱离绑定集，改占模块内新号",
+                    now_ms()
+                ],
+            )
+            .map_err(db_err)?;
         Ok(())
     }
 
@@ -1082,7 +1231,13 @@ impl Store {
     /// unbinding change NOTHING but this membership: an
     /// entry's version pointer never moves, and after an
     /// unbind splits a set, every entry stays by identity
-    /// on the side of the version it references. Entry
+    /// on the side of the version it references. (The one
+    /// write an unbind adds beyond membership is a NUMBER:
+    /// a version that leaves its set while a former member
+    /// still holds its number takes a fresh module-unique
+    /// number — see `delete_page_binding`. Pointers name
+    /// rows, never numbers, so entries are untouched by
+    /// it.) Entry
     /// resolution reads THIS set and nothing else — the
     /// block-level positional derivation is not a
     /// substitute path for entries (it survives only on

@@ -173,11 +173,21 @@ impl Store {
     }
 
     /// Versions of a rendition, newest (highest semver) first.
-    /// One version number per rendition (audit L1): inserting or
-    /// renumbering onto an existing (major, minor, patch) is
-    /// refused, so "the latest" and every resolution over the
-    /// rendition stay deterministic. A best-effort unique index
-    /// (Store::open) backs this on databases that can take it.
+    /// One version number per MODULE (user model 2026-12-05
+    /// 13:31; the scope was the rendition until then — audit
+    /// L1's "one version number per rendition"): a number
+    /// names exactly one version set of the unit — a single
+    /// version, or the versions bound together under it — so
+    /// inserting or renumbering onto a number any version of
+    /// the module already holds is refused, whichever
+    /// rendition holds it, and "the latest" and every
+    /// resolution stay deterministic. Stock rows minted
+    /// under the old line scope keep their numbers (ruling
+    /// 2026-12-05 13:46): this gate binds new assignments
+    /// only. The one sanctioned way onto an occupied number
+    /// is the matched publish, which takes a binding
+    /// counterpart's number through its own gate in
+    /// `publish_number` and never comes through here.
     pub(crate) fn check_semver_free(
         &self,
         rendition_id: &str,
@@ -187,7 +197,7 @@ impl Store {
         let clash: bool = self
             .conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM versions WHERE rendition_id=?1 AND major=?2 AND minor=?3 AND patch=?4 AND id IS NOT ?5)",
+                "SELECT EXISTS(SELECT 1 FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = (SELECT unit_id FROM renditions WHERE id = ?1) AND v.major = ?2 AND v.minor = ?3 AND v.patch = ?4 AND v.id IS NOT ?5)",
                 params![
                     rendition_id,
                     semver_part(semver.major),
@@ -200,10 +210,106 @@ impl Store {
             .map_err(db_err)?;
         if clash {
             return Err(format!(
-                "该形态版本已存在版本号 {semver}，不能重复使用"
+                "该内容块已存在版本号 {semver}，不能重复使用"
             ));
         }
         Ok(())
+    }
+
+    /// The highest number held anywhere in the module that
+    /// owns `rendition_id`, over every numbered row of every
+    /// rendition of the unit. Unnumbered rows (the working
+    /// draft and, since 2026-12-03, every draft) carry the
+    /// -1 parts encoding and never count. This is the base
+    /// every module-scope number assignment bumps from.
+    pub(crate) fn unit_max_semver(&self, rendition_id: &str) -> SResult<Option<SemVer>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT v.major, v.minor, v.patch FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = (SELECT unit_id FROM renditions WHERE id = ?1) AND v.major >= 0",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![rendition_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(a, b, c)| SemVer::new(a as u64, b as u64, c as u64))
+            .max())
+    }
+
+    /// The next number for the module that owns
+    /// `rendition_id`: its highest held number bumped by
+    /// `inc` (0.0.0 bumped when the module holds no number
+    /// yet), skipped ahead while the candidate is held
+    /// anywhere in the module. The single mint every
+    /// module-scope assignment goes through — independent
+    /// publishes (`publish_number`) and the unbind renumber
+    /// (`delete_page_binding`) alike.
+    pub(crate) fn next_unit_number(
+        &self,
+        rendition_id: &str,
+        inc: crate::semver::Increment,
+        exclude_id: Option<&str>,
+    ) -> SResult<SemVer> {
+        let base = self
+            .unit_max_semver(rendition_id)?
+            .unwrap_or(SemVer::new(0, 0, 0));
+        let mut cand = base.bumped(inc);
+        let mut guard = 0;
+        while self
+            .check_semver_free(rendition_id, cand, exclude_id)
+            .is_err()
+        {
+            cand = cand.bumped(inc);
+            guard += 1;
+            if guard > 10000 {
+                return Err("版本号分配失败".into());
+            }
+        }
+        Ok(cand)
+    }
+
+    /// The numbers held by the OTHER renditions of the
+    /// module that owns `rendition_id` — the numbers a
+    /// numbering cascade inside this rendition must never
+    /// land on now that numbers are module-unique. The
+    /// rendition's own rows are excluded: a cascade moves
+    /// those itself and parks them on temporary numbers
+    /// while it works.
+    pub(crate) fn unit_foreign_numbers(
+        &self,
+        rendition_id: &str,
+    ) -> SResult<HashSet<SemVer>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT v.major, v.minor, v.patch FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = (SELECT unit_id FROM renditions WHERE id = ?1) AND v.rendition_id <> ?1 AND v.major >= 0",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![rendition_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .map(|(a, b, c)| SemVer::new(a as u64, b as u64, c as u64))
+            .collect())
     }
 
     pub fn list_versions(&self, rendition_id: &str) -> SResult<Vec<VersionRec>> {
