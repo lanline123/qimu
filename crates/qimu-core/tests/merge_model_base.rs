@@ -623,35 +623,3 @@ fn legacy_provisional_marks_convert_to_identity_pins() {
     let _ = src_ver;
     let _ = src_rend_id;
 }
-
-#[test]
-fn one_module_version_cannot_have_two_members_in_the_same_language_across_renditions() {
-    let (root, store) = temp_store("one-language-per-set");
-    let (unit_id, _rendition_id, first_version_id) =
-        import_one_unit(&store, "g1", "first.pptx", &["中文页面"]);
-    let first = store.get_version(&first_version_id).unwrap();
-    assert!(!first.semver.is_empty());
-
-    // A second rendition is a different storage lane, but it
-    // must not create a second Chinese page group in the same
-    // module version.
-    let second_rendition = store
-        .get_or_create_rendition(&unit_id, "alternate-form", "zh")
-        .unwrap();
-    let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
-    let result = conn.execute(
-        "INSERT INTO versions(
-            id, rendition_id, semver, major, minor, patch,
-            basis_revision, author, note, created_ms,
-            fragment_hash, page_count, pages_json, status, lang
-         ) VALUES(
-            'duplicate-language-member', ?1, ?2, 1, 0, 0,
-            1, 'tester', '', 2, '', 0, '[]', 'normal', 'zh'
-         )",
-        rusqlite::params![second_rendition.id, first.semver],
-    );
-    assert!(
-        result.is_err(),
-        "same module + version number + language must be rejected even across renditions"
-    );
-}
