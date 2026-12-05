@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -82,6 +82,18 @@ pub struct Page {
     /// record; empty when the entity has no canonical content
     /// record (legacy-bridged stock) or carries no notes.
     pub notes_text: String,
+    /// The entity's exact content fingerprint as recorded on
+    /// its canonical content record (empty when the entity has
+    /// no record, or when the fingerprint is pending recompute
+    /// after an edit that could not rebuild the content
+    /// package). Import reuse keys on this value; it is a
+    /// content feature, never the entity's identity (design
+    /// V2 §1.1).
+    pub fingerprint: String,
+    /// Auxiliary suspected-duplicate signals recorded with the
+    /// fingerprint (text / loose). Hints only, never identity.
+    pub text_fp: String,
+    pub loose_fp: String,
     /// Number of live references across all modules and versions.
     pub reference_count: i64,
 }
@@ -169,6 +181,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              DROP TABLE IF EXISTS module_page_group_correspondences;
              DROP TABLE IF EXISTS module_page_references;
              DROP TABLE IF EXISTS module_page_contents;
+             DROP TABLE IF EXISTS module_page_merges;
              DROP TABLE IF EXISTS module_pages;
              DROP TABLE IF EXISTS module_page_groups;
              DROP TABLE IF EXISTS module_language_contents;
@@ -270,6 +283,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             page_id TEXT PRIMARY KEY REFERENCES module_pages(id) ON DELETE CASCADE,
             content_hash TEXT NOT NULL DEFAULT '',
             fingerprint TEXT NOT NULL DEFAULT '',
+            text_fp TEXT NOT NULL DEFAULT '',
+            loose_fp TEXT NOT NULL DEFAULT '',
             notes_text TEXT NOT NULL DEFAULT '',
             updated_ms INTEGER NOT NULL DEFAULT 0
          );
@@ -285,6 +300,31 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_page_references(group_id, position);
          CREATE INDEX IF NOT EXISTS module_page_references_page
             ON module_page_references(page_id);
+         CREATE INDEX IF NOT EXISTS module_page_contents_fingerprint
+            ON module_page_contents(fingerprint);
+         -- Page-entity merge records (fingerprint port design
+         -- §1.5): a merge repoints references from the loser to
+         -- the winner; the loser entity stays as the traceable
+         -- variant. The import path consults this table when a
+         -- fingerprint hit lands on a loser: the winner is the
+         -- reuse target, never the loser. No foreign keys, like
+         -- the consumption records above: a merge row is history
+         -- and keeps its stored IDs even if an entity is later
+         -- reclaimed. The table is created with the fingerprint
+         -- reuse kernel (line P5-1); the merge operation itself
+         -- lands with line P5-7.
+         CREATE TABLE IF NOT EXISTS module_page_merges (
+            id TEXT PRIMARY KEY,
+            winner_id TEXT NOT NULL,
+            loser_id TEXT NOT NULL,
+            reference_ids_json TEXT NOT NULL DEFAULT '[]',
+            author TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE UNIQUE INDEX IF NOT EXISTS module_page_merges_loser
+            ON module_page_merges(loser_id);
+         CREATE INDEX IF NOT EXISTS module_page_merges_winner
+            ON module_page_merges(winner_id);
          CREATE TABLE IF NOT EXISTS module_indexes (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -698,8 +738,11 @@ pub fn append_page(
 /// hash; the entity row, its canonical content record
 /// (module_page_contents) and the group reference are created in one
 /// transaction, so a canonical page is never born borrowing content
-/// from the legacy page store. This operation never deduplicates by
-/// content hash and never creates a legacy page row. The
+/// from the legacy page store. This primitive never deduplicates
+/// and never creates a legacy page row: deduplication is the
+/// import path's fingerprint-hit decision, taken before it calls
+/// here (fingerprint port design §1.3) -- the absence of a lookup
+/// in this function is not a model rule. The
 /// slide's speaker notes (讲稿) are recorded on the same
 /// content record: notes belong to the page entity, exactly
 /// like its content bytes (line N1).
@@ -714,32 +757,81 @@ pub fn append_page_with_content(
     notes_text: &str,
 ) -> rusqlite::Result<Page> {
     let tx = conn.transaction()?;
-    let (_, group) = ensure_language_group(&tx, version_id, language)?;
-    let position: i64 = tx.query_row(
+    let page = append_page_with_content_tx(
+        &tx, version_id, language, content_hash, fingerprint, "", "", title, description, notes_text,
+    )?;
+    tx.commit()?;
+    Ok(page)
+}
+
+/// [`append_page_with_content`] with the auxiliary
+/// suspected-duplicate signals (text / loose fingerprints)
+/// recorded alongside the exact fingerprint (fingerprint port
+/// design §1.2: the signals are pre-embedded for the manual
+/// merge line's pairing queries; empty signals never pair).
+pub fn append_page_with_content_full(
+    conn: &mut Connection,
+    version_id: &str,
+    language: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    text_fp: &str,
+    loose_fp: &str,
+    title: &str,
+    description: &str,
+    notes_text: &str,
+) -> rusqlite::Result<Page> {
+    let tx = conn.transaction()?;
+    let page = append_page_with_content_tx(
+        &tx, version_id, language, content_hash, fingerprint, text_fp, loose_fp, title, description, notes_text,
+    )?;
+    tx.commit()?;
+    Ok(page)
+}
+
+/// The transaction body of [`append_page_with_content`]: the
+/// entity row, its canonical content record and the group
+/// reference, created on the caller's transaction. The import
+/// commit phase lands a whole deck through here -- one
+/// transaction for the draft and all its pages, so a failed
+/// page rolls the whole import back instead of leaving a
+/// compensated half-draft behind.
+pub fn append_page_with_content_tx(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    text_fp: &str,
+    loose_fp: &str,
+    title: &str,
+    description: &str,
+    notes_text: &str,
+) -> rusqlite::Result<Page> {
+    let (_, group) = ensure_language_group(conn, version_id, language)?;
+    let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
         params![group.id], |r| r.get(0),
     )?;
     let page_id = crate::auth::new_id("page");
     let reference_id = crate::auth::new_id("pref");
     let now = crate::auth::now_ms();
-    tx.execute(
+    conn.execute(
         "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
          VALUES(?1,?2,?3,?4,?5,?5)",
         params![page_id, content_hash, title, description, now],
     )?;
-    tx.execute(
-        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,notes_text,updated_ms)
-         VALUES(?1,?2,?3,?4,?5)",
-        params![page_id, content_hash, fingerprint, notes_text, now],
+    conn.execute(
+        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![page_id, content_hash, fingerprint, text_fp, loose_fp, notes_text, now],
     )?;
-    tx.execute(
+    conn.execute(
         "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
          VALUES(?1,?2,?3,?4,?5)",
         params![reference_id, group.id, page_id, position, now],
     )?;
-    let page = page_by_reference(&tx, &reference_id)?;
-    tx.commit()?;
-    Ok(page)
+    page_by_reference(conn, &reference_id)
 }
 
 /// Record (or replace) the canonical content record of an existing
@@ -773,6 +865,52 @@ pub fn page_content_hash(conn: &Connection, page_id: &str) -> rusqlite::Result<O
     ).optional()
 }
 
+/// Follow the page-merge records (`module_page_merges`) from
+/// a page entity to the survivor a merge left in its place.
+/// Merges are recorded by line P5-7; the chain is followed
+/// defensively (bounded, cycle-safe) so a malformed record set
+/// can never loop a reader.
+pub fn resolve_page_merge_winner(conn: &Connection, page_id: &str) -> rusqlite::Result<String> {
+    let mut current = page_id.to_string();
+    for _ in 0..32 {
+        let winner: Option<String> = conn.query_row(
+            "SELECT winner_id FROM module_page_merges WHERE loser_id=?1",
+            params![current], |r| r.get(0),
+        ).optional()?;
+        match winner {
+            Some(w) if w != current => current = w,
+            _ => break,
+        }
+    }
+    Ok(current)
+}
+
+/// The import path's fingerprint reuse lookup (fingerprint
+/// port design §1.3/§1.4): the earliest-created live entity
+/// whose canonical content record carries this exact
+/// fingerprint, merge-followed -- a hit on a merge loser
+/// resolves to its winner, so a loser is never a reuse target.
+/// An empty fingerprint never matches: it marks a record whose
+/// fingerprint is pending recompute (§1.4), not a page
+/// identity. Read-only; creating entities is the caller's
+/// decision, and no other path consults this lookup --
+/// fingerprint reuse is an import strategy, not a global
+/// auto-merge (design V2 §1.1).
+pub fn find_page_id_by_fingerprint(conn: &Connection, fingerprint: &str) -> rusqlite::Result<Option<String>> {
+    if fingerprint.is_empty() {
+        return Ok(None);
+    }
+    let hit: Option<String> = conn.query_row(
+        "SELECT p.id FROM module_page_contents c JOIN module_pages p ON p.id=c.page_id
+         WHERE c.fingerprint=?1 ORDER BY p.created_ms ASC, p.id ASC LIMIT 1",
+        params![fingerprint], |r| r.get(0),
+    ).optional()?;
+    match hit {
+        Some(id) => Ok(Some(resolve_page_merge_winner(conn, &id)?)),
+        None => Ok(None),
+    }
+}
+
 /// The speaker notes (讲稿) recorded on a page entity's canonical
 /// content record. `None` when the entity has no canonical content
 /// record at all (legacy-bridged stock); `Some("")` when a record
@@ -797,6 +935,55 @@ pub fn set_page_notes_text(conn: &Connection, page_id: &str, notes_text: &str) -
     Ok(changed > 0)
 }
 
+/// Move a page entity to a rebuilt content package after a
+/// speaker-notes edit (design V2 §1.4): the entity row's
+/// content pointer, the content record's three fingerprints
+/// and the recorded notes move in one transaction, so no
+/// reader can observe the new notes under the old fingerprint.
+pub fn replace_page_notes(
+    conn: &mut Connection,
+    page_id: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    text_fp: &str,
+    loose_fp: &str,
+    notes_text: &str,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE module_pages SET content_hash=?2, updated_ms=?3 WHERE id=?1",
+        params![page_id, content_hash, crate::auth::now_ms()],
+    )?;
+    set_page_content_full(&tx, page_id, content_hash, fingerprint, text_fp, loose_fp)?;
+    tx.execute(
+        "UPDATE module_page_contents SET notes_text=?2, updated_ms=?3 WHERE page_id=?1",
+        params![page_id, notes_text, crate::auth::now_ms()],
+    )?;
+    tx.commit()
+}
+
+/// Mark a page entity's fingerprints pending recompute (design
+/// V2 §1.4, second option): an edit changed the content (the
+/// speaker notes) but the stored package could not be rebuilt
+/// to carry it, so the recorded fingerprints no longer
+/// describe the content. They are blanked -- an empty
+/// fingerprint never participates in exact reuse or in
+/// whole-deck comparison -- while the edited notes are still
+/// recorded. The next content edit through the canonical
+/// chain recomputes all three from real bytes.
+pub fn mark_page_fingerprint_pending(
+    conn: &Connection,
+    page_id: &str,
+    notes_text: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE module_page_contents SET fingerprint='', text_fp='', loose_fp='',
+            notes_text=?2, updated_ms=?3 WHERE page_id=?1",
+        params![page_id, notes_text, crate::auth::now_ms()],
+    )?;
+    Ok(())
+}
+
 /// Replace a page entity's content and metadata in one transaction:
 /// the shared entity row and its canonical content record move
 /// together, so every reference observes the same new content.
@@ -811,6 +998,58 @@ pub fn replace_page_content(
     let tx = conn.transaction()?;
     update_page(&tx, page_id, content_hash, title, description)?;
     set_page_content(&tx, page_id, content_hash, fingerprint)?;
+    tx.commit()
+}
+
+/// Record a page entity's canonical content record with all
+/// three content fingerprints written unconditionally. This
+/// is the content-edit chain's writer (design V2 §1.3): the
+/// caller recomputed every fingerprint from the very bytes
+/// being stored, so there is nothing to preserve -- unlike
+/// `set_page_content`, whose keep-on-empty fingerprint
+/// semantic exists for writers that replace content bytes
+/// without holding a recomputed fingerprint, and which must
+/// therefore never be fed a content change that DID recompute
+/// one (the stale-value divergence §1.3 forbids enters
+/// through exactly that mix-up).
+pub fn set_page_content_full(
+    conn: &Connection,
+    page_id: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    text_fp: &str,
+    loose_fp: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(page_id) DO UPDATE SET content_hash=excluded.content_hash,
+             fingerprint=excluded.fingerprint, text_fp=excluded.text_fp,
+             loose_fp=excluded.loose_fp, updated_ms=excluded.updated_ms",
+        params![page_id, content_hash, fingerprint, text_fp, loose_fp, crate::auth::now_ms()],
+    )?;
+    Ok(())
+}
+
+/// [`replace_page_content`] with the auxiliary signals: the
+/// shared entity row and its canonical content record (all
+/// three fingerprints) move together in one transaction.
+/// This is the variant the Store content-edit entry uses,
+/// because it recomputes every fingerprint from the stored
+/// bytes (design V2 §1.3).
+pub fn replace_page_content_full(
+    conn: &mut Connection,
+    page_id: &str,
+    content_hash: &str,
+    fingerprint: &str,
+    text_fp: &str,
+    loose_fp: &str,
+    title: &str,
+    description: &str,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    update_page(&tx, page_id, content_hash, title, description)?;
+    set_page_content_full(&tx, page_id, content_hash, fingerprint, text_fp, loose_fp)?;
     tx.commit()
 }
 
@@ -858,30 +1097,45 @@ pub fn reference_page(
     page_id: &str,
 ) -> rusqlite::Result<Page> {
     let tx = conn.transaction()?;
-    let exists: bool = tx.query_row(
+    let page = append_reference_tx(&tx, version_id, language, page_id)?;
+    tx.commit()?;
+    Ok(page)
+}
+
+/// The transaction body of [`reference_page`]: one more use of
+/// an existing global page entity, created on the caller's
+/// transaction. The import commit phase references
+/// fingerprint-known entities through here, inside the same
+/// transaction as the draft it lands them in.
+pub fn append_reference_tx(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+    page_id: &str,
+) -> rusqlite::Result<Page> {
+    let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
         params![page_id], |r| r.get(0),
     )?;
     if !exists { return Err(rusqlite::Error::QueryReturnedNoRows); }
-    let (_, group) = ensure_language_group(&tx, version_id, language)?;
-    let position: i64 = tx.query_row(
+    let (_, group) = ensure_language_group(conn, version_id, language)?;
+    let position: i64 = conn.query_row(
         "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
         params![group.id], |r| r.get(0),
     )?;
     let reference_id = crate::auth::new_id("pref");
-    tx.execute(
+    conn.execute(
         "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
          VALUES(?1,?2,?3,?4,?5)",
         params![reference_id, group.id, page_id, position, crate::auth::now_ms()],
     )?;
-    let page = page_by_reference(&tx, &reference_id)?;
-    tx.commit()?;
-    Ok(page)
+    page_by_reference(conn, &reference_id)
 }
 
 fn page_by_reference(conn: &Connection, reference_id: &str) -> rusqlite::Result<Page> {
     conn.query_row(
         "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
+                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,''),
                 (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
          FROM module_pages p JOIN module_page_references r ON r.page_id=p.id
          LEFT JOIN module_page_contents c ON c.page_id=p.id
@@ -889,7 +1143,8 @@ fn page_by_reference(conn: &Connection, reference_id: &str) -> rusqlite::Result<
         params![reference_id],
         |r| Ok(Page {
             id: r.get(0)?, reference_id: r.get(1)?, group_id: r.get(2)?, position: r.get(3)?,
-            content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?, reference_count: r.get(8)?,
+            content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?,
+            fingerprint: r.get(8)?, text_fp: r.get(9)?, loose_fp: r.get(10)?, reference_count: r.get(11)?,
         }),
     )
 }
@@ -2354,6 +2609,7 @@ pub fn list_pages(conn: &Connection, version_id: &str, language: &str) -> rusqli
     let normalized = language.trim().to_ascii_lowercase();
     let mut stmt = conn.prepare(
         "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
+                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,''),
                 (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
          FROM module_page_references r
          JOIN module_pages p ON p.id=r.page_id
@@ -2365,7 +2621,8 @@ pub fn list_pages(conn: &Connection, version_id: &str, language: &str) -> rusqli
     )?;
     let rows = stmt.query_map(params![version_id, normalized], |r| Ok(Page {
         id: r.get(0)?, reference_id: r.get(1)?, group_id: r.get(2)?, position: r.get(3)?,
-        content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?, reference_count: r.get(8)?,
+        content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?,
+        fingerprint: r.get(8)?, text_fp: r.get(9)?, loose_fp: r.get(10)?, reference_count: r.get(11)?,
     }))?;
     rows.collect()
 }
@@ -2409,6 +2666,21 @@ pub fn get_module_version_for_reference(conn: &Connection, reference_id: &str) -
 }
 
 /// Edit the one shared page entity. No history or per-reference copy is made.
+///
+/// The entity row's `content_hash` writers, classified
+/// (fingerprint freshness, line P5-1): exactly three paths
+/// write it -- creation (`append_page` /
+/// `append_page_with_content*` / `append_imported_page`,
+/// where row and content record are born together), the
+/// content-edit chain (`replace_page_content*`, same
+/// transaction as the content record, both hashes from the
+/// same bytes), and this metadata entry. A metadata caller
+/// must pass the hash the entity already carries;
+/// `Store::update_module_page` enforces that against the
+/// canonical content record when one exists, so the entity
+/// row and the content record cannot silently diverge. A
+/// caller that wants to point the entity at new bytes goes
+/// through the content-edit chain, never through here.
 pub fn update_page(conn: &Connection, page_id: &str, content_hash: &str, title: &str, description: &str) -> rusqlite::Result<()> {
     let changed = conn.execute(
         "UPDATE module_pages SET content_hash=?2,title=?3,description=?4,updated_ms=?5 WHERE id=?1",
@@ -2493,6 +2765,16 @@ pub struct PageReferenceSnapshot {
     /// capture time (empty when the entity has no record), so a
     /// restore that resurrects the entity does not drop them.
     pub notes_text: String,
+    /// The entity's content fingerprints at capture time
+    /// (fingerprint port design §8, review item 3-3): a restore
+    /// that resurrects the entity writes them back verbatim, so
+    /// the resurrected entity re-enters exact fingerprint reuse
+    /// instead of silently dropping out of it. Empty when the
+    /// entity had no canonical content record, or its
+    /// fingerprint was pending recompute at capture time.
+    pub fingerprint: String,
+    pub text_fp: String,
+    pub loose_fp: String,
 }
 
 /// Capture the current state of one page reference for operation
@@ -2500,12 +2782,14 @@ pub struct PageReferenceSnapshot {
 /// longer exists.
 pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Option<PageReferenceSnapshot>>{
     conn.query_row(
-        "SELECT r.id,r.group_id,r.page_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,'')
+        "SELECT r.id,r.group_id,r.page_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
+                COALESCE(c.fingerprint,''),COALESCE(c.text_fp,''),COALESCE(c.loose_fp,'')
          FROM module_page_references r JOIN module_pages p ON p.id=r.page_id
          LEFT JOIN module_page_contents c ON c.page_id=p.id WHERE r.id=?1",
         params![reference_id],|r|Ok(PageReferenceSnapshot{
             reference_id:r.get(0)?,group_id:r.get(1)?,page_id:r.get(2)?,position:r.get(3)?,
             content_hash:r.get(4)?,title:r.get(5)?,description:r.get(6)?,notes_text:r.get(7)?,
+            fingerprint:r.get(8)?,text_fp:r.get(9)?,loose_fp:r.get(10)?,
         })
     ).optional()
 }
@@ -2521,7 +2805,10 @@ pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Re
 ///   (`collect_orphaned_pages` or the purge reclamation step -
 ///   reference deletion itself never collects, §2.6) is resurrected
 ///   from the snapshot: row plus its canonical content record,
-///   fingerprint unknown and left empty. An entity that still
+///   carrying the fingerprints the snapshot recorded verbatim
+///   (fingerprint port design §8) -- a resurrected entity
+///   re-enters exact fingerprint reuse instead of dropping out
+///   of it with an empty fingerprint. An entity that still
 ///   exists is never modified, including its content-record state:
 ///   an entity without a canonical content record (legacy-bridged,
 ///   or created by plain `append_page`) keeps having none.
@@ -2566,9 +2853,9 @@ pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSna
             // fabricated record as a side effect of an undo.
             if entity_inserted>0{
                 tx.execute(
-                    "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,notes_text,updated_ms)
-                     VALUES(?1,?2,'',?3,?4) ON CONFLICT(page_id) DO NOTHING",
-                    params![snap.page_id,snap.content_hash,snap.notes_text,now]
+                    "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,text_fp,loose_fp,notes_text,updated_ms)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(page_id) DO NOTHING",
+                    params![snap.page_id,snap.content_hash,snap.fingerprint,snap.text_fp,snap.loose_fp,snap.notes_text,now]
                 )?;
             }
             let existing:Option<(String,String)>=tx.query_row(
@@ -5351,11 +5638,13 @@ mod tests {
         assert_eq!(pages.iter().map(|p|p.position).collect::<Vec<_>>(),vec![0,1]);
         assert_eq!(pages[0].content_hash,"hash-a");
         // The resurrected entity regains a canonical content record
-        // carrying the snapshot's hash; the fingerprint is unknown
-        // after reclamation and stays empty.
+        // carrying the snapshot's hash AND its recorded fingerprint
+        // (fingerprint port design §8): the snapshot carries the
+        // fingerprints, so the resurrected entity re-enters exact
+        // fingerprint reuse instead of dropping out of it.
         assert_eq!(page_content_hash(&conn,&a.id).unwrap().as_deref(),Some("hash-a"));
         let fingerprint:String=conn.query_row("SELECT fingerprint FROM module_page_contents WHERE page_id=?1",params![a.id],|r|r.get(0)).unwrap();
-        assert_eq!(fingerprint,"");
+        assert_eq!(fingerprint,"fp-a");
     }
 
     #[test]
@@ -5463,7 +5752,9 @@ impl crate::store::Store {
     /// `get_module_page_content` without touching the legacy store.
     pub fn append_module_page_content(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str) -> Result<Page, String> {
         let hash = self.file_put(bytes)?;
-        append_page_with_content(&mut self.conn, version_id, language, &hash, fingerprint, title, description, "").map_err(|e| e.to_string())
+        let text_fp = crate::store::page_text_fp(bytes);
+        let loose_fp = crate::store::page_loose_fp(bytes);
+        append_page_with_content_full(&mut self.conn, version_id, language, &hash, fingerprint, &text_fp, &loose_fp, title, description, "").map_err(|e| e.to_string())
     }
 
     /// Canonical page content, write entry with speaker notes
@@ -5472,7 +5763,9 @@ impl crate::store::Store {
     /// entity's canonical content record in the same transaction.
     pub fn append_module_page_content_with_notes(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str, notes_text: &str) -> Result<Page, String> {
         let hash = self.file_put(bytes)?;
-        append_page_with_content(&mut self.conn, version_id, language, &hash, fingerprint, title, description, notes_text).map_err(|e| e.to_string())
+        let text_fp = crate::store::page_text_fp(bytes);
+        let loose_fp = crate::store::page_loose_fp(bytes);
+        append_page_with_content_full(&mut self.conn, version_id, language, &hash, fingerprint, &text_fp, &loose_fp, title, description, notes_text).map_err(|e| e.to_string())
     }
 
     /// Speaker notes (讲稿) on a page entity's canonical content
@@ -5482,11 +5775,90 @@ impl crate::store::Store {
         page_notes_text(&self.conn, page_id).map_err(|e| e.to_string())
     }
 
-    /// Replace the speaker notes on a page entity's canonical
-    /// content record. Record-less entities keep having no record;
-    /// the returned bool reports whether a record was updated.
+    /// Replace the speaker notes (讲稿) on a page entity's
+    /// canonical content record (design V2 §1.4: the notes are
+    /// part of the page's content identity -- the fingerprint
+    /// hashes the notesSlide relationship target). The edit
+    /// therefore rebuilds the stored content package with the
+    /// new notes and recomputes all three fingerprints from
+    /// the rebuilt bytes; the entity row's content pointer,
+    /// the content record and the notes column move together.
+    /// When the stored bytes cannot be rebuilt into a package
+    /// carrying the new notes (unparseable stock, or a package
+    /// shape the notes writer cannot extend), the notes are
+    /// still recorded, but the fingerprints are blanked --
+    /// marked pending recompute, and thereby excluded from
+    /// exact fingerprint reuse -- instead of silently
+    /// describing the old notes (§1.4's second option).
+    /// Record-less entities keep having no record; the
+    /// returned bool reports whether a record was updated.
     pub fn set_module_page_notes_text(&mut self, page_id: &str, notes_text: &str) -> Result<bool, String> {
-        set_page_notes_text(&self.conn, page_id, notes_text).map_err(|e| e.to_string())
+        let Some(hash) = page_content_hash(&self.conn, page_id).map_err(|e| e.to_string())? else {
+            return Ok(false);
+        };
+        let bytes = self.file_get(&hash)?;
+        // The rebuild attempt: parse the stored package, and
+        // when its slide does not already carry these notes,
+        // write them in (creating the notes page when the
+        // slide has none). Anything that does not survive this
+        // round trip falls back to the pending mark below.
+        enum Rebuilt {
+            Unchanged,
+            Package(Vec<u8>, String),
+            Failed,
+        }
+        let rebuilt = (|| {
+            let mut package = match crate::pptx::Package::load(&bytes) {
+                Ok(p) => p,
+                Err(_) => return Rebuilt::Failed,
+            };
+            let slides = match crate::pptx::slides(&package) {
+                Ok(s) => s,
+                Err(_) => return Rebuilt::Failed,
+            };
+            if slides.len() != 1 {
+                return Rebuilt::Failed;
+            }
+            if crate::text::notes_text(&package, &slides[0].part) == notes_text {
+                return Rebuilt::Unchanged;
+            }
+            if !crate::pptx::set_notes_text_or_create(&mut package, 0, notes_text) {
+                return Rebuilt::Failed;
+            }
+            let new_slides = match crate::pptx::slides(&package) {
+                Ok(s) => s,
+                Err(_) => return Rebuilt::Failed,
+            };
+            if new_slides.len() != 1 {
+                return Rebuilt::Failed;
+            }
+            let fingerprint = new_slides[0].fingerprint.clone();
+            match package.to_bytes() {
+                Ok(new_bytes) => Rebuilt::Package(new_bytes, fingerprint),
+                Err(_) => Rebuilt::Failed,
+            }
+        })();
+        match rebuilt {
+            Rebuilt::Package(new_bytes, fingerprint) => {
+                let text_fp = crate::store::page_text_fp(&new_bytes);
+                let loose_fp = crate::store::page_loose_fp(&new_bytes);
+                let new_hash = self.file_put(&new_bytes)?;
+                replace_page_notes(
+                    &mut self.conn, page_id, &new_hash, &fingerprint, &text_fp, &loose_fp, notes_text,
+                ).map_err(|e| e.to_string())?;
+            }
+            Rebuilt::Unchanged => {
+                // The package already carries these notes, so
+                // its recorded fingerprint already describes
+                // them; only the recorded column can be behind.
+                set_page_notes_text(&self.conn, page_id, notes_text).map_err(|e| e.to_string())?;
+            }
+            Rebuilt::Failed => {
+                mark_page_fingerprint_pending(&self.conn, page_id, notes_text)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(true)
     }
 
     /// Canonical page content, edit entry: replace the shared
@@ -5495,9 +5867,48 @@ impl crate::store::Store {
     /// after this call the entity's content is canonical-owned even
     /// when it was born through the legacy bridge. Returns the new
     /// content hash.
+    ///
+    /// The fingerprint is NEVER taken from the caller
+    /// (fingerprint freshness, design V2 §1.3 + review item
+    /// 1-2): the constraint lives here, on the
+    /// replace_page_content chain, because `set_page_content`
+    /// is the content record's sole writer and sits on this
+    /// very chain -- what must not happen is a content change
+    /// flowing through with a stale or empty fingerprint, and
+    /// this entry is where that is decided. All three
+    /// fingerprints are recomputed from the very bytes being
+    /// stored (the `fingerprint` parameter remains in the
+    /// signature for wire compatibility and is ignored), and
+    /// the recorded speaker notes re-project from the new
+    /// package in the same edit, so the notes column cannot
+    /// keep describing the previous package. Bytes that do not
+    /// parse as a single-slide package are rejected: their
+    /// fingerprint cannot be recomputed, and silently keeping
+    /// the old one is exactly the divergence the rule forbids.
     pub fn update_module_page_content(&mut self, page_id: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str) -> Result<String, String> {
+        let _ = fingerprint;
+        let package = crate::pptx::Package::load(bytes).map_err(|e| e.to_string())?;
+        let slides = crate::pptx::slides(&package).map_err(|e| e.to_string())?;
+        if slides.len() != 1 {
+            return Err(format!(
+                "页面内容包必须恰好包含一页（实际 {} 页），拒绝写入",
+                slides.len()
+            ));
+        }
+        let fingerprint = slides[0].fingerprint.clone();
+        let text_fp = crate::store::page_text_fp(bytes);
+        let loose_fp = crate::store::page_loose_fp(bytes);
+        let notes = crate::text::notes_text(&package, &slides[0].part);
         let hash = self.file_put(bytes)?;
-        replace_page_content(&mut self.conn, page_id, &hash, fingerprint, title, description).map_err(|e| e.to_string())?;
+        replace_page_content_full(
+            &mut self.conn, page_id, &hash, &fingerprint, &text_fp, &loose_fp, title, description,
+        ).map_err(|e| e.to_string())?;
+        // The stored package is the content truth: the
+        // recorded notes re-project from it in the same edit.
+        // A route-level notes field, when also sent, is
+        // applied afterwards by set_module_page_notes_text and
+        // wins over this projection.
+        set_page_notes_text(&self.conn, page_id, &notes).map_err(|e| e.to_string())?;
         Ok(hash)
     }
 
@@ -5673,6 +6084,25 @@ impl crate::store::Store {
         title: &str,
         description: &str,
     ) -> Result<(), String> {
+        // Metadata edit entry (fingerprint freshness, line
+        // P5-1): the caller asserts the entity's content
+        // pointer without sending bytes. When the entity owns
+        // a canonical content record, the asserted hash must
+        // be the record's own -- anything else would fork the
+        // entity row from its content record (their hashes
+        // would diverge with no fingerprint able to say which
+        // is current). Moving the pointer at new bytes is the
+        // content-edit chain's job (update_module_page_content),
+        // never this entry's. Entities without a record
+        // (legacy-bridged stock) carry no second hash to
+        // diverge from and pass unchecked.
+        if let Some(recorded) = page_content_hash(&self.conn, page_id).map_err(|e| e.to_string())? {
+            if recorded != content_hash {
+                return Err(
+                    "内容哈希与页面现有内容记录不一致：更换内容请走内容编辑入口".to_string(),
+                );
+            }
+        }
         update_page(&self.conn, page_id, content_hash, title, description).map_err(|e| e.to_string())
     }
 

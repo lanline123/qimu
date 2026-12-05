@@ -64,6 +64,14 @@ pub fn snapshot_of(page: &Page) -> PageReferenceSnapshot {
         // initializer behind and the branch did not
         // compile.)
         notes_text: page.notes_text.clone(),
+        // Line P5-1 added the three content fingerprints
+        // (so a restore that resurrects the entity writes
+        // them back and the entity re-enters exact
+        // fingerprint reuse); the live page row carries
+        // them from its content record.
+        fingerprint: page.fingerprint.clone(),
+        text_fp: page.text_fp.clone(),
+        loose_fp: page.loose_fp.clone(),
     }
 }
 

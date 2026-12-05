@@ -32,6 +32,49 @@ pub struct ImportBlockSpec {
     pub lang: Option<String>,
 }
 
+/// One page of an opened canonical module import (fingerprint
+/// port design §1.3, open phase): everything the commit phase
+/// needs, read from the deck and from the library's canonical
+/// content records, before anything is written.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleImportPagePlan {
+    /// 0-based position in the deck.
+    pub index: usize,
+    /// The page's exact content fingerprint (the import
+    /// path's reuse key; never an entity identity).
+    pub fingerprint: String,
+    pub title: String,
+    pub description: String,
+    /// The language group this page will land in (explicit
+    /// language first, else per-page auto-detection, else zh).
+    pub language: String,
+    /// The slide's speaker notes (讲稿), recorded on the
+    /// content record when the page is created.
+    pub notes_text: String,
+    /// The live page entity this fingerprint already
+    /// identifies (merge-followed), when the library knows the
+    /// page. Informational for the caller: commit re-checks
+    /// inside its transaction and stays correct if the entity
+    /// set moved between open and commit.
+    pub known_page_id: Option<String>,
+}
+
+/// The result of opening a PPTX for canonical module import
+/// (fingerprint port design §1.3): a per-page plan plus the
+/// content hash of the source deck in the file store. Opening
+/// writes no canonical rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModuleImportOpened {
+    pub pages: Vec<ModuleImportPagePlan>,
+    /// Content hash of the source deck bytes in the file
+    /// store (stored by the open phase; a later lazy/commit
+    /// stage can re-read the deck from it).
+    pub deck_hash: String,
+    /// How many of the deck's pages the library already knows
+    /// by fingerprint.
+    pub known_pages: usize,
+}
+
 /// One created unit of a finished import (the wire shape the
 /// import endpoint returns per block).
 #[derive(Debug, Clone, Serialize)]
@@ -304,19 +347,18 @@ fn lang_marks_of<'a>(codes: impl Iterator<Item = &'a str>) -> Vec<(String, usize
 }
 
 impl Store {
-    /// Import a PPTX directly into the canonical module model. The import
-    /// creates exactly one fresh draft for this file and creates every
-    /// slide as its own fresh canonical page entity whose content the
-    /// canonical model itself owns (handover §10: no fingerprint dedup
-    /// on this path — identical slides and repeat imports still get
-    /// independent entities; line C: no legacy page rows either), then
-    /// hangs canonical references on those per-slide page identities.
-    /// Each slide's speaker notes (讲稿) are extracted with the same
-    /// `notes_text` the legacy chain uses and recorded on the page
-    /// entity's canonical content record (line N1): the canonical
-    /// chain must not drop them. The notes never feed the language
-    /// decision, which keeps reading the slide's own full text.
-    /// It deliberately creates no legacy unit/rendition/version wrappers.
+    /// Import a PPTX directly into the canonical module model:
+    /// open the deck, then commit it as exactly one fresh draft
+    /// (see `open_module_import` / `commit_module_import` for the
+    /// two phases). Pages the library already knows by exact
+    /// content fingerprint are reused as shared entities -- the
+    /// draft hangs new references on them -- and only unseen
+    /// pages are created, with their content (and speaker
+    /// notes) recorded on canonical content records the model
+    /// itself owns (line C: no legacy page rows). Page IDs are
+    /// still generated independently of content; the
+    /// fingerprint is this path's reuse key, never an identity
+    /// (design V2 §1.1).
     pub fn import_module_pptx(
         &mut self,
         module_id: &str,
@@ -327,61 +369,201 @@ impl Store {
         if self.get_module_record(module_id)?.is_none() {
             return Err("模块不存在".to_string());
         }
+        let opened = self.open_module_import(bytes, explicit_language)?;
+        let _ = filename;
+        self.commit_module_import(module_id, &opened, bytes)
+    }
+
+    /// Open a PPTX for canonical module import (fingerprint
+    /// port design §1.3, open phase): parse the deck, read
+    /// every page's text / language / speaker notes, and look
+    /// each page up by its exact content fingerprint. Opening
+    /// writes NO canonical rows -- the deck bytes are stored
+    /// content-addressed (idempotent; an abandoned open leaves
+    /// only a blob for the file GC) and entities are only ever
+    /// read here, never created. The §3.1 split-reassemble
+    /// check runs in this phase: when every page is already
+    /// known, the entities' stored packages stand in for the
+    /// split (the legacy chain's all-known fast path); any
+    /// doubt falls back to this deck's own split, whose
+    /// verdict decides.
+    pub fn open_module_import(
+        &mut self,
+        bytes: &[u8],
+        explicit_language: Option<&str>,
+    ) -> Result<ModuleImportOpened, String> {
+        let deck_hash = self.file_put(bytes)?;
         let package = Package::load(bytes)?;
         let slide_refs = pptx::slides(&package)?;
         if slide_refs.is_empty() {
             return Err("PPT 中没有可导入的幻灯片".to_string());
         }
+        let mut plans = Vec::with_capacity(slide_refs.len());
+        for slide in &slide_refs {
+            let xml = package.get_text(&slide.part)?;
+            let title = crate::text::slide_title(&xml);
+            let description = crate::text::slide_desc(&xml);
+            let full_text = crate::text::slide_full_text(&xml);
+            let language = explicit_language
+                .map(str::to_string)
+                .or_else(|| self.auto_lang_for(&full_text, true, explicit_language.is_some()))
+                .unwrap_or_else(|| "zh".to_string());
+            let notes = crate::text::notes_text(&package, &slide.part);
+            let known_page_id = crate::module_model::find_page_id_by_fingerprint(
+                &self.conn,
+                &slide.fingerprint,
+            )
+            .map_err(|e| e.to_string())?;
+            plans.push(ModuleImportPagePlan {
+                index: slide.index,
+                fingerprint: slide.fingerprint.clone(),
+                title,
+                description,
+                language,
+                notes_text: notes,
+                known_page_id,
+            });
+        }
+        let all_known = plans.iter().all(|p| p.known_page_id.is_some());
+        let mut verified = false;
+        if all_known {
+            let mut singles = Vec::with_capacity(plans.len());
+            let mut usable = true;
+            for plan in &plans {
+                let page_id = plan.known_page_id.as_deref().unwrap_or_default();
+                match self.get_module_page_content(page_id) {
+                    Ok(Some(stored)) => match Package::load(&stored) {
+                        Ok(single) => singles.push(single),
+                        Err(_) => {
+                            usable = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        usable = false;
+                        break;
+                    }
+                }
+            }
+            if usable {
+                verified = matches!(
+                    pptx::verify_from_singles(&package, &singles),
+                    Ok(report) if report.ok
+                );
+            }
+        }
+        if !verified {
+            let singles = pptx::split(&package)?;
+            if singles.len() != slide_refs.len() {
+                return Err("拆分页数与幻灯片数不符".to_string());
+            }
+            let report = pptx::verify_from_singles(&package, &singles)?;
+            if !report.ok {
+                return Err(format!(
+                    "PPT 页面完整性校验失败：{}",
+                    report.structural_errors.join("; ")
+                ));
+            }
+        }
+        let known_pages = plans.iter().filter(|p| p.known_page_id.is_some()).count();
+        Ok(ModuleImportOpened {
+            pages: plans,
+            deck_hash,
+            known_pages,
+        })
+    }
+
+    /// Commit an opened canonical module import (fingerprint
+    /// port design §1.3, commit phase): create the fresh draft
+    /// and land every page in ONE transaction, so a failure
+    /// anywhere rolls the whole import back (no compensated
+    /// half-draft, unlike the per-page appends this replaces).
+    /// The reuse decision is re-taken inside the transaction
+    /// for every page: an entity created earlier in this same
+    /// commit (a duplicate slide inside one deck) is seen and
+    /// reused, and so is every entity an earlier import landed;
+    /// only a page with no fingerprint hit anywhere is created,
+    /// with its canonical content record and speaker notes.
+    /// The fragments are re-split from the caller's bytes and
+    /// matched against the plan by fingerprint, so a commit can
+    /// never land pages from a different deck than the one that
+    /// was opened.
+    pub fn commit_module_import(
+        &mut self,
+        module_id: &str,
+        opened: &ModuleImportOpened,
+        bytes: &[u8],
+    ) -> Result<(crate::module_model::ModuleVersion, usize), String> {
+        if self.get_module_record(module_id)?.is_none() {
+            return Err("模块不存在".to_string());
+        }
+        let package = Package::load(bytes)?;
+        let slide_refs = pptx::slides(&package)?;
+        if slide_refs.len() != opened.pages.len() {
+            return Err("提交的页面数与打开时不一致".to_string());
+        }
+        for (slide, plan) in slide_refs.iter().zip(&opened.pages) {
+            if slide.fingerprint != plan.fingerprint {
+                return Err("提交的页面指纹与打开时不一致".to_string());
+            }
+        }
         let singles = pptx::split(&package)?;
         if singles.len() != slide_refs.len() {
             return Err("拆分页数与幻灯片数不符".to_string());
         }
-        let report = pptx::verify_from_singles(&package, &singles)?;
-        if !report.ok {
-            return Err(format!("PPT 页面完整性校验失败：{}", report.structural_errors.join("; ")));
+        // Fragment bytes are stored before the transaction
+        // (content-addressed and idempotent; a rolled-back
+        // commit leaves only blobs for the file GC, exactly
+        // like an abandoned open).
+        let mut fragments = Vec::with_capacity(singles.len());
+        for single in &singles {
+            let fragment = single.to_bytes()?;
+            let hash = self.file_put(&fragment)?;
+            let text_fp = crate::store::page_text_fp(&fragment);
+            let loose_fp = crate::store::page_loose_fp(&fragment);
+            fragments.push((hash, text_fp, loose_fp));
         }
-
-        let version = self.create_module_version(
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let version = crate::module_model::create_version(
+            &tx,
             module_id,
             crate::module_model::VersionKind::Draft,
             None,
-        )?;
+        )
+        .map_err(|e| e.to_string())?;
         let mut imported = 0usize;
-        let result = (|| -> Result<(), String> {
-            for (index, slide) in slide_refs.iter().enumerate() {
-                let xml = package.get_text(&slide.part)?;
-                let title = crate::text::slide_title(&xml);
-                let description = crate::text::slide_desc(&xml);
-                let full_text = crate::text::slide_full_text(&xml);
-                let language = explicit_language
-                    .map(str::to_string)
-                    .or_else(|| self.auto_lang_for(&full_text, true, explicit_language.is_some()))
-                    .unwrap_or_else(|| "zh".to_string());
-                let notes = crate::text::notes_text(&package, &slide.part);
-                let fragment = singles[index].to_bytes()?;
-                // Canonical-owned content (line C, audit S5): the
-                // slide's bytes land in the canonical content record
-                // directly — the legacy bridge (register_page_unique
-                // + append_imported_module_page) is no longer on this
-                // path and no legacy page row is created.
-                self.append_module_page_content_with_notes(
-                    &version.id,
-                    &language,
-                    &fragment,
-                    &slide.fingerprint,
-                    &title,
-                    &description,
-                    &notes,
-                )?;
-                imported += 1;
+        for (plan, (hash, text_fp, loose_fp)) in opened.pages.iter().zip(&fragments) {
+            let known = crate::module_model::find_page_id_by_fingerprint(&tx, &plan.fingerprint)
+                .map_err(|e| e.to_string())?;
+            match known {
+                Some(page_id) => {
+                    crate::module_model::append_reference_tx(
+                        &tx,
+                        &version.id,
+                        &plan.language,
+                        &page_id,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                None => {
+                    crate::module_model::append_page_with_content_tx(
+                        &tx,
+                        &version.id,
+                        &plan.language,
+                        hash,
+                        &plan.fingerprint,
+                        text_fp,
+                        loose_fp,
+                        &plan.title,
+                        &plan.description,
+                        &plan.notes_text,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
             }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = self.delete_module_version(&version.id);
-            return Err(error);
+            imported += 1;
         }
-        let _ = filename;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok((version, imported))
     }
 

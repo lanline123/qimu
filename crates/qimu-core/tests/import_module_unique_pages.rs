@@ -1,15 +1,17 @@
-//! Canonical PPTX import entity independence (handover
-//! 2026-12-05 §10, audit finding S1): the canonical import
-//! path must NOT fingerprint-deduplicate pages. Every slide
-//! becomes its own page entity — two content-identical slides
-//! in one deck land as two distinct entities with independent
-//! references, and importing the same deck twice creates a
-//! second independent draft whose entities share nothing with
-//! the first import's (acceptance scenarios T24/T25, judged
-//! on the final DB state). Since line C (audit S5) the import
-//! also writes each slide's content straight into the
-//! canonical content record: no legacy page row is created at
-//! all, so the independence assertions below read the
+//! Canonical PPTX import fingerprint reuse (fingerprint port
+//! design §1, design V2 §1.1/§1.2 -- line P5-1, reversing the
+//! line-B behaviour this file used to pin): the import path
+//! looks every slide up by its exact content fingerprint and
+//! REUSES the live entity behind a hit. Two content-identical
+//! slides in one deck land as ONE page entity with two
+//! independent references, and importing the same deck twice
+//! creates a second independent draft whose references point
+//! at the first import's entity set. Page IDs are still
+//! generated independently of content -- the fingerprint is
+//! the import path's reuse key, never an identity. Since line
+//! C (audit S5) the import also writes each slide's content
+//! straight into the canonical content record: no legacy page
+//! row is created at all, so the assertions below read the
 //! canonical `module_page_contents` table and require the
 //! legacy `pages` table to stay empty.
 //!
@@ -86,7 +88,7 @@ fn page_ids_of(store: &Store, version_id: &str) -> Vec<String> {
 }
 
 #[test]
-fn canonical_import_gives_identical_slides_independent_entities() {
+fn canonical_import_gives_identical_slides_one_entity_two_references() {
     let root = temp_root("dup");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("导入模块", "").unwrap();
@@ -97,37 +99,39 @@ fn canonical_import_gives_identical_slides_independent_entities() {
     assert_eq!(imported, 2);
     assert_eq!(version_kind(&root, &version.id), "draft");
 
+    // One entity, two independent references (design V2
+    // §1.2.1): the second identical slide reuses the entity
+    // the first one created inside the same commit.
     let pages = store.list_module_pages(&version.id, "zh").unwrap();
     assert_eq!(pages.len(), 2);
-    assert_ne!(
+    assert_eq!(
         pages[0].id, pages[1].id,
-        "identical slides must land as independent page entities (handover §10)"
+        "identical slides in one deck must share one page entity (fingerprint reuse)"
     );
     assert_ne!(pages[0].reference_id, pages[1].reference_id);
+    assert_eq!(pages[0].position, 0);
+    assert_eq!(pages[1].position, 1);
+    assert_eq!(pages[0].reference_count, 2);
 
     // DB final state (line C): the legacy page store stays
-    // completely empty — each canonical entity carries its own
-    // canonical content record instead, and the two records share
-    // ONE fingerprint, proof the slide content really was
-    // identical and only the dedup behaviour changed.
+    // completely empty, and exactly ONE canonical content
+    // record backs the shared entity.
     let ids: HashSet<&str> = pages.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids.len(), 1);
     assert_eq!(
         legacy_pages(&root).len(),
         0,
         "canonical import must not create legacy page rows"
     );
     let fps = canonical_fingerprints(&root, &ids);
-    assert_eq!(fps.len(), 2, "each canonical entity needs its own content record");
-    assert_eq!(
-        fps[0], fps[1],
-        "the two slides share one fingerprint, so dedup would have collapsed them"
-    );
+    assert_eq!(fps.len(), 1, "the shared entity has exactly one content record");
+    assert!(!fps[0].is_empty(), "the record carries the slide fingerprint");
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
-fn canonical_reimport_creates_second_independent_draft() {
+fn canonical_reimport_creates_second_draft_sharing_entities() {
     let root = temp_root("twice");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("导入模块", "").unwrap();
@@ -145,35 +149,26 @@ fn canonical_reimport_creates_second_independent_draft() {
     assert_eq!(version_kind(&root, &first.id), "draft");
     assert_eq!(version_kind(&root, &second.id), "draft");
 
+    // The container rule is unchanged (a fresh draft per
+    // import), but the entity set is shared: the second
+    // draft's references point at the first import's entity.
     let ids_first: HashSet<String> = page_ids_of(&store, &first.id).into_iter().collect();
     let ids_second: HashSet<String> = page_ids_of(&store, &second.id).into_iter().collect();
-    assert_eq!(ids_first.len(), 2);
-    assert_eq!(ids_second.len(), 2);
-    assert!(
-        ids_first.is_disjoint(&ids_second),
-        "the second import must not share page entities with the first"
+    assert_eq!(ids_first.len(), 1, "the deck's two identical slides are one entity");
+    assert_eq!(
+        ids_first, ids_second,
+        "the second import must reuse the first import's page entities"
     );
 
-    // DB final state (line C): four distinct canonical content
-    // records back the two drafts — nothing was reused across the
-    // two imports — and the legacy page store is still empty.
+    // DB final state (line C): one canonical content record
+    // backs both drafts -- nothing was duplicated across the
+    // two imports -- and the legacy page store is still empty.
     assert_eq!(legacy_pages(&root).len(), 0);
-    let all: HashSet<&str> = ids_first
-        .iter()
-        .chain(ids_second.iter())
-        .map(|s| s.as_str())
-        .collect();
-    assert_eq!(canonical_fingerprints(&root, &all).len(), 4);
+    let all: HashSet<&str> = ids_first.iter().map(|s| s.as_str()).collect();
+    assert_eq!(canonical_fingerprints(&root, &all).len(), 1);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
-
-// ---------------------------------------------------------------------
-// Minimal multi-slide deck, generated (the file-layer scaffold's
-// pattern: stored-zip entries, hand-written parts) — copied from
-// crates/qimu-core/tests/import_relang_recheck.rs.
-// ---------------------------------------------------------------------
-
 
 // ---------------------------------------------------------------------
 // Minimal one-slide deck, generated (the file-layer scaffold's
