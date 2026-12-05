@@ -1154,4 +1154,62 @@ mod tests {
         assert_eq!(links,1);
     }
 
+    #[test]
+    fn merge_reanchors_all_branch_heads_without_rewriting_history_or_entry_policy() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules_v2 VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions_v2 VALUES('subject','ma','formal','1.0',1),('source','mb','draft',NULL,2),('other','ma','formal','2.0',3)", []).unwrap();
+
+        let index_id = create_index(&mut conn, "Index").unwrap();
+        let initial_entries = vec![
+            ModuleIndexEntry {
+                version_id: "source".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"locked","lock":"keep"}"#.into(),
+                entry_json: r#"{"caption":"source","custom":{"keep":true}}"#.into(),
+            },
+            ModuleIndexEntry {
+                version_id: "other".into(),
+                language: "en".into(),
+                policy_json: r#"{"mode":"latest"}"#.into(),
+                entry_json: r#"{"caption":"unrelated","custom":{"untouched":7}}"#.into(),
+            },
+        ];
+        let old_main = commit_index_entries(&mut conn,&index_id,"main","tester","initial",&initial_entries).unwrap();
+        create_index_branch(&conn,&index_id,"release",Some("main")).unwrap();
+        let old_main_2 = commit_index_entries(&mut conn,&index_id,"main","tester","second",&initial_entries).unwrap();
+
+        merge_versions(&mut conn,&VersionMergeRequest {
+            subject_version_id:"subject".into(),
+            consumed_version_ids:vec!["source".into()],
+        }).unwrap();
+
+        let main_head: String = conn.query_row(
+            "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name='main'",
+            params![index_id],|r|r.get(0)
+        ).unwrap();
+        let release_head: String = conn.query_row(
+            "SELECT head_commit_id FROM module_index_branches_v2 WHERE index_id=?1 AND name='release'",
+            params![index_id],|r|r.get(0)
+        ).unwrap();
+        assert_ne!(main_head,old_main_2);
+        assert_ne!(release_head,old_main);
+        for head in [&main_head,&release_head] {
+            let entries = read_index_entries(&conn,head).unwrap();
+            assert_eq!(entries[0].version_id,"subject");
+            assert_eq!(entries[0].policy_json,r#"{"mode":"locked","lock":"keep"}"#);
+            let payload: serde_json::Value = serde_json::from_str(&entries[0].entry_json).unwrap();
+            assert_eq!(payload["module_id"],"ma");
+            assert_eq!(payload["version_id"],"subject");
+            assert_eq!(payload["custom"]["keep"],true);
+            assert_eq!(entries[1].version_id,"other");
+            assert_eq!(entries[1].policy_json,r#"{"mode":"latest"}"#);
+        }
+        // The original immutable commit remains pinned to the consumed source.
+        assert_eq!(read_index_entries(&conn,&old_main).unwrap()[0].version_id,"source");
+        assert_eq!(read_index_entries(&conn,&old_main_2).unwrap()[0].version_id,"source");
+    }
+
+
 }
