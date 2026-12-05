@@ -49,7 +49,7 @@ pub(super) fn dispatch(
             }
             ("POST", ["v1", "module-versions", version_id, "formalize"]) => {
                 let number = body.get("number").and_then(Value::as_str).unwrap_or_default();
-                let store = local.store.lock().unwrap();
+                let mut store = local.store.lock().unwrap();
                 let version = store.formalize_module_version(version_id, number)?;
                 Ok(json!({ "version": version }))
             }
@@ -70,7 +70,7 @@ pub(super) fn dispatch(
                 Ok(json!({ "language": language, "page_group": page_group }))
             }
             ("DELETE", ["v1", "module-versions", version_id, "languages", language]) => {
-                let store = local.store.lock().unwrap();
+                let mut store = local.store.lock().unwrap();
                 store.delete_module_language(version_id, language)?;
                 Ok(json!({ "ok": true }))
             }
@@ -99,7 +99,7 @@ pub(super) fn dispatch(
                 let hash = body.get("content_hash").and_then(Value::as_str).unwrap_or_default();
                 let title = body.get("title").and_then(Value::as_str).unwrap_or_default();
                 let description = body.get("description").and_then(Value::as_str).unwrap_or_default();
-                let store = local.store.lock().unwrap();
+                let mut store = local.store.lock().unwrap();
                 let page = store.append_module_page(version_id, language, hash, title, description)?;
                 Ok(json!({ "page": page }))
             }
