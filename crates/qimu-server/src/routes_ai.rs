@@ -308,6 +308,14 @@ pub(crate) fn run_translate(
             "draft",
         )
         .map_err(bad)?;
+    // Every server-side AI translation must be born with the
+    // same reminder as the local translation pipeline. If the
+    // mark cannot be persisted, remove the just-created draft
+    // rather than report a successful, silently unmarked result.
+    if let Err(err) = store.set_review_mark(&version.id, "machine") {
+        let _ = store.delete_version(&version.id);
+        return Err(bad(err));
+    }
     // No pairing rows at a translation's birth
     // (version-set model, user ruling 2026-12-05 15:56):
     // rows no longer define membership; the draft joins
