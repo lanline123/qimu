@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -177,7 +177,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
         // compatibility migration: discard the previous canonical schema
         // and rebuild it at the current version.
         conn.execute_batch(
-            "DROP TABLE IF EXISTS module_index_pins;
+            "DROP TABLE IF EXISTS module_import_index_failures;
+             DROP TABLE IF EXISTS module_index_pins;
              DROP TABLE IF EXISTS module_index_entries;
              DROP TABLE IF EXISTS module_index_commits;
              DROP TABLE IF EXISTS module_index_branches;
@@ -406,6 +407,24 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             policy_json TEXT NOT NULL DEFAULT '{}',
             created_ms INTEGER NOT NULL,
             PRIMARY KEY(index_id,position)
+         );
+         -- Durable index_failed records (line P5-5, design V2
+         -- §4.3 + amendment note 5): an import whose content
+         -- landed but whose auto-index build failed leaves one
+         -- row here -- the blocks payload a retry needs and the
+         -- failure reason -- until a retry builds the index or
+         -- the user dismisses the record. Nothing else writes
+         -- this table; a row's existence IS the failed state.
+         CREATE TABLE IF NOT EXISTS module_import_index_failures (
+            id TEXT PRIMARY KEY,
+            filename TEXT NOT NULL DEFAULT '',
+            stem TEXT NOT NULL DEFAULT '',
+            group_id TEXT NOT NULL DEFAULT '',
+            index_folder_id TEXT NOT NULL DEFAULT '',
+            blocks_json TEXT NOT NULL DEFAULT '[]',
+            error TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
          );
          "
     )?;
@@ -2443,6 +2462,245 @@ pub fn commit_index_entries(
     Ok(commit_id)
 }
 
+
+/// One block of an import's auto-index (fingerprint port design
+/// §5.2): the module a plan block created, the fresh draft the
+/// block landed as (the entry's anchor), and the language the
+/// block's first page actually landed in. The entry follows the
+/// module's latest formal version (policy latest); the anchor is
+/// the fallback the resolution presents while the module has no
+/// formal version yet, so the index shows the imported draft
+/// until the module is first formalized, and follows it from
+/// then on. A fixed entry is never minted here: fixed entries
+/// may only reference formal versions (fixed-purity ruling,
+/// 2026-12-06 00:12) and an import product is a draft.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportAutoIndexBlock {
+    pub module_id: String,
+    pub version_id: String,
+    pub language: String,
+}
+
+/// Build the index a finished new-modules import leaves behind
+/// (design §5.2): one follow-latest entry per block, in block
+/// order, committed through the standing commit path so every
+/// commit-time validation (version slots included) applies
+/// unchanged. The name is the file stem; a name another index
+/// already holds defers to "stem（2）", "stem（3）"… — the
+/// legacy naming rule, minus the legacy adoption shortcut: the
+/// whole-deck duplicate prompt (§2) already offered the
+/// existing index, so a caller that reaches this point has
+/// chosen a new one, and there is no adopt path. Zero blocks
+/// build nothing. When the entry commit fails, the half-created
+/// index shell is removed again, so a failed build never leaves
+/// an empty index behind.
+pub fn create_import_auto_index(
+    conn: &mut Connection,
+    stem: &str,
+    filename: &str,
+    author: &str,
+    group_id: &str,
+    index_folder_id: &str,
+    blocks: &[ImportAutoIndexBlock],
+) -> rusqlite::Result<Option<String>> {
+    if blocks.is_empty() {
+        return Ok(None);
+    }
+    let stem = stem.trim();
+    if stem.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "auto-index name is required".into(),
+        ));
+    }
+    let existing = list_indexes(conn)?;
+    let mut n = 1usize;
+    let name = loop {
+        let candidate = if n == 1 {
+            stem.to_string()
+        } else {
+            format!("{stem}（{n}）")
+        };
+        if !existing.iter().any(|index| index.name == candidate) {
+            break candidate;
+        }
+        n += 1;
+    };
+    let index = if group_id.trim().is_empty() {
+        let id = create_index(conn, &name)?;
+        if !index_folder_id.trim().is_empty() {
+            update_index(conn, &id, &name, index_folder_id)?;
+        }
+        get_index(conn, &id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?
+    } else {
+        create_index_in_group(conn, &name, group_id, index_folder_id)?
+    };
+    let entries: Vec<ModuleIndexEntry> = blocks
+        .iter()
+        .map(|block| ModuleIndexEntry {
+            version_id: block.version_id.clone(),
+            language: block.language.clone(),
+            policy_json: r#"{"mode":"latest"}"#.to_string(),
+            entry_json: serde_json::json!({
+                "origin": "import",
+                "filename": filename,
+            })
+            .to_string(),
+        })
+        .collect();
+    let message = format!("导入自 {filename}");
+    if let Err(error) = commit_index_entries(conn, &index.id, "main", author, &message, &entries) {
+        // The build is best-effort (design §5.2): the caller
+        // reports the failure and keeps a retry record; the
+        // empty shell must not stay behind as a phantom index.
+        let _ = delete_index_rows(conn, &index.id);
+        return Err(error);
+    }
+    Ok(Some(index.id))
+}
+
+/// Remove an index and everything that hangs off it. Only the
+/// auto-index failure cleanup uses this: the shell it removes
+/// was created moments earlier by the same build and never
+/// carried user content.
+fn delete_index_rows(conn: &mut Connection, index_id: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute(
+        "DELETE FROM module_index_entries WHERE commit_id IN
+         (SELECT id FROM module_index_commits WHERE index_id=?1)",
+        params![index_id],
+    )?;
+    tx.execute(
+        "DELETE FROM module_index_pins WHERE index_id=?1",
+        params![index_id],
+    )?;
+    tx.execute(
+        "DELETE FROM module_index_commits WHERE index_id=?1",
+        params![index_id],
+    )?;
+    tx.execute(
+        "DELETE FROM module_index_branches WHERE index_id=?1",
+        params![index_id],
+    )?;
+    tx.execute("DELETE FROM module_indexes WHERE id=?1", params![index_id])?;
+    tx.commit()
+}
+
+/// A durable record of an import whose content landed but
+/// whose auto-index build failed (design V2 §4.3, main-chat
+/// amendment note 5): the one-shot path's index_failed state.
+/// The record survives until a retry builds the index or the
+/// user dismisses it, so a failed build is never silently lost
+/// with the import that produced it. `blocks` is everything a
+/// retry needs — the same anchors the original build would
+/// have committed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleImportIndexFailure {
+    pub id: String,
+    pub filename: String,
+    pub stem: String,
+    pub group_id: String,
+    pub index_folder_id: String,
+    pub blocks: Vec<ImportAutoIndexBlock>,
+    pub error: String,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+fn import_index_failure_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<ModuleImportIndexFailure> {
+    let blocks_json: String = row.get(5)?;
+    let blocks: Vec<ImportAutoIndexBlock> = serde_json::from_str(&blocks_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(ModuleImportIndexFailure {
+        id: row.get(0)?,
+        filename: row.get(1)?,
+        stem: row.get(2)?,
+        group_id: row.get(3)?,
+        index_folder_id: row.get(4)?,
+        blocks,
+        error: row.get(6)?,
+        created_ms: row.get(7)?,
+        updated_ms: row.get(8)?,
+    })
+}
+
+pub fn record_import_index_failure(
+    conn: &Connection,
+    failure: &ModuleImportIndexFailure,
+) -> rusqlite::Result<()> {
+    let blocks_json = serde_json::to_string(&failure.blocks).map_err(|e| {
+        rusqlite::Error::InvalidParameterName(format!("index failure blocks: {e}"))
+    })?;
+    conn.execute(
+        "INSERT INTO module_import_index_failures
+         (id,filename,stem,group_id,index_folder_id,blocks_json,error,created_ms,updated_ms)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            failure.id,
+            failure.filename,
+            failure.stem,
+            failure.group_id,
+            failure.index_folder_id,
+            blocks_json,
+            failure.error,
+            failure.created_ms,
+            failure.updated_ms
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn list_import_index_failures(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<ModuleImportIndexFailure>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,filename,stem,group_id,index_folder_id,blocks_json,error,created_ms,updated_ms
+         FROM module_import_index_failures ORDER BY created_ms,id",
+    )?;
+    let rows = stmt.query_map([], import_index_failure_from_row)?;
+    rows.collect()
+}
+
+pub fn get_import_index_failure(
+    conn: &Connection,
+    failure_id: &str,
+) -> rusqlite::Result<Option<ModuleImportIndexFailure>> {
+    conn.query_row(
+        "SELECT id,filename,stem,group_id,index_folder_id,blocks_json,error,created_ms,updated_ms
+         FROM module_import_index_failures WHERE id=?1",
+        params![failure_id],
+        import_index_failure_from_row,
+    )
+    .optional()
+}
+
+pub fn update_import_index_failure_error(
+    conn: &Connection,
+    failure_id: &str,
+    error: &str,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE module_import_index_failures SET error=?2,updated_ms=?3 WHERE id=?1",
+        params![failure_id, error, crate::auth::now_ms()],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+pub fn delete_import_index_failure(conn: &Connection, failure_id: &str) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "DELETE FROM module_import_index_failures WHERE id=?1",
+        params![failure_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
 
 /// Read the current branch head. A branch without a commit returns None.
 pub fn get_index_branch_head(

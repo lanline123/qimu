@@ -262,8 +262,13 @@ fn land_pages_tx(
     indices: &[usize],
     fragments: &[(String, String, String)],
     lang_override: Option<&str>,
-) -> Result<usize, String> {
+) -> Result<(usize, Option<String>), String> {
     let mut landed = 0usize;
+    // The language the block's FIRST page actually lands in
+    // (post-recheck, not the plan's guess): the auto-index's
+    // entry language (design §5.2 names the block's main
+    // language as its first page's landing language).
+    let mut first_language: Option<String> = None;
     for &index in indices {
         let plan = &opened.pages[index];
         let (hash, text_fp, loose_fp) = &fragments[index];
@@ -307,6 +312,9 @@ fn land_pages_tx(
                     provenance,
                 )
                 .map_err(|e| e.to_string())?;
+                if first_language.is_none() {
+                    first_language = Some(landing);
+                }
             }
             None => {
                 crate::module_model::append_page_with_content_prov_tx(
@@ -323,11 +331,14 @@ fn land_pages_tx(
                     provenance,
                 )
                 .map_err(|e| e.to_string())?;
+                if first_language.is_none() {
+                    first_language = Some(planned_language.to_string());
+                }
             }
         }
         landed += 1;
     }
-    Ok(landed)
+    Ok((landed, first_language))
 }
 
 /// One created unit of a finished import (the wire shape the
@@ -656,6 +667,19 @@ fn recheck_landing_language(planned: &str, existing: &[(String, String)]) -> Str
         .unwrap_or_else(|| planned.to_string())
 }
 
+/// The outcome of an import's auto-index completion step
+/// (design §5.2, line P5-5): the index that was built, or the
+/// reason it was not — with the durable index_failed record's
+/// ID when the failure was recorded for retry. All fields
+/// empty means the import simply had nothing to index.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportAutoIndexOutcome {
+    pub index_id: Option<String>,
+    pub index_name: Option<String>,
+    pub warning: Option<String>,
+    pub failure_id: Option<String>,
+}
+
 impl Store {
     /// Import a PPTX directly into the canonical module model:
     /// open the deck, then commit it as exactly one fresh draft
@@ -905,7 +929,7 @@ impl Store {
                 None,
             )
             .map_err(|e| e.to_string())?;
-            let count = land_pages_tx(
+            let (count, _first_language) = land_pages_tx(
                 &tx,
                 &version.id,
                 opened,
@@ -928,8 +952,12 @@ impl Store {
     /// empty `group_id` the modules are created without an
     /// organization scope (the internal constructor); the
     /// dispatch layer passes its default group. Returns one
-    /// (module, version, landed page count) per block, in
-    /// plan order.
+    /// (module, version, landed page count, first page's
+    /// landing language) per block, in plan order — the
+    /// language is the auto-index's entry language (design
+    /// §5.2), carried out of the commit so the completion
+    /// step never has to re-derive a landing the commit
+    /// itself already decided.
     pub fn commit_module_import_new_modules(
         &mut self,
         opened: &ModuleImportOpened,
@@ -943,6 +971,7 @@ impl Store {
             crate::module_model::Module,
             crate::module_model::ModuleVersion,
             usize,
+            String,
         )>,
         String,
     > {
@@ -972,7 +1001,7 @@ impl Store {
                 None,
             )
             .map_err(|e| e.to_string())?;
-            let count = land_pages_tx(
+            let (count, first_language) = land_pages_tx(
                 &tx,
                 &version.id,
                 opened,
@@ -980,10 +1009,191 @@ impl Store {
                 &fragments,
                 block.lang.as_deref(),
             )?;
-            landed.push((module, version, count));
+            // A validated plan block is never empty, so a
+            // landing language always exists; the fallback is
+            // defensive only.
+            let language = first_language.unwrap_or_else(|| "zh".to_string());
+            landed.push((module, version, count, language));
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(landed)
+    }
+
+    /// The completion step of a new-modules import (design
+    /// §5.2): build the auto-index over the blocks the commit
+    /// just landed — one follow-latest entry per block, in
+    /// plan order, anchored on each block's fresh draft.
+    ///
+    /// This deliberately runs OUTSIDE and AFTER the commit
+    /// transaction, and its failure never rolls the import
+    /// back: the index is a derived organizational artifact of
+    /// the import, not part of the imported content — the
+    /// commit's atomic unit is the content itself (modules,
+    /// drafts, entities, references), and an index-side
+    /// validation failure (an anchor consumed in the meantime,
+    /// a language fact that moved) must not destroy content
+    /// that landed cleanly. The legacy chain held the same
+    /// line (its index build was best-effort over a finished
+    /// grouping). What canonical adds is that the failure is
+    /// never silent: it is reported in the outcome AND kept as
+    /// a durable index_failed record (design V2 §4.3,
+    /// amendment note 5) that a retry can build from or the
+    /// user can dismiss. The into-existing-module carrier
+    /// never calls this: a user who named the landing module
+    /// already has an organization for the content, and an
+    /// index anchored on that module's latest would present
+    /// the module's formal versions rather than the drafts
+    /// just imported (design §5.2's stated divergence).
+    pub fn build_import_auto_index(
+        &mut self,
+        landed: &[(
+            crate::module_model::Module,
+            crate::module_model::ModuleVersion,
+            usize,
+            String,
+        )],
+        filename: &str,
+        stem: &str,
+        author: &str,
+        group_id: &str,
+        index_folder_id: &str,
+    ) -> ImportAutoIndexOutcome {
+        let blocks: Vec<crate::module_model::ImportAutoIndexBlock> = landed
+            .iter()
+            .map(|(module, version, _count, language)| {
+                crate::module_model::ImportAutoIndexBlock {
+                    module_id: module.id.clone(),
+                    version_id: version.id.clone(),
+                    language: language.clone(),
+                }
+            })
+            .collect();
+        if blocks.is_empty() {
+            // Zero blocks build nothing (legacy rule, design
+            // §5.2) — and an empty import is not a failure.
+            return ImportAutoIndexOutcome::default();
+        }
+        match crate::module_model::create_import_auto_index(
+            &mut self.conn,
+            stem,
+            filename,
+            author,
+            group_id,
+            index_folder_id,
+            &blocks,
+        ) {
+            Ok(Some(index_id)) => {
+                let index_name = crate::module_model::get_index(&self.conn, &index_id)
+                    .ok()
+                    .flatten()
+                    .map(|index| index.name)
+                    .unwrap_or_default();
+                ImportAutoIndexOutcome {
+                    index_id: Some(index_id),
+                    index_name: Some(index_name),
+                    warning: None,
+                    failure_id: None,
+                }
+            }
+            Ok(None) => ImportAutoIndexOutcome::default(),
+            Err(error) => {
+                let reason = error.to_string();
+                let now = crate::auth::now_ms();
+                let failure = crate::module_model::ModuleImportIndexFailure {
+                    id: crate::auth::new_id("iif"),
+                    filename: filename.to_string(),
+                    stem: stem.to_string(),
+                    group_id: group_id.to_string(),
+                    index_folder_id: index_folder_id.to_string(),
+                    blocks,
+                    error: reason.clone(),
+                    created_ms: now,
+                    updated_ms: now,
+                };
+                let failure_id = match crate::module_model::record_import_index_failure(
+                    &self.conn,
+                    &failure,
+                ) {
+                    Ok(()) => Some(failure.id.clone()),
+                    Err(record_error) => {
+                        // The failure record is itself the
+                        // safety net; if even it cannot be
+                        // written, the warning must carry both
+                        // failures so nothing is swallowed.
+                        return ImportAutoIndexOutcome {
+                            index_id: None,
+                            index_name: None,
+                            warning: Some(format!(
+                                "自动索引创建失败：{reason}；失败记录也未能保存：{record_error}"
+                            )),
+                            failure_id: None,
+                        };
+                    }
+                };
+                ImportAutoIndexOutcome {
+                    index_id: None,
+                    index_name: None,
+                    warning: Some(format!("自动索引创建失败：{reason}")),
+                    failure_id,
+                }
+            }
+        }
+    }
+
+    /// The recorded auto-index failures (index_failed state),
+    /// oldest first — the retry/dismiss surface's read side.
+    pub fn list_import_index_failures(
+        &self,
+    ) -> Result<Vec<crate::module_model::ModuleImportIndexFailure>, String> {
+        crate::module_model::list_import_index_failures(&self.conn).map_err(|e| e.to_string())
+    }
+
+    /// Retry one recorded auto-index build from its stored
+    /// payload. Success removes the record (the index now
+    /// exists; the failure state is over) and returns the new
+    /// index's ID. A fresh failure keeps the record and updates
+    /// its reason, so the record always tells the latest truth.
+    pub fn retry_import_index_failure(
+        &mut self,
+        failure_id: &str,
+        author: &str,
+    ) -> Result<String, String> {
+        let failure = crate::module_model::get_import_index_failure(&self.conn, failure_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "导入索引失败记录不存在".to_string())?;
+        match crate::module_model::create_import_auto_index(
+            &mut self.conn,
+            &failure.stem,
+            &failure.filename,
+            author,
+            &failure.group_id,
+            &failure.index_folder_id,
+            &failure.blocks,
+        ) {
+            Ok(Some(index_id)) => {
+                crate::module_model::delete_import_index_failure(&self.conn, failure_id)
+                    .map_err(|e| e.to_string())?;
+                Ok(index_id)
+            }
+            Ok(None) => Err("失败记录没有可建索引的块".to_string()),
+            Err(error) => {
+                let reason = error.to_string();
+                let _ = crate::module_model::update_import_index_failure_error(
+                    &self.conn,
+                    failure_id,
+                    &reason,
+                );
+                Err(format!("自动索引创建失败：{reason}"))
+            }
+        }
+    }
+
+    /// Dismiss one recorded auto-index failure: the user gives
+    /// up on the index; the imported content is untouched (it
+    /// was never the failing part).
+    pub fn dismiss_import_index_failure(&self, failure_id: &str) -> Result<(), String> {
+        crate::module_model::delete_import_index_failure(&self.conn, failure_id)
+            .map_err(|e| e.to_string())
     }
 
     /// Whole-deck duplicate check for an opened canonical

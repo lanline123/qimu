@@ -168,6 +168,12 @@ pub(super) fn dispatch(
                 let group = body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty())
                     .unwrap_or(&local.default_group_id);
                 let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                // The auto-index's folder (design §5.2): the
+                // import context's index folder when the caller
+                // names one, else unclassified. No current client
+                // entry passes one; the #20-side entries that own
+                // an index folder are line P5-8's wiring.
+                let index_folder = body.get("index_folder_id").and_then(Value::as_str).unwrap_or_default();
                 let stem = std::path::Path::new(filename)
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -177,14 +183,64 @@ pub(super) fn dispatch(
                 let landed = store.commit_module_import_new_modules(
                     &opened, &plan, &bytes, &stem, group, folder,
                 )?;
-                let page_count: usize = landed.iter().map(|(_, _, n)| *n).sum();
+                let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+                // Completion step (line P5-5, design §5.2): the
+                // auto-index over the landed blocks. Best-effort
+                // by design — a failure is reported in the
+                // response and kept as a durable index_failed
+                // record, never rolled into the import's error:
+                // the import itself has already succeeded.
+                let auto_index = store.build_import_auto_index(
+                    &landed,
+                    filename,
+                    &stem,
+                    &local.owner.display_name,
+                    group,
+                    index_folder,
+                );
                 let modules: Vec<Value> = landed
                     .into_iter()
-                    .map(|(module, version, count)| {
+                    .map(|(module, version, count, _language)| {
                         json!({ "module": module, "version": version, "page_count": count })
                     })
                     .collect();
-                Ok(json!({ "modules": modules, "page_count": page_count }))
+                Ok(json!({
+                    "modules": modules,
+                    "page_count": page_count,
+                    "index_id": auto_index.index_id,
+                    "index_name": auto_index.index_name,
+                    "index_warning": auto_index.warning,
+                    "index_failure_id": auto_index.failure_id
+                }))
+            }
+            ("GET", ["v1", "module-imports", "index-failures"]) => {
+                // The durable index_failed records (line P5-5):
+                // imports whose content landed but whose
+                // auto-index build failed, kept for retry or
+                // dismissal (design V2 §4.3, amendment note 5).
+                let store = local.store.lock().unwrap();
+                let failures = store.list_import_index_failures()?;
+                Ok(json!({ "failures": failures }))
+            }
+            ("POST", ["v1", "module-imports", "index-failures", failure_id, "retry"]) => {
+                // Rebuild one recorded auto-index from its
+                // stored payload; success clears the record.
+                let mut store = local.store.lock().unwrap();
+                let index_id = store.retry_import_index_failure(
+                    failure_id,
+                    &local.owner.display_name,
+                )?;
+                let index_name = store
+                    .get_module_index(&index_id)?
+                    .map(|index| index.name);
+                Ok(json!({ "index_id": index_id, "index_name": index_name }))
+            }
+            ("POST", ["v1", "module-imports", "index-failures", failure_id, "dismiss"]) => {
+                // Give up on one recorded auto-index; the
+                // imported content is not touched.
+                let store = local.store.lock().unwrap();
+                store.dismiss_import_index_failure(failure_id)?;
+                Ok(json!({ "ok": true }))
             }
             ("POST", ["v1", "modules", module_id, "versions"]) => {
                 let kind: VersionKind = serde_json::from_value(body.get("kind").cloned().unwrap_or(Value::Null))
@@ -1373,6 +1429,55 @@ mod tests {
         assert_eq!(modules[1]["page_count"], 1);
         let listed = call(&local, "GET", &["v1","modules"], "", json!({}));
         assert_eq!(listed["modules"].as_array().unwrap().len(), 2);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_import_commit_new_also_builds_the_auto_index() {
+        // Line P5-5 (design §5.2): the new-modules commit's
+        // completion step builds one index over the landed
+        // blocks — named after the file stem, one follow-latest
+        // entry per block in plan order — and reports it in the
+        // response; the planned commit into an existing module
+        // builds none.
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let deck = deck_bytes_multi(&["第一页", "第二页", "第三页"]);
+        let encoded = b64_encode(&deck);
+        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
+            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+        }));
+        let plan = json!([
+            {"name":"上半","pages":[0,1],"form":null,"lang":null},
+            {"name":"下半","pages":[2],"form":null,"lang":null}
+        ]);
+        let landed = call(&local, "POST", &["v1","module-imports","commit"], "", json!({
+            "filename":"计划.pptx","data_base64":encoded,
+            "opened":opened["opened"].clone(),"plan":plan,
+            "group_id":local.default_group_id.clone(),"folder_id":""
+        }));
+        let index_id = landed["index_id"].as_str().expect("auto-index reported").to_string();
+        assert_eq!(landed["index_name"], "计划");
+        assert_eq!(landed["index_warning"], Value::Null);
+        assert_eq!(landed["index_failure_id"], Value::Null);
+
+        let branch = call(&local, "GET", &["v1","module-indexes",index_id.as_str(),"branches","main"], "", json!({}));
+        assert_eq!(branch["head"]["message"], "导入自 计划.pptx");
+        let stored = branch["stored_entries"].as_array().unwrap();
+        assert_eq!(stored.len(), 2, "one entry per block, in plan order");
+        let modules = landed["modules"].as_array().unwrap();
+        assert_eq!(stored[0]["version_id"], modules[0]["version"]["id"]);
+        assert_eq!(stored[1]["version_id"], modules[1]["version"]["id"]);
+        assert!(stored.iter().all(|e| e["policy_json"] == "{\"mode\":\"latest\"}"));
+        // Resolved, the entries present the drafts just imported.
+        let resolved = branch["entries"].as_array().unwrap();
+        assert_eq!(resolved[0]["version_id"], modules[0]["version"]["id"]);
+
+        // No failure is recorded for a clean build.
+        let failures = call(&local, "GET", &["v1","module-imports","index-failures"], "", json!({}));
+        assert_eq!(failures["failures"].as_array().unwrap().len(), 0);
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

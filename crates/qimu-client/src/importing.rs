@@ -956,20 +956,36 @@ fn module_import_commit_call(
                 .cloned()
                 .unwrap_or_default();
             let pages = value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-            if modules.len() == 1 {
+            let mut message = if modules.len() == 1 {
                 let module_name = modules[0]
                     .get("module")
                     .map(|m| s(m, "name"))
                     .unwrap_or_default();
-                Ok(format!(
-                    "导入完成：已新建模块「{module_name}」，包含 {pages} 页"
-                ))
+                format!("导入完成：已新建模块「{module_name}」，包含 {pages} 页")
             } else {
-                Ok(format!(
+                format!(
                     "导入完成：已按计划新建 {} 个模块，共 {pages} 页",
                     modules.len()
-                ))
+                )
+            };
+            // Auto-index completion (line P5-5, design §5.2):
+            // the import's index is part of what the user
+            // perceives of the import — named when it was
+            // built, and a failure is said out loud here (the
+            // imported content is safe either way; the failure
+            // is kept as a retryable record).
+            if let Some(warning) = value.get("index_warning").and_then(Value::as_str) {
+                if !warning.is_empty() {
+                    message.push_str(&format!("；{warning}"));
+                }
+            } else if let Some(index_name) =
+                value.get("index_name").and_then(Value::as_str)
+            {
+                if !index_name.is_empty() {
+                    message.push_str(&format!("，已自动创建索引「{index_name}」"));
+                }
             }
+            Ok(message)
         }
     }
 }
