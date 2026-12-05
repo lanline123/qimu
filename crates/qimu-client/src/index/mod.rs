@@ -133,6 +133,35 @@ pub(super) struct IndexState {
     pub(super) canonical_replace_for: Option<String>,
     /// Entry ID whose version-change picker is open.
     pub(super) canonical_version_for: Option<String>,
+    // The canonical face's folder seats (line DF3): the
+    // sidebar tree's landings on this face, mirroring the
+    // overview_folder / overview_filter / overview_scroll
+    // trio's roles for the legacy wall — the tree outlet
+    // writes these (never the legacy trio) while the
+    // canonical face stands.
+    /// 文件夹落座（定位/落点选择，双态口径同
+    /// overview_folder）：单击落座、创建与拖入导入的目录
+    /// 落点读它；Some("") 是未分类哨兵。
+    pub(super) canonical_folder: Option<String>,
+    /// 文件夹筛选锚点（双击进入）：列表按它算子树集分节
+    /// 显示。None = 不筛选。
+    pub(super) canonical_filter: Option<String>,
+    /// 一次性滚动意图（单击文件夹登记，列表渲染时消费）：
+    /// Some(None) = 回到顶部，Some(Some(id)) = 滚到该夹的
+    /// 节（"" = 无夹节）。与 overview_scroll 同纪律：由手势
+    /// 驱动，永不由选择差派生。
+    pub(super) canonical_scroll: Option<Option<String>>,
+    /// The canonical indexes' home folders as last read by
+    /// the workspace render (index id → folder_id): the
+    /// nav tree's selection derivation reads the open
+    /// canonical index's home from here — the canonical
+    /// analog of the legacy Detail frame's folder read.
+    pub(super) canonical_index_folders: std::collections::HashMap<String, String>,
+    /// One-shot focus request for the create-name field,
+    /// armed by the empty-folder placeholder's 新建索引
+    /// button and spent by the field's next render (the
+    /// folder editor's focus-flag idiom).
+    pub(super) canonical_name_focus: bool,
     /// The index-level management dialog (rename / note /
     /// move folder / delete) open on the canonical surface,
     /// if any (line DF4, gap G4).
@@ -157,6 +186,11 @@ impl Default for IndexState {
             canonical_pick_selection: Vec::new(),
             canonical_replace_for: None,
             canonical_version_for: None,
+            canonical_folder: None,
+            canonical_filter: None,
+            canonical_scroll: None,
+            canonical_index_folders: std::collections::HashMap::new(),
+            canonical_name_focus: false,
             canonical_index_manage: None,
         }
     }
@@ -1505,17 +1539,39 @@ impl App {
         // 目录 header row, same pattern as the other folder-tree
         // sidebars (user ruling 2026-11-24).
         self.sr_folder_header(ui, "index");
-        let mut selected = match self.index.stack.top() {
-            IndexFrame::Detail(detail) => {
-                let folder = self.index_folder_of(&detail.index_id);
-                // A folder-less index's home is 未分类: keep the
-                // Some("") sentinel so the tree highlights the
-                // 未分类 node rather than 全部.
-                Some(folder)
+        let mut selected = if self.index.canonical_workspace {
+            // Line DF3: the tree's seat on this page belongs
+            // to the canonical face — the open canonical
+            // index's home folder when one is open (the
+            // Detail derivation's canonical analog; a
+            // folder-less index keeps the Some("") 未分类
+            // sentinel), else the face's folder seat.
+            match self
+                .index
+                .canonical_selected_id
+                .as_ref()
+                .and_then(|id| self.index.canonical_index_folders.get(id))
+            {
+                Some(folder) => Some(folder.clone()),
+                None => self.index.canonical_folder.clone(),
             }
-            _ => self.index.overview_folder.clone(),
+        } else {
+            match self.index.stack.top() {
+                IndexFrame::Detail(detail) => {
+                    let folder = self.index_folder_of(&detail.index_id);
+                    // A folder-less index's home is 未分类: keep the
+                    // Some("") sentinel so the tree highlights the
+                    // 未分类 node rather than 全部.
+                    Some(folder)
+                }
+                _ => self.index.overview_folder.clone(),
+            }
         };
-        let anchor = self.index.overview_filter.clone();
+        let anchor = if self.index.canonical_workspace {
+            self.index.canonical_filter.clone()
+        } else {
+            self.index.overview_filter.clone()
+        };
         let gestures = self.folder_tree(ui, &mut selected, true, "index", anchor.as_deref());
         // The landing is the shared outlet's now (user ruling
         // 2026-12-05): from any depth — the detail included,

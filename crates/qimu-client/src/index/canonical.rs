@@ -538,6 +538,214 @@ pub(super) fn canonical_paste_position(
 }
 
 // ---------------------------------------------------------------------------
+// Folder sections of the index list (line DF3, gap G1)
+// ---------------------------------------------------------------------------
+
+/// One folder section of the canonical index list: the
+/// shared group header's data (the folder's ancestor-chain
+/// label, its note slot, its tree depth) over the section's
+/// index rows. The pseudo sections mirror the legacy
+/// wall's: the folder-less bucket (key "__root__", label
+/// 「根目录」) and a bucket whose folder is gone (label
+/// 「未分类」) carry no note slot — `note: None` is also
+/// what marks a section as having no real folder behind
+/// it, so the empty-folder placeholder never paints for
+/// them.
+pub(super) struct CanonicalIndexSection {
+    pub(super) key: String,
+    pub(super) label: String,
+    pub(super) note: Option<String>,
+    pub(super) depth: usize,
+    pub(super) rows: Vec<Value>,
+}
+
+/// The folder set a filter anchor displays (the dual-state
+/// caliber, user ruling 2026-12-04): the anchor's whole
+/// subtree in the index scope — the folder itself plus
+/// every descendant — with each folder still sectioned
+/// separately downstream. The Some("") 未分类 anchor yields
+/// just the empty id, so folder-less indexes alone pass.
+/// An anchor whose folder has left the table degrades to
+/// the singleton set. The legacy wall computes the same
+/// set off the App (index_selection_folder_set); this is
+/// its pure form over the folder table, for this face.
+pub(super) fn canonical_folder_subtree(
+    folders: &[Value],
+    anchor: &str,
+) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    set.insert(anchor.to_string());
+    if anchor.is_empty() {
+        // 未分类: the sentinel names the folder-less bucket
+        // only — top-level folders carry parent_id "" too
+        // and are NOT its children.
+        return set;
+    }
+    let mut frontier = vec![anchor.to_string()];
+    while let Some(parent) = frontier.pop() {
+        for f in folders
+            .iter()
+            .filter(|f| s(f, "scope") == "index" && s(f, "parent_id") == parent)
+        {
+            let id = s(f, "id");
+            if set.insert(id.clone()) {
+                frontier.push(id);
+            }
+        }
+    }
+    set
+}
+
+/// Section order ranks over the folder table (the legacy
+/// partition's derivation, mirrored): index-scope folders
+/// in a stable `sort` order, walked depth-first down the
+/// parent chain; a folder the walk never reaches (a cyclic
+/// or orphaned parent chain) keeps its sorted place at the
+/// end.
+fn canonical_folder_rank(folders: &[Value]) -> std::collections::HashMap<String, usize> {
+    let mut scoped: Vec<&Value> = folders
+        .iter()
+        .filter(|f| s(f, "scope") == "index")
+        .collect();
+    scoped.sort_by_key(|f| i(f, "sort"));
+    fn walk(folders: &[&Value], parent: &str, out: &mut Vec<String>) {
+        for f in folders {
+            if s(f, "parent_id") == parent {
+                out.push(s(f, "id"));
+                let id = s(f, "id");
+                walk(folders, &id, out);
+            }
+        }
+    }
+    let mut order: Vec<String> = Vec::new();
+    walk(&scoped, "", &mut order);
+    for f in &scoped {
+        let id = s(f, "id");
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    order
+        .iter()
+        .enumerate()
+        .map(|(at, id)| (id.clone(), at))
+        .collect()
+}
+
+/// Group canonical indexes into folder sections for the
+/// list (line DF3, gap G1): the legacy wall's partition
+/// caliber (index_controls::partition_overview_indexes)
+/// carried to this face's rows — the header label / note /
+/// depth come from that module's shared helpers, so the
+/// two walls cannot drift apart on the header's field
+/// caliber. The differences are this model's own: no
+/// lifecycle split (a canonical index has no history
+/// state) and no overview-controls filtering (this face
+/// has no scope / status / search controls); the only
+/// admission is `visible`, the filter anchor's subtree set
+/// (None admits every folder). An admitted real folder
+/// with no index under it still heads a section — empty
+/// folders show their group header (user ruling
+/// 2026-12-05, the #30 caliber) — and the render hangs
+/// the empty-folder placeholder under it. Within a
+/// section: the folder's main index first, then seat order
+/// (canonical rows carry no seat, so the incoming list
+/// order stands) — exactly the legacy sort key. Sections
+/// follow the folder tree; a dangling-folder bucket sits
+/// after every known folder, the folder-less bucket last.
+pub(super) fn canonical_index_sections(
+    indexes: &[Value],
+    folders: &[Value],
+    priority: &[String],
+    visible: Option<&std::collections::HashSet<String>>,
+) -> Vec<CanonicalIndexSection> {
+    let main_pairs = index_controls::main_index_pairs(folders);
+    let mut buckets: Vec<(String, String, Vec<Value>)> = Vec::new();
+    // Bucket lookup by key, and the section label — the
+    // folder's ancestor chain — computed only when a
+    // bucket is created, once per distinct folder.
+    let mut bucket_at: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for item in indexes.iter() {
+        let folder_id = s(item, "folder_id");
+        if let Some(set) = visible {
+            if !set.contains(&folder_id) {
+                continue;
+            }
+        }
+        let key = if folder_id.is_empty() {
+            "__root__".to_string()
+        } else {
+            folder_id.clone()
+        };
+        if let Some(&at) = bucket_at.get(&key) {
+            buckets[at].2.push(item.clone());
+        } else {
+            // A bucket whose folder is gone from the table
+            // keeps the standing 「未分类」 name.
+            let label = if folder_id.is_empty() {
+                "根目录".to_string()
+            } else {
+                match folders.iter().find(|f| s(f, "id") == folder_id) {
+                    Some(f) => index_controls::folder_chain_label(folders, f, priority),
+                    None => "未分类".to_string(),
+                }
+            };
+            bucket_at.insert(key.clone(), buckets.len());
+            buckets.push((key, label, vec![item.clone()]));
+        }
+    }
+    let mut sections: Vec<CanonicalIndexSection> = Vec::new();
+    for (key, label, mut rows) in buckets {
+        rows.sort_by_key(|item| {
+            let id = s(item, "id");
+            let fid = s(item, "folder_id");
+            let seat = i(item, "seat");
+            (!main_pairs.contains(&(fid, id)), seat == 0, seat)
+        });
+        let (note, depth) = index_controls::section_header_extras(folders, &key);
+        sections.push(CanonicalIndexSection {
+            key,
+            label,
+            note,
+            depth,
+            rows,
+        });
+    }
+    // Empty folders still head a section (see the doc
+    // above): every admitted index folder no index
+    // bucketed under joins as a header-only section; the
+    // rank sort below files it into tree order like any
+    // other section.
+    for f in folders.iter().filter(|f| s(f, "scope") == "index") {
+        let id = s(f, "id");
+        if id.is_empty() || bucket_at.contains_key(&id) {
+            continue;
+        }
+        if let Some(set) = visible {
+            if !set.contains(&id) {
+                continue;
+            }
+        }
+        let (note, depth) = index_controls::section_header_extras(folders, &id);
+        sections.push(CanonicalIndexSection {
+            label: index_controls::folder_chain_label(folders, f, priority),
+            note,
+            depth,
+            rows: Vec::new(),
+            key: id,
+        });
+    }
+    let rank = canonical_folder_rank(folders);
+    sections.sort_by_key(|sec| match rank.get(&sec.key) {
+        Some(&at) => (0usize, at),
+        None if sec.key == "__root__" => (2, 0),
+        None => (1, 0),
+    });
+    sections
+}
+
+// ---------------------------------------------------------------------------
 // The surface
 // ---------------------------------------------------------------------------
 
@@ -682,6 +890,14 @@ impl App {
             .iter()
             .map(|m| (s(m, "id"), s(m, "name")))
             .collect();
+        // The nav tree's selection derivation reads the open
+        // canonical index's home folder from this map (line
+        // DF3): refreshed with every list read, the way the
+        // legacy derivation read the Detail frame's index.
+        self.index.canonical_index_folders = indexes
+            .iter()
+            .map(|ix| (s(ix, "id"), s(ix, "folder_id")))
+            .collect();
 
         let mut actions: Vec<CanonicalAction> = Vec::new();
 
@@ -709,11 +925,15 @@ impl App {
         let mut create = false;
         ui.horizontal(|ui| {
             ui.label("新索引");
-            ui.add(
+            let name_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.index.canonical_new_name)
                     .hint_text("输入索引名称")
                     .desired_width(260.0),
             );
+            if self.index.canonical_name_focus {
+                name_resp.request_focus();
+                self.index.canonical_name_focus = false;
+            }
             create = ui.button("创建索引").clicked();
         });
         if create {
@@ -721,6 +941,31 @@ impl App {
         }
         ui.add_space(8.0);
 
+        // The list's folder sections (line DF3, gap G1):
+        // the sidebar seats land here — the one-shot scroll
+        // intent is taken now and spent inside the scroll
+        // area, the filter anchor admits its subtree, and
+        // the partition is this frame's pure function of
+        // the list read and the folder table.
+        let canonical_scroll = self.index.canonical_scroll.take();
+        let canonical_filter = self.index.canonical_filter.clone();
+        let folder_set = canonical_filter
+            .as_ref()
+            .map(|anchor| canonical_folder_subtree(&self.folders, anchor));
+        let sections = canonical_index_sections(
+            &indexes,
+            &self.folders,
+            &self.lang_priority_codes(),
+            folder_set.as_ref(),
+        );
+        let listed = sections.iter().map(|sec| sec.rows.len()).sum::<usize>();
+        // The empty-folder placeholder's button intents,
+        // collected during the section render and spent
+        // after it (the legacy wall's discipline: the
+        // actions navigate or open the file picker, neither
+        // belongs inside the scroll render).
+        let mut empty_new: Option<(String, String)> = None;
+        let mut empty_import: Option<String> = None;
         // The index-level management dialog (line DF4, gap
         // G4) stands above the two columns: it is face-level
         // state, reachable from both the wall and the detail
@@ -732,64 +977,210 @@ impl App {
         let selected_id = self.index.canonical_selected_id.clone();
         ui.columns(2, |cols| {
             cols[0].set_min_width(240.0);
-            cols[0].heading(format!("索引列表（{}）", indexes.len()));
+            cols[0].heading(format!("索引列表（{}）", listed));
             egui::ScrollArea::vertical()
                 .id_salt("canonical-index-list")
                 .show(&mut cols[0], |ui| {
-                    for index in &indexes {
-                        let id = s(index, "id");
-                        let selected = selected_id.as_deref() == Some(id.as_str());
-                        let label = if selected {
-                            egui::RichText::new(s(index, "name"))
-                                .strong()
-                                .color(palette_color(ACCENT_DEEP))
-                        } else {
-                            egui::RichText::new(s(index, "name"))
-                        };
-                        ui.horizontal(|ui| {
-                            let resp = ui.selectable_label(selected, label);
-                            if resp.clicked() {
-                                actions.push(CanonicalAction::SelectIndex(id.clone()));
+                    // The scroll landing (see the take at
+                    // the top): Some(None) rides to the top;
+                    // a named folder's section header
+                    // scrolls up below.
+                    if matches!(canonical_scroll, Some(None)) {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if sections.is_empty() && canonical_filter.is_some() {
+                        ui.label(
+                            egui::RichText::new(tr("当前筛选下没有索引"))
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    for (at, sec) in sections.iter().enumerate() {
+                        if at > 0 {
+                            // 8 here plus the 4 after each
+                            // section totals the walls' 12px
+                            // block gap.
+                            ui.add_space(8.0);
+                        }
+                        // The shared group header (user
+                        // ruling 2026-12-05: every wall's
+                        // group headers take the #30 form —
+                        // the folder's ancestor-chain label,
+                        // its note beside it, the full-width
+                        // rule; no count rides along).
+                        let sec_hdr = group_header(
+                            ui,
+                            &sec.label,
+                            sec.note.as_deref(),
+                            sec.depth,
+                            |_| {},
+                        );
+                        // The click's scroll landing: the
+                        // section whose folder the sidebar
+                        // click named — the folder-less
+                        // bucket's section answers to the
+                        // 未分类 sentinel. Section headers
+                        // always build (this list never
+                        // virtualizes), so the rect is real.
+                        if let Some(Some(want)) = &canonical_scroll {
+                            let hit = if want.is_empty() {
+                                sec.key == "__root__"
+                            } else {
+                                sec.key == *want
+                            };
+                            if hit {
+                                ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
                             }
-                            // Index-level management (line
-                            // DF4, gap G4): the wall's menu
-                            // entry to the same four actions
-                            // the detail header offers.
-                            resp.context_menu(|ui| {
-                                ui.set_min_width(140.0);
-                                if ui.button("重命名").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: id.clone(),
-                                        kind: CanonicalIndexManageKind::Rename,
+                        }
+                        // An empty real folder's placeholder
+                        // (user ruling 2026-12-05, the #30
+                        // form, painted as the legacy wall
+                        // paints it): a bordered frame under
+                        // the group header carrying the two
+                        // create entries for THIS folder —
+                        // 新建索引 seats the face here and
+                        // focuses the name field, 导入 PPT
+                        // runs the picker import whose built
+                        // index files here. Only the standing
+                        // grouped list shows it: never under
+                        // a filter anchor, never for the
+                        // pseudo sections (note None marks
+                        // them — no folder behind them to
+                        // file into), and only when the
+                        // folder holds no index at all. The
+                        // frame takes the list column's full
+                        // width; the measured, centred button
+                        // pair is the old wall's verbatim.
+                        if canonical_filter.is_none()
+                            && sec.note.is_some()
+                            && sec.rows.is_empty()
+                        {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 64.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                6.0,
+                                egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
+                                egui::StrokeKind::Middle,
+                            );
+                            let mut want_new = false;
+                            let mut want_import = false;
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(rect),
+                                |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space((rect.height() - 28.0) / 2.0);
+                                        // Both button widths are
+                                        // measured up front to
+                                        // centre the pair (the
+                                        // #30 placeholder's
+                                        // doctrine): an
+                                        // unmeasured row in a
+                                        // centred column lays
+                                        // out from the left
+                                        // edge.
+                                        let new_label = tr("新建索引");
+                                        let new_galley = ui.painter().layout_no_wrap(
+                                            new_label.to_string(),
+                                            egui::FontId::proportional(12.5),
+                                            egui::Color32::WHITE,
+                                        );
+                                        let new_w = new_galley.size().x + 20.0;
+                                        let import_label = tr("导入 PPT");
+                                        let import_galley = ui.painter().layout_no_wrap(
+                                            import_label.to_string(),
+                                            egui::FontId::proportional(12.5),
+                                            egui::Color32::WHITE,
+                                        );
+                                        let import_w = import_galley.size().x + 20.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let w = ui.available_width();
+                                            ui.add_space(
+                                                (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
+                                            );
+                                            if btn_primary(ui, new_label).clicked() {
+                                                want_new = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            if btn_default(ui, import_label).clicked() {
+                                                want_import = true;
+                                            }
+                                        });
                                     });
+                                },
+                            );
+                            // The button scope must not size
+                            // this block (the #30
+                            // placeholder's lesson): re-assert
+                            // the frame's own advance — the
+                            // placeholder occupies exactly its
+                            // frame height in the flow.
+                            ui.advance_cursor_after_rect(rect);
+                            if want_new {
+                                empty_new = Some((sec.key.clone(), sec.label.clone()));
+                            }
+                            if want_import {
+                                empty_import = Some(sec.key.clone());
+                            }
+                        }
+                        for index in &sec.rows {
+                            let id = s(index, "id");
+                            let selected = selected_id.as_deref() == Some(id.as_str());
+                            let label = if selected {
+                                egui::RichText::new(s(index, "name"))
+                                    .strong()
+                                    .color(palette_color(ACCENT_DEEP))
+                            } else {
+                                egui::RichText::new(s(index, "name"))
+                            };
+                            ui.horizontal(|ui| {
+                                let resp = ui.selectable_label(selected, label);
+                                if resp.clicked() {
+                                    actions.push(CanonicalAction::SelectIndex(id.clone()));
                                 }
-                                if ui.button("编辑备注").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: id.clone(),
-                                        kind: CanonicalIndexManageKind::Note,
-                                    });
-                                }
-                                if ui.button("移动到文件夹").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: id.clone(),
-                                        kind: CanonicalIndexManageKind::MoveFolder,
-                                    });
-                                }
-                                if ui.button("删除索引").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: id.clone(),
-                                        kind: CanonicalIndexManageKind::Delete,
-                                    });
+                                // Index-level management (line
+                                // DF4, gap G4): the wall's menu
+                                // entry to the same four actions
+                                // the detail header offers.
+                                resp.context_menu(|ui| {
+                                    ui.set_min_width(140.0);
+                                    if ui.button("重命名").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::Rename,
+                                        });
+                                    }
+                                    if ui.button("编辑备注").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::Note,
+                                        });
+                                    }
+                                    if ui.button("移动到文件夹").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::MoveFolder,
+                                        });
+                                    }
+                                    if ui.button("删除索引").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::Delete,
+                                        });
+                                    }
+                                });
+                                // The note follows the name as
+                                // small text — the legacy wall's
+                                // note placement.
+                                let note = s(index, "note");
+                                if !note.is_empty() {
+                                    ui.label(egui::RichText::new(note).small().weak());
                                 }
                             });
-                            // The note follows the name as
-                            // small text — the legacy wall's
-                            // note placement.
-                            let note = s(index, "note");
-                            if !note.is_empty() {
-                                ui.label(egui::RichText::new(note).small().weak());
-                            }
-                        });
+                        }
+                        ui.add_space(4.0);
                     }
                 });
 
@@ -870,6 +1261,23 @@ impl App {
                 self.canonical_work_face(right, &index_id, &modules, &module_names, &mut actions);
             }
         });
+
+        // The empty-folder placeholder's buttons, spent now
+        // that the render is done. 新建索引 stands the face
+        // in the clicked folder first — the seat IS the
+        // create landing (CreateIndex files there, below) —
+        // and puts the name field in focus; 导入 PPT runs
+        // the index-landing picker import for it, the very
+        // canonical funnel a drop on this folder in #20
+        // runs (line P5-8).
+        if let Some((fid, label)) = empty_new {
+            self.index.canonical_folder = Some(fid);
+            self.index.canonical_name_focus = true;
+            self.msg = format!("在上方输入名称，新索引将建在「{label}」");
+        }
+        if let Some(fid) = empty_import {
+            self.act_import_ppt_for_index(fid);
+        }
 
         self.canonical_apply_actions(actions, &indexes, &modules);
     }
@@ -1804,7 +2212,22 @@ impl App {
                     if name.is_empty() {
                         self.msg = "请先填写索引名称".to_string();
                     } else {
-                        match self.call_work("POST", "/v1/module-indexes", Some(json!({ "name": name }))) {
+                        // The create landing is the face's
+                        // folder seat (line DF3): the route
+                        // accepts folder_id and files the new
+                        // index there (its group defaults
+                        // server-side); the 全部 / 未分类
+                        // seats file it folder-less.
+                        let mut body = json!({ "name": name });
+                        if let Some(folder) = self
+                            .index
+                            .canonical_folder
+                            .clone()
+                            .filter(|f| !f.is_empty())
+                        {
+                            body["folder_id"] = json!(folder);
+                        }
+                        match self.call_work("POST", "/v1/module-indexes", Some(body)) {
                             Ok(v) => {
                                 let id = v.get("index").map(|ix| s(ix, "id")).unwrap_or_default();
                                 self.index.canonical_new_name.clear();
@@ -3274,5 +3697,146 @@ mod tests {
         let pairs = canonical_pair_entries(&stored, &resolved);
         assert_eq!(canonical_entry_id(&pairs[0].1), "a");
         assert_eq!(canonical_entry_id(&pairs[1].1), "b");
+    }
+
+    // ------------------------------------------------------------------
+    // Folder sections of the index list (line DF3, gap G1/G8)
+    // ------------------------------------------------------------------
+
+    fn section_folders() -> Vec<Value> {
+        vec![
+            json!({ "id": "fa", "scope": "index", "parent_id": "", "name": "甲", "note": "甲备注", "sort": 2 }),
+            json!({ "id": "fb", "scope": "index", "parent_id": "fa", "name": "乙", "note": "", "sort": 1 }),
+            json!({ "id": "fc", "scope": "index", "parent_id": "", "name": "丙", "note": "", "sort": 1 }),
+            json!({ "id": "fz", "scope": "content", "parent_id": "", "name": "他域", "note": "", "sort": 0 }),
+        ]
+    }
+
+    fn section_indexes() -> Vec<Value> {
+        vec![
+            json!({ "id": "i-b", "name": "乙夹索引", "folder_id": "fb" }),
+            json!({ "id": "i-root", "name": "无夹索引", "folder_id": "" }),
+            json!({ "id": "i-a", "name": "甲夹索引", "folder_id": "fa" }),
+            json!({ "id": "i-gone", "name": "悬空索引", "folder_id": "f-gone" }),
+        ]
+    }
+
+    fn section_keys(sections: &[CanonicalIndexSection]) -> Vec<String> {
+        sections.iter().map(|sec| sec.key.clone()).collect()
+    }
+
+    #[test]
+    fn sections_group_by_folder_with_chain_labels_notes_and_tree_order() {
+        // Field caliber of the shared group header (user
+        // ruling 2026-12-05): the label is the ancestor
+        // chain joined with "/", the note rides beside it
+        // (a real folder's empty note still opens the
+        // slot), the pseudo sections carry no note slot,
+        // and the sections follow the folder tree — 丙
+        // (sort 1) before 甲 (sort 2), 甲's child directly
+        // after it — with the dangling bucket after every
+        // known folder and the folder-less bucket last.
+        let sections = canonical_index_sections(
+            &section_indexes(),
+            &section_folders(),
+            &[],
+            None,
+        );
+        assert_eq!(
+            section_keys(&sections),
+            ["fc", "fa", "fb", "f-gone", "__root__"]
+        );
+        let by_key = |key: &str| sections.iter().find(|sec| sec.key == key).unwrap();
+        assert_eq!(by_key("fa").label, "甲");
+        assert_eq!(by_key("fa").note.as_deref(), Some("甲备注"));
+        assert_eq!(by_key("fa").depth, 0);
+        assert_eq!(by_key("fb").label, "甲/乙");
+        assert_eq!(by_key("fb").note.as_deref(), Some(""));
+        assert_eq!(by_key("fb").depth, 1);
+        assert_eq!(by_key("f-gone").label, "未分类");
+        assert_eq!(by_key("f-gone").note, None);
+        assert_eq!(by_key("__root__").label, "根目录");
+        assert_eq!(by_key("__root__").note, None);
+        // 丙 holds no index: it still heads a header-only
+        // section (empty folders show their group header).
+        assert!(by_key("fc").rows.is_empty());
+        assert_eq!(by_key("fc").note.as_deref(), Some(""));
+        // The other scope's folder never sections here.
+        assert!(!section_keys(&sections).contains(&"fz".to_string()));
+        // Rows land in their folders' sections.
+        assert_eq!(s(&by_key("fb").rows[0], "id"), "i-b");
+        assert_eq!(s(&by_key("fa").rows[0], "id"), "i-a");
+        assert_eq!(s(&by_key("__root__").rows[0], "id"), "i-root");
+        assert_eq!(s(&by_key("f-gone").rows[0], "id"), "i-gone");
+    }
+
+    #[test]
+    fn sections_main_index_first_then_list_order_within_a_folder() {
+        // The legacy partition's within-section key carried
+        // over: the folder's main index first, the rest in
+        // list order (canonical rows carry no seat).
+        let mut folders = section_folders();
+        folders[0]["main_index_id"] = json!("i-a2");
+        let indexes = vec![
+            json!({ "id": "i-a1", "name": "一", "folder_id": "fa" }),
+            json!({ "id": "i-a2", "name": "二", "folder_id": "fa" }),
+            json!({ "id": "i-a3", "name": "三", "folder_id": "fa" }),
+        ];
+        let sections = canonical_index_sections(&indexes, &folders, &[], None);
+        let fa = sections.iter().find(|sec| sec.key == "fa").unwrap();
+        let ids: Vec<String> = fa.rows.iter().map(|row| s(row, "id")).collect();
+        assert_eq!(ids, ["i-a2", "i-a1", "i-a3"]);
+    }
+
+    #[test]
+    fn subtree_set_covers_descendants_the_sentinel_and_a_missing_anchor() {
+        let folders = section_folders();
+        let set = canonical_folder_subtree(&folders, "fa");
+        assert!(set.contains("fa") && set.contains("fb"));
+        assert!(!set.contains("fc"), "a sibling subtree stays out");
+        assert!(!set.contains(""), "the root bucket is not a descendant");
+        // The 未分类 sentinel names the folder-less bucket
+        // only — top-level folders are not its children.
+        let set = canonical_folder_subtree(&folders, "");
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(""));
+        // An anchor whose folder left the table degrades to
+        // the singleton set (its own strict behavior).
+        let set = canonical_folder_subtree(&folders, "f-gone");
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("f-gone"));
+    }
+
+    #[test]
+    fn sections_under_a_filter_show_only_the_anchors_subtree() {
+        // The double-click filter state on this face: the
+        // anchor's subtree sections, each folder sectioned
+        // separately; folders outside the subtree — and
+        // their header-only sections — stay out entirely.
+        let folders = section_folders();
+        let set = canonical_folder_subtree(&folders, "fa");
+        let sections =
+            canonical_index_sections(&section_indexes(), &folders, &[], Some(&set));
+        assert_eq!(section_keys(&sections), ["fa", "fb"]);
+        // The sentinel filter passes folder-less indexes
+        // alone.
+        let set = canonical_folder_subtree(&folders, "");
+        let sections =
+            canonical_index_sections(&section_indexes(), &folders, &[], Some(&set));
+        assert_eq!(section_keys(&sections), ["__root__"]);
+        assert_eq!(sections[0].rows.len(), 1);
+    }
+
+    #[test]
+    fn canonical_folder_seats_start_unset() {
+        // Line DF3 state: the face's folder seat, filter
+        // anchor and scroll intent all start unset, and no
+        // index folder is known before the first list read.
+        let st = IndexState::default();
+        assert!(st.canonical_folder.is_none());
+        assert!(st.canonical_filter.is_none());
+        assert!(st.canonical_scroll.is_none());
+        assert!(st.canonical_index_folders.is_empty());
+        assert!(!st.canonical_name_focus);
     }
 }

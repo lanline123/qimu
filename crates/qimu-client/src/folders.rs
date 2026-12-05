@@ -125,8 +125,16 @@ impl App {
                     }
                 }
                 TreeDomain::Index => {
-                    self.index.overview_filter = Some(dbl);
-                    self.index.stack.pop_to(0);
+                    if self.index.canonical_workspace {
+                        // Line DF3: the canonical face's own
+                        // filter anchor takes the gesture; the
+                        // legacy stack under it is retired by
+                        // the face's render, no pop is owed.
+                        self.index.canonical_filter = Some(dbl);
+                    } else {
+                        self.index.overview_filter = Some(dbl);
+                        self.index.stack.pop_to(0);
+                    }
                 }
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = Some(dbl);
@@ -165,9 +173,14 @@ impl App {
                     }
                 }
                 TreeDomain::Index => {
-                    self.index.overview_filter = None;
-                    self.index.overview_scroll = Some(selected.clone());
-                    self.index.stack.pop_to(0);
+                    if self.index.canonical_workspace {
+                        self.index.canonical_filter = None;
+                        self.index.canonical_scroll = Some(selected.clone());
+                    } else {
+                        self.index.overview_filter = None;
+                        self.index.overview_scroll = Some(selected.clone());
+                        self.index.stack.pop_to(0);
+                    }
                 }
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = None;
@@ -195,15 +208,24 @@ impl App {
         match domain {
             TreeDomain::Content => self.content.folder_filter = selected,
             TreeDomain::Index => {
-                // Off the overview the seat follows the tree
-                // every frame (the drill stack's derivation
-                // is the nav body's, and a drag arm's write
-                // must land); in a detail, only a gesture
-                // moves it — the pre-convergence conditional,
-                // kept.
-                let in_detail = matches!(self.index.stack.top(), IndexFrame::Detail(_));
-                if !in_detail || gestured {
-                    self.index.overview_folder = selected;
+                if self.index.canonical_workspace {
+                    // Line DF3: the canonical face's seat —
+                    // the locate / create / import landing —
+                    // follows the tree outright; the face has
+                    // no drill stack whose derivation could
+                    // pause it.
+                    self.index.canonical_folder = selected;
+                } else {
+                    // Off the overview the seat follows the tree
+                    // every frame (the drill stack's derivation
+                    // is the nav body's, and a drag arm's write
+                    // must land); in a detail, only a gesture
+                    // moves it — the pre-convergence conditional,
+                    // kept.
+                    let in_detail = matches!(self.index.stack.top(), IndexFrame::Detail(_));
+                    if !in_detail || gestured {
+                        self.index.overview_folder = selected;
+                    }
                 }
             }
             TreeDomain::ShowroomOrg => {

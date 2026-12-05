@@ -530,6 +530,19 @@ impl App {
     /// files simply do nothing there. While files hover, a hint
     /// label at the pointer names the landing (the folder row's
     /// own hint when the tree set one, else the wall's).
+    /// The #20 drop landing's folder seat (line DF3, gap
+    /// G8): the canonical face's seat while it stands, the
+    /// legacy overview seat otherwise. Raw seat — the
+    /// 未分类 caliber (全部 and the Some("") sentinel both
+    /// read as no folder) is the callers' `.filter` on top.
+    fn index_drop_seat(&self) -> Option<String> {
+        if self.index.canonical_workspace {
+            self.index.canonical_folder.clone()
+        } else {
+            self.index.overview_folder.clone()
+        }
+    }
+
     pub(super) fn os_drop_wall_catch(&mut self, ui: &mut egui::Ui) {
         let hovered = ui.input(|i| !i.raw.hovered_files.is_empty());
         if hovered && matches!(self.page, Page::Index | Page::Content) {
@@ -544,10 +557,7 @@ impl App {
                 let (scope_word, folder) = match self.page {
                     Page::Index => (
                         "索引",
-                        self.index
-                            .overview_folder
-                            .clone()
-                            .filter(|f| !f.is_empty()),
+                        self.index_drop_seat().filter(|f| !f.is_empty()),
                     ),
                     _ => (
                         "模块",
@@ -595,11 +605,7 @@ impl App {
         }
         match self.page {
             Page::Index => {
-                let parent = self
-                    .index
-                    .overview_folder
-                    .clone()
-                    .filter(|f| !f.is_empty());
+                let parent = self.index_drop_seat().filter(|f| !f.is_empty());
                 self.handle_os_drop(dropped, "index", parent);
             }
             Page::Content => {

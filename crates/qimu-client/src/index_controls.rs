@@ -1836,7 +1836,9 @@ pub(super) fn resolve_folder_path(
 /// bare-name caliber of the same morning). Mirrors
 /// `resolve_folder_path`'s walk, minus its preset-path
 /// shortcut: the header caliber is the name chain.
-fn folder_chain_label(folders: &[Value], folder: &Value, priority: &[String]) -> String {
+/// Shared with the canonical index list's sections
+/// (line DF3): one caliber for every wall's header text.
+pub(super) fn folder_chain_label(folders: &[Value], folder: &Value, priority: &[String]) -> String {
     let mut names = vec![crate::content_light::obj_name_resolved(
         folder,
         "name",
@@ -1885,8 +1887,9 @@ fn folder_tree_depth(folders: &[Value], folder_id: &str) -> usize {
 /// folder's note for the header's note slot (`None` for
 /// the pseudo sections — the folder-less bucket and a
 /// bucket whose folder is gone) and the folder's tree
-/// depth.
-fn section_header_extras(folders: &[Value], key: &str) -> (Option<String>, usize) {
+/// depth. Shared with the canonical index list's
+/// sections (line DF3).
+pub(super) fn section_header_extras(folders: &[Value], key: &str) -> (Option<String>, usize) {
     if key == "__root__" {
         return (None, 0);
     }
