@@ -564,8 +564,7 @@ pub fn copy_version(
         let (_,target_group)=ensure_language_group(&tx,&copied.id,&language.language)?;
         let refs={
             let mut stmt=tx.prepare("SELECT page_id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
-            stmt.query_map(params![language.page_group_id],|r|r.get::<_,String>(0))?
-                .collect::<Result<Vec<_>,_>>()?
+            { let rows = stmt.query_map(params![language.page_group_id],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
         };
         for page_id in refs {
             let position:i64=tx.query_row(
@@ -679,8 +678,7 @@ pub fn merge_versions(
     for source_id in &plan.consumed_version_ids {
         let source_langs={
             let mut stmt=tx.prepare("SELECT id,language FROM module_language_contents WHERE version_id=?1 ORDER BY language")?;
-            stmt.query_map(params![source_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
-                .collect::<Result<Vec<_>,_>>()?
+            { let rows = stmt.query_map(params![source_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?; rows.collect::<Result<Vec<_>,_>>()? }
         };
         for (source_language_id,language) in source_langs {
             languages+=1;
@@ -701,8 +699,7 @@ pub fn merge_versions(
                 )?;
                 let refs={
                     let mut stmt=tx.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
-                    stmt.query_map(params![source_group],|r|r.get::<_,String>(0))?
-                        .collect::<Result<Vec<_>,_>>()?
+                    { let rows = stmt.query_map(params![source_group],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
                 };
                 for (offset,reference_id) in refs.iter().enumerate() {
                     tx.execute(
@@ -1180,7 +1177,7 @@ pub fn reorder_pages(conn:&mut Connection,version_id:&str,language:&str,ordered_
     )?;
     let current={
         let mut stmt=tx.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
-        stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+        { let rows = stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
     };
     let mut requested=ordered_reference_ids.to_vec();requested.sort();
     let mut expected=current.clone();expected.sort();
@@ -1196,7 +1193,7 @@ pub fn reorder_pages(conn:&mut Connection,version_id:&str,language:&str,ordered_
 fn compact_group_positions(conn:&Connection,group_id:&str)->rusqlite::Result<()>{
     let ids={
         let mut stmt=conn.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position,id")?;
-        stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+        { let rows = stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
     };
     let offset=ids.len() as i64+1;
     conn.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",params![group_id,offset])?;
@@ -1227,7 +1224,7 @@ pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusq
     let group_id=group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     let page_ids={
         let mut stmt=tx.prepare("SELECT DISTINCT page_id FROM module_page_references WHERE group_id=?1")?;
-        stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+        { let rows = stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
     };
     tx.execute("DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2",params![version_id,normalized])?;
     for id in page_ids{tx.execute("DELETE FROM module_pages WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",params![id])?;}
@@ -1250,7 +1247,7 @@ pub fn delete_version(conn:&mut Connection,version_id:&str)->rusqlite::Result<()
              JOIN module_language_contents l ON l.id=g.language_content_id
              WHERE l.version_id=?1"
         )?;
-        stmt.query_map(params![version_id],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?
+        { let rows = stmt.query_map(params![version_id],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
     };
     let changed=tx.execute("DELETE FROM module_versions WHERE id=?1",params![version_id])?;
     if changed==0{return Err(rusqlite::Error::QueryReturnedNoRows);}
