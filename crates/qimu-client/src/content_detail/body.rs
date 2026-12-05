@@ -9,10 +9,17 @@ impl App {
         // old-model body below.
         if st.canonical.is_some() {
             let mut acts: Vec<CanonicalAct> = Vec::new();
-            self.unit_canonical_body(ui, st, &mut acts);
+            let mut ref_acts: Vec<CanonicalRefAct> = Vec::new();
+            self.unit_canonical_body(ui, st, &mut acts, &mut ref_acts);
             let unit_id = st.unit_id.clone();
             for act in acts {
                 self.run_canonical_act(&unit_id, st, act);
+            }
+            // Page-reference wiring actions (line W) run in
+            // their own runner: they never close the face's
+            // dialogs the way the act runner does.
+            for act in ref_acts {
+                self.run_canonical_ref_act(&unit_id, st, act);
             }
             return;
         }

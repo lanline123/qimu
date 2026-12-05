@@ -1,6 +1,12 @@
 use super::*;
 
+use crate::page_history::{RefOpRecord, PAGE_REF_HISTORY};
 // ----------------------------------------------------------------
+use crate::page_ref_state::{
+    ClipItem, ClipOp, ListId, PasteOutcome, PasteTargetPlan, WorkspaceKind,
+};
+use qimu_core::module_model::PageReferenceSnapshot;
+use std::collections::HashMap;
 // #31 canonical face (phase-4 line D): when the opened unit is
 // a canonical module, the whole detail body renders from the
 // CanonicalUnit snapshot below and EVERY read/write goes
@@ -231,6 +237,14 @@ pub(crate) struct CanonicalUnit {
     /// it; the clipboard itself lives on the App (page_ref),
     /// never here.
     pub clip_version_selection: Vec<String>,
+    /// Page references selected for the clipboard / delete
+    /// gestures (line W), in click order (spec §7.1).
+    /// Selection is by reference ID, never by row index
+    /// (§2.4), and belongs to one page group:
+    /// `selection_group` names it, and the draw voids the
+    /// selection when the shown group differs.
+    pub selected_refs: Vec<String>,
+    pub selection_group: String,
     pub new_page_title: String,
     pub ref_page_id: String,
     pub new_language: String,
@@ -260,6 +274,8 @@ impl CanonicalUnit {
             dialog: None,
             purge_armed: None,
             clip_version_selection: Vec::new(),
+            selected_refs: Vec::new(),
+            selection_group: String::new(),
             new_page_title: String::new(),
             ref_page_id: String::new(),
             new_language: String::new(),
@@ -356,6 +372,47 @@ impl CanonicalUnit {
             .filter(|id| self.versions.iter().any(|v| &v.id == *id))
             .cloned()
             .collect();
+        // Page-reference selection (line W) carries over
+        // verbatim; the draw reconciles it against the shown
+        // group and rows (a group switch or a vanished row
+        // voids the stale half there).
+        self.selected_refs = old.selected_refs.clone();
+        self.selection_group = old.selection_group.clone();
+    }
+
+    /// The shown language group's id: the (version,
+    /// language) group the page rows belong to. Falls back
+    /// to the first row's group when the group reads empty.
+    pub(crate) fn current_group_id(&self) -> Option<String> {
+        let version = self.selected()?;
+        version
+            .languages
+            .iter()
+            .find(|l| l.language == self.pages_language)
+            .map(|l| l.page_group_id.clone())
+            .or_else(|| self.pages.first().map(|p| p.group_id.clone()))
+    }
+
+    /// This face's page-list identity for the state layer
+    /// (§6.2): workspace kind + the group id as the key.
+    pub(crate) fn page_list_id(&self) -> Option<ListId> {
+        self.current_group_id().map(|g| {
+            ListId::new(WorkspaceKind::UnitDetail, format!("group:{g}"))
+        })
+    }
+
+    /// Toggle one reference in the click-ordered selection
+    /// (§7.1): a re-click removes it; the rest keep order.
+    pub(crate) fn toggle_ref_selection(&mut self, reference_id: &str) {
+        if let Some(pos) = self
+            .selected_refs
+            .iter()
+            .position(|r| r == reference_id)
+        {
+            self.selected_refs.remove(pos);
+        } else {
+            self.selected_refs.push(reference_id.to_string());
+        }
     }
 }
 
@@ -537,6 +594,8 @@ impl App {
             dialog: None,
             purge_armed: None,
             clip_version_selection: Vec::new(),
+            selected_refs: Vec::new(),
+            selection_group: String::new(),
             new_page_title: String::new(),
             ref_page_id: String::new(),
             new_language: String::new(),
@@ -663,13 +722,14 @@ impl App {
     /// canonical face's page-reference mutations
     /// (ReferencePage / RemoveReference / ReorderPages /
     /// AddPage). The unified Page Reference Operation
-    /// Service (built by its own line: clipboard, target
-    /// anchors, atomic multi-page plans, Undo/Redo history)
-    /// takes over the internals of those arms — the UI
-    /// gestures keep funneling here and must not grow
-    /// parallel copy/cut/paste logic. The canonical face
-    /// deliberately ships WITHOUT copy/cut/paste gestures
-    /// until that service lands.
+    /// Service has landed (line W): RemoveReference and
+    /// ReorderPages run through it (and record history);
+    /// ReferencePage / AddPage stay on their creation
+    /// routes — creating a page or a first reference is not
+    /// a clipboard operation. Copy / cut / paste / delete /
+    /// undo / redo gestures funnel through the sibling
+    /// runner `run_canonical_ref_act`, which never touches
+    /// this face's dialog state.
     pub(crate) fn run_canonical_act(
         &mut self,
         unit_id: &str,
@@ -886,12 +946,15 @@ impl App {
                     Ok(Some(tr("已引用该页面（共享同一实体）").to_string()))
                 }
                 CanonicalAct::RemoveReference(reference_id) => {
-                    self.call_work(
-                        "DELETE",
-                        &format!("/v1/module-page-references/{reference_id}"),
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    // Through the unified service (line W):
+                    // the deletion is validated as one plan
+                    // and recorded for undo (§9).
+                    let pages = st
+                        .canonical
+                        .as_ref()
+                        .map(|cu| cu.pages.clone())
+                        .unwrap_or_default();
+                    self.page_ref_delete(&pages, &[reference_id])?;
                     Ok(Some(tr("已移除引用").to_string()))
                 }
                 CanonicalAct::AddLanguage {
@@ -923,15 +986,37 @@ impl App {
                     language,
                     ordered_reference_ids,
                 } => {
-                    self.call_work(
-                        "POST",
-                        &format!("/v1/module-versions/{version_id}/pages/reorder"),
-                        Some(json!({
-                            "language": language,
+                    // Through the unified service (line W):
+                    // the outcome carries both orders, which
+                    // is exactly the history record (§9.2).
+                    let group_id = st.canonical.as_ref().and_then(|cu| {
+                        cu.versions
+                            .iter()
+                            .find(|v| v.id == version_id)
+                            .and_then(|v| {
+                                v.languages
+                                    .iter()
+                                    .find(|l| l.language == language)
+                            })
+                            .map(|l| l.page_group_id.clone())
+                    });
+                    let body = match &group_id {
+                        Some(group_id) => json!({
+                            "group_id": group_id,
                             "ordered_reference_ids": ordered_reference_ids,
-                        })),
-                    )
-                    .map_err(|e| e.to_string())?;
+                        }),
+                        None => json!({
+                            "version_id": &version_id,
+                            "language": &language,
+                            "ordered_reference_ids": ordered_reference_ids,
+                        }),
+                    };
+                    let resp = self
+                        .call_work("POST", "/v1/page-ref-ops/reorder", Some(body))
+                        .map_err(|e| e.to_string())?;
+                    let record =
+                        reorder_record_from_outcome(&resp, &version_id, &language);
+                    PAGE_REF_HISTORY.lock().unwrap().record(record);
                     Ok(None)
                 }
                 CanonicalAct::OpenPageEditor { page_id } => {
@@ -1027,6 +1112,593 @@ impl App {
     }
 }
 
+
+// ----------------------------------------------------------------
+// Page-reference wiring (line W): record assembly, the
+// clipboard / paste / history execution, and the key-dispatch
+// predicates. The bookkeeping rule (main-chat ruling): a
+// history record is assembled from the operation service's
+// OWN return shapes (InsertedRef / RemovedRef / GroupOrder
+// payloads); the snapshot type is the history layer's
+// internal restore representation, never a third ledger.
+// ----------------------------------------------------------------
+
+/// Enrichment for one reference, keyed by reference ID: the
+/// entity fields a restore snapshot carries (§9.2). A
+/// surviving entity is never modified by a restore — these
+/// fields only matter if the entity was reclaimed before an
+/// undo resurrects it, so assembly takes them best-effort
+/// from the face's rows / a fresh group read.
+pub(crate) type RefEnrichment = HashMap<String, (String, String, String)>;
+
+pub(crate) fn enrichment_from_pages(pages: &[CanonicalPage]) -> RefEnrichment {
+    pages
+        .iter()
+        .map(|p| {
+            (
+                p.reference_id.clone(),
+                (
+                    p.content_hash.clone(),
+                    p.title.clone(),
+                    p.description.clone(),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn snapshot_from_outcome_ref(
+    v: &Value,
+    enrich: &RefEnrichment,
+) -> PageReferenceSnapshot {
+    let reference_id = s(v, "reference_id");
+    let (content_hash, title, description) = enrich
+        .get(&reference_id)
+        .cloned()
+        .unwrap_or_default();
+    PageReferenceSnapshot {
+        reference_id,
+        group_id: s(v, "group_id"),
+        page_id: s(v, "page_id"),
+        position: i(v, "position"),
+        content_hash,
+        title,
+        description,
+    }
+}
+
+fn snapshots_from_outcome(
+    list: Option<&Vec<Value>>,
+    enrich: &RefEnrichment,
+) -> Vec<PageReferenceSnapshot> {
+    list.into_iter()
+        .flatten()
+        .map(|v| snapshot_from_outcome_ref(v, enrich))
+        .collect()
+}
+
+/// §7.3 step 7 for a copy: the record is the outcome's
+/// `inserted` list, nothing else.
+pub(crate) fn copy_record_from_outcome(
+    outcome: &Value,
+    enrich: &RefEnrichment,
+) -> RefOpRecord {
+    RefOpRecord::Copy {
+        created: snapshots_from_outcome(
+            outcome.get("inserted").and_then(Value::as_array),
+            enrich,
+        ),
+    }
+}
+
+/// §7.3 step 7 for a cut-move: removed sources + created
+/// targets, both from the outcome.
+pub(crate) fn move_record_from_outcome(
+    outcome: &Value,
+    enrich: &RefEnrichment,
+) -> RefOpRecord {
+    RefOpRecord::Move {
+        removed: snapshots_from_outcome(
+            outcome.get("removed").and_then(Value::as_array),
+            enrich,
+        ),
+        created: snapshots_from_outcome(
+            outcome.get("inserted").and_then(Value::as_array),
+            enrich,
+        ),
+    }
+}
+
+/// §7.3 step 7 for a delete: the outcome's `removed` list.
+pub(crate) fn delete_record_from_outcome(
+    outcome: &Value,
+    enrich: &RefEnrichment,
+) -> RefOpRecord {
+    RefOpRecord::Delete {
+        removed: snapshots_from_outcome(
+            outcome.get("removed").and_then(Value::as_array),
+            enrich,
+        ),
+    }
+}
+
+/// §7.3 step 7 for a reorder: the outcome's two orders,
+/// addressed by the face's (version, language).
+pub(crate) fn reorder_record_from_outcome(
+    outcome: &Value,
+    version_id: &str,
+    language: &str,
+) -> RefOpRecord {
+    let ids = |key: &str| -> Vec<String> {
+        outcome
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    RefOpRecord::Reorder {
+        version_id: version_id.to_string(),
+        language: language.to_string(),
+        before: ids("previous_order"),
+        after: ids("new_order"),
+    }
+}
+
+/// The page group a state-layer list identity names, when
+/// it is one of this face's `group:` lists (§6.2 keys are
+/// built in `CanonicalUnit::page_list_id`).
+fn group_of_list(list: &ListId) -> Option<&str> {
+    if list.kind != WorkspaceKind::UnitDetail {
+        return None;
+    }
+    list.key.strip_prefix("group:")
+}
+
+/// Deferred page-reference wiring actions (line W): the
+/// clipboard / paste / delete / history gestures of the
+/// canonical face. They run in their own runner (not
+/// `run_canonical_act`) because they must not close the
+/// face's dialogs the way the standing act runner does —
+/// copying pages while the page editor stands open is
+/// legitimate.
+pub(crate) enum CanonicalRefAct {
+    CopySelection {
+        items: Vec<ClipItem>,
+        source: ListId,
+    },
+    CutSelection {
+        items: Vec<ClipItem>,
+        source: ListId,
+    },
+    PasteRefs,
+    DeleteSelection {
+        reference_ids: Vec<String>,
+    },
+    UndoHistory,
+    RedoHistory,
+}
+
+impl App {
+    /// Execute a page-reference delete through the unified
+    /// service and record it (§7.3). `pages` is the face's
+    /// current rows of the affected group, used to enrich
+    /// the removed snapshots (§9.2). Returns how many
+    /// references were removed.
+    pub(crate) fn page_ref_delete(
+        &mut self,
+        pages: &[CanonicalPage],
+        reference_ids: &[String],
+    ) -> Result<usize, String> {
+        if reference_ids.is_empty() {
+            return Ok(0);
+        }
+        let resp = self
+            .call_work(
+                "POST",
+                "/v1/page-ref-ops/delete",
+                Some(json!({ "reference_ids": reference_ids })),
+            )
+            .map_err(|e| e.to_string())?;
+        let enrich = enrichment_from_pages(pages);
+        let record = delete_record_from_outcome(&resp, &enrich);
+        let RefOpRecord::Delete { removed } = &record else {
+            return Ok(0);
+        };
+        let count = removed.len();
+        let removed: Vec<(String, String)> = removed
+            .iter()
+            .map(|r| (r.group_id.clone(), r.reference_id.clone()))
+            .collect();
+        if count == 0 {
+            return Ok(0);
+        }
+        PAGE_REF_HISTORY.lock().unwrap().record(record);
+        // §3.5 last row: deleting the reference an active
+        // card target points at clears that target (the
+        // Target Manager decides which targets qualify).
+        for (group_id, reference_id) in removed {
+            let list = ListId::new(
+                WorkspaceKind::UnitDetail,
+                format!("group:{group_id}"),
+            );
+            self.page_ref
+                .target
+                .reference_deleted(list, reference_id);
+        }
+        Ok(count)
+    }
+
+    /// Execute a paste of the app clipboard's page references
+    /// into one page group (spec §5): the target comes from
+    /// the Target Manager's paste plan, the copy/move choice
+    /// from the Clipboard Manager, the data change from the
+    /// unified service, and the record lands in the history
+    /// (§7.3). Clipboard/target consumption follows §5.2 via
+    /// `PageRefState::on_paste_outcome` on both outcomes.
+    /// `pages` / `version_id` / `pages_language` describe the
+    /// destination face for the after-card lookup and the
+    /// enrichment read.
+    pub(crate) fn page_ref_paste(
+        &mut self,
+        group_id: &str,
+        pages: &[CanonicalPage],
+        version_id: &str,
+        pages_language: &str,
+    ) -> Result<String, String> {
+        let Some(clip) = self.page_ref.clipboard.current().cloned() else {
+            return Err("剪贴板为空".to_string());
+        };
+        let items: Vec<ClipItem> = clip.page_items().to_vec();
+        if items.is_empty() {
+            return Err("剪贴板中没有页面引用".to_string());
+        }
+        // Target (§5): the seam or the card of THIS face's
+        // list, resolved against the shown rows; no target
+        // means no paste (never an implicit append).
+        let anchor = match self.page_ref.paste_plan(WorkspaceKind::UnitDetail) {
+            PasteTargetPlan::AtSeam { anchor, .. } => {
+                if group_of_list(&anchor.list) != Some(group_id) {
+                    return Err(
+                        "激活的插入位置不属于当前页面组".to_string()
+                    );
+                }
+                json!({
+                    "group_id": group_id,
+                    "before_reference_id": anchor.before,
+                    "after_reference_id": anchor.after,
+                })
+            }
+            PasteTargetPlan::AfterCard { card, .. } => {
+                if group_of_list(&card.list) != Some(group_id) {
+                    return Err("激活的卡片不属于当前页面组".to_string());
+                }
+                let after = pages
+                    .iter()
+                    .position(|p| p.reference_id == card.reference_id)
+                    .and_then(|pos| pages.get(pos + 1))
+                    .map(|p| p.reference_id.clone());
+                json!({
+                    "group_id": group_id,
+                    "before_reference_id": card.reference_id,
+                    "after_reference_id": after,
+                })
+            }
+            PasteTargetPlan::NoTarget => {
+                return Err(
+                    "没有激活目标：先点击一张页面卡片再粘贴".to_string()
+                );
+            }
+        };
+        let source_ids: Vec<String> =
+            items.iter().map(|i| i.reference_id.clone()).collect();
+        let (path, is_cut) = match clip.op {
+            ClipOp::Copy => ("/v1/page-ref-ops/copy", false),
+            ClipOp::Cut => ("/v1/page-ref-ops/move", true),
+        };
+        let resp = match self.call_work(
+            "POST",
+            path,
+            Some(json!({
+                "source_reference_ids": source_ids,
+                "anchor": anchor,
+            })),
+        ) {
+            Ok(resp) => resp,
+            Err(e) => {
+                self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                return Err(e.to_string());
+            }
+        };
+        // Enrich the created snapshots from a fresh read of
+        // the destination group (every created row is in
+        // it); the removed half of a move enriches from the
+        // face's rows where they are visible there.
+        let mut enrich = enrichment_from_pages(pages);
+        if !version_id.is_empty() && !pages_language.is_empty() {
+            let read = format!(
+                "/v1/module-versions/{version_id}/pages?language={pages_language}"
+            );
+            if let Ok(fresh) = self.call_work("GET", &read, None) {
+                let (_, _, fresh_pages) = canonical_pages_from(&fresh);
+                enrich.extend(enrichment_from_pages(&fresh_pages));
+            }
+        }
+        let record = if is_cut {
+            move_record_from_outcome(&resp, &enrich)
+        } else {
+            copy_record_from_outcome(&resp, &enrich)
+        };
+        let count = items.len();
+        PAGE_REF_HISTORY.lock().unwrap().record(record);
+        self.page_ref.on_paste_outcome(if is_cut {
+            PasteOutcome::CutMoveSucceeded
+        } else {
+            PasteOutcome::CopySucceeded
+        });
+        Ok(if is_cut {
+            format!("已移动 {count} 页")
+        } else {
+            format!("已粘贴 {count} 页")
+        })
+    }
+
+    /// Undo/redo against the app-level page-reference history
+    /// (§9): the replay runs on the local store directly,
+    /// through the history layer's mechanical primitives —
+    /// never through the old session undo stack. Returns the
+    /// recorded summary of what was reverted / re-applied.
+    pub(crate) fn page_ref_history_apply(
+        &mut self,
+        undo: bool,
+    ) -> Result<Option<String>, String> {
+        let Some(local) = self.local.clone() else {
+            return Err("本地库未打开".to_string());
+        };
+        let mut history = PAGE_REF_HISTORY.lock().unwrap();
+        let summary = if undo {
+            history.peek_undo()
+        } else {
+            history.peek_redo()
+        };
+        let mut store = local.store.lock().unwrap();
+        let done = if undo {
+            history.undo(&mut *store)
+        } else {
+            history.redo(&mut *store)
+        }?;
+        Ok(if done { summary } else { None })
+    }
+
+    /// The Ctrl+Z / Ctrl+Y path on canonical faces (keys.rs
+    /// dispatches here): apply, report, and refresh the face
+    /// in front.
+    pub(crate) fn page_ref_history_key(&mut self, undo: bool) {
+        match self.page_ref_history_apply(undo) {
+            Ok(Some(summary)) => {
+                self.say(if undo {
+                    format!("已撤销：{summary}")
+                } else {
+                    format!("已重做：{summary}")
+                });
+                self.refresh_after_page_ref_history();
+            }
+            Ok(None) => {}
+            Err(e) => self.say(format!("操作失败：{e}")),
+        }
+    }
+
+    /// After a history replay changed page references under
+    /// the canonical faces, refresh the face in front (the
+    /// #31 snapshot reloads; the #30 wall re-reads its list
+    /// every frame already).
+    pub(crate) fn refresh_after_page_ref_history(&mut self) {
+        let unit_id = match self.content.stack.top() {
+            ContentFrame::Unit(st) if st.canonical.is_some() => {
+                Some(st.unit_id.clone())
+            }
+            _ => None,
+        };
+        if let Some(unit_id) = unit_id {
+            self.reload_canonical_frame(&unit_id);
+        }
+    }
+
+    /// Whether the face in front is a canonical
+    /// page-reference face (the key dispatch of line W): the
+    /// #31 canonical unit detail, or the #30 canonical
+    /// module wall. On these faces Ctrl+Z / Ctrl+Y belong to
+    /// the page-reference history; everywhere else the old
+    /// session stacks keep the chords — the two systems
+    /// never mix on one face (§9.5).
+    pub(crate) fn page_ref_face_active(&self) -> bool {
+        match self.content.stack.top() {
+            ContentFrame::Unit(st) => {
+                st.canonical.as_ref().is_some_and(|cu| cu.found)
+            }
+            ContentFrame::Wall(_) => {
+                self.content.module_workspace
+                    && self.pick.is_none()
+                    && self.version_swap.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the face in front is the canonical #31 unit
+    /// detail (the paste chord's face test).
+    pub(crate) fn canonical_unit_face_active(&self) -> bool {
+        match self.content.stack.top() {
+            ContentFrame::Unit(st) => {
+                st.canonical.as_ref().is_some_and(|cu| cu.found)
+            }
+            _ => false,
+        }
+    }
+
+    /// The canonical #31 face's clipboard payload for the
+    /// copy/cut chords: Some((items, source)) when the top
+    /// frame is the canonical unit face (items empty when
+    /// nothing is selected), None on any other face.
+    pub(crate) fn canonical_clip_source(
+        &self,
+    ) -> Option<(Vec<ClipItem>, ListId)> {
+        let ContentFrame::Unit(st) = self.content.stack.top() else {
+            return None;
+        };
+        let cu = st.canonical.as_ref().filter(|cu| cu.found)?;
+        let list = cu.page_list_id()?;
+        let items = cu
+            .selected_refs
+            .iter()
+            .filter_map(|rid| {
+                cu.pages.iter().find(|p| &p.reference_id == rid)
+            })
+            .map(|p| ClipItem {
+                reference_id: p.reference_id.clone(),
+                page_id: p.id.clone(),
+            })
+            .collect();
+        Some((items, list))
+    }
+
+    /// The canonical #31 face's Delete-chord context:
+    /// (unit id, shown rows, selected reference ids in click
+    /// order), or None when the chord is not this face's.
+    pub(crate) fn canonical_delete_ctx(
+        &self,
+    ) -> Option<(String, Vec<CanonicalPage>, Vec<String>)> {
+        let ContentFrame::Unit(st) = self.content.stack.top() else {
+            return None;
+        };
+        let cu = st.canonical.as_ref().filter(|cu| cu.found)?;
+        let ids: Vec<String> = cu
+            .selected_refs
+            .iter()
+            .filter(|rid| {
+                cu.pages.iter().any(|p| &p.reference_id == **rid)
+            })
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        Some((st.unit_id.clone(), cu.pages.clone(), ids))
+    }
+
+    /// The Ctrl+V path on the canonical #31 face: paste
+    /// through the unified service, report, reload.
+    pub(crate) fn canonical_paste_key(&mut self) {
+        let ctx = match self.content.stack.top() {
+            ContentFrame::Unit(st) => st.canonical.as_ref().and_then(|cu| {
+                cu.current_group_id().map(|group_id| {
+                    (
+                        st.unit_id.clone(),
+                        group_id,
+                        cu.pages.clone(),
+                        cu.selected().map(|v| v.id.clone()).unwrap_or_default(),
+                        cu.pages_language.clone(),
+                    )
+                })
+            }),
+            _ => None,
+        };
+        let Some((unit_id, group_id, pages, version_id, language)) = ctx
+        else {
+            return;
+        };
+        match self.page_ref_paste(&group_id, &pages, &version_id, &language) {
+            Ok(msg) => {
+                self.say(msg);
+                self.reload_canonical_frame(&unit_id);
+            }
+            Err(e) => self.say(format!("粘贴失败：{e}")),
+        }
+    }
+
+    /// Execute one deferred page-reference wiring action.
+    /// Unlike `run_canonical_act` this runner never touches
+    /// the face's dialog state; data-changing actions reload
+    /// the snapshot through the standing path.
+    pub(crate) fn run_canonical_ref_act(
+        &mut self,
+        unit_id: &str,
+        st: &mut UnitState,
+        act: CanonicalRefAct,
+    ) {
+        let clipboard_only = matches!(
+            act,
+            CanonicalRefAct::CopySelection { .. }
+                | CanonicalRefAct::CutSelection { .. }
+        );
+        let result: Result<Option<String>, String> = (|| {
+            match act {
+                CanonicalRefAct::CopySelection { items, source } => {
+                    let count = items.len();
+                    self.page_ref.clipboard.set_copy(items, source);
+                    Ok(Some(format!("已复制 {count} 页")))
+                }
+                CanonicalRefAct::CutSelection { items, source } => {
+                    let count = items.len();
+                    self.page_ref.clipboard.set_cut(items, source);
+                    Ok(Some(format!(
+                        "已剪切 {count} 页：粘贴成功后来源引用才会移除"
+                    )))
+                }
+                CanonicalRefAct::PasteRefs => {
+                    let Some(cu) = st.canonical.as_ref() else {
+                        return Ok(None);
+                    };
+                    let Some(group_id) = cu.current_group_id() else {
+                        return Err("当前没有可粘贴的页面组".to_string());
+                    };
+                    let version_id = cu
+                        .selected()
+                        .map(|v| v.id.clone())
+                        .unwrap_or_default();
+                    let msg = self.page_ref_paste(
+                        &group_id,
+                        &cu.pages,
+                        &version_id,
+                        &cu.pages_language,
+                    )?;
+                    Ok(Some(msg))
+                }
+                CanonicalRefAct::DeleteSelection { reference_ids } => {
+                    let Some(cu) = st.canonical.as_ref() else {
+                        return Ok(None);
+                    };
+                    let pages = cu.pages.clone();
+                    let count =
+                        self.page_ref_delete(&pages, &reference_ids)?;
+                    Ok(Some(format!("已删除 {count} 条页面引用")))
+                }
+                CanonicalRefAct::UndoHistory => {
+                    let summary = self.page_ref_history_apply(true)?;
+                    Ok(summary.map(|s| format!("已撤销：{s}")))
+                }
+                CanonicalRefAct::RedoHistory => {
+                    let summary = self.page_ref_history_apply(false)?;
+                    Ok(summary.map(|s| format!("已重做：{s}")))
+                }
+            }
+        })();
+        match result {
+            Ok(msg) => {
+                if let Some(msg) = msg {
+                    self.say(msg);
+                }
+                if !clipboard_only {
+                    self.reload_unit_detail(unit_id);
+                }
+            }
+            Err(e) => self.say(format!("操作失败：{e}")),
+        }
+    }
+}
+
 // ----------------------------------------------------------------
 // The canonical body: version wall, recycle bin, and the
 // shown version's language groups + page wall. Draw collects
@@ -1039,6 +1711,7 @@ impl App {
         ui: &mut egui::Ui,
         st: &mut UnitState,
         acts: &mut Vec<CanonicalAct>,
+        ref_acts: &mut Vec<CanonicalRefAct>,
     ) {
         let Some(cu) = st.canonical.as_mut() else {
             return;
@@ -1426,11 +2099,144 @@ impl App {
                     }
                 }
             });
+            // Page-reference wiring toolbar (line W, spec
+            // §8.3): selection in click order, the clipboard
+            // on the App, the history global. The selection
+            // reconciles against the shown group first — a
+            // group switch or a vanished row voids the stale
+            // half (§2.4: selection never outlives its list).
+            {
+                let group_id = cu.current_group_id().unwrap_or_default();
+                if cu.selection_group != group_id {
+                    cu.selected_refs.clear();
+                    cu.selection_group = group_id;
+                }
+                cu.selected_refs.retain(|rid| {
+                    cu.pages.iter().any(|p| &p.reference_id == rid)
+                });
+                let sel_items: Vec<ClipItem> = cu
+                    .selected_refs
+                    .iter()
+                    .filter_map(|rid| {
+                        cu.pages.iter().find(|p| &p.reference_id == rid)
+                    })
+                    .map(|p| ClipItem {
+                        reference_id: p.reference_id.clone(),
+                        page_id: p.id.clone(),
+                    })
+                    .collect();
+                let list_id = cu.page_list_id();
+                let selected = sel_items.len();
+                let clip = self.page_ref.clipboard.current().cloned();
+                let clip_pages = clip
+                    .as_ref()
+                    .map(|c| c.page_items().len())
+                    .unwrap_or(0);
+                let (can_undo, can_redo, undo_tip, redo_tip) = {
+                    let h = PAGE_REF_HISTORY.lock().unwrap();
+                    (
+                        h.can_undo(),
+                        h.can_redo(),
+                        h.peek_undo(),
+                        h.peek_redo(),
+                    )
+                };
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(selected > 0, egui::Button::new(tr("复制所选")))
+                        .clicked()
+                    {
+                        if let Some(source) = &list_id {
+                            ref_acts.push(CanonicalRefAct::CopySelection {
+                                items: sel_items.clone(),
+                                source: source.clone(),
+                            });
+                        }
+                    }
+                    if ui
+                        .add_enabled(selected > 0, egui::Button::new(tr("剪切所选")))
+                        .clicked()
+                    {
+                        if let Some(source) = &list_id {
+                            ref_acts.push(CanonicalRefAct::CutSelection {
+                                items: sel_items.clone(),
+                                source: source.clone(),
+                            });
+                        }
+                    }
+                    if ui
+                        .add_enabled(clip_pages > 0, egui::Button::new(tr("粘贴")))
+                        .clicked()
+                    {
+                        ref_acts.push(CanonicalRefAct::PasteRefs);
+                    }
+                    if ui
+                        .add_enabled(selected > 0, egui::Button::new(tr("删除所选")))
+                        .clicked()
+                    {
+                        ref_acts.push(CanonicalRefAct::DeleteSelection {
+                            reference_ids: cu.selected_refs.clone(),
+                        });
+                    }
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new(tr("撤销")))
+                        .on_hover_text(undo_tip.clone().unwrap_or_default())
+                        .clicked()
+                    {
+                        ref_acts.push(CanonicalRefAct::UndoHistory);
+                    }
+                    if ui
+                        .add_enabled(can_redo, egui::Button::new(tr("重做")))
+                        .on_hover_text(redo_tip.clone().unwrap_or_default())
+                        .clicked()
+                    {
+                        ref_acts.push(CanonicalRefAct::RedoHistory);
+                    }
+                    if selected > 0 {
+                        ui.label(format!("{} {selected}", tr("已选")));
+                    }
+                    if let Some(clip) = &clip {
+                        if clip_pages > 0 {
+                            let op = match clip.op {
+                                ClipOp::Copy => tr("复制"),
+                                ClipOp::Cut => tr("剪切"),
+                            };
+                            ui.label(format!(
+                                "{}：{} {clip_pages}",
+                                tr("剪贴板"),
+                                op
+                            ));
+                        }
+                    }
+                });
+            }
             let refs: Vec<String> =
                 cu.pages.iter().map(|p| p.reference_id.clone()).collect();
             for (slot, p) in cu.pages.iter().enumerate() {
                 let page = p.clone();
                 ui.horizontal(|ui| {
+                    // Selection toggle (line W): the number
+                    // is the reference's place in the
+                    // click-ordered selection (§7.1); the
+                    // click also activates the row as the
+                    // paste target's card (§3.2).
+                    let sel_pos = cu
+                        .selected_refs
+                        .iter()
+                        .position(|r| r == &page.reference_id);
+                    let toggle_label = match sel_pos {
+                        Some(pos) => format!("✓{}", pos + 1),
+                        None => "▢".to_string(),
+                    };
+                    if ui.button(toggle_label).clicked() {
+                        cu.toggle_ref_selection(&page.reference_id);
+                        if let Some(list) = cu.page_list_id() {
+                            self.page_ref.target.activate_card(
+                                list,
+                                page.reference_id.clone(),
+                            );
+                        }
+                    }
                     ui.label(format!("{}.", slot + 1));
                     let title = if page.title.is_empty() {
                         tr("（无标题）").to_string()
@@ -1726,5 +2532,424 @@ mod tests {
         // No renditions: the old-model body renders nothing
         // for a canonical frame by construction.
         assert!(rendition_rows(&payload).is_empty());
+    }
+
+    // ---- Line W: page-reference wiring -------------------
+
+    #[test]
+    fn selection_toggles_keep_click_order() {
+        // §7.1: the selection is the payload's order — a
+        // re-click removes, the rest never reshuffle.
+        let mut cu = CanonicalUnit::not_found(String::new());
+        cu.toggle_ref_selection("r2");
+        cu.toggle_ref_selection("r1");
+        cu.toggle_ref_selection("r3");
+        assert_eq!(cu.selected_refs, ["r2", "r1", "r3"]);
+        cu.toggle_ref_selection("r1");
+        assert_eq!(cu.selected_refs, ["r2", "r3"]);
+        cu.toggle_ref_selection("r1");
+        assert_eq!(cu.selected_refs, ["r2", "r3", "r1"]);
+    }
+
+    #[test]
+    fn group_identity_comes_from_the_shown_language() {
+        // §6.2: the face's list identity is (UnitDetail,
+        // group:<shown group>) — the group of the language
+        // the pages actually resolved to.
+        let mut cu = CanonicalUnit::not_found(String::new());
+        cu.found = true;
+        cu.versions = vec![CanonicalVersion {
+            id: "v1".to_string(),
+            kind: "draft".to_string(),
+            number: None,
+            position: 0,
+            languages: vec![
+                CanonicalLanguage {
+                    language: "zh".to_string(),
+                    page_group_id: "g-zh".to_string(),
+                },
+                CanonicalLanguage {
+                    language: "en".to_string(),
+                    page_group_id: "g-en".to_string(),
+                },
+            ],
+        }];
+        cu.selected_version = Some("v1".to_string());
+        cu.pages_language = "en".to_string();
+        assert_eq!(cu.current_group_id().as_deref(), Some("g-en"));
+        let list = cu.page_list_id().expect("list id");
+        assert_eq!(list.kind, WorkspaceKind::UnitDetail);
+        assert_eq!(list.key, "group:g-en");
+        assert_eq!(group_of_list(&list), Some("g-en"));
+        // Another workspace's list never names a group here.
+        let other = ListId::new(WorkspaceKind::Index, "group:g-en");
+        assert_eq!(group_of_list(&other), None);
+    }
+
+    #[test]
+    fn records_assemble_from_outcome_shapes() {
+        // The bookkeeping rule: records come from the
+        // service's own outcome shapes; enrichment only
+        // fills the entity fields of §9.2 snapshots.
+        let mut enrich = RefEnrichment::new();
+        enrich.insert(
+            "r-new".to_string(),
+            ("h-a".to_string(), "甲".to_string(), "d".to_string()),
+        );
+        let copy = copy_record_from_outcome(
+            &json!({
+                "target_group_id": "g2",
+                "inserted": [
+                    {"reference_id": "r-new", "page_id": "p-a", "group_id": "g2", "position": 0},
+                    {"reference_id": "r-new2", "page_id": "p-b", "group_id": "g2", "position": 1},
+                ],
+            }),
+            &enrich,
+        );
+        let RefOpRecord::Copy { created } = copy else {
+            panic!("copy record");
+        };
+        assert_eq!(created.len(), 2);
+        assert_eq!(created[0].reference_id, "r-new");
+        assert_eq!(created[0].page_id, "p-a");
+        assert_eq!(created[0].group_id, "g2");
+        assert_eq!(created[0].position, 0);
+        assert_eq!(created[0].content_hash, "h-a");
+        assert_eq!(created[0].title, "甲");
+        // No enrichment available: identity fields still
+        // land verbatim, entity fields stay empty.
+        assert_eq!(created[1].reference_id, "r-new2");
+        assert_eq!(created[1].content_hash, "");
+
+        let delete = delete_record_from_outcome(
+            &json!({
+                "removed": [
+                    {"reference_id": "r-old", "page_id": "p-a", "group_id": "g1", "position": 3},
+                ],
+                "group_orders": [{"group_id": "g1", "reference_ids": []}],
+            }),
+            &enrich,
+        );
+        let RefOpRecord::Delete { removed } = delete else {
+            panic!("delete record");
+        };
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].position, 3);
+
+        let reorder = reorder_record_from_outcome(
+            &json!({
+                "group_id": "g1",
+                "previous_order": ["a", "b"],
+                "new_order": ["b", "a"],
+            }),
+            "v1",
+            "zh",
+        );
+        assert_eq!(
+            reorder,
+            RefOpRecord::Reorder {
+                version_id: "v1".to_string(),
+                language: "zh".to_string(),
+                before: vec!["a".to_string(), "b".to_string()],
+                after: vec!["b".to_string(), "a".to_string()],
+            }
+        );
+    }
+
+    // -- End-to-end chains: gesture-shaped route calls ->
+    // record assembly -> history replay (acceptance C/D/G
+    // at the deepest UI-reachable seam: the local dispatch
+    // the face's runners call). --
+
+    fn ref_chain_call(
+        local: &crate::local_store::LocalStore,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Value {
+        local
+            .dispatch(method, path, body.as_ref())
+            .expect("route claimed")
+            .expect("route ok")
+    }
+
+    /// (local, root, v1, v2, g1, g2, v1 rows as
+    /// (reference_id, page_id) in order A/B/C)
+    fn ref_chain_fixture() -> (
+        crate::local_store::LocalStore,
+        std::path::PathBuf,
+        String,
+        String,
+        String,
+        String,
+        Vec<(String, String)>,
+    ) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qimu-line-w-{}-{stamp}",
+            std::process::id()
+        ));
+        let local = crate::local_store::LocalStore::open(&root).unwrap();
+        let module = ref_chain_call(
+            &local,
+            "POST",
+            "/v1/modules",
+            Some(json!({
+                "name": "线W链路模块",
+                "description": "",
+                "group_id": local.default_group_id.clone(),
+                "folder_id": "",
+            })),
+        );
+        let module_id = s(&module["module"], "id");
+        let mk_version = |local: &crate::local_store::LocalStore| -> String {
+            let v = ref_chain_call(
+                local,
+                "POST",
+                &format!("/v1/modules/{module_id}/versions"),
+                Some(json!({ "kind": "draft" })),
+            );
+            s(&v["version"], "id")
+        };
+        let v1 = mk_version(&local);
+        let v2 = mk_version(&local);
+        let mut rows = Vec::new();
+        for (hash, title) in [("h-a", "甲"), ("h-b", "乙"), ("h-c", "丙")] {
+            let page = ref_chain_call(
+                &local,
+                "POST",
+                &format!("/v1/module-versions/{v1}/pages"),
+                Some(json!({
+                    "language": "zh",
+                    "content_hash": hash,
+                    "title": title,
+                    "description": "",
+                })),
+            );
+            rows.push((
+                s(&page["page"], "reference_id"),
+                s(&page["page"], "id"),
+            ));
+        }
+        ref_chain_call(
+            &local,
+            "POST",
+            &format!("/v1/module-versions/{v2}/languages"),
+            Some(json!({ "language": "zh" })),
+        );
+        let group_of = |local: &crate::local_store::LocalStore,
+                        vid: &str|
+         -> String {
+            let langs = ref_chain_call(
+                local,
+                "GET",
+                &format!("/v1/module-versions/{vid}/languages"),
+                None,
+            );
+            s(&langs["languages"][0], "page_group_id")
+        };
+        let g1 = group_of(&local, &v1);
+        let g2 = group_of(&local, &v2);
+        (local, root, v1, v2, g1, g2, rows)
+    }
+
+    fn ref_chain_pages(
+        local: &crate::local_store::LocalStore,
+        vid: &str,
+    ) -> Vec<CanonicalPage> {
+        let resp = ref_chain_call(
+            local,
+            "GET",
+            &format!("/v1/module-versions/{vid}/pages?language=zh"),
+            None,
+        );
+        canonical_pages_from(&resp).2
+    }
+
+    fn ref_ids(pages: &[CanonicalPage]) -> Vec<String> {
+        pages.iter().map(|p| p.reference_id.clone()).collect()
+    }
+
+    #[test]
+    fn copy_chain_records_then_undo_redo_replays() {
+        // Acceptance C/D: copy A into v2 through the
+        // service, assemble the record the way the face's
+        // paste runner does, replay it back and forth.
+        let (local, root, v1, v2, _g1, g2, rows) = ref_chain_fixture();
+        let outcome = ref_chain_call(
+            &local,
+            "POST",
+            "/v1/page-ref-ops/copy",
+            Some(json!({
+                "source_reference_ids": [rows[0].0.clone()],
+                "anchor": { "group_id": g2 },
+            })),
+        );
+        let created_id = s(&outcome["inserted"][0], "reference_id");
+        // Enrichment from the fresh destination read, as in
+        // page_ref_paste.
+        let enrich = enrichment_from_pages(&ref_chain_pages(&local, &v2));
+        let record = copy_record_from_outcome(&outcome, &enrich);
+        let RefOpRecord::Copy { created } = &record else {
+            panic!("copy record");
+        };
+        assert_eq!(created[0].reference_id, created_id);
+        assert_eq!(created[0].page_id, rows[0].1);
+        assert_eq!(created[0].content_hash, "h-a");
+
+        let mut history = crate::page_history::PageRefHistory::new();
+        history.record(record);
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.undo(&mut *store).unwrap());
+        }
+        assert!(ref_chain_pages(&local, &v2).is_empty());
+        assert_eq!(ref_chain_pages(&local, &v1).len(), 3);
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.redo(&mut *store).unwrap());
+        }
+        assert_eq!(ref_ids(&ref_chain_pages(&local, &v2)), [created_id]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn move_chain_undo_restores_the_source_order() {
+        // Acceptance C (cut): B leaves v1 for v2; undo puts
+        // the source group's order back exactly (§9.3).
+        let (local, root, v1, v2, _g1, g2, rows) = ref_chain_fixture();
+        let before = ref_chain_pages(&local, &v1);
+        let outcome = ref_chain_call(
+            &local,
+            "POST",
+            "/v1/page-ref-ops/move",
+            Some(json!({
+                "source_reference_ids": [rows[1].0.clone()],
+                "anchor": { "group_id": g2 },
+            })),
+        );
+        let mut enrich = enrichment_from_pages(&before);
+        enrich.extend(enrichment_from_pages(&ref_chain_pages(&local, &v2)));
+        let record = move_record_from_outcome(&outcome, &enrich);
+        assert_eq!(
+            ref_ids(&ref_chain_pages(&local, &v1)),
+            [rows[0].0.clone(), rows[2].0.clone()]
+        );
+        let mut history = crate::page_history::PageRefHistory::new();
+        history.record(record);
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.undo(&mut *store).unwrap());
+        }
+        assert_eq!(
+            ref_ids(&ref_chain_pages(&local, &v1)),
+            [
+                rows[0].0.clone(),
+                rows[1].0.clone(),
+                rows[2].0.clone()
+            ]
+        );
+        assert!(ref_chain_pages(&local, &v2).is_empty());
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.redo(&mut *store).unwrap());
+        }
+        assert_eq!(
+            ref_ids(&ref_chain_pages(&local, &v1)),
+            [rows[0].0.clone(), rows[2].0.clone()]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn delete_chain_undo_restores_the_position() {
+        // Acceptance G: deleting a reference removes no
+        // entity; undo restores the reference at its slot.
+        let (local, root, v1, _v2, _g1, _g2, rows) = ref_chain_fixture();
+        let before = ref_chain_pages(&local, &v1);
+        let outcome = ref_chain_call(
+            &local,
+            "POST",
+            "/v1/page-ref-ops/delete",
+            Some(json!({ "reference_ids": [rows[1].0.clone()] })),
+        );
+        let record = delete_record_from_outcome(
+            &outcome,
+            &enrichment_from_pages(&before),
+        );
+        assert_eq!(
+            ref_ids(&ref_chain_pages(&local, &v1)),
+            [rows[0].0.clone(), rows[2].0.clone()]
+        );
+        let mut history = crate::page_history::PageRefHistory::new();
+        history.record(record);
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.undo(&mut *store).unwrap());
+        }
+        assert_eq!(
+            ref_ids(&ref_chain_pages(&local, &v1)),
+            [
+                rows[0].0.clone(),
+                rows[1].0.clone(),
+                rows[2].0.clone()
+            ]
+        );
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.redo(&mut *store).unwrap());
+        }
+        assert_eq!(
+            ref_ids(&ref_chain_pages(&local, &v1)),
+            [rows[0].0.clone(), rows[2].0.clone()]
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn reorder_chain_undo_redo_swaps_the_orders() {
+        // Acceptance D: a drag reorder records both orders;
+        // undo/redo swap them mechanically (§9.3).
+        let (local, root, v1, _v2, _g1, _g2, rows) = ref_chain_fixture();
+        let new_order = vec![
+            rows[2].0.clone(),
+            rows[0].0.clone(),
+            rows[1].0.clone(),
+        ];
+        let outcome = ref_chain_call(
+            &local,
+            "POST",
+            "/v1/page-ref-ops/reorder",
+            Some(json!({
+                "version_id": v1.clone(),
+                "language": "zh",
+                "ordered_reference_ids": new_order,
+            })),
+        );
+        let record = reorder_record_from_outcome(&outcome, &v1, "zh");
+        assert_eq!(ref_ids(&ref_chain_pages(&local, &v1)), new_order);
+        let mut history = crate::page_history::PageRefHistory::new();
+        history.record(record);
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.undo(&mut *store).unwrap());
+        }
+        assert_eq!(
+            ref_ids(&ref_chain_pages(&local, &v1)),
+            [
+                rows[0].0.clone(),
+                rows[1].0.clone(),
+                rows[2].0.clone()
+            ]
+        );
+        {
+            let mut store = local.store.lock().unwrap();
+            assert!(history.redo(&mut *store).unwrap());
+        }
+        assert_eq!(ref_ids(&ref_chain_pages(&local, &v1)), new_order);
+        std::fs::remove_dir_all(&root).ok();
     }
 }
