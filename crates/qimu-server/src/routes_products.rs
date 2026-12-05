@@ -158,7 +158,7 @@ pub(crate) struct ProductMaterialReq {
     #[serde(default)]
     title: String,
     #[serde(default)]
-    ref_kind: String, // ppt: deck | index
+    ref_kind: String, // ppt: deck | index | module_index | module_version
     #[serde(default)]
     ref_id: String,
     #[serde(default)]
@@ -172,7 +172,16 @@ pub(crate) struct ProductMaterialReq {
 pub(crate) fn validate_product_material(req: &ProductMaterialReq) -> Result<(), (StatusCode, Json<Value>)> {
     match req.kind.as_str() {
         "ppt" => {
-            if !matches!(req.ref_kind.as_str(), "deck" | "index") || req.ref_id.trim().is_empty() {
+            // deck / index are the legacy targets; module_index /
+            // module_version are the canonical targets (line
+            // SR2-a) — the materials table's open (ref_kind,
+            // ref_id) shape carries all four with no schema
+            // change, and stock rows keep their legacy forms.
+            if !matches!(
+                req.ref_kind.as_str(),
+                "deck" | "index" | "module_index" | "module_version"
+            ) || req.ref_id.trim().is_empty()
+            {
                 return Err(bad("PPT 材料必须指向一个演示或索引"));
             }
         }

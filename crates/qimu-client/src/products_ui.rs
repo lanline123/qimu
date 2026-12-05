@@ -43,6 +43,19 @@ fn pd_cloud_tag(ui: &mut egui::Ui) {
     );
 }
 
+/// The latest active formal version of a canonical
+/// module detail read (id + number): the greatest version
+/// number among its formal rows — the canonical face's
+/// own latest-formal rule, mirrored for the add-material
+/// panel's module_version rows (line SR2-a).
+fn pd_latest_formal(versions: &[Value]) -> Option<(String, String)> {
+    versions
+        .iter()
+        .filter(|v| s(v, "kind") == "formal")
+        .max_by_key(|v| semver_key(&s(v, "number")))
+        .map(|v| (s(v, "id"), s(v, "number")))
+}
+
 impl App {
     /// Refresh the product list + folder caches. Runs when
     /// the page's stale flag is set (page entry, toolbar
@@ -333,6 +346,8 @@ impl App {
                 link_url: String::new(),
                 confirm_delete_material: None,
                 confirm_delete_product: false,
+                canonical_indexes: None,
+                canonical_modules: None,
                 view_lang: None,
                 lang_stand: String::new(),
                 lang_src: None,
@@ -1017,6 +1032,8 @@ impl App {
         st.lang_src = None;
         st.lang_avail = None;
         st.lang_probe_started = false;
+        st.canonical_indexes = None;
+        st.canonical_modules = None;
         self.products.stale = true;
     }
 
@@ -1043,6 +1060,21 @@ impl App {
                 "index" => {
                     let ref_id = s(m, "ref_id");
                     self.open_index_detail_as(&ref_id, "main".to_string());
+                }
+                // Canonical targets (line SR2-a): a
+                // module_index material opens the canonical
+                // index face on that index, a module_version
+                // material the canonical module face on the
+                // version's module with that version
+                // selected. The legacy deck / index arms
+                // above keep their standing paths verbatim.
+                "module_index" => {
+                    let ref_id = s(m, "ref_id");
+                    self.pd_open_canonical_index(&ref_id);
+                }
+                "module_version" => {
+                    let ref_id = s(m, "ref_id");
+                    self.pd_open_canonical_version(&ref_id);
                 }
                 _ => {}
             },
@@ -1077,6 +1109,90 @@ impl App {
             .first()
             .map(|pg| pg.version_id.clone())
             .filter(|v| !v.is_empty())
+    }
+
+    /// The canonical index list for the add-material
+    /// panel and the material rows' names (line SR2-a),
+    /// read once per detail session through the same
+    /// work channel the canonical index face reads it
+    /// through.
+    fn pd_canonical_indexes<'a>(&mut self, st: &'a mut ProductDetailState) -> &'a [Value] {
+        if st.canonical_indexes.is_none() {
+            let rows = self
+                .call_work("GET", "/v1/module-indexes", None)
+                .ok()
+                .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            st.canonical_indexes = Some(rows);
+        }
+        st.canonical_indexes.as_deref().unwrap_or(&[])
+    }
+
+    /// The canonical module list for the add-material
+    /// panel's module_version rows (line SR2-a), cached
+    /// alongside the index list.
+    fn pd_canonical_modules<'a>(&mut self, st: &'a mut ProductDetailState) -> &'a [Value] {
+        if st.canonical_modules.is_none() {
+            let rows = self
+                .call_work("GET", "/v1/modules", None)
+                .ok()
+                .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            st.canonical_modules = Some(rows);
+        }
+        st.canonical_modules.as_deref().unwrap_or(&[])
+    }
+
+    /// Open a module_index material: land the canonical
+    /// index face on that index (the face's own
+    /// SelectIndex landing), whose working face reads the
+    /// same unified resolution chain the material's
+    /// presentation follows.
+    fn pd_open_canonical_index(&mut self, index_id: &str) {
+        if self.index.canonical_selected_id.as_deref() != Some(index_id) {
+            self.index.canonical_selected_id = Some(index_id.to_string());
+            self.page_ref.target.leave_workspace();
+            self.index.canonical_history = None;
+            self.index.canonical_pins_open = false;
+            self.index.canonical_pick_open = false;
+            self.index.canonical_replace_for = None;
+            self.index.canonical_version_for = None;
+        }
+        self.navigate_to(Page::Index);
+    }
+
+    /// Open a module_version material: land the canonical
+    /// module face (#31) on the version's module with the
+    /// material's version selected — the open goes through
+    /// the standing unit door, then the fresh frame's
+    /// selection is pointed at the material's version and
+    /// the frame reloaded so its pages are that version's.
+    fn pd_open_canonical_version(&mut self, version_id: &str) {
+        let module_id = self
+            .call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+            .ok()
+            .and_then(|v| v.get("version").map(|ver| s(ver, "module_id")))
+            .unwrap_or_default();
+        if module_id.is_empty() {
+            self.msg = "该版本已不存在".into();
+            return;
+        }
+        self.navigate_to(Page::Content);
+        self.open_unit_detail(&module_id);
+        let mut reselect = false;
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id == module_id {
+                if let Some(cu) = &mut st.canonical {
+                    if cu.versions.iter().any(|v| v.id == version_id) {
+                        cu.selected_version = Some(version_id.to_string());
+                        reselect = true;
+                    }
+                }
+            }
+        }
+        if reselect {
+            self.reload_canonical_frame(&module_id);
+        }
     }
 
     /// Probe the top product detail's switchable
@@ -1196,6 +1312,24 @@ impl App {
                         items,
                         published: false,
                         stand_cover: self.cover_vid(&ref_id),
+                    });
+                }
+                "module_index" | "module_version" => {
+                    // Canonical materials (line SR2-a) do
+                    // not ride the legacy counterpart
+                    // switch: their presentation follows
+                    // the global content-language preference
+                    // through the unified resolution chain
+                    // (core's product_material_pages), never
+                    // /v1/lang-resolve — so they contribute
+                    // no resolve items here and present
+                    // standing under a switched view, like
+                    // the language-neutral kinds.
+                    srcs.push(PdMatSrc {
+                        mat_id: mid,
+                        items: Vec::new(),
+                        published: false,
+                        stand_cover: String::new(),
                     });
                 }
                 _ => {
@@ -1936,6 +2070,31 @@ impl App {
                             (standing, presented)
                         })
                         .unwrap_or_else(|| (s(m, "ref_id"), s(m, "ref_id"))),
+                    // Canonical targets (line SR2-a): the
+                    // referenced index's own name, read from
+                    // the session's canonical index list.
+                    // Canonical presentation does not ride
+                    // the legacy counterpart switch, so the
+                    // presented name stands equal to the
+                    // standing name in every view.
+                    "module_index" => {
+                        let name = self
+                            .pd_canonical_indexes(st)
+                            .iter()
+                            .find(|ix| s(ix, "id") == s(m, "ref_id"))
+                            .map(|ix| s(ix, "name"))
+                            .unwrap_or_else(|| s(m, "ref_id"));
+                        (name.clone(), name)
+                    }
+                    // A module_version material's standing
+                    // name is the title its add seeded
+                    // ("模块名 · 版本号"); the version's
+                    // module is one read away only on open.
+                    "module_version" => {
+                        let t = s(m, "title");
+                        let name = if t.is_empty() { s(m, "ref_id") } else { t };
+                        (name.clone(), name)
+                    }
                     _ => (s(m, "ref_id"), s(m, "ref_id")),
                 };
                 (ChromeIcon::Showroom, standing, presented)
@@ -2225,6 +2384,95 @@ impl App {
                 );
             }
         }
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(tr("新索引（点一行添加）"))
+                .size(12.0)
+                .strong()
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(4.0);
+        let canon_indexes = self.pd_canonical_indexes(st).to_vec();
+        if canon_indexes.is_empty() {
+            ui.label(
+                egui::RichText::new(tr("暂无可选新索引"))
+                    .size(11.5)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+        }
+        for ix in &canon_indexes {
+            let name = s(ix, "name");
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new(format!("＋ {name}")).size(12.0),
+                ))
+                .clicked()
+            {
+                self.pd_add_material(
+                    st,
+                    json!({
+                        "kind": "ppt",
+                        "ref_kind": "module_index",
+                        "ref_id": s(ix, "id"),
+                        "title": name,
+                    }),
+                );
+            }
+        }
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new(tr("模块版本（点一行添加其最新正式版）"))
+                .size(12.0)
+                .strong()
+                .color(palette_color(TEXT_MAIN)),
+        );
+        ui.add_space(4.0);
+        let canon_modules = self.pd_canonical_modules(st).to_vec();
+        if canon_modules.is_empty() {
+            ui.label(
+                egui::RichText::new(tr("暂无可选模块"))
+                    .size(11.5)
+                    .color(palette_color(TEXT_WEAK)),
+            );
+        }
+        for md in &canon_modules {
+            let name = s(md, "name");
+            if ui
+                .add(egui::Button::new(
+                    egui::RichText::new(format!("＋ {name}")).size(12.0),
+                ))
+                .clicked()
+            {
+                // The material pins the module's latest
+                // active formal version at add time (the
+                // fixed form); the module detail read at
+                // click time is what names it.
+                match self.call_work("GET", &format!("/v1/modules/{}", s(md, "id")), None) {
+                    Ok(v) => {
+                        let versions = v
+                            .get("versions")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        match pd_latest_formal(&versions) {
+                            Some((vid, number)) => {
+                                self.pd_add_material(
+                                    st,
+                                    json!({
+                                        "kind": "ppt",
+                                        "ref_kind": "module_version",
+                                        "ref_id": vid,
+                                        "title": format!("{name} · {number}"),
+                                    }),
+                                );
+                            }
+                            None => self.msg = "该模块还没有正式版本".into(),
+                        }
+                    }
+                    Err(e) => self.msg = format!("读取模块失败：{e}"),
+                }
+            }
+        }
     }
 
     fn pd_add_pdf(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) {
@@ -2420,6 +2668,14 @@ pub(super) struct ProductDetailState {
     /// Material id armed for the two-step inline delete.
     pub(super) confirm_delete_material: Option<String>,
     pub(super) confirm_delete_product: bool,
+    /// Canonical material sources (line SR2-a): the
+    /// canonical index / module lists the add-material
+    /// panel offers beside the legacy deck / index lists,
+    /// read once per detail session (None = not read yet);
+    /// a detail reload voids them with the rest of the
+    /// session state.
+    pub(super) canonical_indexes: Option<Vec<Value>>,
+    pub(super) canonical_modules: Option<Vec<Value>>,
     /// Language switch (product face of the 三面统一
     /// caliber, user rulings 2026-12-04 01:09 + 22:58):
     /// the switched view's target language while one

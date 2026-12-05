@@ -5,6 +5,32 @@ use crate::auth::{new_id, now_ms};
 use crate::store::*;
 use rusqlite::params;
 
+/// The canonical product material reference kinds for
+/// ppt materials (line SR2-a): `module_index` (ref_id =
+/// a canonical module index id) and `module_version`
+/// (ref_id = a canonical module version id), beside the
+/// legacy forms `deck` (ref_id = a showroom entry id)
+/// and `index` (ref_id = a legacy index id). The
+/// materials table is an open (ref_kind, ref_id) shape,
+/// so the canonical forms need no schema change; legacy
+/// rows are never rewritten or migrated, and every
+/// reader keeps recognizing all four forms.
+pub const PRODUCT_REF_MODULE_INDEX: &str = "module_index";
+pub const PRODUCT_REF_MODULE_VERSION: &str = "module_version";
+
+/// One page of a canonical product material's presentation
+/// sequence (see `Store::product_material_pages`): the
+/// shared page entity the resolution landed on, the
+/// reference that carries it, and the version + language
+/// the resolution landed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductMaterialPage {
+    pub version_id: String,
+    pub language: String,
+    pub reference_id: String,
+    pub page_id: String,
+}
+
 impl Store {
     // ---------------- products (product module phase 1) ----------------
 
@@ -378,6 +404,91 @@ impl Store {
             )
             .map_err(db_err)?;
         self.get_product_material(&id)
+    }
+
+    /// The presentation page sequence of a canonical ppt
+    /// material, taken through the unified resolution chain
+    /// — the same chain the canonical index face reads
+    /// (line SR2-a):
+    /// - `module_index`: the index's main-branch head
+    ///   entries, resolved for `language` (per-language
+    ///   follow-latest; fixed entries through the
+    ///   consumption / recycle-bin chain), each resolved
+    ///   version's page group in the language that entry's
+    ///   resolution landed in, flattened in entry order;
+    /// - `module_version`: the version itself, resolved
+    ///   through the same chain `get_resolved_version`
+    ///   applies (consumption following; a chain ending on
+    ///   a trashed version lands on the module's latest
+    ///   active formal version), its page group in the
+    ///   language the unified language resolution lands in.
+    /// Returns None for the legacy forms (`deck` / `index`)
+    /// and the language-neutral kinds: those presentations
+    /// keep their standing paths, untouched. A canonical
+    /// target that no longer resolves (deleted index,
+    /// version with no surviving landing) yields an empty
+    /// sequence rather than an error — a material row
+    /// outlives its target the way a deck material outlives
+    /// its deck.
+    pub fn product_material_pages(
+        &self,
+        material: &ProductMaterialRec,
+        language: Option<&str>,
+    ) -> SResult<Option<Vec<ProductMaterialPage>>> {
+        match material.ref_kind.as_str() {
+            PRODUCT_REF_MODULE_INDEX => {
+                let Some(head) =
+                    self.get_module_index_branch_head(&material.ref_id, "main")?
+                else {
+                    return Ok(Some(Vec::new()));
+                };
+                let entries =
+                    self.read_module_index_entries_resolved_for_language(&head, language)?;
+                let mut pages = Vec::new();
+                for entry in &entries {
+                    let group_pages =
+                        crate::module_model::list_pages(&self.conn, &entry.version_id, &entry.language)
+                            .map_err(db_err)?;
+                    for page in group_pages {
+                        pages.push(ProductMaterialPage {
+                            version_id: entry.version_id.clone(),
+                            language: entry.language.clone(),
+                            reference_id: page.reference_id,
+                            page_id: page.id,
+                        });
+                    }
+                }
+                Ok(Some(pages))
+            }
+            PRODUCT_REF_MODULE_VERSION => {
+                let Some(version) = self.get_resolved_module_version(&material.ref_id)? else {
+                    return Ok(Some(Vec::new()));
+                };
+                let Some(content) = self.resolve_module_language_with_fallback(
+                    &version.id,
+                    language.unwrap_or(""),
+                    None,
+                )?
+                else {
+                    return Ok(Some(Vec::new()));
+                };
+                let group_pages =
+                    crate::module_model::list_pages(&self.conn, &version.id, &content.language)
+                        .map_err(db_err)?;
+                Ok(Some(
+                    group_pages
+                        .into_iter()
+                        .map(|page| ProductMaterialPage {
+                            version_id: version.id.clone(),
+                            language: content.language.clone(),
+                            reference_id: page.reference_id,
+                            page_id: page.id,
+                        })
+                        .collect(),
+                ))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn get_product_material(&self, id: &str) -> SResult<ProductMaterialRec> {
