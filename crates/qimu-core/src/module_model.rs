@@ -1832,6 +1832,35 @@ mod tests {
     }
 
     #[test]
+    fn imported_shared_page_ids_are_referenced_across_independent_module_versions() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO modules(id,name,description,created_ms) VALUES
+             ('import-a','Import A','',1),('import-b','Import B','',2)",
+            [],
+        ).unwrap();
+        let version_a = create_version(&conn, "import-a", VersionKind::Draft, None).unwrap();
+        let version_b = create_version(&conn, "import-b", VersionKind::Draft, None).unwrap();
+
+        let first = append_imported_page(
+            &mut conn, &version_a.id, "zh", "page-from-shared-store",
+            "blob-sha256", "Imported page", "Page summary",
+        ).unwrap();
+        let second = append_imported_page(
+            &mut conn, &version_b.id, "zh", "page-from-shared-store",
+            "blob-sha256", "Imported page", "Page summary",
+        ).unwrap();
+
+        assert_eq!(first.id, "page-from-shared-store");
+        assert_eq!(second.id, first.id, "canonical import must preserve the shared page entity id");
+        assert_ne!(first.reference_id, second.reference_id);
+        assert_ne!(first.group_id, second.group_id);
+        assert_eq!(first.content_hash, "blob-sha256");
+        assert_eq!(second.reference_count, 2);
+    }
+
+    #[test]
     fn deleting_one_language_collects_only_pages_without_other_references() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
