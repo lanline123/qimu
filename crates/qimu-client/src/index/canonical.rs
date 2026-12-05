@@ -3,7 +3,8 @@
 //! 读走 canonical resolved 读口（带 language 参数，线 A2），写走
 //! canonical commit 口（条目 ID 携带规则见线 O：调用方原样回传
 //! 读到的 entry_id）。策略标读存储条目的原 policy（解析读从不
-//! 改写 policy）；呈现语言切换只换呈现、永不写提交。
+//! 改写 policy）；呈现语言＝全局内容语言偏好（线 L2：本面无私有
+//! 呈现语言，工具栏是唯一切换口），切换只换呈现、永不写提交。
 //!
 //! 交互状态按《页面索引、页面引用操作与剪贴板机制设计规范》
 //! （2026-12-06）§三/§五：激活目标与锚点用共享状态层
@@ -150,6 +151,15 @@ pub(super) fn canonical_version_paste_row(version_id: &str, language: &str) -> V
         "policy_json": "{\"mode\":\"locked\"}",
         "entry_json": "{}",
     })
+}
+
+/// The landing language a pages read resolved to: the
+/// response's `language` is the ACTUAL display language (the
+/// requested preference walked through the base-language
+/// chain), as opposed to any group the version merely carries
+/// first in storage order (line L2 / audit G-11).
+pub(super) fn canonical_landing_language(pages: Option<&Value>) -> String {
+    pages.map(|p| s(p, "language")).unwrap_or_default()
 }
 
 /// Splice `new_rows` into `rows` at `at` (clamped to the
@@ -344,7 +354,6 @@ struct CanonicalCardData {
 enum CanonicalAction {
     SelectIndex(String),
     CreateIndex,
-    SetLang(String),
     OpenWorkFace,
     OpenHistoryList,
     OpenPinsFace,
@@ -391,15 +400,34 @@ impl App {
         )
     }
 
+    /// The language a newly created entry for `version_id`
+    /// lands in (spec SS6; line L2 / audit G-11): the version's
+    /// ACTUAL display language — the global content-language
+    /// preference resolved through the base-language chain by
+    /// the pages read. Empty when the preference chain resolves
+    /// to no group of this version at all; callers then fall
+    /// back to the version's first group as the creation record.
+    fn canonical_resolved_landing_language(&mut self, version_id: &str) -> String {
+        let pref = self.pref_lang();
+        if pref.is_empty() || version_id.is_empty() {
+            return String::new();
+        }
+        let resp = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-versions/{version_id}/pages?language={pref}"),
+                None,
+            )
+            .ok();
+        canonical_landing_language(resp.as_ref())
+    }
+
     /// Commit a full stored-entry set through the canonical
     /// commit door. Rows are built from stored entries verbatim
     /// (entry IDs ride along; the core keeps or mints them).
     fn canonical_commit_entries(&mut self, index_id: &str, rows: Vec<Value>, message: &str) -> bool {
         let branch = self.index.canonical_branch.clone();
-        let mut body = json!({ "message": message, "entries": rows });
-        if !self.index.canonical_lang.is_empty() {
-            body["language"] = json!(self.index.canonical_lang);
-        }
+        let body = json!({ "message": message, "entries": rows });
         match self.call_work(
             "POST",
             &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
@@ -547,7 +575,12 @@ impl App {
         actions: &mut Vec<CanonicalAction>,
     ) {
         let branch = self.index.canonical_branch.clone();
-        let lang = self.index.canonical_lang.clone();
+        // Presentation language is the global content-language
+        // preference (line L2 / spec SS2.2): this face holds no
+        // language of its own, so a toolbar switch lands here on
+        // the very next frame (before line L2 the face's private
+        // canonical_lang made the toolbar a no-op on this face).
+        let lang = self.pref_lang();
         let mut head_path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
         if !lang.is_empty() {
             head_path.push_str(&format!("?language={lang}"));
@@ -567,26 +600,15 @@ impl App {
             .map(|c| s(c, "id"))
             .unwrap_or_default();
 
-        // Presentation languages on offer: the union of stored
-        // and landed languages. Switching re-reads only.
-        let mut languages: Vec<String> = Vec::new();
-        for entry in stored_entries.iter().chain(resolved_entries.iter()) {
-            let l = s(entry, "language");
-            if !l.is_empty() && !languages.contains(&l) {
-                languages.push(l);
-            }
-        }
-        languages.sort();
         ui.horizontal(|ui| {
-            ui.label("呈现语言：");
-            if ui.selectable_label(lang.is_empty(), "默认").clicked() {
-                actions.push(CanonicalAction::SetLang(String::new()));
-            }
-            for l in &languages {
-                if ui.selectable_label(lang == *l, l.clone()).clicked() {
-                    actions.push(CanonicalAction::SetLang(l.clone()));
-                }
-            }
+            // The presentation language is the global preference
+            // (line L2): named here for orientation, switched only
+            // from the toolbar — this face offers no switch
+            // of its own.
+            ui.label(format!(
+                "呈现语言：{}（全局偏好）",
+                if lang.is_empty() { "默认".to_string() } else { lang.clone() }
+            ));
             ui.add_space(12.0);
             ui.label(format!("分支 {branch}"));
             if !head_commit_id.is_empty() {
@@ -1014,7 +1036,7 @@ impl App {
         actions: &mut Vec<CanonicalAction>,
     ) {
         let branch = self.index.canonical_branch.clone();
-        let lang = self.index.canonical_lang.clone();
+        let lang = self.pref_lang();
         let open = self.index.canonical_history.clone().unwrap_or_default();
         if open.is_empty() {
             let commits = self
@@ -1100,7 +1122,7 @@ impl App {
         module_names: &std::collections::HashMap<String, String>,
         actions: &mut Vec<CanonicalAction>,
     ) {
-        let lang = self.index.canonical_lang.clone();
+        let lang = self.pref_lang();
         let mut path = format!("/v1/module-indexes/{index_id}/pins");
         if !lang.is_empty() {
             path.push_str(&format!("?language={lang}"));
@@ -1179,9 +1201,16 @@ impl App {
     /// refetched for action application.
     fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
         let branch = self.index.canonical_branch.clone();
-        let head = self
-            .call_work("GET", &format!("/v1/module-indexes/{index_id}/branches/{branch}"), None)
-            .ok();
+        // The resolved half answers in the presentation language
+        // (the global preference, line L2), so acts that read it
+        // — the policy toggle above all — act on what
+        // the user actually sees (ruling 2026-12-06 00:18).
+        let lang = self.pref_lang();
+        let mut path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+        if !lang.is_empty() {
+            path.push_str(&format!("?language={lang}"));
+        }
+        let head = self.call_work("GET", &path, None).ok();
         (
             head.as_ref()
                 .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
@@ -1237,11 +1266,6 @@ impl App {
                             Err(e) => self.msg = format!("创建索引失败：{e}"),
                         }
                     }
-                }
-                CanonicalAction::SetLang(language) => {
-                    // Presentation only: a language switch never
-                    // writes a commit.
-                    self.index.canonical_lang = language;
                 }
                 CanonicalAction::OpenWorkFace => {
                     self.index.canonical_history = None;
@@ -1390,10 +1414,21 @@ impl App {
                             skipped.push(module_id);
                             continue;
                         };
-                        let language = if !self.index.canonical_lang.is_empty() {
-                            self.index.canonical_lang.clone()
-                        } else {
-                            self.call_work("GET", &format!("/v1/module-versions/{latest}"), None)
+                        // The landing language is the target
+                        // version's ACTUAL display language: the
+                        // global preference resolved through the
+                        // base-language chain by the pages read
+                        // (spec SS6; line L2 / audit G-11) —
+                        // never the version's storage-order first
+                        // group. Only when the preference chain
+                        // resolves to no group at all does the
+                        // first group remain, as the creation
+                        // record of an otherwise unpresentable
+                        // version.
+                        let mut language = self.canonical_resolved_landing_language(&latest);
+                        if language.is_empty() {
+                            language = self
+                                .call_work("GET", &format!("/v1/module-versions/{latest}"), None)
                                 .ok()
                                 .and_then(|v| {
                                     v.get("languages")
@@ -1401,8 +1436,8 @@ impl App {
                                         .and_then(|ls| ls.first())
                                         .map(|l| s(l, "language"))
                                 })
-                                .unwrap_or_default()
-                        };
+                                .unwrap_or_default();
+                        }
                         if language.is_empty() {
                             skipped.push(module_id);
                             continue;
@@ -1729,10 +1764,17 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        let language = if !self.index.canonical_lang.is_empty()
-            && languages.iter().any(|l| l == &self.index.canonical_lang)
-        {
-            self.index.canonical_lang.clone()
+        // The pasted entry's language is the pinned version's
+        // ACTUAL display language under the global preference,
+        // resolved through the base chain (line L2 / audit
+        // G-11) — not a face-private language and not the
+        // storage-order first group; the first group remains
+        // only when the preference chain resolves to no group at
+        // all. The SS4.5 payload semantics are untouched; only
+        // the language source moved.
+        let resolved_language = self.canonical_resolved_landing_language(&version_id);
+        let language = if !resolved_language.is_empty() {
+            resolved_language
         } else {
             languages.first().cloned().unwrap_or_default()
         };
@@ -2148,6 +2190,21 @@ mod tests {
         let at_older = canonical_landing_entry(&versions, "v1", "zh").unwrap();
         assert_eq!(s(&at_older, "policy_json"), "{\"mode\":\"locked\"}");
         assert!(canonical_landing_entry(&versions, "v3", "zh").is_none(), "drafts are never a landing (fixed-purity)");
+    }
+
+    #[test]
+    fn landing_language_is_the_resolved_actual_language() {
+        // Line L2 / audit G-11 + spec SS6: a new entry lands in
+        // the language the pages read RESOLVED to (the global
+        // preference walked through the base chain — here
+        // English was requested and the read fell back to
+        // Chinese), never a storage-order first group the caller
+        // might have at hand.
+        let fell_back = json!({ "requested_language": "en", "language": "zh", "fallback": true, "pages": [] });
+        assert_eq!(canonical_landing_language(Some(&fell_back)), "zh");
+        let direct = json!({ "requested_language": "en", "language": "en", "fallback": false, "pages": [] });
+        assert_eq!(canonical_landing_language(Some(&direct)), "en");
+        assert_eq!(canonical_landing_language(None), "");
     }
 
     #[test]

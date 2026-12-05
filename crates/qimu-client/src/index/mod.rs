@@ -48,10 +48,11 @@ pub(super) struct IndexState {
     pub(super) canonical_selected_id: Option<String>,
     /// Branch the canonical surface works on.
     pub(super) canonical_branch: String,
-    /// Presentation language of the canonical surface ("" = each
-    /// entry's stored language / the base order). Switching it
-    /// only re-reads; it never commits.
-    pub(super) canonical_lang: String,
+    // No face-private presentation language (line L2 / language
+    // spec 2026-12-06 SS2.2): the canonical surface presents in
+    // the global content-language preference (App::pref_lang)
+    // like every other canonical face; the toolbar is its only
+    // switch.
     /// Name draft for creating a canonical index.
     pub(super) canonical_new_name: String,
     /// The historical commit open in the canonical history face
@@ -94,7 +95,6 @@ impl Default for IndexState {
             canonical_workspace: false,
             canonical_selected_id: None,
             canonical_branch: "main".to_string(),
-            canonical_lang: String::new(),
             canonical_new_name: String::new(),
             canonical_history: None,
             canonical_pins_open: false,

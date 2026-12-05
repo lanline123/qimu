@@ -821,6 +821,56 @@ mod tests {
     }
 
     #[test]
+    fn index_branch_read_reports_entries_in_the_requested_language() {
+        // Line L2 / audit G-07 at the seam the #20.1.1 face
+        // consumes: the branch read's resolved entries report
+        // the language the presentation lands in for the
+        // requested language -- for a FIXED entry too (before
+        // line L2 a fixed entry reported its stored language
+        // verbatim, so an English read of a Chinese-stored pin
+        // still claimed Chinese while its pages were English).
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Entry language module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+        let draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_id = draft["id"].as_str().unwrap();
+        call(&local, "POST", &["v1","module-versions",draft_id,"languages"], "", json!({"language":"zh"}));
+        call(&local, "POST", &["v1","module-versions",draft_id,"languages"], "", json!({"language":"en"}));
+        call(&local, "POST", &["v1","module-versions",draft_id,"pages"], "", json!({
+            "language":"zh","content_hash":"zh-hash","title":"Chinese page","description":""
+        }));
+        call(&local, "POST", &["v1","module-versions",draft_id,"pages"], "", json!({
+            "language":"en","content_hash":"en-hash","title":"English page","description":""
+        }));
+        let formal = call(&local, "POST", &["v1","module-versions",draft_id,"formalize"], "", json!({"increment":"patch"}))["version"].clone();
+        let formal_id = formal["id"].as_str().unwrap();
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Entry language index","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap();
+        // A fixed entry stored against Chinese.
+        call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
+            "message":"pin","entries":[{
+                "version_id":formal_id,"language":"zh","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"
+            }]
+        }));
+        // An English read reports the pinned version's English
+        // landing, not the stored Chinese; the stored half of
+        // the response keeps the stored truth verbatim.
+        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "language=en", json!({}));
+        assert_eq!(head["entries"][0]["language"], "en");
+        assert_eq!(head["stored_entries"][0]["language"], "zh");
+        // A Chinese read reports Chinese.
+        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "language=zh", json!({}));
+        assert_eq!(head["entries"][0]["language"], "zh");
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn local_index_reads_resolve_latest_and_consumed_versions() {
         let root = root();
         let local = LocalStore::open(&root).unwrap();

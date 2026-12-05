@@ -630,14 +630,28 @@ impl App {
     /// the payload may carry a `names` map (lang code ->
     /// name, present only for languages that have one);
     /// resolution walks the context language's slot first,
-    /// then the global preference's slot (the priority
-    /// list's head), and falls back to the scalar base
+    /// then the global preference's slot (the
+    /// content-language preference), and falls back to the scalar base
     /// field — the object's standing name — when neither
     /// slot carries a name. `lang` None means the surface
     /// has no switched context: the preference slot and
     /// the base field decide, in that order.
+    ///
+    /// The fallback slot follows the PREFERENCE, not the
+    /// base-language chain and not the content list's head
+    /// (line L2, closing line L1's leftover): a name is read
+    /// in the language the user asked to read -- the
+    /// preference is the system's one requested language --
+    /// while the base chain is the fallback order for
+    /// version page-group resolution (spec SS3), a mechanism
+    /// name maps do not participate in (and whose order the
+    /// client draw seats do not hold). Before line L1 the
+    /// list head WAS the preference, so the old call read
+    /// correctly by accident; with the preference its own
+    /// setting, the list head is just a list position and
+    /// must not steer names.
     pub(crate) fn obj_name(&self, item: &Value, base_field: &str, lang: Option<&str>) -> String {
-        obj_name_resolved(item, base_field, lang, &self.lang_priority_codes())
+        obj_name_resolved(item, base_field, lang, &[self.pref_lang()])
     }
 
     /// The #105 entry default (language priority, user

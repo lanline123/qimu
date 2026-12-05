@@ -1836,10 +1836,11 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
 /// Read a commit's entries with every version reference resolved to
 /// the version that is live *now* (handover \§8), for both branch-head
 /// reads and historical-commit reads. This form requests no display
-/// language and walks no base-language order: each follow-latest
-/// entry resolves in its own stored language. Callers reading for a
-/// specific display language use
-/// `read_index_entries_resolved_for_language`.
+/// language and supplies no base-language order, so the resolved
+/// read's last-resort tiebreak (the entry's stored language) is what
+/// steers it; callers reading for a display language use
+/// `read_index_entries_resolved_for_language`, whose chain is
+/// requested language, then the base-language order (line L2).
 pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqlite::Result<Vec<ModuleIndexEntry>> {
     read_index_entries_resolved_for_language(conn, commit_id, None, &[])
 }
@@ -1852,13 +1853,19 @@ pub fn read_index_entries_resolved(conn: &Connection, commit_id: &str) -> rusqli
 /// - follow-latest entries resolve per language
 ///   (`latest_active_formal_version_for_language`, ruling 2026-12-06
 ///   00:09). The language a read is for is the caller's
-///   `requested_language` when given, else the entry's stored
-///   language, else the head of `base_languages`; the returned
-///   entry's language reports the language the resolution actually
-///   landed in. If no active formal version carries any candidate
-///   language, the entry falls back to the stored ID's tombstone
-///   chain, so the reference still lands on a live version instead
-///   of dangling;
+///   `requested_language` when given, else the head of
+///   `base_languages` (language spec 2026-12-06 \§三; line L2 /
+///   audit G-07: the entry's stored language is NOT a resolution
+///   source \— it is consulted only when neither a requested
+///   language nor any base order exists, the order-less read form,
+///   and otherwise survives only as the reported language when no
+///   language group resolves at all); the returned entry's language
+///   reports the language the resolution actually landed in. Fixed
+///   entries report through the same `resolve_language` walk the
+///   pin board read performs, so the two faces agree. If no active
+///   formal version carries any candidate language, the entry falls
+///   back to the stored ID's tombstone chain, so the reference
+///   still lands on a live version instead of dangling;
 /// - a chain that ends on a version in the recycle bin (or one
 ///   already purged from it) lands on the module's latest active
 ///   formal version: trashed versions count as gone for resolution
@@ -1892,20 +1899,23 @@ pub fn read_index_entries_resolved_for_language(
     let mut resolved_entries = Vec::with_capacity(rows.len());
     for (module_id, version_id, language, policy_json, entry_json) in rows {
         let is_latest = entry_policy_is_latest(&policy_json);
-        // The language this read is for: the caller's request first,
-        // then the entry's stored language, then the head of the
-        // base-language order.
+        // The language this read is for (language spec \§三;
+        // line L2 / audit G-07): the caller's request first, then
+        // the head of the base-language order. The entry's stored
+        // language is not a resolution source \— it remains only
+        // as the tiebreak of the order-less read form (no request
+        // and no base order at all), where nothing else can steer.
         let effective_language = requested_language
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
             .or_else(|| {
-                let stored = language.trim().to_ascii_lowercase();
-                if stored.is_empty() { None } else { Some(stored) }
-            })
-            .or_else(|| {
                 base_languages.first()
                     .map(|value| value.trim().to_ascii_lowercase())
                     .filter(|value| !value.is_empty())
+            })
+            .or_else(|| {
+                let stored = language.trim().to_ascii_lowercase();
+                if stored.is_empty() { None } else { Some(stored) }
             })
             .unwrap_or_default();
         let mut resolved_language: Option<String> = None;
@@ -1940,7 +1950,16 @@ pub fn read_index_entries_resolved_for_language(
                     .unwrap_or_else(|| language.clone()),
             }
         } else {
-            language.clone()
+            // A fixed entry reports the language the presentation
+            // actually lands in for its resolved version \— the
+            // same `resolve_language` walk the pin board read
+            // performs (line L2 / audit G-07), never the stored
+            // language verbatim. The stored language remains only
+            // as the report when the version carries no resolvable
+            // group at all.
+            resolve_language(conn, &resolved_id, &effective_language, base_languages)?
+                .map(|content| content.language)
+                .unwrap_or_else(|| language.clone())
         };
         let resolved_entry_json = if resolved_id == version_id && out_language == language {
             entry_json
@@ -2077,17 +2096,22 @@ pub fn read_index_pins_resolved_for_language(
     let Some(set) = list_index_pins(conn, index_id)? else { return Ok(Vec::new()); };
     let mut resolved_entries = Vec::with_capacity(set.pins.len());
     for pin in &set.pins {
+        // The same chain as the working face's resolved read
+        // (line L2 / audit G-07): the caller's request, then the
+        // base-language order's head; the pin's frozen language is
+        // only the order-less tiebreak, and the report below still
+        // falls back to it when nothing resolves.
         let effective_language = requested_language
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty())
             .or_else(|| {
-                let stored = pin.language.trim().to_ascii_lowercase();
-                if stored.is_empty() { None } else { Some(stored) }
-            })
-            .or_else(|| {
                 base_languages.first()
                     .map(|value| value.trim().to_ascii_lowercase())
                     .filter(|value| !value.is_empty())
+            })
+            .or_else(|| {
+                let stored = pin.language.trim().to_ascii_lowercase();
+                if stored.is_empty() { None } else { Some(stored) }
             })
             .unwrap_or_default();
         let chained_id = resolve_version_id(conn, &pin.version_id)?;
@@ -4655,6 +4679,80 @@ mod tests {
         let resolved = read_index_entries_resolved_for_language(&conn, &commit, None, &["ja".to_string(), "zh".to_string()]).unwrap();
         assert_eq!(resolved[0].version_id, "v200");
         assert_eq!(resolved[0].language, "ja");
+    }
+
+    #[test]
+    fn stored_language_does_not_steer_resolved_reads_when_a_base_order_exists() {
+        // Line L2 / audit G-07: once a requested language or a
+        // base order names the read's language, the entry's
+        // stored language is not a resolution source.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        add_language_group(&conn, "v100", "ja");
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        add_language_group(&conn, "v200", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "v100".into(),
+                language: "ja".into(),
+                policy_json: r#"{\"mode\":\"latest\"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        // No requested language, base order headed by Chinese:
+        // the read resolves the Chinese latest (2.0.0) \— the
+        // stored Japanese must not steer it to the Japanese
+        // carrier (1.0.0).
+        let resolved = read_index_entries_resolved_for_language(&conn, &commit, None, &["zh".to_string()]).unwrap();
+        assert_eq!(resolved[0].version_id, "v200");
+        assert_eq!(resolved[0].language, "zh");
+        // An explicit request still wins over the base order.
+        let resolved = read_index_entries_resolved_for_language(&conn, &commit, Some("ja"), &["zh".to_string()]).unwrap();
+        assert_eq!(resolved[0].version_id, "v100");
+        assert_eq!(resolved[0].language, "ja");
+    }
+
+    #[test]
+    fn fixed_entries_report_the_language_the_presentation_lands_in() {
+        // Line L2 / audit G-07: a fixed entry's reported language
+        // is the `resolve_language` landing for its pinned version
+        // under the requested language \— the same report the pin
+        // board read gives \— not the stored language verbatim.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        add_language_group(&conn, "v100", "en");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "v100".into(),
+                language: "zh".into(),
+                policy_json: r#"{\"mode\":\"locked\"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        // Stored Chinese, requested English: the pinned version
+        // carries English, so the entry reports English (before
+        // line L2 it reported the stored Chinese).
+        let resolved = read_index_entries_resolved_for_language(&conn, &commit, Some("en"), &[]).unwrap();
+        assert_eq!(resolved[0].version_id, "v100");
+        assert_eq!(resolved[0].language, "en");
+        // Requested Japanese exists nowhere on the version: the
+        // base order lands the report on Chinese, exactly as the
+        // pin board read of the same index reports it.
+        let resolved = read_index_entries_resolved_for_language(&conn, &commit, Some("ja"), &["zh".to_string()]).unwrap();
+        assert_eq!(resolved[0].language, "zh");
+        set_index_pins(&mut conn, &index_id, &commit, &["zh".to_string()]).unwrap();
+        let pins = read_index_pins_resolved_for_language(&conn, &index_id, Some("ja"), &["zh".to_string()]).unwrap();
+        assert_eq!(pins[0].language, "zh");
+        let pins = read_index_pins_resolved_for_language(&conn, &index_id, Some("en"), &[]).unwrap();
+        assert_eq!(pins[0].language, "en");
     }
 
     #[test]

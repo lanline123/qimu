@@ -120,7 +120,6 @@ pub(crate) enum CanonicalDialog {
 /// borrows the frame, the store work runs after).
 pub(crate) enum CanonicalAct {
     SelectVersion(String),
-    SelectLanguage(String),
     CreateDraft,
     Formalize {
         version_id: String,
@@ -215,7 +214,10 @@ pub(crate) struct CanonicalUnit {
     /// Recycle-bin versions of this module.
     pub trashed: Vec<CanonicalVersion>,
     pub selected_version: Option<String>,
-    pub selected_language: Option<String>,
+    // No per-instance presentation language (line L2 / spec
+    // SS2.2): the shown group is whatever the global
+    // content-language preference resolves to for the selected
+    // version; `pages_language` records that landing.
     /// Pages of the selected version's shown language group.
     pub pages: Vec<CanonicalPage>,
     /// The language the pages read actually resolved to
@@ -266,7 +268,6 @@ impl CanonicalUnit {
             versions: Vec::new(),
             trashed: Vec::new(),
             selected_version: None,
-            selected_language: None,
             pages: Vec::new(),
             pages_language: String::new(),
             pages_fallback: false,
@@ -303,14 +304,6 @@ impl CanonicalUnit {
         if let Some(id) = &old.selected_version {
             if self.versions.iter().any(|v| &v.id == id) {
                 self.selected_version = Some(id.clone());
-            }
-        }
-        if let Some(lang) = &old.selected_language {
-            if self
-                .selected()
-                .is_some_and(|v| v.languages.iter().any(|l| &l.language == lang))
-            {
-                self.selected_language = Some(lang.clone());
             }
         }
         self.dialog = match &old.dialog {
@@ -586,7 +579,6 @@ impl App {
             versions,
             trashed,
             selected_version: None,
-            selected_language: None,
             pages: Vec::new(),
             pages_language: String::new(),
             pages_fallback: false,
@@ -616,22 +608,29 @@ impl App {
 
     /// (Re)read the shown version's pages: counts for every
     /// language group of the version, rows for the shown one.
-    /// The read asks for the selected language (or the global
-    /// priority language when none is selected yet) and the
-    /// route resolves it along the base-language chain.
+    /// The read asks for the global content-language preference
+    /// (line L2 / spec SS2.2 — this face keeps no language
+    /// of its own) and the route resolves it along the
+    /// base-language chain; the version's first group remains
+    /// only as the last resort when no preference is known.
     fn fill_canonical_pages(&mut self, cu: &mut CanonicalUnit) {
         let Some(version) = cu.selected().cloned() else {
             cu.pages.clear();
             cu.page_counts.clear();
             return;
         };
-        let requested = cu
-            .selected_language
-            .clone()
-            .filter(|l| version.languages.iter().any(|g| &g.language == l))
-            .or_else(|| self.lang_priority_codes().into_iter().next())
-            .or_else(|| version.languages.first().map(|g| g.language.clone()))
-            .unwrap_or_default();
+        let requested = {
+            let pref = self.pref_lang();
+            if !pref.is_empty() {
+                pref
+            } else {
+                version
+                    .languages
+                    .first()
+                    .map(|g| g.language.clone())
+                    .unwrap_or_default()
+            }
+        };
         cu.page_counts.clear();
         cu.pages.clear();
         cu.pages_language.clear();
@@ -670,9 +669,6 @@ impl App {
                 cu.pages_language = resolved;
                 cu.pages_fallback = fallback;
             }
-        }
-        if !cu.pages_language.is_empty() {
-            cu.selected_language = Some(cu.pages_language.clone());
         }
     }
 
@@ -746,14 +742,7 @@ impl App {
                 CanonicalAct::SelectVersion(version_id) => {
                     if let Some(cu) = &mut st.canonical {
                         cu.selected_version = Some(version_id);
-                        cu.selected_language = None;
                         cu.dialog = None;
-                    }
-                    Ok(None)
-                }
-                CanonicalAct::SelectLanguage(language) => {
-                    if let Some(cu) = &mut st.canonical {
-                        cu.selected_language = Some(language);
                     }
                     Ok(None)
                 }
@@ -2026,9 +2015,11 @@ impl App {
                 } else {
                     egui::RichText::new(text)
                 };
-                if ui.button(rich).clicked() {
-                    acts.push(CanonicalAct::SelectLanguage(lang));
-                }
+                // Orientation only (line L2): the shown group
+                // is the global preference's resolution for this
+                // version — switched from the toolbar,
+                // never per module instance.
+                ui.label(rich);
             }
         });
         if cu.pages_fallback {
