@@ -241,4 +241,175 @@ impl App {
         }
     }
 
+    /// The merge drop confirmation (user ruling
+    /// 2026-12-05 16:19): while a drop stands parked in
+    /// `w.merge_confirm`, paint the choice — the plain
+    /// merge always, the 「简单绑定」 combo only when
+    /// the drop-time probe found the pair eligible —
+    /// and run exactly what the user picks. Rendered
+    /// from content_wall every frame until it resolves.
+    pub(crate) fn merge_confirm_ui(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
+        let Some(mc) = w.merge_confirm.clone() else {
+            return;
+        };
+        let src_name = self.unit_name(&mc.source);
+        let tgt_name = self.unit_name(&mc.target);
+        let mut choice: Option<bool> = None;
+        let mut cancel = false;
+        egui::Window::new(tr("合并"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ui.ctx(), |ui| {
+                ui.label(craft_i18n::fmt(
+                    tr("将《{source}》并入《{target}》？"),
+                    &[("source", &src_name), ("target", &tgt_name)],
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button(tr("合并")).clicked() {
+                        choice = Some(false);
+                    }
+                    if mc.simple_number.is_some() && ui.button(tr("简单绑定")).clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button(tr("取消")).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            w.merge_confirm = None;
+        } else if let Some(simple) = choice {
+            w.merge_confirm = None;
+            if simple {
+                self.card_drag_simple_bind(&mc.source, &mc.target, w);
+            } else {
+                self.card_drag_merge(&mc.source, &mc.target, w);
+            }
+        }
+    }
+
+    /// Perform the 「简单绑定」 combo (user ruling
+    /// 2026-12-05 16:19): the merge's twin — the same
+    /// drop, run through the combo route: the source's
+    /// single version moves in as a draft, formalizes
+    /// straight onto the target set's number and joins
+    /// the set, in one store transaction. The undo
+    /// capture mirrors the merge's, plus the published
+    /// row's id and the anchor it joined through, so
+    /// ONE Ctrl+Z rolls the whole chain back.
+    pub(crate) fn card_drag_simple_bind(&mut self, source: &str, target: &str, w: &mut WallState) {
+        if !self.need_identity_local("简单绑定") {
+            return;
+        }
+        let target_name = self.unit_name(target);
+        let undo_snap = self
+            .local
+            .as_ref()
+            .and_then(|l| l.undo_snapshot_unit(source));
+        let resp = self.call_work(
+            "POST",
+            &format!("/v1/units/{target}/merge-simple-bind"),
+            Some(json!({ "source_id": source })),
+        );
+        match resp {
+            Ok(v) => {
+                if let (Some(local), Some(src_snap)) = (self.local.clone(), undo_snap) {
+                    let created_ids: Vec<String> = v
+                        .get("versions")
+                        .and_then(|vs| vs.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|ver| s(ver, "id"))
+                                .filter(|id| !id.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let published_id = v
+                        .get("published")
+                        .map(|p| s(p, "id"))
+                        .unwrap_or_default();
+                    let anchor_id = v
+                        .get("info")
+                        .map(|i| s(i, "anchor_version_id"))
+                        .unwrap_or_default();
+                    let mut created_snaps: Vec<_> = created_ids
+                        .iter()
+                        .filter_map(|id| local.undo_snapshot_version(id))
+                        .collect();
+                    // The combo published the moved row
+                    // after the merge leg: the undo image
+                    // must name the MERGE's after-image
+                    // (the draft the merge left), not the
+                    // published state the snapshot just
+                    // read — the merge undo/redo pair
+                    // guards on and replays the draft
+                    // image, and the combo undo restores
+                    // the row to it before running. The
+                    // matched publish changed exactly the
+                    // number and the status on this row
+                    // (no note is passed, so its note is
+                    // kept), which makes this adjustment
+                    // exact.
+                    if let Some(snap) =
+                        created_snaps.iter_mut().find(|r| r.id == published_id)
+                    {
+                        snap.semver.clear();
+                        snap.major = 0;
+                        snap.minor = 0;
+                        snap.patch = 0;
+                        snap.status = "draft".to_string();
+                    }
+                    let created_rend_ids: Vec<String> = v
+                        .get("renditions")
+                        .and_then(|rs| rs.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .map(|rend| s(rend, "id"))
+                                .filter(|id| !id.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let created_rends: Vec<_> = created_rend_ids
+                        .iter()
+                        .filter_map(|id| local.undo_snapshot_rendition(id))
+                        .collect();
+                    let rebinds: MergeRebinds = v
+                        .get("rebinds")
+                        .and_then(|r| serde_json::from_value(r.clone()).ok())
+                        .unwrap_or_default();
+                    if !created_ids.is_empty()
+                        && created_snaps.len() == created_ids.len()
+                        && created_rends.len() == created_rend_ids.len()
+                        && !published_id.is_empty()
+                        && !anchor_id.is_empty()
+                    {
+                        self.push_undo(
+                            format!("简单绑定到《{target_name}》"),
+                            UndoAction::SimpleBind {
+                                target_id: target.to_string(),
+                                source: src_snap,
+                                created: created_snaps,
+                                created_renditions: created_rends,
+                                rebinds,
+                                published_version_id: published_id,
+                                anchor_version_id: anchor_id,
+                            },
+                        );
+                    }
+                }
+                self.msg = craft_i18n::fmt(
+                    tr("已简单绑定到《{target}》"),
+                    &[("target", &target_name)],
+                );
+                w.multi.retain(|id| id != source);
+                if w.selected.as_deref() == Some(source) {
+                    w.selected = None;
+                }
+                self.changed(Change::Units);
+            }
+            Err(e) => self.msg = format!("简单绑定失败：{e}"),
+        }
+    }
+
 }

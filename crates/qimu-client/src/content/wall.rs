@@ -1073,6 +1073,9 @@ impl App {
             // folder tree, which renders before this panel and
             // cleared the press.
             self.card_drag_resolve(ui, w);
+            // The parked merge drop confirmation, while
+            // one stands (see card_drag_resolve's drop).
+            self.merge_confirm_ui(ui, w);
             // Click-to-pin seam: the drag's seam, pinned by a
             // clean click in a card gap. The bands come from
             // this frame's card geometry; the blank-click
@@ -1468,7 +1471,30 @@ impl App {
             match target {
                 Some(Drop::Merge(tid)) => {
                     let src = press.ids[0].clone();
-                    self.card_drag_merge(&src, &tid, w);
+                    // Drop confirmation (user ruling
+                    // 2026-12-05 16:19): the drop no
+                    // longer merges on release — it parks
+                    // the pair and the confirmation offers
+                    // the plain merge, plus the 「简单绑定」
+                    // combo when the eligibility probe
+                    // (run once, here) finds the pair
+                    // eligible. Nothing executes until the
+                    // user picks.
+                    let info = self
+                        .call_work(
+                            "POST",
+                            &format!("/v1/units/{tid}/simple-bind-check"),
+                            Some(json!({ "source_id": src })),
+                        )
+                        .ok()
+                        .and_then(|v| {
+                            v.get("info").filter(|i| !i.is_null()).map(|i| s(i, "number"))
+                        });
+                    w.merge_confirm = Some(MergeConfirm {
+                        source: src,
+                        target: tid,
+                        simple_number: info,
+                    });
                 }
                 Some(Drop::Seam(folder, before)) => {
                     self.card_drag_move(press.ids.clone(), folder, before);

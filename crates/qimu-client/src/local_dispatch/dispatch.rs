@@ -744,6 +744,54 @@ impl LocalStore {
                         "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
                     }))
                 }
+                ("POST", ["v1", "units", id, "simple-bind-check"]) => {
+                    // 「简单绑定」 eligibility probe (user
+                    // ruling 2026-12-05 16:19): the #30
+                    // drop confirmation asks, before it
+                    // renders, whether the combo may be
+                    // offered beside the plain merge for
+                    // this (target, source) pair. Read-only;
+                    // the combo itself re-checks inside
+                    // its own transaction.
+                    let store = self.store.lock().unwrap();
+                    let info = store.simple_bind_check(
+                        id,
+                        &str_field(&body, "source_id").unwrap_or_default(),
+                    );
+                    Ok(json!({
+                        "eligible": info.is_some(),
+                        "info": serde_json::to_value(&info).unwrap_or(Value::Null)
+                    }))
+                }
+                ("POST", ["v1", "units", id, "merge-simple-bind"]) => {
+                    // 「简单绑定」 combo (user ruling
+                    // 2026-12-05 16:19): merge + formalize
+                    // + set-join in one explicit action —
+                    // the source's single version moves in
+                    // as a draft, formalizes straight onto
+                    // the target set's number and joins the
+                    // set, under one transaction in the
+                    // store. The response mirrors the
+                    // merge arm's (versions / renditions /
+                    // rebinds, for the undo capture) plus
+                    // the published row and the anchor it
+                    // joined through, which the composite
+                    // undo entry also carries. Local-
+                    // dispatch only, like the merge arms.
+                    let store = self.store.lock().unwrap();
+                    let (info, vers, rends, rebinds, published) = store.merge_simple_bind(
+                        id,
+                        &str_field(&body, "source_id").unwrap_or_default(),
+                        &self.owner.display_name,
+                    )?;
+                    Ok(json!({
+                        "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
+                        "renditions": serde_json::to_value(&rends).unwrap_or(Value::Null),
+                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null),
+                        "published": serde_json::to_value(&published).unwrap_or(Value::Null),
+                        "info": serde_json::to_value(&info).unwrap_or(Value::Null)
+                    }))
+                }
                 ("POST", ["v1", "units", id, "split-out-line"]) => {
                     // Split one language line out of this
                     // unit into a NEW unit of its own (user

@@ -1092,3 +1092,7 @@
 	基准语言表新增：{langs}，已排在末尾	New in the base-language table: {langs}, added at the end
 	正在读取…	Loading…
 	条目引用的版本集合按此序取基准版本：第 1 位最优先；呈现语言在集合里没有版本时，回落显示基准版本并标缺译。与内容语言优先级分开，互不影响。拖动行排序，松手即保存。	A binding set's base version is its member earliest in this order; when the shown language has no member in the set, the base version is shown with a missing-translation mark. Separate from the content-language priority — neither affects the other. Drag rows to reorder; releasing saves.
+	简单绑定	Simple bind
+	合并	Merge
+	将《{source}》并入《{target}》？	Merge “{source}” into “{target}”?
+	已简单绑定到《{target}》	Merged and bound into “{target}”

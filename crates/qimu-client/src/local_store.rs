@@ -1065,6 +1065,52 @@ impl LocalStore {
         store.redo_merge_into_target(source, created, created_renditions, rebinds)
     }
 
+    /// 「简单绑定」 combo undo/redo (user ruling
+    /// 2026-12-05 16:19): one Ctrl+Z rolls the whole
+    /// chain back — the formalize is unwound to the
+    /// merge's draft after-image and the merge undo
+    /// proper follows; the redo re-applies the merge
+    /// and formalizes again onto the anchor's number.
+    pub fn undo_simple_bind(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
+        published_version_id: &str,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.undo_simple_bind(
+            source,
+            created,
+            created_renditions,
+            rebinds,
+            published_version_id,
+        )
+    }
+
+    pub fn redo_simple_bind(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
+        published_version_id: &str,
+        anchor_version_id: &str,
+        author: &str,
+    ) -> Result<(), String> {
+        let store = self.store.lock().unwrap();
+        store.redo_simple_bind(
+            source,
+            created,
+            created_renditions,
+            rebinds,
+            published_version_id,
+            anchor_version_id,
+            author,
+        )
+    }
+
     /// Language-line split-out (user ruling 2026-12-03):
     /// the undo dissolves the split-out module and returns
     /// every moved version, record and reference to the

@@ -983,6 +983,56 @@ impl App {
                 }
                 None => Err("本地库不可用".into()),
             },
+            UndoAction::SimpleBind {
+                target_id,
+                source,
+                created,
+                created_renditions,
+                rebinds,
+                published_version_id,
+                anchor_version_id,
+            } => match &self.local {
+                Some(local) => {
+                    // Redo capture: the undo entry itself
+                    // names the combo's whole product (the
+                    // merge's images plus the formalize's
+                    // two ids), so no fresh grab is taken —
+                    // the redo re-applies the recorded
+                    // chain under the core's own guards.
+                    let redo = RedoEntry {
+                        label: label.clone(),
+                        action: RedoAction::SimpleBind {
+                            target_id: target_id.clone(),
+                            source: source.clone(),
+                            created: created.clone(),
+                            created_renditions: created_renditions.clone(),
+                            rebinds: rebinds.clone(),
+                            published_version_id: published_version_id.clone(),
+                            anchor_version_id: anchor_version_id.clone(),
+                        },
+                    };
+                    match local.undo_simple_bind(
+                        &source,
+                        &created,
+                        &created_renditions,
+                        &rebinds,
+                        &published_version_id,
+                    ) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == target_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], Some(redo)))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
             UndoAction::SplitOutLine { record } => match &self.local {
                 Some(local) => {
                     // Redo capture: the record itself names
@@ -2001,6 +2051,56 @@ impl App {
                         }
                     });
                     match local.redo_merge_into_target(&source, &created, &created_renditions, &rebinds) {
+                        Ok(()) => {
+                            let open_target = match self.content.stack.top() {
+                                ContentFrame::Unit(st) => st.unit_id == target_id,
+                                _ => false,
+                            };
+                            if open_target {
+                                self.reload_unit_detail(&target_id);
+                            }
+                            Ok((vec![Change::Units], counter))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err("本地库不可用".into()),
+            },
+            RedoAction::SimpleBind {
+                target_id,
+                source,
+                created,
+                created_renditions,
+                rebinds,
+                published_version_id,
+                anchor_version_id,
+            } => match &self.local {
+                Some(local) => {
+                    // Counter-capture: the resurrected
+                    // source's snapshot, re-read (the
+                    // MergeIntoTarget redo's discipline);
+                    // the rest of the record re-applies
+                    // verbatim.
+                    let counter = local.undo_snapshot_unit(&source.unit.id).map(|src| {
+                        UndoAction::SimpleBind {
+                            target_id: target_id.clone(),
+                            source: src,
+                            created: created.clone(),
+                            created_renditions: created_renditions.clone(),
+                            rebinds: rebinds.clone(),
+                            published_version_id: published_version_id.clone(),
+                            anchor_version_id: anchor_version_id.clone(),
+                        }
+                    });
+                    match local.redo_simple_bind(
+                        &source,
+                        &created,
+                        &created_renditions,
+                        &rebinds,
+                        &published_version_id,
+                        &anchor_version_id,
+                        "",
+                    ) {
                         Ok(()) => {
                             let open_target = match self.content.stack.top() {
                                 ContentFrame::Unit(st) => st.unit_id == target_id,

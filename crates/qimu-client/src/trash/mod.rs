@@ -200,6 +200,28 @@ pub(super) enum UndoAction {
         created_renditions: Vec<RenditionRec>,
         rebinds: MergeRebinds,
     },
+    /// 「简单绑定」 combo (user ruling 2026-12-05
+    /// 16:19): merge + formalize + set-join as one
+    /// action. The record is the merge's own (source
+    /// snapshot, moved rows' after-images, created
+    /// renditions, rebinds) plus the two ids the
+    /// formalize leg turns on: the moved row it
+    /// published and the set anchor whose number it
+    /// took. ONE undo entry for the whole chain: the
+    /// inverse restores the published row to its merge
+    /// after-image and then runs the merge undo — this
+    /// combo is the standing exception to "publishing
+    /// is never undoable", by the ruling's own word
+    /// (一次撤销全退).
+    SimpleBind {
+        target_id: String,
+        source: UnitSnapshot,
+        created: Vec<VersionRowSnap>,
+        created_renditions: Vec<RenditionRec>,
+        rebinds: MergeRebinds,
+        published_version_id: String,
+        anchor_version_id: String,
+    },
     /// Language-line split-out (user ruling 2026-12-03):
     /// one language line of a module moved into a newborn
     /// module. The inverse consumes the split's own record
@@ -492,6 +514,20 @@ pub(super) enum RedoAction {
         created: Vec<VersionRowSnap>,
         created_renditions: Vec<RenditionRec>,
         rebinds: MergeRebinds,
+    },
+    /// 「简单绑定」 combo: re-apply — the merge is
+    /// re-applied from the recorded images and the
+    /// moved row formalizes again onto the anchor's
+    /// number (the matched publish is deterministic, so
+    /// the redo lands on the same number).
+    SimpleBind {
+        target_id: String,
+        source: UnitSnapshot,
+        created: Vec<VersionRowSnap>,
+        created_renditions: Vec<RenditionRec>,
+        rebinds: MergeRebinds,
+        published_version_id: String,
+        anchor_version_id: String,
     },
     /// Language-line split-out: re-apply — the new module
     /// is reborn from the record and the line moves out

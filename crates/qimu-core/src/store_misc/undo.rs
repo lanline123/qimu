@@ -1698,6 +1698,75 @@ impl Store {
         Ok(())
     }
 
+    /// Undo the 「简单绑定」 combo (user ruling
+    /// 2026-12-05 16:19) as ONE step: the published
+    /// row is first restored to its merge after-image
+    /// (the draft the merge left, in the `created`
+    /// snaps) — only the fields the formalize changed:
+    /// number, status, note — so the merge undo's
+    /// unchanged-since guard sees the row it expects;
+    /// then the merge undo proper runs under its own
+    /// guards and rolls the whole merge back (source
+    /// resurrected, entries re-pointed, rebinds
+    /// reversed). The restore is idempotent, so a
+    /// refused merge undo leaves a plain, still
+    /// undoable merge behind rather than a half-state.
+    pub fn undo_simple_bind(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
+        published_version_id: &str,
+    ) -> SResult<()> {
+        if let Some(snap) = created.iter().find(|r| r.id == published_version_id) {
+            let tx = self.conn.unchecked_transaction().map_err(db_err)?;
+            tx.execute(
+                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5, status=?6, note=?7 WHERE id=?1",
+                params![
+                    snap.id,
+                    snap.semver,
+                    snap.major,
+                    snap.minor,
+                    snap.patch,
+                    snap.status,
+                    snap.note
+                ],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+        }
+        self.undo_merge_into_target(source, created, created_renditions, rebinds)
+    }
+
+    /// Redo the 「简单绑定」 combo: re-apply the merge
+    /// under `redo_merge_into_target`'s own guards,
+    /// then formalize the moved row again onto the
+    /// set anchor's number (the matched publish takes
+    /// the anchor's number deterministically, so the
+    /// redo lands on the same number the first run
+    /// took).
+    pub fn redo_simple_bind(
+        &self,
+        source: &UnitSnapshot,
+        created: &[VersionRowSnap],
+        created_renditions: &[RenditionRec],
+        rebinds: &MergeRebinds,
+        published_version_id: &str,
+        anchor_version_id: &str,
+        author: &str,
+    ) -> SResult<()> {
+        self.redo_merge_into_target(source, created, created_renditions, rebinds)?;
+        self.publish_draft(
+            published_version_id,
+            None,
+            author,
+            None,
+            Some(anchor_version_id),
+        )?;
+        Ok(())
+    }
+
     /// Apply one direction of a whole-unit merge's
     /// reference rebinds on a caller-provided connection
     /// (the undo / redo transaction): `forward = false`
