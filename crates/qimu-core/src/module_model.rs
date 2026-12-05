@@ -2502,31 +2502,34 @@ pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSna
                 }
             }
         }
-        let existing_ids:Vec<String>={
-            let mut stmt=tx.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position,id")?;
-            let rows=stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?;
+        let existing:Vec<(String,i64)>={
+            let mut stmt=tx.prepare("SELECT id,position FROM module_page_references WHERE group_id=?1 ORDER BY position,id")?;
+            let rows=stmt.query_map(params![group_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?;
             rows.collect::<Result<Vec<_>,_>>()?
         };
+        let existing_ids:Vec<String>=existing.iter().map(|(id,_)|id.clone()).collect();
         let pending:Vec<&PageReferenceSnapshot>=snaps.iter().copied().filter(|s|!existing_ids.contains(&s.reference_id)).collect();
         let mut merged:Vec<String>=existing_ids.clone();
         for snap in &pending{
             let at=(snap.position.max(0) as usize).min(merged.len());
             merged.insert(at,snap.reference_id.clone());
         }
-        // Rewrite positions through an offset window so the
-        // UNIQUE(group_id, position) constraint never sees a clash:
-        // every live row first moves above any final position, the
-        // restored rows are inserted into that same window, and only
-        // then are the compact final positions assigned.
-        let offset=merged.len() as i64+1;
-        tx.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",params![group_id,offset])?;
-        for (i,snap) in pending.iter().enumerate(){
+        // Insert the restored rows first at temporary positions
+        // above the group's current maximum, then shift the whole
+        // group through an offset window and assign the compact
+        // final positions, so the UNIQUE(group_id, position)
+        // constraint never sees a clash at any step.
+        let mut next_temp=existing.iter().map(|(_,p)|*p).max().unwrap_or(-1)+1;
+        for snap in &pending{
             tx.execute(
                 "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
                  VALUES(?1,?2,?3,?4,?5)",
-                params![snap.reference_id,group_id,snap.page_id,offset+1+(i as i64),now]
+                params![snap.reference_id,group_id,snap.page_id,next_temp,now]
             )?;
+            next_temp+=1;
         }
+        let offset=merged.len() as i64+1;
+        tx.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",params![group_id,offset])?;
         for (position,id) in merged.iter().enumerate(){
             tx.execute("UPDATE module_page_references SET position=?2 WHERE id=?1",params![id,position as i64])?;
         }
