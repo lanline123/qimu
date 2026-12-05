@@ -356,6 +356,23 @@ pub fn create_version(
     Ok(ModuleVersion { id,module_id:module_id.to_string(),kind,number:normalized_number,created_ms })
 }
 
+/// List the independent language contents owned by a module version.
+pub fn list_languages(conn: &Connection, version_id: &str) -> rusqlite::Result<Vec<LanguageContent>> {
+    let mut stmt = conn.prepare(
+        "SELECT l.id,l.version_id,l.language,g.id
+         FROM module_language_contents l
+         JOIN module_page_groups g ON g.language_content_id=l.id
+         WHERE l.version_id=?1 ORDER BY l.language"
+    )?;
+    let rows = stmt.query_map(params![version_id], |r| Ok(LanguageContent {
+        id: r.get(0)?,
+        version_id: r.get(1)?,
+        language: r.get(2)?,
+        page_group_id: r.get(3)?,
+    }))?;
+    rows.collect()
+}
+
 /// Ensure the one and only language content/page group for this version.
 pub fn ensure_language_group(
     conn: &Connection,
@@ -1474,6 +1491,14 @@ impl crate::store::Store {
 
     pub fn list_module_pages(&self, version_id: &str, language: &str) -> Result<Vec<Page>, String> {
         list_pages(&self.conn, version_id, language).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_languages(&self, version_id: &str) -> Result<Vec<LanguageContent>, String> {
+        list_languages(&self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    pub fn ensure_module_language(&self, version_id: &str, language: &str) -> Result<(LanguageContent, PageGroup), String> {
+        ensure_language_group(&self.conn, version_id, language).map_err(|e| e.to_string())
     }
 
     pub fn get_module_version_for_page(&self, page_id: &str) -> Result<Option<ModuleVersion>, String> {
