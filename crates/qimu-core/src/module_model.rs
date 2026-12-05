@@ -296,8 +296,8 @@ pub fn merge_versions(
     // Re-anchor all normalized live references before consuming source rows.
     for source_id in &plan.consumed_version_ids {
         tx.execute(
-            "UPDATE module_index_live_refs_v2 SET version_id=?1 WHERE version_id=?2",
-            params![plan.survivor_version_id,source_id]
+            "UPDATE module_index_live_refs_v2 SET version_id=?1, module_id=?2 WHERE version_id=?3",
+            params![plan.survivor_version_id,plan.module_id,source_id]
         )?;
     }
     for source_id in &plan.consumed_version_ids {
@@ -335,4 +335,69 @@ mod tests {
         assert!(conn.execute("INSERT INTO module_versions_v2 VALUES('formal-b','m','formal','1.1',3)",[]).is_err());
         conn.execute("INSERT INTO module_versions_v2 VALUES('draft-b','m','draft',NULL,4)",[]).unwrap();
     }
+    #[test]
+    fn merge_uses_subject_identity_combines_languages_and_rebinds_every_live_index_ref() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO module_versions_v2 VALUES('subject','module-a','formal','2.4',1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions_v2 VALUES('source','module-b','formal','8.1',2)",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents_v2 VALUES('subject-zh','subject','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups_v2 VALUES('subject-zh-group','subject-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('page-a','subject-zh-group',0,'A')",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents_v2 VALUES('source-zh','source','zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-zh-group','source-zh')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('page-b','source-zh-group',0,'B')",[]).unwrap();
+        conn.execute("INSERT INTO module_language_contents_v2 VALUES('source-ja','source','ja')",[]).unwrap();
+        conn.execute("INSERT INTO module_page_groups_v2 VALUES('source-ja-group','source-ja')",[]).unwrap();
+        conn.execute("INSERT INTO module_pages_v2(id,group_id,position,title) VALUES('page-c','source-ja-group',0,'C')",[]).unwrap();
+        conn.execute(
+            "INSERT INTO module_index_live_refs_v2(id,index_id,module_id,branch,commit_id,entry_position,version_id)
+             VALUES('ref-a','index-a','module-b','main','commit-a',0,'source')",[]
+        ).unwrap();
+
+        let outcome=merge_versions(&mut conn,&VersionMergeRequest {
+            subject_version_id:"subject".into(),
+            consumed_version_ids:vec!["source".into()],
+        }).unwrap();
+
+        assert_eq!(outcome.survivor_version_id,"subject");
+        assert_eq!(outcome.merged_language_count,2);
+        assert_eq!(outcome.merged_page_count,2);
+        let subject=get_version(&conn,"subject").unwrap().unwrap();
+        assert_eq!(subject.kind,VersionKind::Formal);
+        assert_eq!(subject.number.as_deref(),Some("2.4"));
+        assert!(get_version(&conn,"source").unwrap().is_none());
+        let zh: i64=conn.query_row(
+            "SELECT COUNT(*) FROM module_pages_v2 p JOIN module_page_groups_v2 g ON g.id=p.group_id
+             JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+             WHERE l.version_id='subject' AND l.language='zh'",[],|r|r.get(0)
+        ).unwrap();
+        let ja: i64=conn.query_row(
+            "SELECT COUNT(*) FROM module_pages_v2 p JOIN module_page_groups_v2 g ON g.id=p.group_id
+             JOIN module_language_contents_v2 l ON l.id=g.language_content_id
+             WHERE l.version_id='subject' AND l.language='ja'",[],|r|r.get(0)
+        ).unwrap();
+        assert_eq!((zh,ja),(2,1));
+        let rebound: (String,String)=conn.query_row(
+            "SELECT version_id,module_id FROM module_index_live_refs_v2 WHERE id='ref-a'",[],
+            |r|Ok((r.get(0)?,r.get(1)?))
+        ).unwrap();
+        assert_eq!(rebound,("subject".into(),"module-a".into()));
+    }
+
+    #[test]
+    fn failed_merge_rolls_back_without_consuming_any_source() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO module_versions_v2 VALUES('subject','m','draft',NULL,1)",[]).unwrap();
+        conn.execute("INSERT INTO module_versions_v2 VALUES('source','m','formal','1.0',2)",[]).unwrap();
+        let result=merge_versions(&mut conn,&VersionMergeRequest {
+            subject_version_id:"missing".into(),
+            consumed_version_ids:vec!["source".into()],
+        });
+        assert!(result.is_err());
+        assert!(get_version(&conn,"source").unwrap().is_some());
+        assert!(get_version(&conn,"subject").unwrap().is_some());
+    }
+
 }
