@@ -2392,16 +2392,21 @@ fn compact_group_positions(conn:&Connection,group_id:&str)->rusqlite::Result<()>
     Ok(())
 }
 
-/// Remove one local reference. Delete the global page only after its final
-/// reference is gone; other module/version positions remain independent.
+/// Remove one local reference. Only the reference is removed: the
+/// global page entity is never collected here, not even when this was
+/// its last reference anywhere. An unreferenced entity stays as
+/// orphaned data whose lifecycle belongs to the storage layer (page
+/// reference spec §2.6, 2026-12-06, superseding handover §7.2's
+/// synchronous collection); `collect_orphaned_pages` is the explicit
+/// reclamation entry. Other module/version positions remain
+/// independent.
 pub fn delete_page(conn:&mut Connection,reference_id:&str)->rusqlite::Result<()>{
     let tx=conn.transaction()?;
-    let (group_id,page_id):(String,String)=tx.query_row(
-        "SELECT group_id,page_id FROM module_page_references WHERE id=?1",params![reference_id],|r|Ok((r.get(0)?,r.get(1)?))
+    let group_id:String=tx.query_row(
+        "SELECT group_id FROM module_page_references WHERE id=?1",params![reference_id],|r|r.get(0)
     )?;
     tx.execute("DELETE FROM module_page_references WHERE id=?1",params![reference_id])?;
     compact_group_positions(&tx,&group_id)?;
-    tx.execute("DELETE FROM module_pages WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",params![page_id])?;
     tx.commit()
 }
 
@@ -2529,6 +2534,12 @@ pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSna
     tx.commit()
 }
 
+/// Remove one language of a version: its language content, page group
+/// and that group's references go away (FK cascade). Page entities
+/// are never collected here (page reference spec §2.6, 2026-12-06):
+/// an entity whose last reference lived in this group stays as
+/// orphaned data for the storage layer to reclaim through
+/// `collect_orphaned_pages`.
 pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusqlite::Result<()>{
     let tx=conn.transaction()?;
     let normalized=language.trim().to_ascii_lowercase();
@@ -2536,13 +2547,8 @@ pub fn delete_language(conn:&mut Connection,version_id:&str,language:&str)->rusq
         "SELECT g.id FROM module_page_groups g JOIN module_language_contents l ON l.id=g.language_content_id
          WHERE l.version_id=?1 AND l.language=?2",params![version_id,normalized],|r|r.get(0)
     ).optional()?;
-    let group_id=group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    let page_ids={
-        let mut stmt=tx.prepare("SELECT DISTINCT page_id FROM module_page_references WHERE group_id=?1")?;
-        { let rows = stmt.query_map(params![group_id],|r|r.get::<_,String>(0))?; rows.collect::<Result<Vec<_>,_>>()? }
-    };
+    let _group_id=group_id.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     tx.execute("DELETE FROM module_language_contents WHERE version_id=?1 AND language=?2",params![version_id,normalized])?;
-    for id in page_ids{tx.execute("DELETE FROM module_pages WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",params![id])?;}
     tx.commit()
 }
 
@@ -2744,16 +2750,65 @@ pub fn restore_version(conn: &mut Connection, version_id: &str) -> rusqlite::Res
     Ok(VersionRestoreOutcome { version: restored, renumbered, original_number })
 }
 
+/// Storage-layer reclamation step (page reference spec §2.6,
+/// 2026-12-06): delete the candidate page entities that no longer
+/// have any reference anywhere in the database. References held by
+/// versions in the recycle bin are still rows in
+/// module_page_references, so they count and protect the entity.
+/// A reclaimed entity's canonical content record
+/// (module_page_contents) dies with it in the same transaction via
+/// the ON DELETE CASCADE foreign key. This step is deliberately
+/// decoupled from reference deletion: `delete_page` and
+/// `delete_language` never call it.
+fn collect_unreferenced_pages(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_page_ids: &std::collections::HashSet<String>,
+) -> rusqlite::Result<usize> {
+    let mut collected = 0usize;
+    for page_id in candidate_page_ids {
+        collected += tx.execute(
+            "DELETE FROM module_pages WHERE id=?1
+             AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",
+            params![page_id],
+        )?;
+    }
+    Ok(collected)
+}
+
+/// The storage layer's explicit orphan-reclamation entry (page
+/// reference spec §2.6, 2026-12-06): page entities that lost their
+/// last reference - through single or batch reference deletion, or
+/// through language removal - stay in the database as orphaned data
+/// until this entry runs. It reclaims every entity with zero
+/// references anywhere (references held by trashed versions count),
+/// together with its canonical content record, in one transaction,
+/// and returns how many entities were reclaimed. Nothing else in the
+/// canonical model calls this implicitly; the recycle-bin purge runs
+/// the same reclamation step scoped to its own affected entities.
+pub fn collect_orphaned_pages(conn: &mut Connection) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let collected = tx.execute(
+        "DELETE FROM module_pages
+         WHERE NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=module_pages.id)",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(collected)
+}
+
 /// Permanently remove trashed versions (recycle-bin purge). There is
 /// no automatic expiry: only this explicit operation destroys content
-/// (ruling 2026-12-05 23:48). Removal cascades the version's language
-/// groups and page references; a page entity is collected only when no
-/// reference remains anywhere in the database - references held by
-/// other trashed versions still count, so a shared page survives until
-/// its last referencing version is purged too. Index history commits
-/// and version consumption rows keep the removed version's ID on
-/// purpose; read-time resolution falls back to the module's latest
-/// active formal version.
+/// (ruling 2026-12-05 23:48). The operation has two distinct steps:
+/// first the version rows are removed (cascading their language
+/// groups and page references); then, as a separate storage-layer
+/// reclamation step, page entities the purge left without any
+/// reference anywhere are collected - references held by other
+/// trashed versions still count, so a shared page survives until its
+/// last referencing version is purged too (page reference spec §2.6,
+/// 2026-12-06: reference deletion alone never collects an entity).
+/// Index history commits and version consumption rows keep the
+/// removed version's ID on purpose; read-time resolution falls back
+/// to the module's latest active formal version.
 pub fn purge_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Result<()>{
     if version_ids.is_empty(){
         return Err(rusqlite::Error::InvalidParameterName("version purge requires at least one version".into()));
@@ -2791,13 +2846,9 @@ pub fn purge_versions(conn:&mut Connection,version_ids:&[String])->rusqlite::Res
         let changed=tx.execute("DELETE FROM module_versions WHERE id=?1",params![version.id])?;
         if changed==0{return Err(rusqlite::Error::QueryReturnedNoRows);}
     }
-    for page_id in page_ids {
-        tx.execute(
-            "DELETE FROM module_pages WHERE id=?1
-             AND NOT EXISTS(SELECT 1 FROM module_page_references WHERE page_id=?1)",
-            params![page_id]
-        )?;
-    }
+    // Storage-layer reclamation step, distinct from the version
+    // removal above: collect the entities this purge orphaned.
+    collect_unreferenced_pages(&tx,&page_ids)?;
     tx.commit()
 }
 
@@ -3399,15 +3450,21 @@ mod tests {
         assert_eq!(p1_exists,1,"other group still references the shared page");
         delete_page(&mut conn,"r4").unwrap();
         let p1_exists:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id='p1'",[],|r|r.get(0)).unwrap();
-        assert_eq!(p1_exists,0,"last reference removal collects the page entity");
+        assert_eq!(p1_exists,1,"last reference removal leaves the entity orphaned (spec §2.6); reclamation is a storage-layer decision, not part of reference deletion");
+        assert_eq!(collect_orphaned_pages(&mut conn).unwrap(),1);
+        let p1_exists:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id='p1'",[],|r|r.get(0)).unwrap();
+        assert_eq!(p1_exists,0,"the storage-layer reclamation entry collects the orphan");
     }
 
     #[test]
     fn duplicate_references_in_one_group_delete_independently() {
-        // Handover §7.2 + §15.4 (ruled 2026-12-05): one page may be
+        // Handover §15.4 (ruled 2026-12-05): one page may be
         // referenced several times inside a single page group. Deleting
-        // one reference removes only that reference; the page entity is
-        // collected only when its last reference anywhere disappears.
+        // one reference removes only that reference. The entity is NOT
+        // collected when its last reference disappears: page reference
+        // spec §2.6 (2026-12-06) supersedes handover §7.2's synchronous
+        // collection - the entity stays orphaned until the storage
+        // layer reclaims it through collect_orphaned_pages.
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('v1','m','draft',NULL,1,0),('v2','m','draft',NULL,2,1)",[]).unwrap();
@@ -3443,7 +3500,74 @@ mod tests {
 
         delete_page(&mut conn,&cross_group.reference_id).unwrap();
         let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![first.id],|r|r.get(0)).unwrap();
-        assert_eq!(entity_rows,0,"the entity is collected only after its final reference is gone");
+        assert_eq!(entity_rows,1,"deleting the final reference leaves the entity orphaned, never collected (spec §2.6)");
+        assert_eq!(collect_orphaned_pages(&mut conn).unwrap(),1);
+        let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![first.id],|r|r.get(0)).unwrap();
+        assert_eq!(entity_rows,0,"only the storage-layer reclamation entry collects the orphan");
+    }
+
+    #[test]
+    fn deleting_the_last_reference_keeps_the_entity_and_its_content_record() {
+        // Spec §2.6 + line C cascade alignment: while the entity
+        // survives as an orphan, its canonical content record survives
+        // with it; both die together only when the storage layer
+        // reclaims the entity.
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let v1=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let v2=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let page=append_page_with_content(&mut conn,&v1.id,"zh","blob-hash","fp-1","T","").unwrap();
+        let second=reference_page(&mut conn,&v2.id,"zh",&page.id).unwrap();
+        assert_eq!(page_content_hash(&conn,&page.id).unwrap().as_deref(),Some("blob-hash"));
+
+        delete_page(&mut conn,&page.reference_id).unwrap();
+        delete_page(&mut conn,&second.reference_id).unwrap();
+        let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![page.id],|r|r.get(0)).unwrap();
+        assert_eq!(entity_rows,1,"the orphaned entity survives reference deletion");
+        let content_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_page_contents WHERE page_id=?1",params![page.id],|r|r.get(0)).unwrap();
+        assert_eq!(content_rows,1,"the content record follows the entity, not the references");
+        assert_eq!(page_content_hash(&conn,&page.id).unwrap().as_deref(),Some("blob-hash"));
+
+        assert_eq!(collect_orphaned_pages(&mut conn).unwrap(),1);
+        let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![page.id],|r|r.get(0)).unwrap();
+        assert_eq!(entity_rows,0);
+        let content_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_page_contents WHERE page_id=?1",params![page.id],|r|r.get(0)).unwrap();
+        assert_eq!(content_rows,0,"reclaiming the entity takes its content record in the same transaction");
+    }
+
+    #[test]
+    fn collect_orphaned_pages_respects_live_and_trashed_references() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let live=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let binned=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let live_page=append_page(&mut conn,&live.id,"zh","h-live","Live","").unwrap();
+        let binned_page=append_page(&mut conn,&binned.id,"zh","h-bin","Binned","").unwrap();
+        let orphan=append_page(&mut conn,&live.id,"zh","h-orphan","Orphan","").unwrap();
+        delete_version(&mut conn,&binned.id).unwrap();
+        delete_page(&mut conn,&orphan.reference_id).unwrap();
+
+        assert_eq!(collect_orphaned_pages(&mut conn).unwrap(),1,"only the truly unreferenced entity is reclaimed");
+        let exists=|c:&Connection,id:&str| -> bool {
+            c.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",params![id],|r|r.get(0)).unwrap()
+        };
+        assert!(exists(&conn,&live_page.id));
+        assert!(exists(&conn,&binned_page.id),"a reference held by a trashed version still protects the entity");
+        assert!(!exists(&conn,&orphan.id));
+    }
+
+    #[test]
+    fn purge_reclaims_the_entity_and_its_content_record_together() {
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let v=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let page=append_page_with_content(&mut conn,&v.id,"zh","blob-hash","fp-1","T","").unwrap();
+        delete_version(&mut conn,&v.id).unwrap();
+        purge_version(&mut conn,&v.id).unwrap();
+        let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![page.id],|r|r.get(0)).unwrap();
+        assert_eq!(entity_rows,0,"purge's reclamation step collects the entity");
+        let content_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_page_contents WHERE page_id=?1",params![page.id],|r|r.get(0)).unwrap();
+        assert_eq!(content_rows,0,"the content record is reclaimed in the same transaction");
     }
 
     #[test]
@@ -3516,7 +3640,7 @@ mod tests {
     }
 
     #[test]
-    fn deleting_one_language_collects_only_pages_without_other_references() {
+    fn deleting_one_language_removes_references_but_never_collects_entities() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1,0),('other','m','draft',NULL,2,1)",[]).unwrap();
@@ -3529,8 +3653,16 @@ mod tests {
         delete_language(&mut conn,"v","ja").unwrap();
         assert_eq!(list_languages(&conn,"v").unwrap().iter().map(|l|l.language.as_str()).collect::<Vec<_>>(),vec!["en","zh"]);
         assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='shared')",[],|r|r.get::<_,bool>(0)).unwrap());
-        assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='ja-only')",[],|r|r.get::<_,bool>(0)).unwrap());
+        // The ja-only page lost its only reference with the group, but
+        // the entity itself is not collected (spec §2.6): it stays as
+        // orphaned data until the storage layer reclaims it.
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='ja-only')",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM module_page_references WHERE page_id='ja-only'",[],|r|r.get::<_,i64>(0)).unwrap(),0);
         assert_eq!(list_pages(&conn,"other","en").unwrap()[0].id,"shared");
+        assert_eq!(collect_orphaned_pages(&mut conn).unwrap(),1,"only the orphaned ja-only entity is reclaimed");
+        assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='ja-only')",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='shared')",[],|r|r.get::<_,bool>(0)).unwrap());
+        assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='en-only')",[],|r|r.get::<_,bool>(0)).unwrap());
     }
 
     #[test]
@@ -4140,6 +4272,9 @@ mod tests {
         // v2 is in the bin but still references the page: no GC yet,
         // because trash references count toward the entity's lifetime.
         assert!(page_exists(&conn));
+        // Purging the last referencing version runs purge's distinct
+        // storage-layer reclamation step (spec §2.6): only now is the
+        // entity collected. Reference deletion alone never does this.
         purge_version(&mut conn,&v2.id).unwrap();
         assert!(!page_exists(&conn));
     }
@@ -4797,11 +4932,13 @@ mod tests {
         delete_page(&mut conn,&b.reference_id).unwrap();
         let after_delete=list_pages(&conn,&version.id,"zh").unwrap();
         assert_eq!(after_delete.iter().map(|p|p.id.clone()).collect::<Vec<_>>(),vec![a.id.clone(),c.id.clone()]);
-        // B's entity had no other reference, so the delete-side
-        // collection removed its row; the snapshot is now the only
-        // record of it.
+        // B's entity has no other reference, but reference deletion
+        // never collects entities (page reference spec §2.6,
+        // 2026-12-06): the row survives as an orphan, so the restore
+        // below resurrects only the reference - its entity/content
+        // resurrection inserts are no-ops for a surviving entity.
         let entity_rows:i64=conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1",params![b.id],|r|r.get(0)).unwrap();
-        assert_eq!(entity_rows,0);
+        assert_eq!(entity_rows,1);
 
         restore_page_references(&mut conn,&[snap]).unwrap();
         let restored=list_pages(&conn,&version.id,"zh").unwrap();
@@ -5208,6 +5345,13 @@ impl crate::store::Store {
 
     pub fn purge_module_versions(&mut self, version_ids: &[String]) -> Result<(), String> {
         purge_versions(&mut self.conn, version_ids).map_err(|e| e.to_string())
+    }
+
+    /// Storage-layer orphan reclamation (page reference spec §2.6):
+    /// collect page entities that no longer have any reference
+    /// anywhere. Reference deletion itself never collects entities.
+    pub fn collect_orphaned_module_pages(&mut self) -> Result<usize, String> {
+        collect_orphaned_pages(&mut self.conn).map_err(|e| e.to_string())
     }
 
     pub fn create_module_index_branch(
