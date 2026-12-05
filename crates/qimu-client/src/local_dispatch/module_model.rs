@@ -893,10 +893,10 @@ mod tests {
             call(&local, "POST", &["v1","module-versions",version["id"].as_str().unwrap(),"languages"], "", json!({"language":"en"}));
         }
 
-        // One module may appear only once per index (task book), so
-        // the follow-latest entry and the locked entry live in two
-        // indexes over the same module; the resolution behavior under
-        // test is unchanged.
+        // The follow-latest entry and the locked entry live in
+        // two indexes over the same module (a fixture shape from
+        // line O's one-entry-per-module era, kept as-is); the
+        // resolution behavior under test is unchanged.
         let index_latest = call(&local, "POST", &["v1","module-indexes"], "", json!({
             "name":"Resolution index (latest)","group_id":local.default_group_id,"folder_id":""
         }))["index"].clone();
@@ -944,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn local_index_commit_rejects_a_duplicate_module_and_stamps_entry_ids() {
+    fn local_index_commit_enforces_version_slots_and_stamps_entry_ids() {
         let root = root();
         let local = LocalStore::open(&root).unwrap();
         let module = call(&local, "POST", &["v1","modules"], "", json!({
@@ -969,28 +969,57 @@ mod tests {
         }))["index"].clone();
         let index_id = index["id"].as_str().unwrap().to_string();
 
-        // Two entries for the same module in one commit: rejected as a
-        // whole, with the module identified in the error.
-        let rejected = dispatch(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", &json!({
-            "message":"dup","entries":[
+        // Entry uniqueness is per version slot (rulings
+        // 2026-12-06 02:15/02:19, superseding line O's
+        // one-entry-per-module rule and this test's former
+        // shape): a follow-latest entry and a fixed entry of
+        // the same module occupy different slots, so the very
+        // commit the old rule rejected now lands — both
+        // entries come back with distinct stable entry IDs
+        // stamped into their payloads.
+        let commit = call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
+            "message":"first","entries":[
                 {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"},
                 {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
             ]
-        })).expect("canonical route is claimed");
-        let err = rejected.expect_err("duplicate module must be rejected");
-        assert!(err.contains(&module_id), "{err}");
-        assert!(err.contains("more than once"), "{err}");
-
-        // A single entry commits fine and comes back with a stable
-        // entry ID stamped into its payload.
-        let commit = call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
-            "message":"first","entries":[
-                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
-            ]
         }));
-        let payload: Value = serde_json::from_str(commit["entries"][0]["entry_json"].as_str().unwrap()).unwrap();
-        let entry_id = payload["entry_id"].as_str().expect("entry_id stamped at commit");
-        assert!(!entry_id.is_empty());
+        assert_eq!(commit["entries"].as_array().unwrap().len(), 2);
+        let mut stamped_ids = Vec::new();
+        for entry in commit["entries"].as_array().unwrap() {
+            let payload: Value = serde_json::from_str(entry["entry_json"].as_str().unwrap()).unwrap();
+            let entry_id = payload["entry_id"].as_str().expect("entry_id stamped at commit");
+            assert!(!entry_id.is_empty());
+            stamped_ids.push(entry_id.to_string());
+        }
+        assert_ne!(stamped_ids[0], stamped_ids[1], "each entry is born with its own ID");
+
+        // Same-slot duplicates are still rejected whole, with
+        // the module and the slot identified in the error:
+        // the same version pinned twice...
+        let rejected = dispatch(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", &json!({
+            "message":"dup-fixed","entries":[
+                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"},
+                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
+            ]
+        })).expect("canonical route is claimed");
+        let err = rejected.expect_err("duplicate fixed slot must be rejected");
+        assert!(err.contains(&module_id), "{err}");
+        assert!(err.contains(formal_a["id"].as_str().unwrap()), "{err}");
+        assert!(err.contains("more than once"), "{err}");
+        // ...and a second follow-latest entry for the module.
+        let rejected = dispatch(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", &json!({
+            "message":"dup-latest","entries":[
+                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"},
+                {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
+            ]
+        })).expect("canonical route is claimed");
+        let err = rejected.expect_err("duplicate latest slot must be rejected");
+        assert!(err.contains(&module_id), "{err}");
+        assert!(err.contains("more than one"), "{err}");
+
+        // Both rejections left the head exactly as it was.
+        let head = call(&local, "GET", &["v1","module-indexes",&index_id,"branches","main"], "", json!({}));
+        assert_eq!(head["entries"].as_array().unwrap().len(), 2);
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
