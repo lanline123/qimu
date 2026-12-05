@@ -1208,44 +1208,6 @@ pub(super) fn entry_lock_current(
     Some(es)
 }
 
-/// The wall's policy feed for one card: whether the
-/// entry stands locked, and the lock chip's version —
-/// BOTH read from the ORIGINAL entry (the
-/// entry_policy_view rule, user ruling 2026-11-30;
-/// read side completed 2026-12-05), never from a
-/// switched row's presentation entry. Core's switch
-/// resolution synthesizes `Locked{presented version}`
-/// for every landing, so a follow-latest entry read
-/// off its presentation would wear a lock it does not
-/// hold (the false lock), and a locked entry's chip
-/// read off its presentation would quote the
-/// presented number instead of its own. The stored
-/// `locked_semver` is the chip's version;
-/// `own_resolved` — the BASE row's own resolved
-/// version — is its only fallback.
-pub(super) fn entry_policy_view(entry: &Value, own_resolved: &Value) -> (bool, String) {
-    let locked = entry
-        .get("policy")
-        .map(|p| p.get("locked").is_some())
-        .unwrap_or(false);
-    if !locked {
-        return (false, String::new());
-    }
-    let semver = entry
-        .get("locked_semver")
-        .and_then(|x| x.as_str())
-        .filter(|v| !v.is_empty())
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| {
-            own_resolved
-                .get("semver")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string()
-        });
-    (true, semver)
-}
-
 /// The 删除条目 commit's entry set: the original entry
 /// set without the row at `pos` (the same base-row
 /// discipline as `entry_follow_latest`).
@@ -1518,25 +1480,29 @@ mod line_narrow_tests {
         // The card's lock state under a switched row
         // set (2026-12-05): core's switch resolution
         // synthesizes Locked{presented} for the
-        // PRESENTED entry, but the wall feeds the card
-        // from the ORIGINAL entry — a follow-latest
-        // base entry reads unlocked (no false lock),
-        // whatever its presentation claims.
+        // PRESENTED entry, but the wall feeds the
+        // shared entry_policy_view from the ORIGINAL
+        // entry and its own resolution — a follow-
+        // latest base entry reads follow (no false
+        // lock), whatever its presentation claims.
         let base = base_entries();
         let own = serde_json::json!({"id": "zh2", "semver": "2.0.0"});
-        assert_eq!(entry_policy_view(&base[1], &own), (false, String::new()));
+        assert!(matches!(
+            entry_policy_view(&base[1], &own),
+            EntryPolicyView::FollowLatest
+        ));
         // A locked base entry's chip shows its OWN
         // stored number — not the number of the version
         // its own row happens to resolve to today, and
         // never a presented counterpart's.
-        assert_eq!(
+        assert!(matches!(
             entry_policy_view(&base[0], &own),
-            (true, "1.0.0".to_string())
-        );
-        assert_eq!(
+            EntryPolicyView::Locked { semver } if semver == "1.0.0"
+        ));
+        assert!(matches!(
             entry_policy_view(&base[2], &Value::Null),
-            (true, "2.0.0".to_string())
-        );
+            EntryPolicyView::Locked { semver } if semver == "2.0.0"
+        ));
         // A locked entry with no stored label falls
         // back to its own resolution's number — the
         // base row's version, not a switched row's.
@@ -1545,14 +1511,14 @@ mod line_narrow_tests {
             "policy": {"locked": {"version_id": "x1"}},
             "locked_semver": null, "excerpt_slots": null,
         });
-        assert_eq!(
+        assert!(matches!(
             entry_policy_view(&bare, &own),
-            (true, "2.0.0".to_string())
-        );
-        assert_eq!(
+            EntryPolicyView::Locked { semver } if semver == "2.0.0"
+        ));
+        assert!(matches!(
             entry_policy_view(&bare, &Value::Null),
-            (true, String::new())
-        );
+            EntryPolicyView::Locked { semver } if semver.is_empty()
+        ));
     }
 
     #[test]

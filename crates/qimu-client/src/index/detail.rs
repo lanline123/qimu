@@ -2468,10 +2468,12 @@ impl App {
                 // 保持最新 click lands, the repaint restores
                 // the false lock), and a locked entry's
                 // chip would quote the presented number
-                // instead of its own. Positions are 1:1
-                // between the views, so the base entry and
-                // its own resolution address the row this
-                // card paints.
+                // instead of its own. The shared
+                // entry_policy_view feed (content/meta)
+                // therefore gets the base entry and the
+                // base row's own resolution — positions
+                // are 1:1 between the views, so they
+                // address the row this card paints.
                 let base_entry = entries.get(pos).cloned().unwrap_or(json!({}));
                 let own_resolved = detail
                     .get("resolved_entries")
@@ -2480,7 +2482,10 @@ impl App {
                     .and_then(|re| re.get("resolved"))
                     .cloned()
                     .unwrap_or(Value::Null);
-                let (locked, lock_semver) = entry_policy_view(&base_entry, &own_resolved);
+                let (locked, lock_semver) = match entry_policy_view(&base_entry, &own_resolved) {
+                    EntryPolicyView::Locked { semver } => (true, semver),
+                    EntryPolicyView::FollowLatest => (false, String::new()),
+                };
                 let eff_pages = index_controls::entry_effective_pages(&entry, &ver);
                 let rid = s(&entry, "rendition_id");
                 // #20.1.1 language narrowing (user ruling
