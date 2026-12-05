@@ -299,6 +299,30 @@ mod tests {
         }))["page"].clone();
         assert_eq!(shared["id"], created_page["id"], "page reference must reuse the global entity");
         assert_ne!(shared["reference_id"], created_page["reference_id"], "each placement has its own identity");
+
+        // Editing through the globally shared page ID changes the
+        // single entity observed from every module-version placement.
+        call(&local, "PUT", &["v1","module-pages",created_page["id"].as_str().unwrap()], "", json!({
+            "content_hash":"edited-hash","title":"Edited globally","description":"shared edit"
+        }));
+        let first_after_edit = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        let second_after_edit = call(&local, "GET", &["v1","module-versions",second_id,"pages"], "language=en", json!({}));
+        assert_eq!(first_after_edit["pages"][0]["title"], "Edited globally");
+        assert_eq!(second_after_edit["pages"][0]["title"], "Edited globally");
+
+        // The same entity can occupy different positions in different
+        // page groups; changing one group's order cannot reorder another.
+        let other_page = call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
+            "language":"en","content_hash":"other-hash","title":"Other page","description":""
+        }))["page"].clone();
+        call(&local, "POST", &["v1","module-versions",version_id,"pages","reorder"], "", json!({
+            "language":"en","ordered_reference_ids":[other_page["reference_id"],created_page["reference_id"]]
+        }));
+        let first_after_reorder = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        let second_after_reorder = call(&local, "GET", &["v1","module-versions",second_id,"pages"], "language=en", json!({}));
+        assert_eq!(first_after_reorder["pages"][0]["id"], other_page["id"]);
+        assert_eq!(second_after_reorder["pages"][0]["id"], created_page["id"]);
+
         call(&local, "DELETE", &["v1","module-page-references",shared["reference_id"].as_str().unwrap()], "", json!({}));
         assert_eq!(
             call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}))["pages"].as_array().unwrap().len(),
