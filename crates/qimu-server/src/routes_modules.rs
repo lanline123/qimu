@@ -176,6 +176,21 @@ pub(crate) async fn formalize_module_version_v2(
     Ok(Json(json!({ "version": version })))
 }
 
+pub(crate) async fn get_module_version_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let version = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    let module = module_for_access(&st, &user, &version.module_id, "read")?;
+    let languages = st.store.lock().unwrap().list_module_languages(&version_id).map_err(bad)?;
+    Ok(Json(json!({ "module": module, "version": version, "languages": languages })))
+}
+
 pub(crate) async fn list_module_languages_v2(
     State(st): State<St>,
     headers: HeaderMap,
