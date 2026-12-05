@@ -1216,11 +1216,18 @@ fn run_local_translate(
     // so callers never receive a successful, unmarked translation.
     if let Err(mark_err) = store.set_review_mark(&version.id, "machine") {
         if let Err(cleanup_err) = store.delete_version(&version.id) {
-            return Err(format!(
-                "译文草稿已生成，但机翻标记写入失败（{mark_err}），且清理草稿失败（{cleanup_err}）"
+            return Err(craft_i18n::fmt(
+                tr("译文草稿已生成，但机翻标记写入失败（{mark_err}），且清理草稿失败（{cleanup_err}）"),
+                &[
+                    ("mark_err", &mark_err.to_string()),
+                    ("cleanup_err", &cleanup_err.to_string()),
+                ],
             ));
         }
-        return Err(format!("机翻标记写入失败，已回滚译文草稿：{mark_err}"));
+        return Err(craft_i18n::fmt(
+            tr("机翻标记写入失败，已回滚译文草稿：{mark_err}"),
+            &[("mark_err", &mark_err.to_string())],
+        ));
     }
     Ok(json!({
         "version": version,

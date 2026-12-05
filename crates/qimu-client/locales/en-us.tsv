@@ -1063,6 +1063,8 @@
 	未找到可翻译的版本	No translatable version was found
 	已生成 {n} 份 stub 占位草稿（未配置真实 AI，仅供流程预览，待校对）	Generated {n} stub placeholder drafts (no real AI configured; flow preview only, pending proofreading)
 	译文草稿已生成 {n} 份（共 {runs} 个文本，待校对）	Generated {n} translation drafts ({runs} text runs in total, pending proofreading)
+	译文草稿已生成，但机翻标记写入失败（{mark_err}），且清理草稿失败（{cleanup_err}）	The translation draft was created, but writing the machine-translation mark failed ({mark_err}), and cleaning up the draft also failed ({cleanup_err})
+	机翻标记写入失败，已回滚译文草稿：{mark_err}	Failed to write the machine-translation mark; the translation draft has been rolled back: {mark_err}
 	术语已强制修正 {n} 处	Glossary forcibly corrected in {n} places
 	术语未命中 {n} 处，请人工校对	{n} glossary terms missed; please proofread manually
 	{n} 个模块翻译失败（{name}：{err}）	{n} modules failed to translate ({name}: {err})
