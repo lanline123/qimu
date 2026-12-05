@@ -810,7 +810,7 @@ pub struct ModuleLazyOpened {
     pub slide_count: usize,
     pub state: String,
     #[serde(default)]
-    pub duplicate: Option<crate::store::IndexSeqMatch>,
+    pub duplicate: Option<crate::module_model::ModuleIndexSeqMatch>,
 }
 
 /// One pending page's standing in a lazy import state.
