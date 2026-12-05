@@ -258,12 +258,14 @@ fn validate_import_plan(
 /// language the page actually landed in (post-recheck, not
 /// the plan's guess) and the entity it landed as.
 ///
-/// `position` selects the reference's place in its group:
+/// `insert` selects the reference's place in its group:
 /// None appends (the one-shot commit, whose pages land in
-/// deck order), Some(target) splices the reference in at
-/// that position (the lazy split, whose pages may land out
-/// of order into a group other pages already stand in —
-/// design §4.2's target_position).
+/// deck order), Some((rank, rank_peers)) splices the
+/// reference in by deck rank (the lazy split, whose pages
+/// may land out of order into a group other pages already
+/// stand in — the peers map the group's standing references
+/// to their ranks, read off the pending record; design
+/// §4.2).
 ///
 /// `lazy_faults` arms the lazy pipeline's intra-transaction
 /// crash points (design V2 §4.4 points 3/4) inside this
@@ -278,9 +280,9 @@ fn land_one_page_tx(
     index: usize,
     fragment: &(String, String, String),
     lang_override: Option<&str>,
-    position: Option<i64>,
+    insert: Option<(i64, &[(String, i64)])>,
     lazy_faults: bool,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, String), String> {
     let plan = &opened.pages[index];
     let (hash, text_fp, loose_fp) = fragment;
     // A language named on the block is an explicit landing
@@ -327,16 +329,16 @@ fn land_one_page_tx(
             if lazy_faults && lazy_fault_armed(LAZY_FAULT_DURING_REFERENCE) {
                 return Err("懒拆注入故障：页面引用创建前崩溃".to_string());
             }
-            let page = match position {
-                Some(target) => crate::module_model::insert_reference_at_prov_tx(
-                    conn, version_id, &landing, &page_id, target, provenance,
+            let page = match insert {
+                Some((rank, rank_peers)) => crate::module_model::insert_reference_at_prov_tx(
+                    conn, version_id, &landing, &page_id, rank, rank_peers, provenance,
                 ),
                 None => crate::module_model::append_reference_prov_tx(
                     conn, version_id, &landing, &page_id, provenance,
                 ),
             }
             .map_err(|e| e.to_string())?;
-            Ok((landing, page.id))
+            Ok((landing, page.id, page.reference_id))
         }
         None => {
             // Crash point 4 on the creation branch: the
@@ -347,8 +349,8 @@ fn land_one_page_tx(
             if lazy_faults && lazy_fault_armed(LAZY_FAULT_DURING_REFERENCE) {
                 return Err("懒拆注入故障：页面引用创建前崩溃".to_string());
             }
-            let page = match position {
-                Some(target) => crate::module_model::insert_page_with_content_at_prov_tx(
+            let page = match insert {
+                Some((rank, rank_peers)) => crate::module_model::insert_page_with_content_at_prov_tx(
                     conn,
                     version_id,
                     planned_language,
@@ -359,7 +361,8 @@ fn land_one_page_tx(
                     &plan.title,
                     &plan.description,
                     &plan.notes_text,
-                    target,
+                    rank,
+                    rank_peers,
                     provenance,
                 ),
                 None => crate::module_model::append_page_with_content_prov_tx(
@@ -377,7 +380,7 @@ fn land_one_page_tx(
                 ),
             }
             .map_err(|e| e.to_string())?;
-            Ok((planned_language.to_string(), page.id))
+            Ok((planned_language.to_string(), page.id, page.reference_id))
         }
     }
 }
@@ -401,7 +404,7 @@ fn land_pages_tx(
     // language as its first page's landing language).
     let mut first_language: Option<String> = None;
     for &index in indices {
-        let (landing, _page_id) = land_one_page_tx(
+        let (landing, _page_id, _reference_id) = land_one_page_tx(
             conn,
             version_id,
             opened,
@@ -1638,6 +1641,7 @@ impl Store {
                     version_id: version.id.clone(),
                     state: "pending".to_string(),
                     page_id: String::new(),
+                    reference_id: String::new(),
                 });
             }
         }
@@ -1831,19 +1835,35 @@ impl Store {
         let block_lang = plan
             .get(target.block_ordinal as usize)
             .and_then(|block| block.lang.as_deref());
+        // The ranks the group's standing references carry:
+        // this version's already-landed pages, keyed by the
+        // exact reference ids their landings created (the
+        // pending record is the only place that pairing
+        // survives, and it is what makes the splice exact
+        // even when one deck repeats a page).
+        let rank_peers: Vec<(String, i64)> = rec
+            .pages
+            .iter()
+            .filter(|p| {
+                p.version_id == target.version_id
+                    && p.state == "landed"
+                    && !p.reference_id.is_empty()
+            })
+            .map(|p| (p.reference_id.clone(), p.slide_index))
+            .collect();
         // THE landing transaction (design V2 §4.1): entity
-        // reuse/creation, the reference at its target
-        // position, and the pending page's landed mark —
-        // commit together or roll back together.
+        // reuse/creation, the reference spliced in by deck
+        // rank, and the pending page's landed mark — commit
+        // together or roll back together.
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        let (landing_language, page_id) = land_one_page_tx(
+        let (landing_language, page_id, reference_id) = land_one_page_tx(
             &tx,
             &target.version_id,
             &opened,
             target.slide_index as usize,
             &fragment,
             block_lang,
-            Some(target.target_position),
+            Some((target.slide_index, &rank_peers)),
             true,
         )?;
         // Crash point 5: the process dies after the landing
@@ -1858,6 +1878,7 @@ impl Store {
             pending_id,
             target.slide_index,
             &page_id,
+            &reference_id,
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;

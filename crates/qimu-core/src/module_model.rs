@@ -481,6 +481,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             state TEXT NOT NULL DEFAULT 'pending'
                 CHECK(state IN ('pending','landed','failed','gone')),
             page_id TEXT NOT NULL DEFAULT '',
+            reference_id TEXT NOT NULL DEFAULT '',
             PRIMARY KEY(pending_id, slide_index)
          );
          "
@@ -2759,22 +2760,30 @@ pub fn delete_import_index_failure(conn: &Connection, failure_id: &str) -> rusql
     Ok(())
 }
 
-/// Insert one reference row into a group at a planned position
-/// (the lazy import's landing, design §4.2): the row is born
-/// above the current maximum and the group's positions are then
-/// rewritten to the merged order — the new reference spliced in
-/// at `position`, clamped to the group's current length —
-/// using the same shift-above-then-rewrite trick as the page
-/// reference operation service, so the UNIQUE(group_id,
-/// position) constraint is never violated mid-rewrite. Runs on
-/// the caller's transaction: the reference and the position
+/// Insert one reference row into a group at its RANK among
+/// the group's references (the lazy import's landing, design
+/// §4.2): pages land out of deck order, so an absolute splice
+/// index is meaningless mid-flight — what orders the group is
+/// each page's deck rank (its slide index). `rank_peers` maps
+/// the references already in the group to their ranks (the
+/// caller reads them off the pending record's landed marks,
+/// keyed by the exact reference ids the landings created);
+/// references without a known rank keep their current relative
+/// order after the ranked ones. The row is born above the
+/// current maximum and the group's positions are then
+/// rewritten to the merged rank order, using the same
+/// shift-above-then-rewrite trick as the page reference
+/// operation service, so the UNIQUE(group_id, position)
+/// constraint is never violated mid-rewrite. Runs on the
+/// caller's transaction: the reference and the position
 /// rewrite commit or roll back with everything else in it.
 fn insert_reference_row_at(
     conn: &Connection,
     group_id: &str,
     reference_id: &str,
     page_id: &str,
-    position: i64,
+    new_rank: i64,
+    rank_peers: &[(String, i64)],
     provenance: &str,
 ) -> rusqlite::Result<()> {
     let mut stmt = conn.prepare(
@@ -2801,11 +2810,31 @@ fn insert_reference_row_at(
             provenance
         ],
     )?;
-    let splice = (position.max(0) as usize).min(order.len());
-    let mut merged: Vec<&str> = Vec::with_capacity(order.len() + 1);
-    merged.extend(order[..splice].iter().map(|s| s.as_str()));
-    merged.push(reference_id);
-    merged.extend(order[splice..].iter().map(|s| s.as_str()));
+    let rank_of = |id: &str| -> i64 {
+        rank_peers
+            .iter()
+            .find(|(peer, _)| peer == id)
+            .map(|(_, rank)| *rank)
+            .unwrap_or(i64::MAX)
+    };
+    let mut ranked: Vec<(i64, usize, &str)> = order
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (rank_of(id), index, id.as_str()))
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut merged: Vec<&str> = Vec::with_capacity(ranked.len() + 1);
+    let mut inserted = false;
+    for (rank, _, id) in &ranked {
+        if !inserted && *rank > new_rank {
+            merged.push(reference_id);
+            inserted = true;
+        }
+        merged.push(id);
+    }
+    if !inserted {
+        merged.push(reference_id);
+    }
     let offset = merged.len() as i64 + 1;
     conn.execute(
         "UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",
@@ -2831,7 +2860,8 @@ pub fn insert_reference_at_prov_tx(
     version_id: &str,
     language: &str,
     page_id: &str,
-    position: i64,
+    rank: i64,
+    rank_peers: &[(String, i64)],
     provenance: &str,
 ) -> rusqlite::Result<Page> {
     let exists: bool = conn.query_row(
@@ -2844,7 +2874,15 @@ pub fn insert_reference_at_prov_tx(
     }
     let (_, group) = ensure_language_group(conn, version_id, language)?;
     let reference_id = crate::auth::new_id("pref");
-    insert_reference_row_at(conn, &group.id, &reference_id, page_id, position, provenance)?;
+    insert_reference_row_at(
+        conn,
+        &group.id,
+        &reference_id,
+        page_id,
+        rank,
+        rank_peers,
+        provenance,
+    )?;
     page_by_reference(conn, &reference_id)
 }
 
@@ -2864,7 +2902,8 @@ pub fn insert_page_with_content_at_prov_tx(
     title: &str,
     description: &str,
     notes_text: &str,
-    position: i64,
+    rank: i64,
+    rank_peers: &[(String, i64)],
     provenance: &str,
 ) -> rusqlite::Result<Page> {
     let (_, group) = ensure_language_group(conn, version_id, language)?;
@@ -2881,7 +2920,15 @@ pub fn insert_page_with_content_at_prov_tx(
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![page_id, content_hash, fingerprint, text_fp, loose_fp, notes_text, now],
     )?;
-    insert_reference_row_at(conn, &group.id, &reference_id, &page_id, position, provenance)?;
+    insert_reference_row_at(
+        conn,
+        &group.id,
+        &reference_id,
+        &page_id,
+        rank,
+        rank_peers,
+        provenance,
+    )?;
     page_by_reference(conn, &reference_id)
 }
 
@@ -2930,6 +2977,12 @@ pub struct ModulePendingImportPage {
     /// pending / landed / failed / gone.
     pub state: String,
     pub page_id: String,
+    /// The reference the landing created (landed pages only):
+    /// the exact handle the group-order repair reads back, so
+    /// ranking stays unambiguous even when one deck repeats a
+    /// page.
+    #[serde(default)]
+    pub reference_id: String,
 }
 
 /// A lazy import's durable record (design §4.2): the deck in
@@ -3012,7 +3065,7 @@ fn load_pending_import_pages(
 ) -> rusqlite::Result<Vec<ModulePendingImportPage>> {
     let mut stmt = conn.prepare(
         "SELECT slide_index,fingerprint,title,description,language,block_ordinal,\
-         target_position,version_id,state,page_id FROM module_pending_import_pages \
+         target_position,version_id,state,page_id,reference_id FROM module_pending_import_pages \
          WHERE pending_id=?1 ORDER BY slide_index",
     )?;
     let rows = stmt.query_map(params![pending_id], |r| {
@@ -3027,6 +3080,7 @@ fn load_pending_import_pages(
             version_id: r.get(7)?,
             state: r.get(8)?,
             page_id: r.get(9)?,
+            reference_id: r.get(10)?,
         })
     })?;
     rows.collect()
@@ -3108,8 +3162,8 @@ pub fn insert_pending_import(
         conn.execute(
             "INSERT INTO module_pending_import_pages
              (pending_id,slide_index,fingerprint,title,description,language,block_ordinal,\
-              target_position,version_id,state,page_id)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+              target_position,version_id,state,page_id,reference_id)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![
                 rec.id,
                 page.slide_index,
@@ -3121,7 +3175,8 @@ pub fn insert_pending_import(
                 page.target_position,
                 page.version_id,
                 page.state,
-                page.page_id
+                page.page_id,
+                page.reference_id
             ],
         )?;
     }
@@ -3138,11 +3193,12 @@ pub fn mark_pending_page_landed(
     pending_id: &str,
     slide_index: i64,
     page_id: &str,
+    reference_id: &str,
 ) -> rusqlite::Result<()> {
     let changed = conn.execute(
-        "UPDATE module_pending_import_pages SET state='landed',page_id=?3 \
+        "UPDATE module_pending_import_pages SET state='landed',page_id=?3,reference_id=?4 \
          WHERE pending_id=?1 AND slide_index=?2",
-        params![pending_id, slide_index, page_id],
+        params![pending_id, slide_index, page_id, reference_id],
     )?;
     if changed == 0 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
