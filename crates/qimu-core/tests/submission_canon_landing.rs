@@ -386,14 +386,18 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(item.source_index_id, None);
     assert_eq!(item.state, "live");
 
-    // The item's canonical presentation is the unified chain:
-    // asked for English, the follow-latest entry lands on the
-    // 1.0 bundle (the only en carrier), the locked ones hold.
+    // The item's canonical presentation reads the pin board
+    // (SR1-a): the frozen reviewed set, never a live
+    // re-resolution. Asked for English, the follow-latest
+    // entry still presents its frozen 1.1 bundle -- with the
+    // language fallen back to zh, the only group that bundle
+    // carries -- and the locked entries present their pins.
     let presented = store
         .read_showroom_canon_entries(&index_id, Some(&head), Some("en"))
         .unwrap();
     assert_eq!(presented.len(), 3);
-    assert_eq!(presented[0].version_id, bundle10);
+    assert_eq!(presented[0].version_id, bundle11);
+    assert_eq!(presented[0].language, "zh");
     assert_eq!(presented[1].version_id, bundle10);
     assert_eq!(presented[2].version_id, b20_id);
 
