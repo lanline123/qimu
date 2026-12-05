@@ -2131,6 +2131,33 @@ impl crate::store::Store {
             .map_err(|e| e.to_string())
     }
 
+    /// Unified display-language resolution for canonical page reads
+    /// (handover §3.3): the requested language wins when the version
+    /// has it; otherwise the global base-language order is walked in
+    /// order — the caller's explicit `base_languages` when supplied,
+    /// else the persisted `base_languages` setting (the same store
+    /// the settings card writes, read through `base_lang_order`, so
+    /// the canonical model and the settings UI share one ranking).
+    /// Only when neither yields a language the version actually has
+    /// is the result None (missing). Read-only: resolution never
+    /// creates language content or page groups.
+    pub fn resolve_module_language_with_fallback(
+        &self,
+        version_id: &str,
+        requested_language: &str,
+        base_languages: Option<&[String]>,
+    ) -> Result<Option<LanguageContent>, String> {
+        match base_languages {
+            Some(order) => {
+                self.resolve_module_language(version_id, requested_language, order)
+            }
+            None => {
+                let order = self.base_lang_order();
+                self.resolve_module_language(version_id, requested_language, &order)
+            }
+        }
+    }
+
     pub fn ensure_module_language(&self, version_id: &str, language: &str) -> Result<(LanguageContent, PageGroup), String> {
         ensure_language_group(&self.conn, version_id, language).map_err(|e| e.to_string())
     }

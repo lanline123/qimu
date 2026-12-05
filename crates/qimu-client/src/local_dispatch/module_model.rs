@@ -101,10 +101,14 @@ pub(super) fn dispatch(
             ("GET", ["v1", "module-versions", version_id, "pages"]) => {
                 let requested_language = query_value(query, "language").unwrap_or_default();
                 if requested_language.is_empty() { return Err("language 参数不能为空".into()); }
-                let base_languages = query_value(query, "base_languages").unwrap_or_default()
-                    .split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
+                // An explicit `base_languages` query value overrides the
+                // persisted global base-language order; without it the
+                // unified entry reads the setting (handover §3.3).
+                let base_languages = query_value(query, "base_languages").map(|raw| {
+                    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()
+                });
                 let store = local.store.lock().unwrap();
-                let resolved = store.resolve_module_language(version_id, &requested_language, &base_languages)?
+                let resolved = store.resolve_module_language_with_fallback(version_id, &requested_language, base_languages.as_deref())?
                     .ok_or_else(|| "当前版本没有请求语言或任何可用基准语言".to_string())?;
                 let pages = store.list_module_pages(version_id, &resolved.language)?;
                 Ok(json!({
@@ -467,6 +471,66 @@ mod tests {
         assert_eq!(commit["entries"].as_array().unwrap().len(), 1);
         let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
         assert_eq!(head["entries"].as_array().unwrap().len(), 1);
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pages_read_falls_back_by_the_persisted_base_language_order() {
+        // T21 end to end (handover §3.3): with no `base_languages`
+        // query override, the pages route resolves through the
+        // persisted global base-language setting — the same
+        // `base_languages` store the settings card writes.
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Fallback module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+        let version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
+            "kind":"draft"
+        }))["version"].clone();
+        let version_id = version["id"].as_str().unwrap();
+        // The version carries Chinese and Japanese content only.
+        call(&local, "POST", &["v1","module-versions",version_id,"languages"], "", json!({"language":"zh"}));
+        call(&local, "POST", &["v1","module-versions",version_id,"languages"], "", json!({"language":"ja"}));
+        call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
+            "language":"zh","content_hash":"zh-hash","title":"Chinese page","description":""
+        }));
+        call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
+            "language":"ja","content_hash":"ja-hash","title":"Japanese page","description":""
+        }));
+
+        // Persisted base order [zh, ja]: an English request falls
+        // back to Chinese through the setting alone.
+        local.store.lock().unwrap()
+            .set_base_lang_order(&["zh".to_string(), "ja".to_string()]).unwrap();
+        let fell_back = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        assert_eq!(fell_back["language"], "zh");
+        assert_eq!(fell_back["fallback"], true);
+        assert_eq!(fell_back["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(fell_back["pages"][0]["title"], "Chinese page");
+        // Fallback is a read: it must not create an English group.
+        let languages = call(&local, "GET", &["v1","module-versions",version_id,"languages"], "", json!({}));
+        assert_eq!(
+            languages["languages"].as_array().unwrap().len(), 2,
+            "fallback must not create the requested language"
+        );
+
+        // Reordering the persisted setting retargets the fallback.
+        local.store.lock().unwrap()
+            .set_base_lang_order(&["ja".to_string(), "zh".to_string()]).unwrap();
+        let reordered = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        assert_eq!(reordered["language"], "ja");
+        assert_eq!(reordered["fallback"], true);
+        assert_eq!(reordered["pages"][0]["title"], "Japanese page");
+
+        // A language the version actually has is used directly,
+        // with no fallback, whatever the setting says.
+        let direct = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=ja", json!({}));
+        assert_eq!(direct["language"], "ja");
+        assert_eq!(direct["fallback"], false);
+
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }

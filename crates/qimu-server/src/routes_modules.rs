@@ -305,10 +305,14 @@ pub(crate) async fn list_module_pages_v2(
     if language.is_empty() {
         return Err(bad("language 参数不能为空"));
     }
-    let base_languages = query.get("base_languages").map(String::as_str).unwrap_or("")
-        .split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
+    // An explicit `base_languages` query value overrides the persisted
+    // global base-language order; without it the unified entry reads
+    // the setting (handover §3.3).
+    let base_languages = query.get("base_languages").map(|raw| {
+        raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()
+    });
     let resolved = st.store.lock().unwrap()
-        .resolve_module_language(&version_id, language, &base_languages)
+        .resolve_module_language_with_fallback(&version_id, language, base_languages.as_deref())
         .map_err(bad)?.ok_or_else(|| bad("当前版本没有请求语言或任何可用基准语言"))?;
     let pages = st.store.lock().unwrap().list_module_pages(&version_id, &resolved.language).map_err(bad)?;
     Ok(Json(json!({
