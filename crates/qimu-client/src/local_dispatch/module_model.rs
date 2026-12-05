@@ -105,9 +105,9 @@ pub(super) fn dispatch(
                 store.update_module_page(page_id, hash, title, description)?;
                 Ok(json!({ "ok": true }))
             }
-            ("DELETE", ["v1", "module-pages", page_id]) => {
+            ("DELETE", ["v1", "module-page-references", reference_id]) => {
                 let mut store = local.store.lock().unwrap();
-                store.delete_module_page(page_id)?;
+                store.delete_module_page_reference(reference_id)?;
                 Ok(json!({ "ok": true }))
             }
             ("POST", ["v1", "module-versions", version_id, "pages", "reorder"]) => {
