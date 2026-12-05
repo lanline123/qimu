@@ -425,7 +425,7 @@ pub(super) fn canonical_pick_default(
         .filter(|v| s(v, "kind") == "formal")
         .max_by_key(|v| semver_key(&s(v, "number")))
         .filter(|v| canonical_pick_block_reason(taken, module_id, Some(&s(v, "id"))).is_none())
-        .map(|v| Some(Some(s(v, "id"))))
+        .map(|v| Some(s(v, "id")))
 }
 
 /// One shared missing-translation predicate (ruling 2026-12-06
