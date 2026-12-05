@@ -463,6 +463,9 @@ pub fn get_resolved_version(conn: &Connection, version_id: &str) -> rusqlite::Re
 pub fn plan_merge(conn: &Connection, request: &VersionMergeRequest) -> rusqlite::Result<VersionMergePlan> {
     let subject = get_version(conn, &request.subject_version_id)?
         .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if resolve_version_id(conn, &subject.id)? != subject.id {
+        return Err(rusqlite::Error::InvalidParameterName("a consumed version cannot be a merge subject".into()));
+    }
     if request.consumed_version_ids.is_empty() {
         return Err(rusqlite::Error::InvalidParameterName("merge requires at least one source".into()));
     }
@@ -816,8 +819,8 @@ pub fn formalize_version(
     }
     let tx = conn.transaction()?;
     let current = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if current.kind != VersionKind::Draft {
-        return Err(rusqlite::Error::InvalidParameterName("only a draft can be formalized".into()));
+    if current.kind != VersionKind::Draft || resolve_version_id(&tx, version_id)? != version_id {
+        return Err(rusqlite::Error::InvalidParameterName("only an active draft can be formalized".into()));
     }
     tx.execute(
         "UPDATE module_versions_v2 SET kind='formal',number=?2 WHERE id=?1",
@@ -1265,3 +1268,85 @@ mod tests {
 
 
 }
+
+
+impl crate::store::Store {
+    pub fn create_module_record(&self, name: &str, description: &str) -> Result<Module, String> {
+        create_module(&self.conn, name, description).map_err(|e| e.to_string())
+    }
+
+    pub fn get_module_record(&self, module_id: &str) -> Result<Option<Module>, String> {
+        get_module(&self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_records(&self) -> Result<Vec<Module>, String> {
+        list_modules(&self.conn).map_err(|e| e.to_string())
+    }
+
+    pub fn create_module_version(
+        &self,
+        module_id: &str,
+        kind: VersionKind,
+        number: Option<&str>,
+    ) -> Result<ModuleVersion, String> {
+        create_version(&self.conn, module_id, kind, number).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_versions(&self, module_id: &str) -> Result<Vec<ModuleVersion>, String> {
+        list_versions(&self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    pub fn formalize_module_version(
+        &mut self,
+        version_id: &str,
+        number: &str,
+    ) -> Result<ModuleVersion, String> {
+        formalize_version(&mut self.conn, version_id, number).map_err(|e| e.to_string())
+    }
+
+    pub fn append_module_page(
+        &mut self,
+        version_id: &str,
+        language: &str,
+        content_hash: &str,
+        title: &str,
+        description: &str,
+    ) -> Result<Page, String> {
+        append_page(&mut self.conn, version_id, language, content_hash, title, description)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn reorder_module_pages(
+        &mut self,
+        version_id: &str,
+        language: &str,
+        ordered_page_ids: &[String],
+    ) -> Result<(), String> {
+        reorder_pages(&mut self.conn, version_id, language, ordered_page_ids)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn merge_module_versions(
+        &mut self,
+        request: &VersionMergeRequest,
+    ) -> Result<VersionMergeOutcome, String> {
+        merge_versions(&mut self.conn, request).map_err(|e| e.to_string())
+    }
+
+    pub fn create_module_index(&mut self, name: &str) -> Result<String, String> {
+        create_index(&mut self.conn, name).map_err(|e| e.to_string())
+    }
+
+    pub fn commit_module_index_entries(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+        author: &str,
+        message: &str,
+        entries: &[ModuleIndexEntry],
+    ) -> Result<String, String> {
+        commit_index_entries(&mut self.conn, index_id, branch, author, message, entries)
+            .map_err(|e| e.to_string())
+    }
+}
+
