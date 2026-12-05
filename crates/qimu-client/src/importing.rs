@@ -1111,6 +1111,66 @@ impl App {
         }
     }
 
+    /// Import a dropped PPTX directly into the canonical module model.
+    /// The local route creates exactly one new draft per file and appends
+    /// its pages as shared page entities; this path never creates legacy
+    /// units, renditions or versions.
+    pub(super) fn import_module_ppt_path(
+        &mut self,
+        path: std::path::PathBuf,
+        module_id: String,
+    ) {
+        if !self.need_identity_local("导入模块版本") {
+            return;
+        }
+        let Some(local) = self.local.clone() else {
+            self.msg = "新模块版本导入目前需要本地工作区".to_string();
+            return;
+        };
+        if self.importing.is_some() {
+            self.msg = "正在导入，请稍候…".to_string();
+            return;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.msg = format!("读取 PPT 失败：{error}");
+                return;
+            }
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名.pptx".to_string());
+        let (server, token, tx) = (self.server.clone(), self.token.clone(), self.import_tx.clone());
+        let gen = self.import_gen;
+        let wake = self.egui_ctx.clone();
+        self.importing = Some(name.clone());
+        self.msg = format!("正在为模块创建草稿并导入「{name}」…");
+        std::thread::spawn(move || {
+            let body = json!({
+                "filename": name,
+                "data_base64": b64e(&bytes)
+            });
+            let path = format!("/v1/modules/{module_id}/import-pptx");
+            let result = work_call_thread(
+                &Some(local), &server, token.as_deref(), "POST", &path, Some(body)
+            );
+            let done = match result {
+                Ok(value) => {
+                    let pages = value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
+                    let version = value.get("version").cloned().unwrap_or(Value::Null);
+                    let label = if version.get("kind").and_then(Value::as_str) == Some("draft") {
+                        "新草稿"
+                    } else { "模块版本" };
+                    Ok(format!("导入完成：已创建{label}，包含 {pages} 页"))
+                }
+                Err(error) => Err(format!("导入失败：{error}")),
+            };
+            let _ = tx.send(ImportEvent::Done(gen, done));
+            if let Some(ctx) = &wake { ctx.request_repaint(); }
+        });
+        if let Some(ctx) = &self.egui_ctx { ctx.request_repaint(); }
+    }
+
     /// 导入 PPT (content page action, also its toolbar slot): import
     /// a whole deck into the current folder/group. The import call
     /// itself runs on a worker thread (see act_import_split); the
