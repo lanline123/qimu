@@ -6965,31 +6965,37 @@ mod tests {
     }
 
     #[test]
-    fn deck_duplicate_compares_the_resolved_versions_actual_groups() {
-        // The entry's stored language is "en", but the module's
-        // only formal version carries a zh group: resolution
-        // falls back and the entry presents the zh pages. The
-        // comparison domain is the resolved version's actual
-        // groups — never the stored language — so a zh deck
-        // still hits.
+    fn deck_duplicate_compares_all_groups_of_the_resolved_version() {
+        // The comparison domain is the resolved version's
+        // actual groups — every one of them — never just the
+        // group of the entry's stored language (amendment
+        // note 3: compare over what the entry set resolves
+        // to). The entry is stored for zh, but the version
+        // also carries an en group; a deck spanning both
+        // groups must hit, where a stored-language-only
+        // domain would silently drop fp-3 and miss. (An
+        // entry whose stored language the stored version
+        // does not carry at all cannot be committed in the
+        // first place — commit validates it — so the
+        // language-fallback case reaches this comparison
+        // only through resolution, whose output is exactly
+        // these groups.)
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
-        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[("zh", &["fp-1", "fp-2"])]);
-        let index = create_index(&mut conn, "回退索引").unwrap();
-        commit_index_entries(&mut conn, &index, "main", "tester", "follow", &[
-            ModuleIndexEntry {
-                version_id: "v1".into(),
-                language: "en".into(),
-                policy_json: "{\"mode\":\"latest\"}".into(),
-                entry_json: "{}".into(),
-            },
-        ]).unwrap();
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[
+            ("zh", &["fp-1", "fp-2"]),
+            ("en", &["fp-3"]),
+        ]);
+        let index = create_index(&mut conn, "全组索引").unwrap();
+        commit_index_entries(&mut conn, &index, "main", "tester", "pin v1", &[locked_entry("v1", "zh")]).unwrap();
 
         let report = find_duplicate_index_for_deck(&conn, &deck_pages(&[
-            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"),
+            ("zh", 0, "fp-1"), ("zh", 0, "fp-2"), ("en", 0, "fp-3"),
         ])).unwrap();
-        assert_eq!(report.matched.map(|m| m.index_id), Some(index));
+        let matched = report.matched.expect("all groups of the resolved version form the domain");
+        assert_eq!(matched.index_id, index);
+        assert_eq!(matched.page_count, 3);
     }
 
     #[test]
@@ -7051,7 +7057,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1)", []).unwrap();
-        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[]);
+        deck_fixture_version(&conn, "v1", "mod-a", "formal", Some("1.0.0"), &[("zh", &[])]);
         let index = create_index(&mut conn, "空索引").unwrap();
         commit_index_entries(&mut conn, &index, "main", "tester", "pin empty", &[locked_entry("v1", "zh")]).unwrap();
 
