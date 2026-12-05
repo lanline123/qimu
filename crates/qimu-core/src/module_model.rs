@@ -1275,6 +1275,28 @@ mod tests {
 
 
     #[test]
+    fn disposable_schema_version_change_rebuilds_canonical_tables() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE module_model_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+             INSERT INTO module_model_meta(key,value) VALUES('schema_version','1');
+             CREATE TABLE module_indexes(id TEXT PRIMARY KEY,name TEXT NOT NULL,created_ms INTEGER NOT NULL);"
+        ).unwrap();
+        install(&conn).unwrap();
+        let columns = {
+            let mut stmt = conn.prepare("PRAGMA table_info(module_indexes)").unwrap();
+            stmt.query_map([], |r| r.get::<_,String>(1)).unwrap()
+                .collect::<Result<Vec<_>,_>>().unwrap()
+        };
+        assert!(columns.iter().any(|c| c == "group_id"));
+        assert!(columns.iter().any(|c| c == "folder_id"));
+        let version: String = conn.query_row(
+            "SELECT value FROM module_model_meta WHERE key='schema_version'", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
     fn canonical_indexes_are_group_scoped_and_have_main_branch() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
