@@ -247,6 +247,21 @@ pub(crate) async fn add_module_correspondence_v2(
     Ok(Json(json!({ "ok": true })))
 }
 
+pub(crate) async fn delete_module_version_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(version_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let version = {
+        let store = st.store.lock().unwrap();
+        store.get_module_version(&version_id).map_err(bad)?.ok_or_else(not_found)?
+    };
+    module_for_access(&st, &user, &version.module_id, "manage")?;
+    st.store.lock().unwrap().delete_module_version(&version_id).map_err(bad)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 pub(crate) async fn list_module_pages_v2(
     State(st): State<St>,
     headers: HeaderMap,
