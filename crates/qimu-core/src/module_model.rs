@@ -1013,7 +1013,7 @@ mod tests {
         conn.execute("INSERT INTO module_versions_v2 VALUES('draft-b','m','draft',NULL,4)",[]).unwrap();
     }
     #[test]
-    fn merge_uses_subject_identity_combines_languages_and_rebinds_every_live_index_ref() {
+    fn merge_uses_subject_identity_combines_languages_and_rebuilds_correspondence() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules_v2 VALUES('module-a','A','',1),('module-b','B','',1)",[]).unwrap();
@@ -1217,6 +1217,7 @@ mod tests {
         // The original immutable commit remains pinned to the consumed source.
         assert_eq!(read_index_entries(&conn,&old_main).unwrap()[0].version_id,"source");
         assert_eq!(read_index_entries(&conn,&old_main_2).unwrap()[0].version_id,"source");
+        assert_eq!(resolve_version_id(&conn,"source").unwrap(),"subject");
     }
 
 
