@@ -855,6 +855,24 @@ pub fn get_index_commit(
     ).optional()
 }
 
+/// List immutable commits for one index branch, newest first.
+pub fn list_index_commits(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+) -> rusqlite::Result<Vec<ModuleIndexCommit>> {
+    let mut stmt=conn.prepare(
+        "SELECT id,index_id,branch,parent_commit_id,author,message,created_ms
+         FROM module_index_commits WHERE index_id=?1 AND branch=?2
+         ORDER BY created_ms DESC,id DESC"
+    )?;
+    let rows=stmt.query_map(params![index_id,branch],|r|Ok(ModuleIndexCommit {
+        id:r.get(0)?,index_id:r.get(1)?,branch:r.get(2)?,parent_commit_id:r.get(3)?,
+        author:r.get(4)?,message:r.get(5)?,created_ms:r.get(6)?
+    }))?;
+    rows.collect()
+}
+
 /// List branch names and their current heads for an index.
 pub fn list_index_branches(
     conn: &Connection,
@@ -1684,6 +1702,10 @@ impl crate::store::Store {
 
     pub fn get_module_index_commit(&self, commit_id: &str) -> Result<Option<ModuleIndexCommit>, String> {
         get_index_commit(&self.conn, commit_id).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_index_commits(&self, index_id: &str, branch: &str) -> Result<Vec<ModuleIndexCommit>, String> {
+        list_index_commits(&self.conn, index_id, branch).map_err(|e| e.to_string())
     }
 
     pub fn list_module_index_branches(&self, index_id: &str) -> Result<Vec<(String,Option<String>)>, String> {
