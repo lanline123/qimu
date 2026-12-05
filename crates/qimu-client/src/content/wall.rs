@@ -1468,28 +1468,28 @@ impl App {
             match target {
                 Some(Drop::Merge(tid)) => {
                     let src = press.ids[0].clone();
-                    // No confirmation (user ruling
-                    // 2026-12-05 17:55, superseding the
-                    // 16:19 drop confirmation): the drop
-                    // runs on release, branched by the
-                    // eligibility probe — a pair fitting
-                    // the combo's three conditions goes
-                    // through merge_simple_bind at once,
-                    // every other pair through the plain
-                    // merge (all versions become drafts).
-                    // The probe is read-only; the combo
-                    // re-checks inside its own
-                    // transaction, and a failed probe
-                    // simply lands on the plain merge.
+                    // A merge drop is explicitly a simple-bind
+                    // attempt. Never silently downgrade an ineligible
+                    // pair (or a failed probe) to an ordinary merge:
+                    // that would dissolve the source module and leave
+                    // the user believing a version-set binding exists.
                     let probe = self.call_work(
                         "POST",
                         &format!("/v1/units/{tid}/simple-bind-check"),
                         Some(json!({ "source_id": src })),
                     );
-                    if merge_drop_uses_simple_bind(probe.ok().as_ref()) {
-                        self.card_drag_simple_bind(&src, &tid, w);
-                    } else {
-                        self.card_drag_merge(&src, &tid, w);
+                    match probe {
+                        Ok(value) if merge_drop_uses_simple_bind(Some(&value)) => {
+                            self.card_drag_simple_bind(&src, &tid, w);
+                        }
+                        Ok(value) => {
+                            self.msg = merge_drop_block_message(Some(&value));
+                        }
+                        Err(error) => {
+                            self.msg = format!(
+                                "简单绑定资格检查失败，未执行合并：{error}"
+                            );
+                        }
                     }
                 }
                 Some(Drop::Seam(folder, before)) => {
@@ -1502,16 +1502,30 @@ impl App {
 
 }
 
-/// Whether a merge drop runs the 「简单绑定」 combo
-/// (user ruling 2026-12-05 17:55): the eligibility
-/// probe's response names an info block exactly when
-/// the pair fits the combo's three conditions. A
-/// failed probe (None) or one naming no pair branches
-/// to the plain merge.
+/// Whether a merge drop is eligible for the atomic
+/// simple-bind combo. Ineligible or failed probes are
+/// intentionally NOT ordinary-merge instructions.
 pub(crate) fn merge_drop_uses_simple_bind(probe: Option<&Value>) -> bool {
     probe
         .and_then(|v| v.get("info"))
         .is_some_and(|i| !i.is_null())
+}
+
+/// Explain why the drop did not run. The server may provide
+/// a specific reason; older responses fall back to the full
+/// eligibility rule so the user is never left guessing.
+fn merge_drop_block_message(probe: Option<&Value>) -> String {
+    if let Some(reason) = probe
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return format!("未执行合并：{reason}");
+    }
+    if probe.is_none() {
+        return "简单绑定资格检查失败，未执行合并，请检查连接后重试。".to_string();
+    }
+    "简单绑定条件不满足，未执行合并：源模块需有唯一正式版本（可附带草稿）；目标模块需只有一个正式版本号；该版本集合不能已有源语言成员。".to_string()
 }
 
 #[cfg(test)]
@@ -1529,9 +1543,11 @@ mod merge_drop_branch_tests {
     }
 
     #[test]
-    fn ineligible_or_failed_probe_runs_the_plain_merge() {
+    fn ineligible_or_failed_probe_is_not_a_plain_merge_instruction() {
         let resp = json!({ "eligible": false, "info": null });
         assert!(!merge_drop_uses_simple_bind(Some(&resp)));
         assert!(!merge_drop_uses_simple_bind(None));
+        assert!(merge_drop_block_message(Some(&resp)).contains("未执行合并"));
+        assert!(merge_drop_block_message(None).contains("检查失败"));
     }
 }
