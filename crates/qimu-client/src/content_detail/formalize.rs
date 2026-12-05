@@ -222,7 +222,7 @@ impl App {
             detail_version_lang(&detail, source_version_id),
             detail_version_lang(&detail, target_version_id),
         ) else {
-            self.say("并入失败：无法确认版本语言（源版本未动）");
+            self.say(tr("并入失败：无法确认版本语言（源版本未动）"));
             return;
         };
         if lang_code_of(&src_lang) != lang_code_of(&dst_lang) {
@@ -240,7 +240,7 @@ impl App {
                 return;
             };
             if src_num.is_empty() {
-                self.say("绑定失败：源版本尚未取得正式版本号（源版本保留）");
+                self.say(tr("绑定失败：源版本尚未取得正式版本号（源版本保留）"));
                 return;
             }
             let Some(target_num) = self.formalize_bind_version(
@@ -252,7 +252,7 @@ impl App {
                 return;
             };
             if target_num.is_empty() {
-                self.say("绑定失败：目标版本尚未取得正式版本号（源版本保留）");
+                self.say(tr("绑定失败：目标版本尚未取得正式版本号（源版本保留）"));
                 return;
             }
 
@@ -266,17 +266,22 @@ impl App {
                     &format!("/v1/units/{unit_id}/versions/{source_version_id}/bind"),
                     Some(json!({ "anchor_version_id": target_version_id })),
                 ) {
-                    self.say(format!("入集失败：{error}（源版本及页面保留）"));
+                    self.say(craft_i18n::fmt(
+                        tr("入集失败：{error}（源版本及页面保留）"),
+                        &[("error", &error)],
+                    ));
                     return;
                 }
             }
 
             self.reload_unit_detail(unit_id);
             self.changed(Change::Units);
-            self.say(format!(
-                "已将{}版本整版加入版本集（同号 {}），源版本及全部页面保留",
-                lang_display_name(&src_lang),
-                target_num
+            self.say(craft_i18n::fmt(
+                tr("已将{lang}版本整版加入版本集（同号 {num}），源版本及全部页面保留"),
+                &[
+                    ("lang", &lang_display_name(&src_lang)),
+                    ("num", &target_num),
+                ],
             ));
             return;
         }
