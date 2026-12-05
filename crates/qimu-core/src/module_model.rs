@@ -651,18 +651,31 @@ pub fn commit_index_entries(
         if resolve_version_id(&tx,&entry.version_id)? != entry.version_id {
             return Err(rusqlite::Error::InvalidParameterName("new commits cannot add a consumed version".into()));
         }
+        let language = entry.language.trim().to_ascii_lowercase();
+        if language.is_empty() {
+            return Err(rusqlite::Error::InvalidParameterName("index entries require an explicit language".into()));
+        }
+        let has_language: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_language_contents WHERE version_id=?1 AND language=?2)",
+            params![entry.version_id,language],
+            |r| r.get(0),
+        )?;
+        if !has_language {
+            return Err(rusqlite::Error::InvalidParameterName("index entry language does not exist in the referenced version".into()));
+        }
         let mut payload: serde_json::Value = serde_json::from_str(&entry.entry_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("entry_json must be valid JSON".into()))?;
         let object = payload.as_object_mut()
             .ok_or_else(|| rusqlite::Error::InvalidParameterName("entry_json must be a JSON object".into()))?;
         object.insert("module_id".into(),serde_json::Value::String(version.module_id.clone()));
         object.insert("version_id".into(),serde_json::Value::String(entry.version_id.clone()));
+        object.insert("language".into(),serde_json::Value::String(language.clone()));
         let policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
         tx.execute(
             "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![commit_id,position as i64,version.module_id,entry.version_id,entry.language,policy.to_string(),payload.to_string()],
+            params![commit_id,position as i64,version.module_id,entry.version_id,language,policy.to_string(),payload.to_string()],
         )?;
     }
     tx.execute(
@@ -1172,6 +1185,8 @@ mod tests {
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1),('source','mb','draft',NULL,2),('other','ma','formal','2.0',3)", []).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh'),('other-en','other','en')", []).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh'),('other-en-group','other-en')", []).unwrap();
 
         let index_id = create_index(&mut conn, "Index").unwrap();
         let initial_entries = vec![
@@ -1368,5 +1383,36 @@ impl crate::store::Store {
         commit_index_entries(&mut self.conn, index_id, branch, author, message, entries)
             .map_err(|e| e.to_string())
     }
+    #[test]
+    fn all_draft_and_formal_merge_combinations_follow_the_subject() {
+        for (case, subject_kind, source_kind) in [
+            ("draft-draft",VersionKind::Draft,VersionKind::Draft),
+            ("draft-formal",VersionKind::Draft,VersionKind::Formal),
+            ("formal-draft",VersionKind::Formal,VersionKind::Draft),
+            ("formal-formal",VersionKind::Formal,VersionKind::Formal),
+        ] {
+            let mut conn=Connection::open_in_memory().unwrap();
+            install(&conn).unwrap();
+            conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
+            let subject_number = if subject_kind == VersionKind::Formal { Some("3.7") } else { None };
+            let source_number = if source_kind == VersionKind::Formal { Some("8.2") } else { None };
+            create_version(&conn,"m",subject_kind,subject_number).unwrap();
+            create_version(&conn,"m",source_kind,source_number).unwrap();
+            let versions=list_versions(&conn,"m").unwrap();
+            let subject=versions.iter().find(|v| v.kind==subject_kind && v.number.as_deref()==subject_number).unwrap().id.clone();
+            let source=versions.iter().find(|v| v.id!=subject).unwrap().id.clone();
+            merge_versions(&mut conn,&VersionMergeRequest {
+                subject_version_id:subject.clone(),
+                consumed_version_ids:vec![source.clone()],
+            }).unwrap();
+            let result=get_version(&conn,&subject).unwrap().unwrap();
+            assert_eq!(result.kind,subject_kind,"{case}");
+            assert_eq!(result.number.as_deref(),subject_number,"{case}");
+            assert_eq!(resolve_version_id(&conn,&source).unwrap(),subject,"{case}");
+            assert_eq!(list_versions(&conn,"m").unwrap().len(),1,"{case}");
+        }
+    }
+
+
 }
 
