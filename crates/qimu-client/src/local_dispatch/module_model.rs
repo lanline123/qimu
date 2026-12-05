@@ -242,7 +242,7 @@ mod tests {
         let root = root();
         let local = LocalStore::open(&root).unwrap();
         let module = call(&local, "POST", &["v1","modules"], "", json!({
-            "name":"Test module","description":"","group_id":local.default_group_id,"folder_id":""
+            "name":"Test module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
         let version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
