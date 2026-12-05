@@ -1143,6 +1143,20 @@ pub fn delete_version(conn: &mut Connection, version_id: &str) -> rusqlite::Resu
 mod tests {
     use super::*;
 
+
+    #[test]
+    fn modules_keep_group_and_folder_ownership() {
+        let conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module_in_group(&conn, "  Finance  ", "desc", "group-a", "folder-7").unwrap();
+        assert_eq!(module.name, "Finance");
+        assert_eq!(module.group_id, "group-a");
+        assert_eq!(module.folder_id, "folder-7");
+        let loaded = get_module(&conn, &module.id).unwrap().unwrap();
+        assert_eq!(loaded, module);
+        assert!(create_module_in_group(&conn, "No group", "", "", "").is_err());
+    }
+
     #[test]
     fn version_identity_and_language_group_constraints_are_database_enforced() {
         let conn=Connection::open_in_memory().unwrap();
