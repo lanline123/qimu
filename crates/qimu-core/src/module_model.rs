@@ -1289,6 +1289,32 @@ mod tests {
     }
 
 
+    #[test]
+    fn all_draft_and_formal_merge_combinations_follow_the_subject() {
+        for (case, subject_kind, source_kind) in [
+            ("draft-draft",VersionKind::Draft,VersionKind::Draft),
+            ("draft-formal",VersionKind::Draft,VersionKind::Formal),
+            ("formal-draft",VersionKind::Formal,VersionKind::Draft),
+            ("formal-formal",VersionKind::Formal,VersionKind::Formal),
+        ] {
+            let mut conn=Connection::open_in_memory().unwrap();
+            install(&conn).unwrap();
+            conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
+            let subject_number = if subject_kind == VersionKind::Formal { Some("3.7") } else { None };
+            let source_number = if source_kind == VersionKind::Formal { Some("8.2") } else { None };
+            let subject=create_version(&conn,"m",subject_kind,subject_number).unwrap().id;
+            let source=create_version(&conn,"m",source_kind,source_number).unwrap().id;
+            merge_versions(&mut conn,&VersionMergeRequest {
+                subject_version_id:subject.clone(),
+                consumed_version_ids:vec![source.clone()],
+            }).unwrap();
+            let result=get_version(&conn,&subject).unwrap().unwrap();
+            assert_eq!(result.kind,subject_kind,"{case}");
+            assert_eq!(result.number.as_deref(),subject_number,"{case}");
+            assert_eq!(resolve_version_id(&conn,&source).unwrap(),subject,"{case}");
+            assert_eq!(list_versions(&conn,"m").unwrap().len(),1,"{case}");
+        }
+    }
 }
 
 
@@ -1444,32 +1470,7 @@ impl crate::store::Store {
         commit_index_entries(&mut self.conn, index_id, branch, author, message, entries)
             .map_err(|e| e.to_string())
     }
-    #[test]
-    fn all_draft_and_formal_merge_combinations_follow_the_subject() {
-        for (case, subject_kind, source_kind) in [
-            ("draft-draft",VersionKind::Draft,VersionKind::Draft),
-            ("draft-formal",VersionKind::Draft,VersionKind::Formal),
-            ("formal-draft",VersionKind::Formal,VersionKind::Draft),
-            ("formal-formal",VersionKind::Formal,VersionKind::Formal),
-        ] {
-            let mut conn=Connection::open_in_memory().unwrap();
-            install(&conn).unwrap();
-            conn.execute("INSERT INTO modules VALUES('m','M','',1)",[]).unwrap();
-            let subject_number = if subject_kind == VersionKind::Formal { Some("3.7") } else { None };
-            let source_number = if source_kind == VersionKind::Formal { Some("8.2") } else { None };
-            let subject=create_version(&conn,"m",subject_kind,subject_number).unwrap().id;
-            let source=create_version(&conn,"m",source_kind,source_number).unwrap().id;
-            merge_versions(&mut conn,&VersionMergeRequest {
-                subject_version_id:subject.clone(),
-                consumed_version_ids:vec![source.clone()],
-            }).unwrap();
-            let result=get_version(&conn,&subject).unwrap().unwrap();
-            assert_eq!(result.kind,subject_kind,"{case}");
-            assert_eq!(result.number.as_deref(),subject_number,"{case}");
-            assert_eq!(resolve_version_id(&conn,&source).unwrap(),subject,"{case}");
-            assert_eq!(list_versions(&conn,"m").unwrap().len(),1,"{case}");
-        }
-    }
+
 
 
 }
