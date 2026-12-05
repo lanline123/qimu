@@ -48,6 +48,7 @@ mod select;
 mod state;
 mod translate;
 mod review_mark;
+mod canonical;
 
 // 对外再导出：与拆分前平文件的根可见面逐项相等。
 pub(super) use versions::*;
@@ -56,6 +57,7 @@ pub(super) use actions::*;
 pub(super) use write::*;
 pub(super) use select::*;
 pub(super) use state::*;
+pub(super) use canonical::*;
 pub(super) use translate::{TranslateBatch, TranslateJob, TranslatePlan};
 
 #[cfg(test)]

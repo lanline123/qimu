@@ -1,0 +1,1592 @@
+use super::*;
+
+// ----------------------------------------------------------------
+// #31 canonical face (phase-4 line D): when the opened unit is
+// a canonical module, the whole detail body renders from the
+// CanonicalUnit snapshot below and EVERY read/write goes
+// through the canonical local-dispatcher routes
+// (/v1/modules, /v1/module-versions, /v1/module-pages). The
+// old-model detail payload, rendition rows and page bindings
+// are never loaded for such a frame — the old paths stay in
+// the tree for the other faces until phase 6 removes them.
+//
+// Model recap (handover + rulings 2026-12-05/06): a version
+// is one object (stable id; the number is a business label),
+// each version owns one page group per language, languages
+// are not bound to each other, pages are global shared
+// entities reached through references (ordering and the
+// reference count live on the reference side), drafts are
+// independent and multiple, formalizing asks the three-tier
+// increment, moving a formal renumbers through the same
+// dialog while merging never asks, deletion goes to the
+// recycle bin and restore may renumber on collision.
+// ----------------------------------------------------------------
+
+/// One language group of one canonical version, as the #31
+/// face needs it: the language code and its page-group id.
+#[derive(Clone)]
+pub(crate) struct CanonicalLanguage {
+    pub language: String,
+    pub page_group_id: String,
+}
+
+/// One canonical version on the version wall.
+#[derive(Clone)]
+pub(crate) struct CanonicalVersion {
+    pub id: String,
+    /// "draft" | "formal" (VersionKind's wire form).
+    pub kind: String,
+    /// Formal versions only; drafts carry none.
+    pub number: Option<String>,
+    pub position: i64,
+    pub languages: Vec<CanonicalLanguage>,
+}
+
+impl CanonicalVersion {
+    pub(crate) fn is_formal(&self) -> bool {
+        self.kind == "formal"
+    }
+    /// The wall label: the number for a formal version, the
+    /// standing draft word otherwise.
+    pub(crate) fn label(&self) -> String {
+        match &self.number {
+            Some(n) if self.is_formal() => format!("v{n}"),
+            _ => tr("草稿").to_string(),
+        }
+    }
+}
+
+/// One page row of the shown language group: the shared
+/// entity's data plus this reference's own identity and
+/// ordering (handover §2.2/§2.3 — the two never mix).
+///
+/// SEAM (page-reference spec 2026-12-06 §4/§6/§12): the
+/// unified clipboard / target / history layer identifies
+/// pages by `reference_id` (never by entity id alone, never
+/// by array index) and identifies this list as
+/// (module_id, version_id, language group). The rows here
+/// carry exactly those identities; selection and target
+/// state attach to the face when that layer lands.
+#[derive(Clone)]
+pub(crate) struct CanonicalPage {
+    /// Page entity id (stable, global).
+    pub id: String,
+    /// This reference's id (the delete/reorder handle).
+    pub reference_id: String,
+    pub group_id: String,
+    pub position: i64,
+    pub content_hash: String,
+    pub title: String,
+    pub description: String,
+    /// Live references across all modules and versions —
+    /// the §6.3 shared-edit notice reads this.
+    pub reference_count: i64,
+}
+
+/// The modal-ish inline panels of the canonical face. They
+/// render inside the body (the face owns no overlay), one at
+/// a time.
+pub(crate) enum CanonicalDialog {
+    /// Three-tier formalize choice for one draft.
+    Formalize { version_id: String },
+    /// Move one formal version: the drop seat is chosen, the
+    /// increment is what this panel asks (move != merge,
+    /// handover §4.5). Drafts never see this panel — their
+    /// moves carry no increment and execute at once.
+    Move {
+        version_id: String,
+        target_index: usize,
+    },
+    /// Pick the merge subject for one consumed version.
+    /// Merging never asks an increment (§5.3).
+    MergePick { consumed_id: String },
+    /// Page editor for one shared entity: metadata plus the
+    /// canonical content channel (GET/PUT
+    /// /v1/module-pages/{id}[/content]).
+    EditPage { page_id: String },
+}
+
+/// Deferred outcomes of one canonical body draw, executed
+/// after the draw (the DetailAct discipline: the draw
+/// borrows the frame, the store work runs after).
+pub(crate) enum CanonicalAct {
+    SelectVersion(String),
+    SelectLanguage(String),
+    CreateDraft,
+    Formalize {
+        version_id: String,
+        increment: &'static str,
+    },
+    MoveVersion {
+        version_id: String,
+        ordered_ids: Vec<String>,
+        increment: Option<&'static str>,
+    },
+    Merge {
+        subject_id: String,
+        consumed_id: String,
+    },
+    CopyVersion {
+        source_id: String,
+    },
+    TrashVersion(String),
+    RestoreVersion(String),
+    PurgeVersion(String),
+    AddPage {
+        version_id: String,
+        language: String,
+        title: String,
+    },
+    ReferencePage {
+        version_id: String,
+        language: String,
+        page_id: String,
+    },
+    RemoveReference(String),
+    AddLanguage {
+        version_id: String,
+        language: String,
+    },
+    RemoveLanguage {
+        version_id: String,
+        language: String,
+    },
+    ReorderPages {
+        version_id: String,
+        language: String,
+        ordered_reference_ids: Vec<String>,
+    },
+    OpenPageEditor {
+        page_id: String,
+    },
+    SavePageMeta {
+        page_id: String,
+        content_hash: String,
+        title: String,
+        description: String,
+    },
+    ReplacePageContent {
+        page_id: String,
+        data_base64: String,
+        title: String,
+        description: String,
+    },
+}
+
+/// The canonical face's whole state: the loaded snapshot
+/// plus the face's own session fields. Reloads rebuild the
+/// snapshot half and carry the session half over (see
+/// `preserve_session_from`).
+pub(crate) struct CanonicalUnit {
+    /// False when the opened id is not a canonical module:
+    /// the face renders the not-migrated notice and nothing
+    /// else — #31 no longer falls back to the old model.
+    pub found: bool,
+    pub load_error: String,
+    /// The module record as the route returned it.
+    pub module: Value,
+    /// Active versions in wall order (position order; the
+    /// route already excludes trashed and consumed ones).
+    pub versions: Vec<CanonicalVersion>,
+    /// Recycle-bin versions of this module.
+    pub trashed: Vec<CanonicalVersion>,
+    pub selected_version: Option<String>,
+    pub selected_language: Option<String>,
+    /// Pages of the selected version's shown language group.
+    pub pages: Vec<CanonicalPage>,
+    /// The language the pages read actually resolved to
+    /// (after the base-language fallback chain).
+    pub pages_language: String,
+    /// True when the resolved language is not the requested
+    /// one (the read fell back along the base chain).
+    pub pages_fallback: bool,
+    /// Page count per language of the selected version.
+    pub page_counts: Vec<(String, usize)>,
+    // ---- session fields (survive snapshot reloads) ----
+    pub dialog: Option<CanonicalDialog>,
+    /// Two-step purge: the trashed version id whose purge is
+    /// armed (the next click on it executes).
+    pub purge_armed: Option<String>,
+    pub new_page_title: String,
+    pub ref_page_id: String,
+    pub new_language: String,
+    pub edit_title: String,
+    pub edit_desc: String,
+    /// Byte size of the edited page's canonical content, as
+    /// read through the content route when the editor opened
+    /// (None until that read lands).
+    pub edit_content_size: Option<usize>,
+}
+
+impl CanonicalUnit {
+    pub(crate) fn not_found(error: String) -> Self {
+        Self {
+            found: false,
+            load_error: error,
+            module: Value::Null,
+            versions: Vec::new(),
+            trashed: Vec::new(),
+            selected_version: None,
+            selected_language: None,
+            pages: Vec::new(),
+            pages_language: String::new(),
+            pages_fallback: false,
+            page_counts: Vec::new(),
+            dialog: None,
+            purge_armed: None,
+            new_page_title: String::new(),
+            ref_page_id: String::new(),
+            new_language: String::new(),
+            edit_title: String::new(),
+            edit_desc: String::new(),
+            edit_content_size: None,
+        }
+    }
+
+    pub(crate) fn selected(&self) -> Option<&CanonicalVersion> {
+        self.selected_version
+            .as_ref()
+            .and_then(|id| self.versions.iter().find(|v| &v.id == id))
+    }
+
+    /// Carry the session fields of a previous snapshot into
+    /// this fresh one, dropping what the new data voids (a
+    /// dialog naming a version or page that no longer
+    /// exists, a selection that is gone).
+    pub(crate) fn preserve_session_from(&mut self, old: &CanonicalUnit) {
+        self.new_page_title = old.new_page_title.clone();
+        self.ref_page_id = old.ref_page_id.clone();
+        self.new_language = old.new_language.clone();
+        if let Some(id) = &old.selected_version {
+            if self.versions.iter().any(|v| &v.id == id) {
+                self.selected_version = Some(id.clone());
+            }
+        }
+        if let Some(lang) = &old.selected_language {
+            if self
+                .selected()
+                .is_some_and(|v| v.languages.iter().any(|l| &l.language == lang))
+            {
+                self.selected_language = Some(lang.clone());
+            }
+        }
+        self.dialog = match &old.dialog {
+            Some(CanonicalDialog::Formalize { version_id })
+            | Some(CanonicalDialog::Move { version_id, .. }) => {
+                let keep = self.versions.iter().any(|v| &v.id == version_id);
+                if keep {
+                    match &old.dialog {
+                        Some(CanonicalDialog::Formalize { version_id }) => {
+                            Some(CanonicalDialog::Formalize {
+                                version_id: version_id.clone(),
+                            })
+                        }
+                        Some(CanonicalDialog::Move {
+                            version_id,
+                            target_index,
+                        }) => Some(CanonicalDialog::Move {
+                            version_id: version_id.clone(),
+                            target_index: *target_index,
+                        }),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Some(CanonicalDialog::MergePick { consumed_id }) => {
+                if self.versions.iter().any(|v| &v.id == consumed_id) {
+                    Some(CanonicalDialog::MergePick {
+                        consumed_id: consumed_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            Some(CanonicalDialog::EditPage { page_id }) => {
+                if self.pages.iter().any(|p| &p.id == page_id) {
+                    self.edit_title = old.edit_title.clone();
+                    self.edit_desc = old.edit_desc.clone();
+                    self.edit_content_size = old.edit_content_size;
+                    Some(CanonicalDialog::EditPage {
+                        page_id: page_id.clone(),
+                    })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        if let Some(id) = &old.purge_armed {
+            if self.trashed.iter().any(|v| &v.id == id) {
+                self.purge_armed = Some(id.clone());
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// Pure assembly (the testable half): route payloads in,
+// render data out. Field names follow the core model's
+// serde shapes verbatim (module_model.rs).
+// ----------------------------------------------------------------
+
+pub(crate) fn canonical_version_from(v: &Value) -> CanonicalVersion {
+    CanonicalVersion {
+        id: s(v, "id"),
+        kind: s(v, "kind"),
+        number: v
+            .get("number")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string),
+        position: i(v, "position"),
+        languages: Vec::new(),
+    }
+}
+
+pub(crate) fn canonical_versions_from(resp: &Value) -> Vec<CanonicalVersion> {
+    resp.get("versions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(canonical_version_from)
+        .collect()
+}
+
+pub(crate) fn canonical_languages_from(resp: &Value) -> Vec<CanonicalLanguage> {
+    resp.get("languages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|l| CanonicalLanguage {
+            language: s(l, "language"),
+            page_group_id: s(l, "page_group_id"),
+        })
+        .collect()
+}
+
+/// The pages read's render data: the resolved language, the
+/// fallback flag and the page rows (entity fields and
+/// reference fields kept apart, §2.2/§2.3).
+pub(crate) fn canonical_pages_from(
+    resp: &Value,
+) -> (String, bool, Vec<CanonicalPage>) {
+    let pages = resp
+        .get("pages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|p| CanonicalPage {
+            id: s(p, "id"),
+            reference_id: s(p, "reference_id"),
+            group_id: s(p, "group_id"),
+            position: i(p, "position"),
+            content_hash: s(p, "content_hash"),
+            title: s(p, "title"),
+            description: s(p, "description"),
+            reference_count: i(p, "reference_count"),
+        })
+        .collect();
+    (
+        s(resp, "language"),
+        resp.get("fallback").and_then(Value::as_bool).unwrap_or(false),
+        pages,
+    )
+}
+
+/// The face's default selection: the formal version with
+/// the greatest number (the module's current formal head);
+/// with no formal version, the first version in wall order.
+/// Drafts never outrank a formal version here — a draft is
+/// work in progress, not the module's face.
+pub(crate) fn canonical_default_version(
+    versions: &[CanonicalVersion],
+) -> Option<String> {
+    let mut best: Option<(&CanonicalVersion, qimu_core::semver::SemVer)> = None;
+    for v in versions {
+        if !v.is_formal() {
+            continue;
+        }
+        let Some(number) = &v.number else { continue };
+        let Ok(parsed) = qimu_core::semver::SemVer::parse(number) else {
+            continue;
+        };
+        if best.is_none_or(|(_, b)| parsed > b) {
+            best = Some((v, parsed));
+        }
+    }
+    best.map(|(v, _)| v.id.clone())
+        .or_else(|| versions.first().map(|v| v.id.clone()))
+}
+
+/// The detail payload the shared frame chrome (header) reads
+/// for a canonical frame: the module record under "unit" so
+/// the standing header renders its name and description; no
+/// "renditions" — the old body stays empty by construction.
+pub(crate) fn canonical_detail_payload(cu: &CanonicalUnit) -> Value {
+    let module = &cu.module;
+    json!({
+        "unit": {
+            "id": s(module, "id"),
+            "name": s(module, "name"),
+            "description": s(module, "description"),
+        },
+        "module": module.clone(),
+        "versions": cu.versions.iter().map(|v| json!({
+            "id": v.id,
+            "kind": v.kind,
+            "number": v.number,
+            "position": v.position,
+            "languages": v.languages.iter().map(|l| l.language.clone()).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+// ----------------------------------------------------------------
+// App side: probe, snapshot loading, act execution. Every
+// call goes through call_work onto the canonical routes.
+// ----------------------------------------------------------------
+
+impl App {
+    /// Full snapshot load: module + versions, the recycle
+    /// bin, every version's language groups, and the shown
+    /// version's pages (per-language counts included). `keep`
+    /// is the previous snapshot whose session fields and
+    /// still-valid selections carry over.
+    pub(crate) fn load_canonical_snapshot(
+        &mut self,
+        unit_id: &str,
+        keep: Option<&CanonicalUnit>,
+    ) -> Result<CanonicalUnit, String> {
+        let resp = self
+            .call_work("GET", &format!("/v1/modules/{unit_id}"), None)
+            .map_err(|e| e.to_string())?;
+        let module = resp.get("module").cloned().unwrap_or(Value::Null);
+        if module.is_null() {
+            return Err(tr("模块不存在").to_string());
+        }
+        let mut versions = canonical_versions_from(&resp);
+        // Language groups per version (one bounded read per
+        // version; a module's version count is small).
+        for v in &mut versions {
+            let vid = v.id.clone();
+            if let Ok(lresp) = self.call_work(
+                "GET",
+                &format!("/v1/module-versions/{vid}"),
+                None,
+            ) {
+                v.languages = canonical_languages_from(&lresp);
+            }
+        }
+        let trashed = self
+            .call_work(
+                "GET",
+                &format!("/v1/modules/{unit_id}/trashed-versions"),
+                None,
+            )
+            .map(|r| canonical_versions_from(&r))
+            .unwrap_or_default();
+        let mut cu = CanonicalUnit {
+            found: true,
+            load_error: String::new(),
+            module,
+            versions,
+            trashed,
+            selected_version: None,
+            selected_language: None,
+            pages: Vec::new(),
+            pages_language: String::new(),
+            pages_fallback: false,
+            page_counts: Vec::new(),
+            dialog: None,
+            purge_armed: None,
+            new_page_title: String::new(),
+            ref_page_id: String::new(),
+            new_language: String::new(),
+            edit_title: String::new(),
+            edit_desc: String::new(),
+            edit_content_size: None,
+        };
+        if let Some(old) = keep {
+            cu.preserve_session_from(old);
+        }
+        if cu.selected_version.is_none() {
+            cu.selected_version = canonical_default_version(&cu.versions);
+        }
+        self.fill_canonical_pages(&mut cu);
+        Ok(cu)
+    }
+
+    /// (Re)read the shown version's pages: counts for every
+    /// language group of the version, rows for the shown one.
+    /// The read asks for the selected language (or the global
+    /// priority language when none is selected yet) and the
+    /// route resolves it along the base-language chain.
+    fn fill_canonical_pages(&mut self, cu: &mut CanonicalUnit) {
+        let Some(version) = cu.selected().cloned() else {
+            cu.pages.clear();
+            cu.page_counts.clear();
+            return;
+        };
+        let requested = cu
+            .selected_language
+            .clone()
+            .filter(|l| version.languages.iter().any(|g| &g.language == l))
+            .or_else(|| self.lang_priority_codes().into_iter().next())
+            .or_else(|| version.languages.first().map(|g| g.language.clone()))
+            .unwrap_or_default();
+        cu.page_counts.clear();
+        cu.pages.clear();
+        cu.pages_language.clear();
+        cu.pages_fallback = false;
+        for group in &version.languages {
+            let path = format!(
+                "/v1/module-versions/{}/pages?language={}",
+                version.id, group.language
+            );
+            match self.call_work("GET", &path, None) {
+                Ok(resp) => {
+                    let (resolved, fallback, pages) = canonical_pages_from(&resp);
+                    cu.page_counts.push((group.language.clone(), pages.len()));
+                    if group.language == requested && resolved == group.language {
+                        cu.pages = pages;
+                        cu.pages_language = resolved;
+                        cu.pages_fallback = fallback;
+                    }
+                }
+                Err(_) => {
+                    cu.page_counts.push((group.language.clone(), 0));
+                }
+            }
+        }
+        // The requested language may not be a group of this
+        // version at all: one resolved read names what the
+        // base-language chain lands on (§3.3).
+        if cu.pages_language.is_empty() && !requested.is_empty() {
+            let path = format!(
+                "/v1/module-versions/{}/pages?language={}",
+                version.id, requested
+            );
+            if let Ok(resp) = self.call_work("GET", &path, None) {
+                let (resolved, fallback, pages) = canonical_pages_from(&resp);
+                cu.pages = pages;
+                cu.pages_language = resolved;
+                cu.pages_fallback = fallback;
+            }
+        }
+        if !cu.pages_language.is_empty() {
+            cu.selected_language = Some(cu.pages_language.clone());
+        }
+    }
+
+    /// Reload the canonical snapshot into the unit's frame
+    /// (the reload_unit_detail canonical branch and the act
+    /// runner both land here).
+    pub(crate) fn reload_canonical_frame(&mut self, unit_id: &str) {
+        let old_snapshot = match self.content.stack.top_mut() {
+            ContentFrame::Unit(st) if st.unit_id == unit_id => st.canonical.take(),
+            _ => None,
+        };
+        let loaded = self.load_canonical_snapshot(unit_id, old_snapshot.as_ref());
+        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+            if st.unit_id == unit_id {
+                match loaded {
+                    Ok(cu) => {
+                        st.detail = canonical_detail_payload(&cu);
+                        st.canonical = Some(cu);
+                    }
+                    Err(e) => {
+                        // Keep the previous snapshot rather than
+                        // blanking the face on a transient read
+                        // failure.
+                        match old_snapshot {
+                            Some(old) => {
+                                st.canonical = Some(old);
+                            }
+                            None => {
+                                st.canonical = Some(CanonicalUnit::not_found(e));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Execute one deferred canonical act: the route call,
+    /// its toast, and the snapshot reload that follows every
+    /// successful write. Session-only acts mutate the drawn
+    /// frame's snapshot directly (`st` — during the draw the
+    /// frame is out of the stack, the standing reload
+    /// discipline carries the rest).
+    ///
+    /// SEAM (page-reference spec 2026-12-06 §8.3/§12/§13.14):
+    /// this runner is the ONE dispatch point for the
+    /// canonical face's page-reference mutations
+    /// (ReferencePage / RemoveReference / ReorderPages /
+    /// AddPage). The unified Page Reference Operation
+    /// Service (built by its own line: clipboard, target
+    /// anchors, atomic multi-page plans, Undo/Redo history)
+    /// takes over the internals of those arms — the UI
+    /// gestures keep funneling here and must not grow
+    /// parallel copy/cut/paste logic. The canonical face
+    /// deliberately ships WITHOUT copy/cut/paste gestures
+    /// until that service lands.
+    pub(crate) fn run_canonical_act(
+        &mut self,
+        unit_id: &str,
+        st: &mut UnitState,
+        act: CanonicalAct,
+    ) {
+        // Only the editor-open act leaves a dialog standing;
+        // every other successful act closes the face's panel
+        // before the reload (whose session carry-over would
+        // otherwise resurrect it).
+        let opens_editor = matches!(act, CanonicalAct::OpenPageEditor { .. });
+        let result: Result<Option<String>, String> = (|| {
+            match act {
+                CanonicalAct::SelectVersion(version_id) => {
+                    if let Some(cu) = &mut st.canonical {
+                        cu.selected_version = Some(version_id);
+                        cu.selected_language = None;
+                        cu.dialog = None;
+                    }
+                    Ok(None)
+                }
+                CanonicalAct::SelectLanguage(language) => {
+                    if let Some(cu) = &mut st.canonical {
+                        cu.selected_language = Some(language);
+                    }
+                    Ok(None)
+                }
+                CanonicalAct::CreateDraft => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/versions"),
+                        Some(json!({ "kind": "draft" })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已新建草稿").to_string()))
+                }
+                CanonicalAct::Formalize {
+                    version_id,
+                    increment,
+                } => {
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            &format!("/v1/module-versions/{version_id}/formalize"),
+                            Some(json!({ "increment": increment })),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let number = resp
+                        .get("version")
+                        .map(|v| s(v, "number"))
+                        .unwrap_or_default();
+                    Ok(Some(format!("{} v{number}", tr("已转正为"))))
+                }
+                CanonicalAct::MoveVersion {
+                    version_id,
+                    ordered_ids,
+                    increment,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/versions/reorder"),
+                        Some(json!({
+                            "moved_version_id": version_id,
+                            "ordered_version_ids": ordered_ids,
+                            "increment": increment,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已移动版本").to_string()))
+                }
+                CanonicalAct::Merge {
+                    subject_id,
+                    consumed_id,
+                } => {
+                    self.call_work(
+                        "POST",
+                        "/v1/module-versions/merge",
+                        Some(json!({
+                            "subject_version_id": subject_id,
+                            "consumed_version_ids": [consumed_id],
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已合并，被合并版本已消耗").to_string()))
+                }
+                CanonicalAct::CopyVersion { source_id } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/versions/copy"),
+                        Some(json!({ "source_version_id": source_id })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已复制为新草稿").to_string()))
+                }
+                CanonicalAct::TrashVersion(version_id) => {
+                    self.call_work(
+                        "DELETE",
+                        &format!("/v1/module-versions/{version_id}"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("版本已移入回收站").to_string()))
+                }
+                CanonicalAct::RestoreVersion(version_id) => {
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            &format!("/v1/module-versions/{version_id}/restore"),
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    // Ruling 2026-12-05 23:48: a restore whose
+                    // original number was taken renumbers by
+                    // the standing generation rule — and the
+                    // user is told.
+                    let renumbered = resp
+                        .get("renumbered")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if renumbered {
+                        let original = resp
+                            .get("original_number")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let new_number = resp
+                            .get("version")
+                            .map(|v| s(v, "number"))
+                            .unwrap_or_default();
+                        Ok(Some(format!(
+                            "{} v{original} {} v{new_number}",
+                            tr("已恢复；原版本号"),
+                            tr("已被占用，自动改号为")
+                        )))
+                    } else {
+                        Ok(Some(tr("已从回收站恢复").to_string()))
+                    }
+                }
+                CanonicalAct::PurgeVersion(version_id) => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/purge"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已彻底删除").to_string()))
+                }
+                CanonicalAct::AddPage {
+                    version_id,
+                    language,
+                    title,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/pages"),
+                        Some(json!({
+                            "language": language,
+                            "content_hash": "",
+                            "title": title,
+                            "description": "",
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已新建页面").to_string()))
+                }
+                CanonicalAct::ReferencePage {
+                    version_id,
+                    language,
+                    page_id,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/page-references"),
+                        Some(json!({
+                            "language": language,
+                            "page_id": page_id,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已引用该页面（共享同一实体）").to_string()))
+                }
+                CanonicalAct::RemoveReference(reference_id) => {
+                    self.call_work(
+                        "DELETE",
+                        &format!("/v1/module-page-references/{reference_id}"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已移除引用").to_string()))
+                }
+                CanonicalAct::AddLanguage {
+                    version_id,
+                    language,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/languages"),
+                        Some(json!({ "language": language })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已添加语言组").to_string()))
+                }
+                CanonicalAct::RemoveLanguage {
+                    version_id,
+                    language,
+                } => {
+                    self.call_work(
+                        "DELETE",
+                        &format!("/v1/module-versions/{version_id}/languages/{language}"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已删除语言组").to_string()))
+                }
+                CanonicalAct::ReorderPages {
+                    version_id,
+                    language,
+                    ordered_reference_ids,
+                } => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/module-versions/{version_id}/pages/reorder"),
+                        Some(json!({
+                            "language": language,
+                            "ordered_reference_ids": ordered_reference_ids,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(None)
+                }
+                CanonicalAct::OpenPageEditor { page_id } => {
+                    // The editor opens on the canonical
+                    // content read (§ S5): the bytes route
+                    // proves the content is there and names
+                    // its size for the panel.
+                    let resp = self
+                        .call_work(
+                            "GET",
+                            &format!("/v1/module-pages/{page_id}/content"),
+                            None,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let size = resp
+                        .get("size")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as usize;
+                    if let Some(cu) = &mut st.canonical {
+                        if let Some(page) =
+                            cu.pages.iter().find(|p| p.id == page_id).cloned()
+                        {
+                            cu.edit_title = page.title.clone();
+                            cu.edit_desc = page.description.clone();
+                            cu.edit_content_size = Some(size);
+                            cu.dialog = Some(CanonicalDialog::EditPage { page_id });
+                        }
+                    }
+                    Ok(None)
+                }
+                CanonicalAct::SavePageMeta {
+                    page_id,
+                    content_hash,
+                    title,
+                    description,
+                } => {
+                    self.call_work(
+                        "PUT",
+                        &format!("/v1/module-pages/{page_id}"),
+                        Some(json!({
+                            "content_hash": content_hash,
+                            "title": title,
+                            "description": description,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已保存页面信息").to_string()))
+                }
+                CanonicalAct::ReplacePageContent {
+                    page_id,
+                    data_base64,
+                    title,
+                    description,
+                } => {
+                    self.call_work(
+                        "PUT",
+                        &format!("/v1/module-pages/{page_id}"),
+                        Some(json!({
+                            "data_base64": data_base64,
+                            "fingerprint": "",
+                            "title": title,
+                            "description": description,
+                        })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Some(tr("已替换页面内容").to_string()))
+                }
+            }
+        })();
+        match result {
+            Ok(msg) => {
+                if let Some(msg) = msg {
+                    self.say(msg);
+                }
+                if !opens_editor {
+                    if let Some(cu) = &mut st.canonical {
+                        cu.dialog = None;
+                        cu.purge_armed = None;
+                    }
+                }
+                self.reload_unit_detail(unit_id);
+            }
+            Err(e) => {
+                self.say(format!("{}：{e}", tr("操作失败")));
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// The canonical body: version wall, recycle bin, and the
+// shown version's language groups + page wall. Draw collects
+// CanonicalActs; unit_101_body executes them after the draw.
+// ----------------------------------------------------------------
+
+impl App {
+    pub(crate) fn unit_canonical_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        st: &mut UnitState,
+        acts: &mut Vec<CanonicalAct>,
+    ) {
+        let Some(cu) = st.canonical.as_mut() else {
+            return;
+        };
+        if !cu.found {
+            ui.add_space(16.0);
+            ui.label(
+                egui::RichText::new(tr("这个模块不在新基座中"))
+                    .size(15.0)
+                    .strong(),
+            );
+            ui.label(tr(
+                "＃31 已切换到新基座：旧模型模块不再从这里打开。待模块墙切换完成后，这里只处理新基座模块。",
+            ));
+            if !cu.load_error.is_empty() {
+                ui.label(cu.load_error.clone());
+            }
+            return;
+        }
+
+        let mut dialog_set: Option<CanonicalDialog> = None;
+        let mut dialog_clear = false;
+
+        // ---- version wall ----
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(tr("版本")).size(15.0).strong());
+            if ui.button(tr("新建草稿")).clicked() {
+                acts.push(CanonicalAct::CreateDraft);
+            }
+        });
+        ui.add_space(4.0);
+        let order: Vec<String> = cu.versions.iter().map(|v| v.id.clone()).collect();
+        let selected_id = cu.selected_version.clone().unwrap_or_default();
+        for (idx, v) in cu.versions.iter().enumerate() {
+            let vid = v.id.clone();
+            ui.horizontal(|ui| {
+                let label = if v.id == selected_id {
+                    egui::RichText::new(v.label()).strong()
+                } else {
+                    egui::RichText::new(v.label())
+                };
+                if ui.button(label).clicked() {
+                    acts.push(CanonicalAct::SelectVersion(vid.clone()));
+                }
+                if !v.languages.is_empty() {
+                    let chips = v
+                        .languages
+                        .iter()
+                        .map(|l| l.language.clone())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    ui.label(
+                        egui::RichText::new(chips)
+                            .size(11.0)
+                            .color(egui::Color32::GRAY),
+                    );
+                }
+                if !v.is_formal() {
+                    if ui.button(tr("转正…")).clicked() {
+                        dialog_set = Some(CanonicalDialog::Formalize {
+                            version_id: vid.clone(),
+                        });
+                    }
+                }
+                if ui.button("↑").clicked() && idx > 0 {
+                    let mut ids = order.clone();
+                    ids.swap(idx, idx - 1);
+                    if v.is_formal() {
+                        dialog_set = Some(CanonicalDialog::Move {
+                            version_id: vid.clone(),
+                            target_index: idx - 1,
+                        });
+                    } else {
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: None,
+                        });
+                    }
+                }
+                if ui.button("↓").clicked() && idx + 1 < order.len() {
+                    let mut ids = order.clone();
+                    ids.swap(idx, idx + 1);
+                    if v.is_formal() {
+                        dialog_set = Some(CanonicalDialog::Move {
+                            version_id: vid.clone(),
+                            target_index: idx + 1,
+                        });
+                    } else {
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: None,
+                        });
+                    }
+                }
+                if ui.button(tr("合并到…")).clicked() {
+                    dialog_set = Some(CanonicalDialog::MergePick {
+                        consumed_id: vid.clone(),
+                    });
+                }
+                if ui.button(tr("复制")).clicked() {
+                    acts.push(CanonicalAct::CopyVersion { source_id: vid.clone() });
+                }
+                if ui.button(tr("删除")).clicked() {
+                    acts.push(CanonicalAct::TrashVersion(vid.clone()));
+                }
+            });
+        }
+        if cu.versions.is_empty() {
+            ui.label(tr("这个模块还没有版本。"));
+        }
+
+        // ---- dialogs (inline panels) ----
+        match &cu.dialog {
+            Some(CanonicalDialog::Formalize { version_id }) => {
+                let vid = version_id.clone();
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new(tr("草稿转正：选择版本增量")).strong());
+                    ui.horizontal(|ui| {
+                        for (label, inc) in [
+                            (tr("小修改"), "patch"),
+                            (tr("大修改"), "minor"),
+                            (tr("新版本"), "major"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                acts.push(CanonicalAct::Formalize {
+                                    version_id: vid.clone(),
+                                    increment: inc,
+                                });
+                            }
+                        }
+                        if ui.button(tr("取消")).clicked() {
+                            dialog_clear = true;
+                        }
+                    });
+                });
+            }
+            Some(CanonicalDialog::Move {
+                version_id,
+                target_index,
+            }) => {
+                let (vid, target) = (version_id.clone(), *target_index);
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(tr("移动正式版本：改号保 ID（移动≠合并）"))
+                            .strong(),
+                    );
+                    ui.horizontal(|ui| {
+                        for (label, inc) in [
+                            (tr("小修改"), "patch"),
+                            (tr("大修改"), "minor"),
+                            (tr("新版本"), "major"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                let mut ids = order.clone();
+                                if let Some(pos) =
+                                    ids.iter().position(|x| x == &vid)
+                                {
+                                    ids.remove(pos);
+                                    let seat = target.min(ids.len());
+                                    ids.insert(seat, vid.clone());
+                                    acts.push(CanonicalAct::MoveVersion {
+                                        version_id: vid.clone(),
+                                        ordered_ids: ids,
+                                        increment: Some(inc),
+                                    });
+                                }
+                            }
+                        }
+                        if ui.button(tr("取消")).clicked() {
+                            dialog_clear = true;
+                        }
+                    });
+                });
+            }
+            Some(CanonicalDialog::MergePick { consumed_id }) => {
+                let consumed = consumed_id.clone();
+                ui.add_space(6.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.label(egui::RichText::new(tr("合并到（主体保留，被合并版本消耗，不询问增量）")).strong());
+                    ui.horizontal(|ui| {
+                        for v in cu.versions.iter() {
+                            if v.id == consumed {
+                                continue;
+                            }
+                            if ui.button(v.label()).clicked() {
+                                acts.push(CanonicalAct::Merge {
+                                    subject_id: v.id.clone(),
+                                    consumed_id: consumed.clone(),
+                                });
+                            }
+                        }
+                        if ui.button(tr("取消")).clicked() {
+                            dialog_clear = true;
+                        }
+                    });
+                });
+            }
+            _ => {}
+        }
+
+        // ---- recycle bin ----
+        if !cu.trashed.is_empty() {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(tr("回收站")).size(14.0).strong());
+            for v in cu.trashed.iter() {
+                let vid = v.id.clone();
+                ui.horizontal(|ui| {
+                    ui.label(v.label());
+                    if ui.button(tr("恢复")).clicked() {
+                        acts.push(CanonicalAct::RestoreVersion(vid.clone()));
+                    }
+                    let armed = cu.purge_armed.as_deref() == Some(vid.as_str());
+                    if ui
+                        .button(if armed {
+                            tr("确认彻底删除")
+                        } else {
+                            tr("彻底删除")
+                        })
+                        .clicked()
+                    {
+                        if armed {
+                            acts.push(CanonicalAct::PurgeVersion(vid.clone()));
+                        } else {
+                            cu.purge_armed = Some(vid.clone());
+                        }
+                    }
+                });
+            }
+        }
+
+        // ---- shown version: language groups + pages ----
+        let Some(version) = cu.selected().cloned() else {
+            if dialog_clear {
+                cu.dialog = None;
+            } else if let Some(d) = dialog_set {
+                cu.dialog = Some(d);
+            }
+            return;
+        };
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} · {}", tr("页面"), version.label()))
+                    .size(15.0)
+                    .strong(),
+            );
+            for (lang, count) in cu.page_counts.clone() {
+                let text = format!("{lang} ({count})");
+                let rich = if lang == cu.pages_language {
+                    egui::RichText::new(text).strong()
+                } else {
+                    egui::RichText::new(text)
+                };
+                if ui.button(rich).clicked() {
+                    acts.push(CanonicalAct::SelectLanguage(lang));
+                }
+            }
+        });
+        if cu.pages_fallback {
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} {}",
+                    tr("该版本没有所请求语言，已按基准语言回退显示："),
+                    cu.pages_language
+                ))
+                .size(11.0)
+                .color(egui::Color32::GRAY),
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut cu.new_language)
+                    .desired_width(90.0)
+                    .hint_text(tr("语言代码")),
+            );
+            if ui.button(tr("添加语言组")).clicked() {
+                let lang = cu.new_language.trim().to_string();
+                if !lang.is_empty() {
+                    acts.push(CanonicalAct::AddLanguage {
+                        version_id: version.id.clone(),
+                        language: lang,
+                    });
+                    cu.new_language.clear();
+                }
+            }
+            if !cu.pages_language.is_empty() {
+                if ui.button(tr("删除当前语言组")).clicked() {
+                    acts.push(CanonicalAct::RemoveLanguage {
+                        version_id: version.id.clone(),
+                        language: cu.pages_language.clone(),
+                    });
+                }
+            }
+        });
+        if version.languages.is_empty() {
+            ui.label(tr("这个版本还没有语言页面组。"));
+        } else {
+            // Add / reference pages into the shown group.
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut cu.new_page_title)
+                        .desired_width(180.0)
+                        .hint_text(tr("新页面标题")),
+                );
+                if ui.button(tr("新建页面")).clicked() {
+                    acts.push(CanonicalAct::AddPage {
+                        version_id: version.id.clone(),
+                        language: cu.pages_language.clone(),
+                        title: cu.new_page_title.trim().to_string(),
+                    });
+                    cu.new_page_title.clear();
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut cu.ref_page_id)
+                        .desired_width(180.0)
+                        .hint_text(tr("已有页面 ID")),
+                );
+                if ui.button(tr("引用已有页面")).clicked() {
+                    let pid = cu.ref_page_id.trim().to_string();
+                    if !pid.is_empty() {
+                        acts.push(CanonicalAct::ReferencePage {
+                            version_id: version.id.clone(),
+                            language: cu.pages_language.clone(),
+                            page_id: pid,
+                        });
+                        cu.ref_page_id.clear();
+                    }
+                }
+            });
+            let refs: Vec<String> =
+                cu.pages.iter().map(|p| p.reference_id.clone()).collect();
+            for (slot, p) in cu.pages.iter().enumerate() {
+                let page = p.clone();
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}.", slot + 1));
+                    let title = if page.title.is_empty() {
+                        tr("（无标题）").to_string()
+                    } else {
+                        page.title.clone()
+                    };
+                    ui.label(title);
+                    if page.reference_count > 1 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} {}",
+                                tr("共享 · 被引用"),
+                                page.reference_count,
+                                tr("处")
+                            ))
+                            .size(11.0)
+                            .color(egui::Color32::GRAY),
+                        );
+                    }
+                    if ui.button("↑").clicked() && slot > 0 {
+                        let mut ids = refs.clone();
+                        ids.swap(slot, slot - 1);
+                        acts.push(CanonicalAct::ReorderPages {
+                            version_id: version.id.clone(),
+                            language: cu.pages_language.clone(),
+                            ordered_reference_ids: ids,
+                        });
+                    }
+                    if ui.button("↓").clicked() && slot + 1 < refs.len() {
+                        let mut ids = refs.clone();
+                        ids.swap(slot, slot + 1);
+                        acts.push(CanonicalAct::ReorderPages {
+                            version_id: version.id.clone(),
+                            language: cu.pages_language.clone(),
+                            ordered_reference_ids: ids,
+                        });
+                    }
+                    if ui.button(tr("编辑…")).clicked() {
+                        acts.push(CanonicalAct::OpenPageEditor {
+                            page_id: page.id.clone(),
+                        });
+                    }
+                    if ui.button(tr("移除引用")).clicked() {
+                        acts.push(CanonicalAct::RemoveReference(
+                            page.reference_id.clone(),
+                        ));
+                    }
+                });
+            }
+            if cu.pages.is_empty() {
+                ui.label(tr("这个语言页面组还没有页面。"));
+            }
+        }
+
+        // ---- page editor panel ----
+        let edit_page_id = match &cu.dialog {
+            Some(CanonicalDialog::EditPage { page_id }) => Some(page_id.clone()),
+            _ => None,
+        };
+        if let Some(pid) = edit_page_id {
+            let page = cu.pages.iter().find(|p| p.id == pid).cloned();
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(egui::RichText::new(tr("编辑页面（全局共享实体）")).strong());
+                if let Some(page) = &page {
+                    if page.reference_count > 1 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} {}",
+                                tr("此页面正在被多个位置引用（共"),
+                                page.reference_count,
+                                tr("处）。修改页面内容后，其他引用位置也会同步受到影响。")
+                            ))
+                            .color(egui::Color32::from_rgb(0xb0, 0x6a, 0x00)),
+                        );
+                    }
+                    if let Some(size) = cu.edit_content_size {
+                        ui.label(format!("{} {size} {}", tr("当前内容"), tr("字节")));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(tr("标题"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cu.edit_title)
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(tr("描述"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut cu.edit_desc)
+                                .desired_width(240.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button(tr("保存信息")).clicked() {
+                            acts.push(CanonicalAct::SavePageMeta {
+                                page_id: pid.clone(),
+                                content_hash: page.content_hash.clone(),
+                                title: cu.edit_title.trim().to_string(),
+                                description: cu.edit_desc.trim().to_string(),
+                            });
+                        }
+                        if ui.button(tr("从文件替换内容…")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("PPTX", &["pptx"])
+                                .pick_file()
+                            {
+                                match std::fs::read(&path) {
+                                    Ok(bytes) => {
+                                        acts.push(
+                                            CanonicalAct::ReplacePageContent {
+                                                page_id: pid.clone(),
+                                                data_base64: b64e(&bytes),
+                                                title: cu
+                                                    .edit_title
+                                                    .trim()
+                                                    .to_string(),
+                                                description: cu
+                                                    .edit_desc
+                                                    .trim()
+                                                    .to_string(),
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        self.say(format!(
+                                            "{}：{e}",
+                                            tr("读取文件失败")
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if ui.button(tr("关闭")).clicked() {
+                            dialog_clear = true;
+                        }
+                    });
+                } else {
+                    ui.label(tr("该页面已不在当前页面组中。"));
+                    if ui.button(tr("关闭")).clicked() {
+                        dialog_clear = true;
+                    }
+                }
+            });
+        }
+
+        if dialog_clear {
+            cu.dialog = None;
+        } else if let Some(d) = dialog_set {
+            cu.dialog = Some(d);
+        }
+    }
+}
+
+// ----------------------------------------------------------------
+// Tests: the canonical face's render-data assembly, in the
+// detail page's standing test shape (pure functions over the
+// route payloads).
+// ----------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ver(id: &str, kind: &str, number: Option<&str>, position: i64) -> Value {
+        json!({
+            "id": id,
+            "module_id": "m1",
+            "kind": kind,
+            "number": number,
+            "created_ms": 1,
+            "position": position,
+            "trashed_ms": null,
+        })
+    }
+
+    #[test]
+    fn versions_parse_and_default_picks_greatest_formal_number() {
+        let resp = json!({ "versions": [
+            ver("d1", "draft", None, 0),
+            ver("f2", "formal", Some("2.0.0"), 1),
+            ver("f10", "formal", Some("10.0.0"), 2),
+            ver("f15", "formal", Some("1.5.0"), 3),
+        ]});
+        let versions = canonical_versions_from(&resp);
+        assert_eq!(versions.len(), 4);
+        assert_eq!(versions[0].kind, "draft");
+        assert_eq!(versions[0].number, None);
+        assert_eq!(versions[1].label(), "v2.0.0");
+        assert_eq!(versions[0].label(), tr("草稿"));
+        // SemVer comparison, not lexicographic: 10.0.0 > 2.0.0,
+        // and the draft never outranks a formal version.
+        assert_eq!(
+            canonical_default_version(&versions).as_deref(),
+            Some("f10")
+        );
+    }
+
+    #[test]
+    fn default_version_falls_back_to_first_when_only_drafts() {
+        let resp = json!({ "versions": [
+            ver("d1", "draft", None, 0),
+            ver("d2", "draft", None, 1),
+        ]});
+        let versions = canonical_versions_from(&resp);
+        assert_eq!(
+            canonical_default_version(&versions).as_deref(),
+            Some("d1")
+        );
+        assert_eq!(canonical_default_version(&[]), None);
+    }
+
+    #[test]
+    fn pages_carry_reference_identity_apart_from_entity() {
+        let resp = json!({
+            "version_id": "f1",
+            "requested_language": "en",
+            "language": "zh",
+            "fallback": true,
+            "pages": [{
+                "id": "page-entity-1",
+                "reference_id": "ref-9",
+                "group_id": "g1",
+                "position": 0,
+                "content_hash": "abc",
+                "title": "封面",
+                "description": "",
+                "reference_count": 3,
+            }],
+        });
+        let (language, fallback, pages) = canonical_pages_from(&resp);
+        assert_eq!(language, "zh");
+        assert!(fallback);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].id, "page-entity-1");
+        assert_eq!(pages[0].reference_id, "ref-9");
+        assert_eq!(pages[0].reference_count, 3);
+    }
+
+    #[test]
+    fn languages_attach_per_version_from_detail_payload() {
+        let resp = json!({
+            "version_id": "f1",
+            "languages": [
+                { "id": "lc1", "version_id": "f1", "language": "zh", "page_group_id": "g-zh" },
+                { "id": "lc2", "version_id": "f1", "language": "en", "page_group_id": "g-en" },
+            ],
+        });
+        let langs = canonical_languages_from(&resp);
+        assert_eq!(langs.len(), 2);
+        assert_eq!(langs[0].language, "zh");
+        assert_eq!(langs[1].page_group_id, "g-en");
+    }
+
+    #[test]
+    fn session_preservation_keeps_valid_selection_and_drops_dead_dialog() {
+        let mut fresh = CanonicalUnit::not_found(String::new());
+        fresh.found = true;
+        fresh.versions = vec![
+            canonical_version_from(&ver("f1", "formal", Some("1.0.0"), 0)),
+            canonical_version_from(&ver("d1", "draft", None, 1)),
+        ];
+        let mut old = CanonicalUnit::not_found(String::new());
+        old.selected_version = Some("d1".to_string());
+        old.dialog = Some(CanonicalDialog::Formalize {
+            version_id: "gone".to_string(),
+        });
+        old.new_page_title = "草稿标题".to_string();
+        fresh.preserve_session_from(&old);
+        assert_eq!(fresh.selected_version.as_deref(), Some("d1"));
+        assert!(fresh.dialog.is_none());
+        assert_eq!(fresh.new_page_title, "草稿标题");
+    }
+
+    #[test]
+    fn detail_payload_feeds_header_and_keeps_old_body_out() {
+        let mut cu = CanonicalUnit::not_found(String::new());
+        cu.found = true;
+        cu.module = json!({
+            "id": "m1", "name": "模块甲", "description": "简介",
+            "group_id": "g", "folder_id": "", "created_ms": 1,
+        });
+        let payload = canonical_detail_payload(&cu);
+        assert_eq!(s(&payload["unit"], "name"), "模块甲");
+        // No renditions: the old-model body renders nothing
+        // for a canonical frame by construction.
+        assert!(rendition_rows(&payload).is_empty());
+    }
+}

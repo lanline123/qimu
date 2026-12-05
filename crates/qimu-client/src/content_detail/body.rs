@@ -4,6 +4,18 @@ use super::*;
 
 impl App {
     pub(crate) fn unit_101_body(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+        // Canonical face (phase-4 line D): a frame holding a
+        // canonical snapshot renders it and never reaches the
+        // old-model body below.
+        if st.canonical.is_some() {
+            let mut acts: Vec<CanonicalAct> = Vec::new();
+            self.unit_canonical_body(ui, st, &mut acts);
+            let unit_id = st.unit_id.clone();
+            for act in acts {
+                self.run_canonical_act(&unit_id, st, act);
+            }
+            return;
+        }
         let rows = rendition_rows(&st.detail);
         let Some(first) = rows.first() else {
             return;
