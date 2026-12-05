@@ -364,17 +364,16 @@ impl Store {
     /// language is resolved live; #105's grouping read
     /// (binding_group_lang) is a different read and keeps
     /// trusting the stamp as filed.
-    /// Sibling lines (block-pair line, user ruling
-    /// 2026-12-03 16:45): the digest ALSO names, per
-    /// version, the languages of the unit's other
-    /// standing versions — under the block-counterpart
-    /// model a language line the block itself holds is
-    /// this version's counterpart line and wears a chip
-    /// without any binding row. Those languages follow
-    /// the row-derived ones, in the unit's version
-    /// enumeration order; the client's mirror read
-    /// (bound_langs_of's version face) applies the same
-    /// pass, so both surfaces keep naming the same sets.
+    /// Rows are the digest's ONLY source (user ruling
+    /// 2026-12-05, retiring the 2026-12-03 16:45 sibling
+    /// lines): the block-level sibling pass that used to
+    /// name the languages of the unit's other standing
+    /// versions is gone — a version's entry names exactly
+    /// the languages its real binding rows reach, so a
+    /// version with no rows has no entry at all. The
+    /// client's mirror read (bound_langs_of's version
+    /// face) applies the same rows-only rule, so both
+    /// surfaces keep naming the same sets.
     pub fn bound_langs_by_version(
         &self,
         unit_id: &str,
@@ -429,9 +428,8 @@ impl Store {
         let mut lang_cache: std::collections::HashMap<String, Option<String>> =
             std::collections::HashMap::new();
         let mut out: Vec<(String, Vec<String>)> = Vec::new();
-        // One version's language, cached — the read both
-        // the row pass below and the sibling pass after it
-        // resolve through.
+        // One version's language, cached — the read the
+        // row pass below resolves through.
         let resolve = |cache: &mut std::collections::HashMap<String, Option<String>>,
                        id: &str|
          -> Option<String> {
@@ -535,64 +533,6 @@ impl Store {
                     .any(|l| crate::store::lang_code_of(l) == crate::store::lang_code_of(&far_lang))
                 {
                     entry.1.push(far_lang);
-                }
-            }
-        }
-        // Block-level sibling languages (block-pair line,
-        // user ruling 2026-12-03 16:45): under the
-        // block-counterpart model the versions of one
-        // block are counterparts of each other, so a
-        // version's digest also names the languages of
-        // the unit's OTHER standing versions — a language
-        // line the block itself holds needs no binding
-        // row to stand on this version's card. Appended
-        // after the row-derived languages (which keep
-        // binding-creation order), in the unit's version
-        // enumeration order (creation order, per the id
-        // query above), under the same code-normalized
-        // dedupe and own-language exclusion. Trashed
-        // versions neither contribute nor receive: a
-        // trashed line reads as deleted. A version with
-        // no rows gains its entry from this pass alone;
-        // a single-language block gains nothing.
-        {
-            let trashed = self.trashed_ids("version").unwrap_or_default();
-            for vid in &unit_versions {
-                if trashed.contains(vid) {
-                    continue;
-                }
-                let Some(own_lang) = resolve(&mut lang_cache, vid) else {
-                    continue;
-                };
-                if own_lang.is_empty() {
-                    continue;
-                }
-                for other in &unit_versions {
-                    if other == vid || trashed.contains(other) {
-                        continue;
-                    }
-                    let Some(other_lang) = resolve(&mut lang_cache, other) else {
-                        continue;
-                    };
-                    if other_lang.is_empty()
-                        || crate::store::lang_code_of(&other_lang)
-                            == crate::store::lang_code_of(&own_lang)
-                    {
-                        continue;
-                    }
-                    let entry = match out.iter_mut().find(|(id, _)| id == vid) {
-                        Some(e) => e,
-                        None => {
-                            out.push((vid.clone(), Vec::new()));
-                            out.last_mut().expect("just pushed")
-                        }
-                    };
-                    if !entry.1.iter().any(|l| {
-                        crate::store::lang_code_of(l)
-                            == crate::store::lang_code_of(&other_lang)
-                    }) {
-                        entry.1.push(other_lang);
-                    }
                 }
             }
         }

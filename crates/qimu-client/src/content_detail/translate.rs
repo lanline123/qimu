@@ -24,9 +24,10 @@ use super::*;
 // list) and the pick names this run's target. A version
 // that lacks the target language translates straight away;
 // a version that already HAS it (the standing counterpart
-// read — bound_langs_by_version, explicit bindings ∪
-// block-level derivation) is held back and asked about in
-// ONE confirmation dialog for the whole batch.
+// read — bound_langs_by_version, explicit bindings only
+// since the rows-only caliber of 2026-12-05) is held
+// back and asked about in ONE confirmation dialog for
+// the whole batch.
 //
 // Execution is the 甲案 local pipeline, unchanged: this
 // process's own AI settings build a qimu-core provider, the

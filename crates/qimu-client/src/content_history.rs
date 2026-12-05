@@ -963,16 +963,14 @@ impl App {
         // cap ruling 2026-12-03 10:53, see the render loop
         // in hist_version_card_ui). The batch45 narrowing
         // to bindings alone had dropped the own chip the
-        // page cards and the #30 cards kept. Since the
-        // block-counterpart ruling (2026-12-03 16:45) the
-        // set is own ∪ bound ∪ the block's sibling
-        // language lines: bound_langs_of's version face
-        // names the languages of the block's other
-        // versions too, because a sibling line IS this
-        // version's counterpart line — batch44's retired
-        // all-lines display named lines with no relation
-        // to the version, which is not what a sibling
-        // line is under the block model.
+        // page cards and the #30 cards kept. The set is
+        // own ∪ bound: the block's sibling language lines
+        // that the block-counterpart ruling (2026-12-03
+        // 16:45) once added to it retired with the
+        // rows-only caliber (user ruling 2026-12-05) —
+        // bound_langs_of's version face now names exactly
+        // the languages a real binding row ties to this
+        // version, like the core digest does.
         // (version id, own language code, bound languages in
         // binding-creation order) per numbered version, plus
         // the cross-unit pairs per version — the raw sets,

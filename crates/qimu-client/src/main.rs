@@ -104,7 +104,7 @@ use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
 use content_bind::{
     binding_group_lang, binding_targets, bound_langs_of, exact_binding, is_cross_binding,
-    occupied_binding, positional_rep, positional_slots, sort_langs_by_priority,
+    occupied_binding, sort_langs_by_priority,
     page_bind_state, version_owner, BindPanelState, CrossBindingRequest, CrossTarget,
     PageBindState, PageBindingRequest,
 };

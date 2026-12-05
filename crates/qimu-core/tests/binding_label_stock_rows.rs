@@ -127,15 +127,11 @@ fn deliberate_rebind_stamp_is_read_as_filed() {
     // The row's contribution is the stamp as filed
     // ("ja") — read as unstamped it would have resolved
     // the far version's "en" instead and "ja" would be
-    // lost. The "en" behind it is the block-level
-    // sibling layer (user ruling 2026-12-03 16:45):
-    // v-en is v-zh's counterpart line inside the block,
-    // so its language stands in the digest without any
-    // row speaking for it.
-    assert_eq!(
-        digest_entry(&store, "v-zh"),
-        vec!["ja".to_string(), "en".to_string()]
-    );
+    // lost. Nothing else stands behind it: the digest
+    // names rows only since the sibling layer retired
+    // (user ruling 2026-12-05), so the block merely
+    // holding v-en adds no "en" here.
+    assert_eq!(digest_entry(&store, "v-zh"), vec!["ja".to_string()]);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -152,15 +148,18 @@ fn empty_stamp_still_resolves_the_far_language() {
 }
 
 #[test]
-fn sibling_lines_stand_in_the_digest_without_any_rows() {
+fn no_lines_stand_in_the_digest_without_any_rows() {
     let root = temp_root("sibling");
     seed_store(&root);
     let store = Store::open(&root).unwrap();
-    // No binding rows at all: each version wears the
-    // other's language purely as its block sibling
-    // (block-pair line, user ruling 2026-12-03 16:45).
-    assert_eq!(digest_entry(&store, "v-zh"), vec!["en".to_string()]);
-    assert_eq!(digest_entry(&store, "v-en"), vec!["zh".to_string()]);
+    // No binding rows at all: neither version wears the
+    // other's language. The block-level sibling layer
+    // that used to credit it (block-pair line, user
+    // ruling 2026-12-03 16:45) retired with the
+    // rows-only caliber (user ruling 2026-12-05) — the
+    // digest names real binding rows and nothing else.
+    assert_eq!(digest_entry(&store, "v-zh"), Vec::<String>::new());
+    assert_eq!(digest_entry(&store, "v-en"), Vec::<String>::new());
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
