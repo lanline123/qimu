@@ -68,6 +68,55 @@ pub(super) fn canonical_entry_module_id(entry: &Value) -> String {
         .to_string()
 }
 
+/// The version slot an entry occupies in its index (rulings
+/// 2026-12-06 02:15/02:19, superseding line O's
+/// one-entry-per-module rule): entry granularity is the module
+/// VERSION. A follow-latest entry takes its module's single
+/// latest slot; a fixed entry takes the slot of the version it
+/// pins, keyed by the stable version ID — never the display
+/// number. The two kinds never collide, not even when the
+/// latest entry currently resolves to the very version a fixed
+/// entry pins: they are different reference strategies.
+pub(super) fn canonical_entry_slot(
+    module_id: &str,
+    version_id: &str,
+    policy_json: &str,
+) -> (String, String) {
+    if canonical_policy_is_latest(policy_json) {
+        (module_id.to_string(), "latest".to_string())
+    } else {
+        (module_id.to_string(), format!("fixed:{version_id}"))
+    }
+}
+
+/// The slot of a stored entry (or a commit row of one).
+pub(super) fn canonical_stored_entry_slot(entry: &Value) -> (String, String) {
+    canonical_entry_slot(
+        &canonical_entry_module_id(entry),
+        &s(entry, "version_id"),
+        &s(entry, "policy_json"),
+    )
+}
+
+/// The first candidate slot that is already taken — by a
+/// stored entry or by an earlier candidate (a clipboard
+/// payload must not collide with itself either). Callers fail
+/// the whole operation on a hit: a duplicate slot is a
+/// duplicate entry, never a silent overwrite (SS7.2).
+pub(super) fn canonical_first_slot_collision(
+    taken: &[(String, String)],
+    candidates: &[(String, String)],
+) -> Option<(String, String)> {
+    let mut occupied: Vec<(String, String)> = taken.to_vec();
+    for slot in candidates {
+        if occupied.contains(slot) {
+            return Some(slot.clone());
+        }
+        occupied.push(slot.clone());
+    }
+    None
+}
+
 /// Parse-and-patch an entry payload's embedded version ID (line
 /// O's invariant: patch the payload, never rebuild it, so the
 /// entry ID and every other field survive verbatim).
@@ -866,8 +915,14 @@ impl App {
         stored_entries: &[Value],
         actions: &mut Vec<CanonicalAction>,
     ) {
+        // The pick flow only ever creates follow-latest
+        // entries, so a module is unavailable only when its
+        // latest slot is taken (rulings 2026-12-06
+        // 02:15/02:19): a module present through fixed
+        // entries alone can still join with a latest entry.
         let present: Vec<String> = stored_entries
             .iter()
+            .filter(|e| canonical_policy_is_latest(&s(e, "policy_json")))
             .map(canonical_entry_module_id)
             .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -922,20 +977,56 @@ impl App {
             .find(|e| canonical_entry_id(e) == entry_id)
             .map(canonical_entry_module_id)
             .unwrap_or_default();
-        let present: Vec<String> = stored_entries
+        // Slot-aware offering (rulings 2026-12-06
+        // 02:15/02:19): the replacement takes the landing
+        // slot of what it lands on — the module's latest slot
+        // for the latest formal, a fixed slot for any older
+        // formal. A target is offered only when that slot is
+        // free among the OTHER entries; a module present via
+        // other versions can still receive this entry.
+        let taken: Vec<(String, String)> = stored_entries
             .iter()
-            .map(canonical_entry_module_id)
+            .filter(|e| canonical_entry_id(e) != entry_id)
+            .map(canonical_stored_entry_slot)
             .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(egui::RichText::new("模块更换（单选）").strong());
             for module in modules {
                 let module_id = s(module, "id");
-                if module_id == current_module || present.contains(&module_id) {
+                if module_id == current_module {
+                    continue;
+                }
+                let Some(detail) = self
+                    .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                    .ok()
+                else {
+                    continue;
+                };
+                let versions = detail
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let latest = canonical_latest_formal(&versions);
+                let slot_of = |version_id: &str| {
+                    if latest.as_deref() == Some(version_id) {
+                        (module_id.clone(), "latest".to_string())
+                    } else {
+                        (module_id.clone(), format!("fixed:{version_id}"))
+                    }
+                };
+                let latest_free =
+                    !taken.contains(&(module_id.clone(), "latest".to_string()));
+                let formal: Vec<&Value> = versions
+                    .iter()
+                    .filter(|v| s(v, "kind") == "formal")
+                    .collect();
+                if !latest_free && !formal.iter().any(|v| !taken.contains(&slot_of(&s(v, "id")))) {
                     continue;
                 }
                 ui.horizontal(|ui| {
                     ui.label(s(module, "name"));
-                    if ui.button("换为此模块（最新版）").clicked() {
+                    if latest_free && ui.button("换为此模块（最新版）").clicked() {
                         actions.push(CanonicalAction::ReplaceWith {
                             entry_id: entry_id.to_string(),
                             module_id: module_id.clone(),
@@ -943,26 +1034,19 @@ impl App {
                         });
                     }
                 });
-                if let Some(detail) = self
-                    .call_work("GET", &format!("/v1/modules/{module_id}"), None)
-                    .ok()
-                {
-                    let versions = detail
-                        .get("versions")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    for version in versions.iter().filter(|v| s(v, "kind") == "formal") {
-                        if ui
-                            .small_button(format!("换为 v{}", s(version, "number")))
-                            .clicked()
-                        {
-                            actions.push(CanonicalAction::ReplaceWith {
-                                entry_id: entry_id.to_string(),
-                                module_id: module_id.clone(),
-                                version_id: Some(s(version, "id")),
-                            });
-                        }
+                for version in formal {
+                    if taken.contains(&slot_of(&s(version, "id"))) {
+                        continue;
+                    }
+                    if ui
+                        .small_button(format!("换为 v{}", s(version, "number")))
+                        .clicked()
+                    {
+                        actions.push(CanonicalAction::ReplaceWith {
+                            entry_id: entry_id.to_string(),
+                            module_id: module_id.clone(),
+                            version_id: Some(s(version, "id")),
+                        });
                     }
                 }
             }
@@ -990,6 +1074,16 @@ impl App {
         };
         let module_id = canonical_entry_module_id(entry);
         let current_version = s(entry, "version_id");
+        // Versions whose landing slot a sibling entry of the
+        // same module already occupies are not offered
+        // (rulings 2026-12-06 02:15/02:19): landing there
+        // would be a duplicate entry. This entry's own slot
+        // does not block it.
+        let taken: Vec<(String, String)> = stored_entries
+            .iter()
+            .filter(|e| canonical_entry_id(e) != entry_id)
+            .map(canonical_stored_entry_slot)
+            .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(egui::RichText::new("更换版本（正式版）").strong());
             if let Some(detail) = self
@@ -1001,8 +1095,17 @@ impl App {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let latest = canonical_latest_formal(&versions);
                 for version in versions.iter().filter(|v| s(v, "kind") == "formal") {
                     let version_id = s(version, "id");
+                    let slot = if latest.as_deref() == Some(version_id.as_str()) {
+                        (module_id.clone(), "latest".to_string())
+                    } else {
+                        (module_id.clone(), format!("fixed:{version_id}"))
+                    };
+                    if taken.contains(&slot) {
+                        continue;
+                    }
                     let label = format!(
                         "v{}{}",
                         s(version, "number"),
@@ -1394,7 +1497,14 @@ impl App {
                             continue;
                         }
                     };
-                    let present: Vec<String> = stored.iter().map(canonical_entry_module_id).collect();
+                    // Only the latest slot gates insertion
+                    // (see the pick panel): fixed entries of
+                    // the same module do not block it.
+                    let present: Vec<String> = stored
+                        .iter()
+                        .filter(|e| canonical_policy_is_latest(&s(e, "policy_json")))
+                        .map(canonical_entry_module_id)
+                        .collect();
                     let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
                     let mut inserted = 0usize;
                     let mut skipped: Vec<String> = Vec::new();
@@ -1450,7 +1560,7 @@ impl App {
                         inserted += 1;
                     }
                     if inserted == 0 {
-                        self.msg = "没有可插入的模块（已在索引中或暂无正式版）".to_string();
+                        self.msg = "没有可插入的模块（保持最新条目已存在或暂无正式版）".to_string();
                         continue;
                     }
                     if self.canonical_commit_entries(&index_id, rows, "插入条目") {
@@ -1689,16 +1799,19 @@ impl App {
         }
     }
 
-    /// SS4.5 paste execution (ruling 2026-12-06 01:21): one
-    /// fixed entry per cut version, in selection order. All
-    /// validation happens before the single commit (SS7.2):
-    /// the module must be new to this index and every version
-    /// an active formal with a language group. An index holds
-    /// a module at most once (the core's commit validation,
-    /// line O), so a payload carrying several versions of its
-    /// one module cannot land as several entries — it fails
-    /// whole, naming the constraint, rather than landing
-    /// partly or silently dropping versions.
+    /// SS4.5 paste execution (rulings 2026-12-06 01:21 and
+    /// 02:15/02:19): one fixed entry per cut version, in
+    /// selection order — entry granularity is the module
+    /// VERSION, so several versions of one module land as
+    /// several entries. All validation happens before the
+    /// single commit (SS7.2): the payload is one module's
+    /// versions, every version an active formal with a
+    /// language group, and no version's fixed slot already
+    /// occupied in this index — occupied meaning a fixed
+    /// entry pinning that very version (a follow-latest entry
+    /// of the module is a different slot and never blocks).
+    /// Any failure fails the whole paste: no partial entries
+    /// land, the target and the clipboard stay untouched.
     fn canonical_paste_versions(
         &mut self,
         index_id: &str,
@@ -1717,77 +1830,96 @@ impl App {
             self.msg = "粘贴失败：版本载荷跨越多个模块".to_string();
             return;
         }
-        if versions.len() > 1 {
+        // Every version is validated before anything commits.
+        // Each must still be an active formal (fixed-purity,
+        // ruling 2026-12-06 00:12): never a draft, never one
+        // sitting in the recycle bin. The core re-validates all
+        // of this at commit (consumed versions included); this
+        // read also yields the entry's language and the display
+        // number for messages.
+        let mut prepared: Vec<(String, String, String)> = Vec::new();
+        for cut in versions {
+            let version_id = cut.version_id.clone();
+            let Some(detail) = self
+                .call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+                .ok()
+            else {
+                self.msg = "粘贴失败：所剪版本已不存在".to_string();
+                return;
+            };
+            let version = detail.get("version").cloned().unwrap_or(Value::Null);
+            if s(&version, "id") != version_id || s(&version, "module_id") != module_id {
+                self.msg = "粘贴失败：所剪版本已不存在".to_string();
+                return;
+            }
+            let trashed = version
+                .get("trashed_ms")
+                .is_some_and(|t| !t.is_null());
+            if s(&version, "kind") != "formal" || trashed {
+                self.msg = "粘贴失败：固定条目只能指向活动正式版（草稿与回收站版本不可钉）".to_string();
+                return;
+            }
+            let languages: Vec<String> = detail
+                .get("languages")
+                .and_then(Value::as_array)
+                .map(|ls| {
+                    ls.iter()
+                        .map(|l| s(l, "language"))
+                        .filter(|l| !l.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // The pasted entry's language is the pinned
+            // version's ACTUAL display language under the
+            // global preference, resolved through the base
+            // chain (line L2 / audit G-11) — not a
+            // face-private language and not the storage-order
+            // first group; the first group remains only when
+            // the preference chain resolves to no group at
+            // all. Resolved per version: each pasted entry
+            // lands in its own version's actual language.
+            let resolved_language = self.canonical_resolved_landing_language(&version_id);
+            let language = if !resolved_language.is_empty() {
+                resolved_language
+            } else {
+                languages.first().cloned().unwrap_or_default()
+            };
+            if language.is_empty() {
+                self.msg = "粘贴失败：所剪版本没有任何语言页面组".to_string();
+                return;
+            }
+            prepared.push((version_id, s(&version, "number"), language));
+        }
+        // Slot check: each pasted version takes its
+        // fixed:<version_id> slot (keyed by the stable ID,
+        // never the display number). A slot already held — by
+        // a stored entry, or by an earlier version of this
+        // very payload — makes the paste a duplicate entry:
+        // fail whole, before any commit.
+        let taken: Vec<(String, String)> =
+            stored.iter().map(canonical_stored_entry_slot).collect();
+        let candidates: Vec<(String, String)> = prepared
+            .iter()
+            .map(|(version_id, _, _)| (module_id.clone(), format!("fixed:{version_id}")))
+            .collect();
+        if let Some((_, slot)) = canonical_first_slot_collision(&taken, &candidates) {
+            let version_id = slot.strip_prefix("fixed:").unwrap_or(&slot);
+            let number = prepared
+                .iter()
+                .find(|(id, _, _)| id == version_id)
+                .map(|(_, number, _)| number.as_str())
+                .unwrap_or(version_id);
             self.msg = format!(
-                "粘贴失败：所剪 {} 个版本同属一个模块，而一个索引中同一模块只能有一条条目",
-                versions.len()
+                "粘贴失败：版本 {number} 已在本索引中（同一模块的同一版本只能有一条固定条目）"
             );
             return;
         }
-        if stored.iter().any(|e| canonical_entry_module_id(e) == module_id) {
-            self.msg = "粘贴失败：该模块已在本索引中".to_string();
-            return;
-        }
-        // The version must still be an active formal
-        // (fixed-purity, ruling 2026-12-06 00:12): never a
-        // draft, never one sitting in the recycle bin. The
-        // core re-validates all of this at commit (consumed
-        // versions included); this read also yields the
-        // entry's language.
-        let version_id = first.version_id.clone();
-        let Some(detail) = self
-            .call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
-            .ok()
-        else {
-            self.msg = "粘贴失败：所剪版本已不存在".to_string();
-            return;
-        };
-        let version = detail.get("version").cloned().unwrap_or(Value::Null);
-        if s(&version, "id") != version_id || s(&version, "module_id") != module_id {
-            self.msg = "粘贴失败：所剪版本已不存在".to_string();
-            return;
-        }
-        let trashed = version
-            .get("trashed_ms")
-            .is_some_and(|t| !t.is_null());
-        if s(&version, "kind") != "formal" || trashed {
-            self.msg = "粘贴失败：固定条目只能指向活动正式版（草稿与回收站版本不可钉）".to_string();
-            return;
-        }
-        let languages: Vec<String> = detail
-            .get("languages")
-            .and_then(Value::as_array)
-            .map(|ls| {
-                ls.iter()
-                    .map(|l| s(l, "language"))
-                    .filter(|l| !l.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-        // The pasted entry's language is the pinned version's
-        // ACTUAL display language under the global preference,
-        // resolved through the base chain (line L2 / audit
-        // G-11) — not a face-private language and not the
-        // storage-order first group; the first group remains
-        // only when the preference chain resolves to no group at
-        // all. The SS4.5 payload semantics are untouched; only
-        // the language source moved.
-        let resolved_language = self.canonical_resolved_landing_language(&version_id);
-        let language = if !resolved_language.is_empty() {
-            resolved_language
-        } else {
-            languages.first().cloned().unwrap_or_default()
-        };
-        if language.is_empty() {
-            self.msg = "粘贴失败：所剪版本没有任何语言页面组".to_string();
-            return;
-        }
+        let new_rows: Vec<Value> = prepared
+            .iter()
+            .map(|(version_id, _, language)| canonical_version_paste_row(version_id, language))
+            .collect();
         let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
-        let rows = canonical_spliced_rows(
-            &rows,
-            at,
-            &[canonical_version_paste_row(&version_id, &language)],
-        );
+        let rows = canonical_spliced_rows(&rows, at, &new_rows);
         if self.canonical_commit_entries(index_id, rows, "粘贴版本为条目") {
             // Downgrade bookkeeping (SS4.5/SS5.2): a cut
             // pasted here executed as a copy — reporting
@@ -1800,9 +1932,12 @@ impl App {
             };
             self.page_ref.on_paste_outcome(outcome);
             self.msg = if clip.op == ClipOp::Cut {
-                "已粘贴为固定条目（钉在所剪版本）；来源版本保留，剪切状态未消费，可重复粘贴".to_string()
+                format!(
+                    "已粘贴 {} 条固定条目（各钉所剪版本）；来源版本保留，剪切状态未消费，可重复粘贴",
+                    prepared.len()
+                )
             } else {
-                "已粘贴为固定条目（钉在所复制版本）".to_string()
+                format!("已粘贴 {} 条固定条目（各钉所复制版本）", prepared.len())
             };
         } else {
             self.page_ref.on_paste_outcome(PasteOutcome::Failed);
@@ -1813,9 +1948,13 @@ impl App {
     /// new entries; a cut is a true move — within this index
     /// by re-seating the same rows in one commit, across
     /// indexes by committing the target first and the source
-    /// removal second (SS7.3). Module collisions fail the
-    /// whole paste before any commit (SS7.2, and the core's
-    /// one-module-per-index validation).
+    /// removal second (SS7.3). Version-slot collisions fail
+    /// the whole paste before any commit (SS7.2, and the
+    /// core's per-slot commit validation, rulings 2026-12-06
+    /// 02:15/02:19): same module + same pinned version, or a
+    /// second follow-latest entry of a module. A module's
+    /// OTHER versions never block, and fixed entries never
+    /// block a follow-latest entry, nor the reverse.
     fn canonical_paste_entries(
         &mut self,
         index_id: &str,
@@ -1829,12 +1968,16 @@ impl App {
             self.msg = "粘贴失败：剪贴板为空".to_string();
             return;
         }
-        let stored_modules: Vec<String> =
-            stored.iter().map(canonical_entry_module_id).collect();
         match clip.op {
             ClipOp::Copy => {
-                if entries.iter().any(|e| stored_modules.contains(&e.module_id)) {
-                    self.msg = "粘贴失败：所复制条目的模块已在本索引中".to_string();
+                let taken: Vec<(String, String)> =
+                    stored.iter().map(canonical_stored_entry_slot).collect();
+                let candidates: Vec<(String, String)> = entries
+                    .iter()
+                    .map(|e| canonical_entry_slot(&e.module_id, &e.version_id, &e.policy_json))
+                    .collect();
+                if canonical_first_slot_collision(&taken, &candidates).is_some() {
+                    self.msg = "粘贴失败：所复制条目与本索引已有条目占用同一版本槽（同一模块的同一版本、或保持最新，各只能有一条）".to_string();
                     return;
                 }
                 let new_rows: Vec<Value> =
@@ -1950,10 +2093,14 @@ impl App {
             self.msg = "粘贴失败：剪切来源不是索引条目列表".to_string();
             return;
         }
-        let stored_modules: Vec<String> =
-            stored.iter().map(canonical_entry_module_id).collect();
-        if entries.iter().any(|e| stored_modules.contains(&e.module_id)) {
-            self.msg = "粘贴失败：所剪条目的模块已在本索引中".to_string();
+        let taken: Vec<(String, String)> =
+            stored.iter().map(canonical_stored_entry_slot).collect();
+        let candidates: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| canonical_entry_slot(&e.module_id, &e.version_id, &e.policy_json))
+            .collect();
+        if canonical_first_slot_collision(&taken, &candidates).is_some() {
+            self.msg = "粘贴失败：所剪条目与目标索引已有条目占用同一版本槽（同一模块的同一版本、或保持最新，各只能有一条）".to_string();
             return;
         }
         // Source verification by ID (SS6.2) against the
@@ -2221,6 +2368,94 @@ mod tests {
         // No identity claimed: the core stamps a fresh
         // entry_id into the empty payload at commit.
         assert_eq!(canonical_entry_id(&row), "");
+    }
+
+    #[test]
+    fn entry_slots_follow_the_version_slot_ruling() {
+        // Rulings 2026-12-06 02:15/02:19: the slot is keyed
+        // by strategy — one latest slot per module, one fixed
+        // slot per pinned version ID. A latest entry never
+        // shares a slot with a fixed entry, not even one
+        // pinning the version the latest entry resolves to.
+        let fixed_v1 = entry("e1", "v1", "{\"mode\":\"locked\"}");
+        let fixed_v2 = entry("e2", "v2", "{\"mode\":\"locked\"}");
+        let latest = entry("e3", "v1", "{\"mode\":\"latest\"}");
+        assert_eq!(
+            canonical_stored_entry_slot(&fixed_v1),
+            ("m1".to_string(), "fixed:v1".to_string())
+        );
+        assert_eq!(
+            canonical_stored_entry_slot(&latest),
+            ("m1".to_string(), "latest".to_string())
+        );
+        assert_ne!(
+            canonical_stored_entry_slot(&fixed_v1),
+            canonical_stored_entry_slot(&latest),
+            "latest and fixed:v1 are different slots even when both name v1"
+        );
+        assert_ne!(
+            canonical_stored_entry_slot(&fixed_v1),
+            canonical_stored_entry_slot(&fixed_v2),
+            "different pinned versions are different slots"
+        );
+    }
+
+    #[test]
+    fn slot_collision_blocks_only_the_same_slot() {
+        // The paste-layer duplicate check (acceptance 4/6 at
+        // this layer): a candidate fails only when its exact
+        // slot is taken — by a stored entry or by an earlier
+        // candidate of the same payload.
+        let fixed = |v: &str| ("m1".to_string(), format!("fixed:{v}"));
+        let latest = ("m1".to_string(), "latest".to_string());
+        // Stored fixed:v1 blocks fixed:v1 only.
+        let taken = vec![fixed("v1")];
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[fixed("v1")]),
+            Some(fixed("v1"))
+        );
+        assert_eq!(canonical_first_slot_collision(&taken, &[fixed("v2")]), None);
+        assert_eq!(canonical_first_slot_collision(&taken, &[latest.clone()]), None);
+        // Stored latest blocks a second latest only.
+        let taken = vec![latest.clone()];
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[latest]),
+            Some(("m1".to_string(), "latest".to_string()))
+        );
+        assert_eq!(canonical_first_slot_collision(&taken, &[fixed("v1")]), None);
+        // Multi-version paste (acceptance 6): one of three
+        // pasted versions already occupies its slot — the
+        // collision is found, and the caller fails the whole
+        // paste before committing anything.
+        let taken = vec![fixed("v2")];
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[fixed("v1"), fixed("v2"), fixed("v3")]),
+            Some(fixed("v2"))
+        );
+        // A payload colliding with itself is also caught.
+        assert_eq!(
+            canonical_first_slot_collision(&[], &[fixed("v1"), fixed("v1")]),
+            Some(fixed("v1"))
+        );
+    }
+
+    #[test]
+    fn version_paste_rows_keep_each_versions_identity() {
+        // Acceptance 7 at the row level: a multi-version
+        // paste builds one row per version, in selection
+        // order, each pinning its own version.
+        let stored = vec![entry("e0", "v9", "{\"mode\":\"locked\"}")];
+        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        let new_rows = vec![
+            canonical_version_paste_row("v1", "zh"),
+            canonical_version_paste_row("v2", "zh"),
+        ];
+        let rows = canonical_spliced_rows(&rows, 1, &new_rows);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(s(&rows[1], "version_id"), "v1");
+        assert_eq!(s(&rows[1], "policy_json"), "{\"mode\":\"locked\"}");
+        assert_eq!(s(&rows[2], "version_id"), "v2");
+        assert_eq!(s(&rows[2], "policy_json"), "{\"mode\":\"locked\"}");
     }
 
     #[test]

@@ -1443,6 +1443,15 @@ pub fn latest_active_formal_version_for_language(
 /// ({"mode":"latest"}) follows the module's latest formal version; every
 /// other shape ({"mode":"locked"}, a missing mode, malformed JSON) is a
 /// fixed reference resolved by stable version ID (handover §8.1/§8.2).
+/// The version slot an index entry occupies for its module
+/// (rulings 2026-12-06 02:15/02:19): the follow-latest policy
+/// takes the module's single latest slot; a fixed entry takes
+/// the slot of the version it pins, keyed by the stable version
+/// ID — never the display number string.
+fn entry_slot_key(is_latest: bool, version_id: &str) -> String {
+    if is_latest { "latest".to_string() } else { format!("fixed:{version_id}") }
+}
+
 fn entry_policy_is_latest(policy_json: &str) -> bool {
     if policy_json.trim() == "latest" { return true; }
     serde_json::from_str::<serde_json::Value>(policy_json)
@@ -1887,10 +1896,24 @@ pub fn create_index_branch(
 /// Write an immutable commit and atomically move the branch head.
 ///
 /// Commit-time validation (task book §索引, rulings 2026-12-06):
-/// a module may appear at most once in one commit's entry set, and a
-/// fixed (non-latest) entry may only reference an active formal version
-/// — never a draft and never a version in the recycle bin. Every entry
-/// also receives a stable entry ID (see the payload handling below).
+/// entry uniqueness is per version slot, not per module (ruling
+/// 2026-12-06 02:15, refined 02:19, superseding line O's
+/// one-entry-per-module rule): within one commit, a module may hold
+/// at most one follow-latest entry (its latest slot) and at most one
+/// fixed entry per pinned version (its fixed:<version_id> slot,
+/// keyed by the stable version ID, never the display number). A
+/// latest entry and fixed entries of the same module coexist freely
+/// — the latest slot never collides with a fixed slot, not even when
+/// the latest entry currently resolves to the very version a fixed
+/// entry pins. System head rewrites (merge re-anchoring, the
+/// trash-time conversion) can leave a head holding a same-slot pair
+/// they created; a commit that carries such an inherited pair
+/// unchanged is not "adding" it and stays valid, but a commit may
+/// never create a new same-slot pair or extend an inherited one.
+/// A fixed (non-latest) entry may only reference an active formal
+/// version — never a draft and never a version in the recycle bin.
+/// Every entry also receives a stable entry ID (see the payload
+/// handling below).
 pub fn commit_index_entries(
     conn: &mut Connection,
     index_id: &str,
@@ -1924,30 +1947,44 @@ pub fn commit_index_entries(
     // (a re-added entry, an entry copied in from another index, a
     // hand-written ID) is a new entry and receives a fresh ID, so an
     // entry's ID ends when the entry leaves the head.
-    let parent_entry_ids: std::collections::HashSet<String> = match &parent {
-        Some(parent_id) => {
-            let mut stmt = tx.prepare(
-                "SELECT entry_json FROM module_index_entries WHERE commit_id=?1"
-            )?;
-            let rows = stmt.query_map(params![parent_id], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
-            rows.iter().filter_map(|raw| {
-                serde_json::from_str::<serde_json::Value>(raw).ok()
-                    .and_then(|value| value.get("entry_id")
-                        .and_then(|id| id.as_str()).map(str::to_string))
-            }).collect()
+    // The parent head's entries, by their stable IDs: the set of
+    // honor-able IDs, plus each ID's version slot — the slot map is
+    // what lets the uniqueness check below tell a pair a commit
+    // *inherits unchanged* from a system-written head apart from a
+    // pair the commit itself would create.
+    let mut parent_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut parent_slots: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
+    if let Some(parent_id) = &parent {
+        let mut stmt = tx.prepare(
+            "SELECT module_id,version_id,policy_json,entry_json FROM module_index_entries WHERE commit_id=?1"
+        )?;
+        let rows = stmt.query_map(params![parent_id], |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?, r.get::<_, String>(3)?,
+        )))?.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (module_id, version_id, policy_json, entry_json) in &rows {
+            let entry_id = serde_json::from_str::<serde_json::Value>(entry_json).ok()
+                .and_then(|value| value.get("entry_id")
+                    .and_then(|id| id.as_str()).map(str::to_string));
+            if let Some(entry_id) = entry_id {
+                parent_slots.insert(entry_id.clone(), (
+                    module_id.clone(),
+                    entry_slot_key(entry_policy_is_latest(policy_json), version_id),
+                ));
+                parent_entry_ids.insert(entry_id);
+            }
         }
-        None => std::collections::HashSet::new(),
-    };
-    let mut seen_modules: std::collections::HashSet<String> = std::collections::HashSet::new();
+    }
     let mut claimed_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut committed_slots: Vec<(String, String, String)> = Vec::new();
     for (position, entry) in entries.iter().enumerate() {
         let version = get_version(&tx, &entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if resolve_version_id(&tx, &entry.version_id)? != entry.version_id {
             return Err(rusqlite::Error::InvalidParameterName("new commits cannot add a consumed version".into()));
         }
-        if !entry_policy_is_latest(&entry.policy_json) {
+        let is_latest = entry_policy_is_latest(&entry.policy_json);
+        if !is_latest {
             // A fixed entry may only reference an active formal version
             // (rulings 2026-12-06 00:12/00:13): never a draft, never a
             // version sitting in the recycle bin. (Consumed versions
@@ -1960,10 +1997,6 @@ pub fn commit_index_entries(
             if version.trashed_ms.is_some() {
                 return Err(rusqlite::Error::InvalidParameterName("fixed index entries cannot reference a version in the recycle bin".into()));
             }
-        }
-        if !seen_modules.insert(version.module_id.clone()) {
-            return Err(rusqlite::Error::InvalidParameterName(format!(
-                "index entries contain module {} more than once", version.module_id)));
         }
         let language = entry.language.trim().to_ascii_lowercase();
         if language.is_empty() {
@@ -1989,6 +2022,8 @@ pub fn commit_index_entries(
             .filter(|id| parent_entry_ids.contains(id) && !claimed_entry_ids.contains(id))
             .unwrap_or_else(|| crate::auth::new_id("ie"));
         claimed_entry_ids.insert(entry_id.clone());
+        committed_slots.push((entry_id.clone(), version.module_id.clone(),
+            entry_slot_key(is_latest, &entry.version_id)));
         object.insert("entry_id".into(), serde_json::Value::String(entry_id));
         let _policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
@@ -1997,6 +2032,38 @@ pub fn commit_index_entries(
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![commit_id, position as i64, version.module_id, entry.version_id, language, entry.policy_json, payload.to_string()],
         )?;
+    }
+    // Version-slot uniqueness (rulings 2026-12-06 02:15/02:19):
+    // a slot may be held by more than one entry only when every
+    // holder inherited it unchanged from the parent head — a state
+    // only system head rewrites create (a merge re-anchoring two
+    // pinned versions onto one survivor, a trash-time conversion
+    // landing beside a pre-existing follow-latest entry). Any
+    // holder that is new, or whose slot changed in this commit,
+    // makes the pair a duplicate *addition*: reject the whole
+    // commit, naming the module and the slot. Nothing is silently
+    // overwritten, re-policied or merged.
+    let mut slot_holders: std::collections::HashMap<(String, String), Vec<bool>> =
+        std::collections::HashMap::new();
+    for (entry_id, module_id, slot) in &committed_slots {
+        let inherited = parent_slots.get(entry_id)
+            .is_some_and(|(m, s)| m == module_id && s == slot);
+        slot_holders
+            .entry((module_id.clone(), slot.clone()))
+            .or_default()
+            .push(inherited);
+    }
+    for ((module_id, slot), holders) in &slot_holders {
+        if holders.len() > 1 && holders.iter().any(|inherited| !*inherited) {
+            return Err(rusqlite::Error::InvalidParameterName(if slot == "latest" {
+                format!("index entries contain more than one follow-latest entry for module {module_id}")
+            } else {
+                format!(
+                    "index entries contain module {module_id} version {} more than once",
+                    slot.strip_prefix("fixed:").unwrap_or(slot)
+                )
+            }));
+        }
     }
     tx.execute(
         "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
@@ -4094,10 +4161,10 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1),('mb','B','',2)", []).unwrap();
-        // Fixture adjusted for the commit-time rules (line O): a fixed
-        // entry may only reference a formal version, and one index may
-        // hold a module only once — so the consumed entry references a
-        // formal version and the unrelated entry belongs to module mb.
+        // Fixture adjusted for the commit-time rules: a fixed entry
+        // may only reference a formal version (fixed-purity), so the
+        // consumed entry references a formal version and the
+        // unrelated entry belongs to module mb.
         conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1,0),('source','ma','formal','1.5',2,1),('other','mb','formal','2.0',3,2)", []).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh'),('other-en','other','en')", []).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh'),('other-en-group','other-en')", []).unwrap();
@@ -4168,10 +4235,11 @@ mod tests {
         add_language_group(&conn,"f2","zh");
         let subject = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
         add_language_group(&conn, &subject.id,"zh");
-        // One module may appear only once per index (line O), so the
-        // three entries under test live in three indexes over the same
-        // module; the merge conversion scans every branch head, so the
-        // behavior under test is unchanged.
+        // The three entries under test live in three indexes over
+        // the same module (a fixture shape from line O's
+        // one-entry-per-module era, kept as-is); the merge
+        // conversion scans every branch head, so the behavior under
+        // test is unchanged.
         let pinned_index = create_index(&mut conn,"Pinned").unwrap();
         let pinned_initial = commit_index_entries(&mut conn, &pinned_index,"main","tester","initial", &[
             ModuleIndexEntry {version_id:"f1".into(), language:"zh".into(), policy_json:r#"{"mode":"locked","lock":"keep"}"#.into(), entry_json:r#"{"caption":"pinned"}"#.into()},
@@ -5122,25 +5190,227 @@ mod tests {
         payload["entry_id"].as_str().expect("stored entries carry an entry_id").to_string()
     }
 
+    // Entry uniqueness is per version slot (rulings 2026-12-06
+    // 02:15/02:19), superseding line O's one-entry-per-module rule
+    // and its former test `commit_rejects_a_second_entry_for_the_
+    // same_module`: that test's exact entry set (a follow-latest
+    // entry plus a fixed entry on another version of the same
+    // module) is legal now and is asserted to succeed below.
+
+    fn slot_fixture(conn: &Connection) {
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-slot','M','',1)", []).unwrap();
+        insert_formal_version(conn, "mod-slot", "v100", "1.0.0", 1, 0);
+        add_language_group(conn, "v100", "zh");
+        insert_formal_version(conn, "mod-slot", "v200", "2.0.0", 2, 1);
+        add_language_group(conn, "v200", "zh");
+    }
+
+    fn slot_entry(version_id: &str, policy_json: &str) -> ModuleIndexEntry {
+        ModuleIndexEntry {
+            version_id: version_id.into(),
+            language: "zh".into(),
+            policy_json: policy_json.into(),
+            entry_json: "{}".into(),
+        }
+    }
+
     #[test]
-    fn commit_rejects_a_second_entry_for_the_same_module() {
+    fn commit_allows_one_entry_per_version_slot_of_a_module() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-dup','M','',1)", []).unwrap();
-        insert_formal_version(&conn, "mod-dup", "v100", "1.0.0", 1, 0);
-        add_language_group(&conn, "v100", "zh");
-        insert_formal_version(&conn, "mod-dup", "v200", "2.0.0", 2, 1);
-        add_language_group(&conn, "v200", "zh");
+        slot_fixture(&conn);
         let index_id = create_index(&mut conn, "Idx").unwrap();
+        // Acceptance 5: fixed:1.0 + fixed:2.0 of one module coexist.
+        let c1 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+            slot_entry("v200", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        assert_eq!(read_index_entries(&conn, &c1).unwrap().len(), 2);
+        // Acceptance 1: latest + fixed:1.0 coexist.
+        let index_b = create_index(&mut conn, "IdxB").unwrap();
+        let c2 = commit_index_entries(&mut conn, &index_b, "main", "tester", "c1", &[
+            slot_entry("v200", r#"{"mode":"latest"}"#),
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        assert_eq!(read_index_entries(&conn, &c2).unwrap().len(), 2);
+        // Acceptance 2: latest + fixed:1.0 + fixed:2.0 coexist.
+        let stored = read_index_entries(&conn, &c1).unwrap();
+        let c3 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &[
+            stored[0].clone(),
+            stored[1].clone(),
+            slot_entry("v200", r#"{"mode":"latest"}"#),
+        ]).unwrap();
+        let entries = read_index_entries(&conn, &c3).unwrap();
+        assert_eq!(entries.len(), 3);
+        // The pre-existing entries keep their stable IDs.
+        assert_eq!(payload_entry_id(&entries[0]), payload_entry_id(&stored[0]));
+        assert_eq!(payload_entry_id(&entries[1]), payload_entry_id(&stored[1]));
+    }
+
+    #[test]
+    fn commit_rejects_a_second_latest_entry_for_the_same_module() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        slot_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        // Acceptance 3: two follow-latest entries of one module —
+        // different stored anchors do not help; the latest slot is
+        // one per module.
         let err = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
-            ModuleIndexEntry { version_id: "v100".into(), language: "zh".into(), policy_json: r#"{"mode":"latest"}"#.into(), entry_json: "{}".into() },
-            ModuleIndexEntry { version_id: "v200".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+            slot_entry("v100", r#"{"mode":"latest"}"#),
+            slot_entry("v200", r#"{"mode":"latest"}"#),
         ]).unwrap_err();
-        assert!(err.to_string().contains("mod-dup"), "{err}");
-        assert!(err.to_string().contains("more than once"), "{err}");
+        assert!(err.to_string().contains("mod-slot"), "{err}");
+        assert!(err.to_string().contains("more than one"), "{err}");
         // The whole commit is rejected: no head, no stored commit.
         assert_eq!(get_index_branch_head(&conn, &index_id, "main").unwrap(), None);
         assert!(list_index_commits(&conn, &index_id, "main").unwrap().is_empty());
+    }
+
+    #[test]
+    fn commit_rejects_a_second_fixed_entry_for_the_same_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        slot_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        // Acceptance 4: the same version pinned twice is a
+        // duplicate entry, rejected whole — never silently
+        // overwritten or merged.
+        let err = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+        ]).unwrap_err();
+        assert!(err.to_string().contains("mod-slot"), "{err}");
+        assert!(err.to_string().contains("v100"), "{err}");
+        assert!(err.to_string().contains("more than once"), "{err}");
+        assert_eq!(get_index_branch_head(&conn, &index_id, "main").unwrap(), None);
+        assert!(list_index_commits(&conn, &index_id, "main").unwrap().is_empty());
+    }
+
+    #[test]
+    fn latest_entry_coexists_with_a_fixed_entry_on_its_resolved_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-follow','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "mod-follow", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        // Acceptance 8, first half: with 1.0.0 the only formal, the
+        // follow-latest entry resolves to v100 — the very version
+        // the fixed entry pins. Different strategies, different
+        // slots: both entries are admitted.
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"latest"}"#),
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
+        assert_eq!(resolved[0].version_id, "v100");
+        assert_eq!(resolved[1].version_id, "v100");
+        // Second half: a new formal appears; the latest entry's
+        // resolution follows it, the fixed entry does not move.
+        insert_formal_version(&conn, "mod-follow", "v200", "2.0.0", 2, 1);
+        add_language_group(&conn, "v200", "zh");
+        let resolved = read_index_entries_resolved(&conn, &commit).unwrap();
+        assert_eq!(resolved[0].version_id, "v200", "the latest entry follows the new formal");
+        assert_eq!(resolved[1].version_id, "v100", "the fixed entry stays pinned");
+    }
+
+    #[test]
+    fn deleting_or_moving_one_entry_leaves_the_modules_other_entries_untouched() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        slot_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let c1 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+            slot_entry("v200", r#"{"mode":"locked"}"#),
+            slot_entry("v200", r#"{"mode":"latest"}"#),
+        ]).unwrap();
+        let stored = read_index_entries(&conn, &c1).unwrap();
+        let id_fixed_100 = payload_entry_id(&stored[0]);
+        let id_fixed_200 = payload_entry_id(&stored[1]);
+        let id_latest = payload_entry_id(&stored[2]);
+        // Delete the fixed:2.0 entry: the module's other two
+        // entries survive with their IDs, policies and pins.
+        let c2 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &[
+            stored[0].clone(),
+            stored[2].clone(),
+        ]).unwrap();
+        let after_delete = read_index_entries(&conn, &c2).unwrap();
+        assert_eq!(after_delete.len(), 2);
+        assert_eq!(payload_entry_id(&after_delete[0]), id_fixed_100);
+        assert_eq!(after_delete[0].version_id, "v100");
+        assert_eq!(after_delete[0].policy_json, r#"{"mode":"locked"}"#);
+        assert_eq!(payload_entry_id(&after_delete[1]), id_latest);
+        assert_eq!(after_delete[1].policy_json, r#"{"mode":"latest"}"#);
+        // Reorder the survivors: IDs stay attached to their own
+        // entries; the deleted entry does not come back.
+        let c3 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c3", &[
+            after_delete[1].clone(),
+            after_delete[0].clone(),
+        ]).unwrap();
+        let after_move = read_index_entries(&conn, &c3).unwrap();
+        assert_eq!(after_move.len(), 2);
+        assert_eq!(payload_entry_id(&after_move[0]), id_latest);
+        assert_eq!(payload_entry_id(&after_move[1]), id_fixed_100);
+        assert!(after_move.iter().all(|e| payload_entry_id(e) != id_fixed_200));
+    }
+
+    #[test]
+    fn system_created_same_slot_pairs_stay_committable_but_cannot_be_extended() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        slot_fixture(&conn);
+        // A merge re-anchors two pinned versions onto one survivor:
+        // the system head ends up holding two fixed entries for
+        // the survivor's slot. That pair was not "added" by any
+        // commit, so resubmitting the head verbatim stays valid.
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+            slot_entry("v200", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: "v200".into(),
+            consumed_version_ids: vec!["v100".into()],
+        }).unwrap();
+        let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+        let head_entries = read_index_entries(&conn, &head).unwrap();
+        assert_eq!(head_entries.len(), 2);
+        assert!(head_entries.iter().all(|e| e.version_id == "v200"));
+        commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &head_entries).unwrap();
+        // But the pair cannot be extended: a third entry for the
+        // same slot is a fresh addition and is rejected.
+        let head = get_index_branch_head(&conn, &index_id, "main").unwrap().unwrap();
+        let mut extended = read_index_entries(&conn, &head).unwrap();
+        extended.push(slot_entry("v200", r#"{"mode":"locked"}"#));
+        let err = commit_index_entries(&mut conn, &index_id, "main", "tester", "c3", &extended).unwrap_err();
+        assert!(err.to_string().contains("more than once"), "{err}");
+        // And removing one of the pair is always possible.
+        let head_entries = read_index_entries(&conn, &head).unwrap();
+        commit_index_entries(&mut conn, &index_id, "main", "tester", "c4", &head_entries[..1]).unwrap();
+
+        // The trash-time conversion is the other system writer of
+        // same-slot pairs: a fixed entry converts to follow-latest
+        // beside a pre-existing follow-latest entry of its module.
+        // (A fresh module: v100 above is already consumed.)
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-trash-pair','T','',2)", []).unwrap();
+        insert_formal_version(&conn, "mod-trash-pair", "t100", "1.0.0", 3, 0);
+        add_language_group(&conn, "t100", "zh");
+        insert_formal_version(&conn, "mod-trash-pair", "t200", "2.0.0", 4, 1);
+        add_language_group(&conn, "t200", "zh");
+        let index_c = create_index(&mut conn, "IdxC").unwrap();
+        commit_index_entries(&mut conn, &index_c, "main", "tester", "c1", &[
+            ModuleIndexEntry { version_id: "t200".into(), language: "zh".into(), policy_json: r#"{"mode":"latest"}"#.into(), entry_json: "{}".into() },
+            ModuleIndexEntry { version_id: "t100".into(), language: "zh".into(), policy_json: r#"{"mode":"locked"}"#.into(), entry_json: "{}".into() },
+        ]).unwrap();
+        delete_version(&mut conn, "t100").unwrap();
+        let head = get_index_branch_head(&conn, &index_c, "main").unwrap().unwrap();
+        let head_entries = read_index_entries(&conn, &head).unwrap();
+        assert_eq!(head_entries.len(), 2);
+        assert!(head_entries.iter().all(|e| e.policy_json == r#"{"mode":"latest"}"#),
+            "the trashed pin converted to follow-latest beside the existing one");
+        commit_index_entries(&mut conn, &index_c, "main", "tester", "c2", &head_entries).unwrap();
     }
 
     #[test]
