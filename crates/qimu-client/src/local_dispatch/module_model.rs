@@ -87,11 +87,21 @@ pub(super) fn dispatch(
                 Ok(json!({ "ok": true }))
             }
             ("GET", ["v1", "module-versions", version_id, "pages"]) => {
-                let language = query_value(query, "language").unwrap_or_default();
-                if language.is_empty() { return Err("language 参数不能为空".into()); }
+                let requested_language = query_value(query, "language").unwrap_or_default();
+                if requested_language.is_empty() { return Err("language 参数不能为空".into()); }
+                let base_languages = query_value(query, "base_languages").unwrap_or_default()
+                    .split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>();
                 let store = local.store.lock().unwrap();
-                let pages = store.list_module_pages(version_id, &language)?;
-                Ok(json!({ "version_id": version_id, "language": language, "pages": pages }))
+                let resolved = store.resolve_module_language(version_id, &requested_language, &base_languages)?
+                    .ok_or_else(|| "当前版本没有请求语言或任何可用基准语言".to_string())?;
+                let pages = store.list_module_pages(version_id, &resolved.language)?;
+                Ok(json!({
+                    "version_id": version_id,
+                    "requested_language": requested_language,
+                    "language": resolved.language,
+                    "fallback": resolved.language != requested_language.trim().to_ascii_lowercase(),
+                    "pages": pages
+                }))
             }
             ("POST", ["v1", "module-versions", version_id, "pages"]) => {
                 let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
