@@ -2387,14 +2387,33 @@ pub fn commit_index_entries(
     entries: &[ModuleIndexEntry],
 ) -> rusqlite::Result<String> {
     let tx = conn.transaction()?;
-    let parent: Option<String> = tx.query_row(
+    let commit_id = commit_index_entries_tx(&tx, index_id, branch, author, message, entries)?;
+    tx.commit()?;
+    Ok(commit_id)
+}
+
+/// The commit body of [`commit_index_entries`] without its
+/// transaction management, for callers that already hold a
+/// transaction on the connection (the submission landing,
+/// line SR3-a): every validation above applies unchanged --
+/// version slots, fixed purity, stable entry IDs -- only the
+/// BEGIN/COMMIT shell belongs to the caller.
+pub fn commit_index_entries_tx(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<String> {
+    let parent: Option<String> = conn.query_row(
         "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
         params![index_id, branch],
         |r| r.get(0),
     )?;
     let commit_id = crate::auth::new_id("ic");
     let created_ms = crate::auth::now_ms();
-    tx.execute(
+    conn.execute(
         "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![commit_id, index_id, branch, parent, author, message, created_ms],
@@ -2419,7 +2438,7 @@ pub fn commit_index_entries(
     let mut parent_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut parent_slots: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
     if let Some(parent_id) = &parent {
-        let mut stmt = tx.prepare(
+        let mut stmt = conn.prepare(
             "SELECT module_id,version_id,policy_json,entry_json FROM module_index_entries WHERE commit_id=?1"
         )?;
         let rows = stmt.query_map(params![parent_id], |r| Ok((
@@ -2443,8 +2462,8 @@ pub fn commit_index_entries(
     let mut claimed_entry_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut committed_slots: Vec<(String, String, String)> = Vec::new();
     for (position, entry) in entries.iter().enumerate() {
-        let version = get_version(&tx, &entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        if resolve_version_id(&tx, &entry.version_id)? != entry.version_id {
+        let version = get_version(conn, &entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if resolve_version_id(conn, &entry.version_id)? != entry.version_id {
             return Err(rusqlite::Error::InvalidParameterName("new commits cannot add a consumed version".into()));
         }
         let is_latest = entry_policy_is_latest(&entry.policy_json);
@@ -2466,7 +2485,7 @@ pub fn commit_index_entries(
         if language.is_empty() {
             return Err(rusqlite::Error::InvalidParameterName("index entries require an explicit language".into()));
         }
-        let has_language: bool = tx.query_row(
+        let has_language: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM module_language_contents WHERE version_id=?1 AND language=?2)",
             params![entry.version_id, language],
             |r| r.get(0),
@@ -2491,7 +2510,7 @@ pub fn commit_index_entries(
         object.insert("entry_id".into(), serde_json::Value::String(entry_id));
         let _policy: serde_json::Value = serde_json::from_str(&entry.policy_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("policy_json must be valid JSON".into()))?;
-        tx.execute(
+        conn.execute(
             "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
              VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![commit_id, position as i64, version.module_id, entry.version_id, language, entry.policy_json, payload.to_string()],
@@ -2529,11 +2548,10 @@ pub fn commit_index_entries(
             }));
         }
     }
-    tx.execute(
+    conn.execute(
         "UPDATE module_index_branches SET head_commit_id=?3 WHERE index_id=?1 AND name=?2",
         params![index_id, branch, commit_id],
     )?;
-    tx.commit()?;
     Ok(commit_id)
 }
 
@@ -3664,6 +3682,24 @@ pub fn set_index_pins(
     commit_id: &str,
     base_languages: &[String],
 ) -> rusqlite::Result<ModuleIndexPinSet> {
+    let tx = conn.transaction()?;
+    set_index_pins_tx(&tx, index_id, commit_id, base_languages)?;
+    tx.commit()?;
+    list_index_pins(conn, index_id).map(|set| set.expect("pin board was just written"))
+}
+
+/// The board freeze of [`set_index_pins`] without its
+/// transaction management, for callers that already hold a
+/// transaction on the connection (the submission landing,
+/// line SR3-a): the board is computed and written exactly as
+/// the standalone freeze computes it; only the BEGIN/COMMIT
+/// shell belongs to the caller.
+pub fn set_index_pins_tx(
+    conn: &Connection,
+    index_id: &str,
+    commit_id: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<()> {
     let commit = get_index_commit(conn, commit_id)?
         .ok_or_else(|| rusqlite::Error::InvalidParameterName("index commit does not exist".into()))?;
     if commit.index_id != index_id {
@@ -3672,25 +3708,23 @@ pub fn set_index_pins(
     let resolved = read_index_entries_resolved_for_language(conn, commit_id, None, base_languages)?;
     let stored = read_index_entries(conn, commit_id)?;
     let created_ms = crate::auth::now_ms();
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM module_index_pins WHERE index_id=?1", params![index_id])?;
+    conn.execute("DELETE FROM module_index_pins WHERE index_id=?1", params![index_id])?;
     for (position, (resolved_entry, stored_entry)) in resolved.iter().zip(stored.iter()).enumerate() {
         let payload: serde_json::Value = serde_json::from_str(&resolved_entry.entry_json)
             .unwrap_or(serde_json::Value::Null);
         let entry_id = payload.get("entry_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-        let module_id = match get_version(&tx, &resolved_entry.version_id)? {
+        let module_id = match get_version(conn, &resolved_entry.version_id)? {
             Some(version) => version.module_id,
             None => payload.get("module_id").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
         };
-        tx.execute(
+        conn.execute(
             "INSERT INTO module_index_pins(index_id,commit_id,position,entry_id,module_id,version_id,language,policy_json,created_ms)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![index_id, commit_id, position as i64, entry_id, module_id,
                     resolved_entry.version_id, stored_entry.language, stored_entry.policy_json, created_ms],
         )?;
     }
-    tx.commit()?;
-    list_index_pins(conn, index_id).map(|set| set.expect("pin board was just written"))
+    Ok(())
 }
 
 /// The index's pin board as frozen, or None when the index was
@@ -4163,6 +4197,64 @@ pub fn formalize_version(conn: &mut Connection, version_id: &str, increment: Inc
     let number = next_module_number(&tx, &current.module_id, increment)?;
     tx.execute("UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1", params![version_id, number])?;
     tx.commit()?;
+    get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Formalize a draft under an exact caller-supplied number,
+/// inside the caller's transaction (no transaction management
+/// here). [`formalize_version`] is the standing path -- the
+/// system assigns the number and callers choose only the
+/// increment -- but a caller that must reproduce a number
+/// another library already published and reviewed (the
+/// submission landing, line SR3-a: the landed version has to
+/// carry the exact number the reviewers saw) cannot take an
+/// increment. The guards mirror formalize_version's (an active,
+/// unconsumed, untrashed draft), the number must parse, and no
+/// other active formal version of the module may already carry
+/// it (the standing active-formal uniqueness, judged with the
+/// same consumption / trash exclusions `next_module_number`
+/// uses).
+pub fn formalize_version_with_number(
+    conn: &Connection,
+    version_id: &str,
+    number: &str,
+) -> rusqlite::Result<ModuleVersion> {
+    let current = get_version(conn, version_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if current.kind != VersionKind::Draft
+        || resolve_version_id(conn, version_id)? != version_id
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "only an active draft can be formalized".into(),
+        ));
+    }
+    if current.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a draft in the recycle bin cannot be formalized; restore it first".into(),
+        ));
+    }
+    let number = SemVer::parse(number)
+        .map_err(|_| {
+            rusqlite::Error::InvalidParameterName("formal version number is invalid".into())
+        })?
+        .to_string();
+    let clash: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_versions
+         WHERE module_id=?1 AND kind='formal' AND number=?2 AND id<>?3
+         AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
+         AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=module_versions.id))",
+        params![current.module_id, number, version_id],
+        |r| r.get(0),
+    )?;
+    if clash {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "module already has an active formal version with this number".into(),
+        ));
+    }
+    conn.execute(
+        "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
+        params![version_id, number],
+    )?;
     get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 

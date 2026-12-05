@@ -465,6 +465,45 @@ impl Store {
         Ok(Some((index_id, showroom_id)))
     }
 
+    /// The canonical twin of `landed_source_target` (line
+    /// SR3-a): the module index (and showroom entry) a
+    /// submitter's local index already landed as, if any. Same
+    /// mapping record (the submissions rows themselves, newest
+    /// landed row wins, keyed by submitter + source), but the
+    /// landed index must still exist as a canonical index --
+    /// canonical indexes are deleted outright (no trash overlay),
+    /// so existence is the whole validity check. A pre-SR3-a
+    /// landed row names a legacy index, which is not a canonical
+    /// carrier: this returns None for it and the landing builds
+    /// a fresh canonical index, while the entry half of the
+    /// lineage (`landed_source_entry`, anchor-agnostic) still
+    /// refreshes the source's one showroom entry onto it.
+    pub fn landed_source_canon_target(
+        &self,
+        submitter_id: &str,
+        source_index_id: &str,
+    ) -> SResult<Option<(String, Option<String>)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT landed_index_id, landed_showroom_id FROM submissions WHERE submitter_id=?1 AND source_index_id=?2 AND state='landed' AND landed_index_id IS NOT NULL ORDER BY created_ms DESC, rowid DESC LIMIT 1",
+                params![submitter_id, source_index_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((index_id, showroom_id)) = row else {
+            return Ok(None);
+        };
+        if crate::module_model::get_index(&self.conn, &index_id)
+            .map_err(db_err)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some((index_id, showroom_id)))
+    }
+
     /// The showroom entry a submitter's source index most recently
     /// landed as — the entry half of the lineage mapping, read
     /// WITHOUT the index-side validity checks
@@ -523,33 +562,41 @@ impl Store {
     }
 
     /// The landing transaction (design §6.3): rebuild a pending
-    /// submission's package as organization content — units,
-    /// renditions, versions, an index with its pinned commit, and
-    /// a live showroom entry — and stamp the submission landed.
+    /// submission's package as organization content and stamp
+    /// the submission landed. Since line SR3-a the rebuild is
+    /// canonical: one module per manifest unit, one formal
+    /// module version per (unit, semver) bundle of manifest
+    /// versions (each rendition's version contributing its
+    /// language group, its pages landed through the import
+    /// kernel's fingerprint reuse), a canonical index whose
+    /// entries go through the standing commit path, the index's
+    /// pin board frozen as the publish pins, and a live showroom
+    /// entry anchored on that index (line SR1-a). No legacy
+    /// unit / rendition / version / index rows are written.
     /// All database writes run inside one SQLite transaction: any
     /// failure rolls the whole landing back, leaving the
     /// submission pending (the caller records the reason via
     /// `set_submission_land_error`) and the staged package intact.
     /// Fragment bytes move through the content-addressed store
-    /// (`insert_version` → `file_put`); files written before a
-    /// rollback stay in the CAS as unreferenced orphans, harmless
-    /// by construction (content-addressed, deduplicated, never
-    /// served without a version row pointing at them). Ids are
-    /// re-minted server-side (design §9 R4); a Locked entry
-    /// re-locks onto the landed counterpart of the version the
-    /// package resolved for it. Source lineage: when the
-    /// submitter's local index already landed once (see
-    /// `landed_source_target`), the package lands as a new
-    /// commit on that same server index and refreshes its
-    /// single showroom entry, explicitly re-pinning it to the
-    /// landing's new commit and its reviewed version set — so
+    /// (the import kernel's per-page `file_put`); files written
+    /// before a rollback stay in the CAS as unreferenced
+    /// orphans, harmless by construction (content-addressed,
+    /// deduplicated, never served without a page row pointing
+    /// at them). Ids are re-minted server-side (design §9 R4);
+    /// a Locked entry re-locks onto the landed counterpart of
+    /// the version the package resolved for it. Source lineage:
+    /// when the submitter's local index already landed once
+    /// (see `landed_source_canon_target`), the package lands as
+    /// a new commit on that same canonical index and refreshes
+    /// its single showroom entry, re-anchoring it to the
+    /// landing's new commit and re-freezing its pin board — so
     /// the entry's formal version only ever changes through a
     /// reviewed landing, never by following the head — instead
     /// of minting a duplicate index and entry. When the landed
-    /// index is no longer reusable (trashed or deleted), the
-    /// package lands on a fresh index but still refreshes the
-    /// source's existing entry (see `landed_source_entry`), so
-    /// a source never owns two entries.
+    /// index is no longer reusable (deleted), the package lands
+    /// on a fresh index but still refreshes the source's
+    /// existing entry (see `landed_source_entry`), so a source
+    /// never owns two entries.
     pub fn land_submission(
         &self,
         id: &str,
@@ -754,164 +801,195 @@ impl Store {
                     g.id
                 }
             };
-            let mut unit_map = std::collections::HashMap::new();
+            // ---- canonical build (line SR3-a) ----
+            // One module per manifest unit, created in the
+            // landing group. (Repeat landings mint fresh
+            // modules, exactly as the legacy build minted fresh
+            // units; only the index and the showroom entry are
+            // lineage-reused, below.)
+            let mut unit_map: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
             for u in &manifest.units {
-                let nu = self.create_unit(
+                let module = crate::module_model::create_module_in_group(
+                    &self.conn,
                     &u.name,
-                    None,
-                    &group_id,
-                    &sub.submitter_name,
-                    &u.lead_lang,
                     &u.description,
-                )?;
-                if u.current_revision != 1 {
-                    self.conn
-                        .execute(
-                            "UPDATE units SET current_revision=?2 WHERE id=?1",
-                            params![nu.id, u.current_revision],
-                        )
-                        .map_err(db_err)?;
-                }
-                unit_map.insert(u.id.clone(), nu.id);
+                    &group_id,
+                    "",
+                )
+                .map_err(db_err)?;
+                unit_map.insert(u.id.clone(), module.id);
             }
-            let mut rendition_map = std::collections::HashMap::new();
-            for r in &manifest.renditions {
-                let nr =
-                    self.get_or_create_rendition(&unit_map[r.unit_id.as_str()], &r.form, &r.lang)?;
-                rendition_map.insert(r.id.clone(), nr.id);
-            }
-            let mut version_map = std::collections::HashMap::new();
+            let rendition_by_id: std::collections::HashMap<
+                &str,
+                &SubmissionRendition,
+            > = manifest
+                .renditions
+                .iter()
+                .map(|r| (r.id.as_str(), r))
+                .collect();
+            // Manifest versions bundle by (unit, semver): the
+            // canonical version is the multi-language bundle the
+            // legacy model spread over one rendition per
+            // language, so every rendition version carrying the
+            // same number for the same unit contributes its
+            // language group to ONE canonical version, which
+            // then formalizes under the exact number review saw
+            // (formalize_version_with_number -- the standing
+            // increment path cannot reproduce an arbitrary
+            // reviewed number).
+            let mut bundle_order: Vec<(String, String)> = Vec::new();
+            let mut bundle_members: std::collections::HashMap<
+                (String, String),
+                Vec<&SubmissionVersion>,
+            > = std::collections::HashMap::new();
             for v in &manifest.versions {
-                let bytes = self.staged_file_get(id, &v.fragment_hash)?;
-                let semver = SemVer::parse(&v.semver)?;
-                // Statuses were gated before the transaction
-                // (only formally published versions land), so
-                // every version reaching this loop is "normal".
-                let nv = self.insert_version_with_scripts(
-                    &rendition_map[v.rendition_id.as_str()],
-                    semver,
-                    v.basis_revision,
-                    &v.author,
-                    &v.note,
-                    &bytes,
-                    &v.status,
-                    Some(v.scripts.as_slice()),
-                )?;
-                if nv.created_ms != v.created_ms {
-                    self.conn
-                        .execute(
-                            "UPDATE versions SET created_ms=?2 WHERE id=?1",
-                            params![nv.id, v.created_ms],
-                        )
-                        .map_err(db_err)?;
+                let r = rendition_by_id[v.rendition_id.as_str()];
+                let key = (r.unit_id.clone(), v.semver.clone());
+                if !bundle_members.contains_key(&key) {
+                    bundle_order.push(key.clone());
                 }
-                // The version's own language stamp rides the
-                // manifest (per-version language model): the
-                // birth above stamped it with the landed
-                // rendition's birth language, so a submitted
-                // version whose own stamp differed (a
-                // relabeled version) would silently revert to
-                // the rendition's language here — restore the
-                // stamp alongside created_ms. An empty
-                // manifest stamp restores nothing: the birth
-                // stamp stands, exactly as before the field
-                // existed.
-                if !v.lang.is_empty() && nv.lang != v.lang {
-                    self.conn
-                        .execute(
-                            "UPDATE versions SET lang=?2 WHERE id=?1",
-                            params![nv.id, v.lang],
-                        )
-                        .map_err(db_err)?;
-                }
-                version_map.insert(v.id.clone(), nv.id);
+                bundle_members.entry(key).or_default().push(v);
             }
-            let mut entries: Vec<IndexEntry> = Vec::new();
-            // The reviewed version of every entry, in entry
-            // order — these become the showroom item's publish
-            // pins below, so the formal version displays exactly
-            // the set review confirmed, follow-latest entries
-            // included (the landed index commit keeps its
-            // follow-latest policies; only the showroom face is
-            // pinned).
-            let mut landed_pins: Vec<String> = Vec::new();
-            for e in &manifest.commit.entries {
-                let policy = match &e.entry.policy {
-                    crate::model::EntryPolicy::FollowLatest => {
-                        crate::model::EntryPolicy::FollowLatest
+            // The landed identity of every manifest version:
+            // its bundle's canonical version id, and the
+            // language its pages land under -- the version's own
+            // stamp when it carries one, else its rendition's
+            // language (the legacy landing's stamp rule),
+            // normalized the way page groups store it.
+            let mut version_map: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::new();
+            for key in &bundle_order {
+                let members = &bundle_members[key];
+                let module_id = unit_map[key.0.as_str()].clone();
+                let draft = crate::module_model::create_version(
+                    &self.conn,
+                    &module_id,
+                    crate::module_model::VersionKind::Draft,
+                    None,
+                )
+                .map_err(db_err)?;
+                let mut birth_ms = i64::MAX;
+                for v in members {
+                    let r = rendition_by_id[v.rendition_id.as_str()];
+                    let language = if !v.lang.is_empty() {
+                        v.lang.clone()
+                    } else {
+                        r.lang.clone()
                     }
-                    crate::model::EntryPolicy::Locked { .. } => {
-                        crate::model::EntryPolicy::Locked {
-                            version_id: crate::model::Id(
-                                version_map[e.version_id.as_str()].clone(),
-                            ),
-                        }
-                    }
-                };
-                entries.push(IndexEntry {
-                    unit_id: crate::model::Id(unit_map[e.entry.unit_id.0.as_str()].clone()),
-                    rendition_id: crate::model::Id(
-                        rendition_map[e.entry.rendition_id.0.as_str()].clone(),
-                    ),
-                    // The landed entry is the same entry in a
-                    // new library: its language-line stamp
-                    // carries over verbatim (the landed
-                    // versions are copies of the reviewed
-                    // ones, languages unchanged).
-                    lang: e.entry.lang.clone(),
-                    policy,
-                    locked_semver: e.entry.locked_semver.clone(),
-                    excerpt_slots: e.entry.excerpt_slots.clone(),
-                    // A provisional-wait mark does not land:
-                    // the draft it waits for lives in the
-                    // source library, not in this one.
-                    provisional: None,
-                });
-                landed_pins.push(version_map[e.version_id.as_str()].clone());
-            }
-            // Follow-latest entries keep their policy — following
-            // is a post-landing behavior — but the landing itself
-            // must display exactly what review approved: resolve
-            // each landed follow-latest entry through the same
-            // path the display faces use and require the reviewed
-            // version's landed counterpart. A package whose
-            // follow-latest resolution would drift at the landing
-            // instant (extra versions of the rendition riding
-            // along, a mis-paired pin) fails and stays pending.
-            // Locked entries need no such check: they re-lock
-            // onto the reviewed version by construction.
-            for (e, landed) in manifest.commit.entries.iter().zip(entries.iter()) {
-                if landed.policy != crate::model::EntryPolicy::FollowLatest {
-                    continue;
-                }
-                let want = &version_map[e.version_id.as_str()];
-                let resolved = self.resolve_entry_version(landed)?;
-                match resolved {
-                    Some(v) if v.id == *want => {}
-                    _ => {
+                    .trim()
+                    .to_ascii_lowercase();
+                    let bytes = self.staged_file_get(id, &v.fragment_hash)?;
+                    let landed_pages = self.land_fragment_pages_into_version(
+                        &draft.id,
+                        &language,
+                        &bytes,
+                        &v.scripts,
+                    )?;
+                    if v.page_count > 0 && landed_pages as i64 != v.page_count {
                         return Err(format!(
-                            "提交包清单不一致：跟随最新条目落地后将展示与审核不一致的版本（条目解析版本 {}）",
-                            e.version_id
+                            "提交包清单不一致：版本 {} 的页数与片段不符",
+                            v.id
                         ));
                     }
+                    birth_ms = birth_ms.min(v.created_ms);
+                    version_map.insert(v.id.clone(), (draft.id.clone(), language));
+                }
+                crate::module_model::formalize_version_with_number(
+                    &self.conn,
+                    &draft.id,
+                    &key.1,
+                )
+                .map_err(db_err)?;
+                // The bundle's birth stamp is its earliest
+                // member's (the legacy landing restored each
+                // version's own created_ms; the bundle has one
+                // row, so the earliest is the faithful stamp).
+                if birth_ms != i64::MAX {
+                    self.conn
+                        .execute(
+                            "UPDATE module_versions SET created_ms=?2 WHERE id=?1",
+                            params![draft.id, birth_ms],
+                        )
+                        .map_err(db_err)?;
                 }
             }
-            let scope = if ["company", "parent_org", "dept_sub", "dept", "private"]
-                .contains(&manifest.index_scope.as_str())
-            {
-                manifest.index_scope.as_str()
-            } else {
-                "company"
-            };
+            // Entries, translated in manifest order. A legacy
+            // entry names one language line of one unit; a
+            // canonical entry names the module, so legacy
+            // entries that differ only in their language line
+            // collapse onto the same version slot -- the first
+            // occurrence stands (the canonical entry presents
+            // every language group of its version; per-language
+            // entries are exactly what the canonical model
+            // abolished). Follow-latest keeps its policy --
+            // following is a post-landing behavior -- and locked
+            // re-locks onto the landed bundle.
+            let base_order = self.base_lang_order();
+            let mut entries: Vec<crate::module_model::ModuleIndexEntry> = Vec::new();
+            let mut seen_slots: HashSet<(String, String)> = HashSet::new();
+            for e in &manifest.commit.entries {
+                let (landed_version_id, language) =
+                    version_map[e.version_id.as_str()].clone();
+                let module_id = unit_map[e.entry.unit_id.0.as_str()].clone();
+                let (policy_json, slot) = match &e.entry.policy {
+                    crate::model::EntryPolicy::FollowLatest => {
+                        ("{\"mode\":\"latest\"}".to_string(), "latest".to_string())
+                    }
+                    crate::model::EntryPolicy::Locked { .. } => (
+                        "{\"mode\":\"locked\"}".to_string(),
+                        format!("fixed:{landed_version_id}"),
+                    ),
+                };
+                if !seen_slots.insert((module_id.clone(), slot)) {
+                    continue;
+                }
+                // The landing itself must present exactly what
+                // review approved: a follow-latest entry whose
+                // per-language latest resolution would land on
+                // anything but the reviewed version's landed
+                // counterpart (an extra version of the module
+                // riding along in the package) fails the whole
+                // landing and stays pending -- the legacy
+                // landing's drift check, restated on the
+                // canonical resolution rule (greatest number
+                // among the language's carriers, baseline walk).
+                // Locked entries need no such check: they pin
+                // the reviewed version by construction.
+                if matches!(e.entry.policy, crate::model::EntryPolicy::FollowLatest) {
+                    let resolved = crate::module_model::latest_active_formal_version_for_language(
+                        &self.conn,
+                        &module_id,
+                        &language,
+                        &base_order,
+                    )
+                    .map_err(db_err)?;
+                    match resolved {
+                        Some(res) if res.version.id == landed_version_id => {}
+                        _ => {
+                            return Err(format!(
+                                "提交包清单不一致：跟随最新条目落地后将展示与审核不一致的版本（条目解析版本 {}）",
+                                e.version_id
+                            ));
+                        }
+                    }
+                }
+                entries.push(crate::module_model::ModuleIndexEntry {
+                    version_id: landed_version_id,
+                    language,
+                    policy_json,
+                    entry_json: "{}".to_string(),
+                });
+            }
             // Relay-model filing (user ruling 2026-12-04):
             // the folder name the content lived under on the
             // submitter's side resolves against this server's
-            // own trees at landing time — the index tree for
+            // own trees at landing time -- the index tree for
             // the landed index, the showroom tree for a newly
             // minted entry (an id the submitter pointed at
             // still wins for the entry). A name no folder here
             // carries leaves the content unfiled (「未分类」)
-            // for the admin to sort out — never misfiled,
+            // for the admin to sort out -- never misfiled,
             // never lost.
             let landing_index_folder =
                 self.folder_id_by_name("index", &sub.folder_name)?;
@@ -920,14 +998,19 @@ impl Store {
                 _ => self.folder_id_by_name("showroom", &sub.folder_name)?,
             };
             // Source lineage: if this submitter's local index
-            // already landed once, reuse its server index — the
-            // package becomes a new commit on its main branch
-            // below — instead of minting a duplicate index. The
-            // index keeps its original group; its name and scope
-            // follow the newly approved package.
+            // already landed once as a canonical index, reuse
+            // it -- the package becomes a new commit on it below
+            // -- instead of minting a duplicate index. The index
+            // keeps its original group and folder; its name
+            // follows the newly approved package. (A pre-SR3-a
+            // landing's legacy index is not reusable as a
+            // canonical carrier: the package then lands on a
+            // fresh canonical index, and the entry half of the
+            // lineage below still refreshes the source's one
+            // entry onto it.)
             let prior = match sub.source_index_id.as_deref() {
                 Some(src_id) if !src_id.is_empty() => {
-                    self.landed_source_target(&sub.submitter_id, src_id)?
+                    self.landed_source_canon_target(&sub.submitter_id, src_id)?
                 }
                 _ => None,
             };
@@ -935,14 +1018,8 @@ impl Store {
                 Some((existing, _)) => {
                     self.conn
                         .execute(
-                            "UPDATE indexes_tbl SET name=?2, scope=?3 WHERE id=?1",
-                            params![existing.as_str(), manifest.index_name, scope],
-                        )
-                        .map_err(db_err)?;
-                    self.conn
-                        .execute(
-                            "INSERT OR IGNORE INTO index_branches(index_id, name, head_commit, created_ms, created_by) VALUES(?1,'main',NULL,?2,?3)",
-                            params![existing.as_str(), now_ms(), sub.submitter_name],
+                            "UPDATE module_indexes SET name=?2 WHERE id=?1",
+                            params![existing.as_str(), manifest.index_name],
                         )
                         .map_err(db_err)?;
                     existing.clone()
@@ -951,22 +1028,20 @@ impl Store {
                     let index_id = new_id("idx");
                     self.conn
                         .execute(
-                            "INSERT INTO indexes_tbl(id, name, folder_id, group_id, maintainer, lifecycle, scope, created_ms) VALUES(?1,?2,?3,?4,?5,'active',?6,?7)",
+                            "INSERT INTO module_indexes(id, name, group_id, folder_id, created_ms) VALUES(?1,?2,?3,?4,?5)",
                             params![
                                 index_id,
                                 manifest.index_name,
-                                landing_index_folder,
                                 group_id,
-                                sub.submitter_name,
-                                scope,
+                                landing_index_folder.clone().unwrap_or_default(),
                                 now_ms()
                             ],
                         )
                         .map_err(db_err)?;
                     self.conn
                         .execute(
-                            "INSERT INTO index_branches(index_id, name, head_commit, created_ms, created_by) VALUES(?1,'main',NULL,?2,?3)",
-                            params![index_id, now_ms(), sub.submitter_name],
+                            "INSERT INTO module_index_branches(index_id, name, head_commit_id, created_ms) VALUES(?1,'main',NULL,?2)",
+                            params![index_id, now_ms()],
                         )
                         .map_err(db_err)?;
                     index_id
@@ -977,33 +1052,55 @@ impl Store {
             } else {
                 manifest.commit.message.as_str()
             };
-            // The package pins one commit on the submitter's main
-            // branch; it lands as the new index's main head.
-            let commit =
-                self.create_commit(&index_id, "main", &sub.submitter_name, message, entries)?;
+            // The entries land through the standing commit path
+            // (its caller-transaction form), so every commit-time
+            // validation -- version slots, fixed purity, stable
+            // entry IDs -- applies to a landing exactly as it
+            // does to an editor's commit.
+            let commit_id = crate::module_model::commit_index_entries_tx(
+                &self.conn,
+                &index_id,
+                "main",
+                &sub.submitter_name,
+                message,
+                &entries,
+            )
+            .map_err(db_err)?;
+            // The publish freeze: the index's pin board over
+            // this commit. The board resolves each entry at
+            // freeze time, so the item publishes exactly the
+            // reviewed version set, follow-latest entries
+            // included (their drift was checked above) -- the
+            // canonical counterpart of the legacy pin set.
+            crate::module_model::set_index_pins_tx(
+                &self.conn,
+                &index_id,
+                &commit_id,
+                &base_order,
+            )
+            .map_err(db_err)?;
             // One showroom entry per landed source: a repeat
-            // landing refreshes the existing entry and re-pins it
-            // — explicitly, to this landing's newly confirmed
-            // commit and reviewed version set — instead of
-            // unpinning it into follow-the-head mode. The formal
-            // version an item publishes therefore only ever
-            // changes through a reviewed landing, never by drift:
-            // the item always points at a commit it confirmed,
-            // with the pins to match. A first landing (or an
-            // entry permanently deleted since) inserts the entry
-            // the same way.
+            // landing refreshes the existing entry and
+            // re-anchors it -- explicitly, to this landing's
+            // newly confirmed canonical index and commit --
+            // instead of unpinning it into follow-the-head mode.
+            // The formal version an item publishes therefore
+            // only ever changes through a reviewed landing,
+            // never by drift. A first landing (or an entry
+            // permanently deleted since) inserts the entry the
+            // same way.
             //
             // The existing entry is resolved independently of
             // the index-side reuse above (F3): when the landed
-            // index was trashed or deleted, `prior` is None but
-            // the lineage's entry half still names the one entry
-            // this source owns — refreshing it onto the new
-            // index/commit replaces the old live row instead of
-            // leaving it live next to a second inserted entry.
-            // The lookup also bypasses the trash overlay: a
-            // trashed entry is refreshed in place and un-trashed
-            // below, never shadowed by a duplicate that would
-            // collide with it when restored.
+            // index was deleted, `prior` is None but the
+            // lineage's entry half still names the one entry
+            // this source owns -- refreshing it onto the new
+            // index replaces the old live row instead of leaving
+            // it live next to a second inserted entry. The
+            // lookup also bypasses the trash overlay: a trashed
+            // entry is refreshed in place and un-trashed below,
+            // never shadowed by a duplicate that would collide
+            // with it when restored.
             let prior_entry_id = match &prior {
                 Some((_, entry)) => entry.clone(),
                 None => match sub.source_index_id.as_deref() {
@@ -1018,23 +1115,32 @@ impl Store {
                 .and_then(|eid| self.get_showroom_any(eid).ok().flatten());
             let item_id = match &prior_entry {
                 Some(entry) => {
-                    // Refresh content, pins and the source pointer
-                    // (the entry may still name the trashed /
-                    // deleted index it first landed with). State
+                    // Refresh content and anchor (the entry may
+                    // still carry the legacy anchor of a pre-SR3-a
+                    // landing, or a deleted index's canonical
+                    // anchor; either way it leaves with exactly
+                    // one anchor kind -- the canonical one -- and
+                    // its legacy pin rows are dropped, the pin
+                    // board above being their successor). State
                     // is NOT unconditionally revived (F3): a
-                    // rejected entry stays rejected — a submission
-                    // approval refreshes content, it does not
-                    // overrule the showroom face's own takedown;
-                    // re-publishing a rejected entry goes through
-                    // showroom review. Any other state publishes
-                    // as before.
+                    // rejected entry stays rejected -- a
+                    // submission approval refreshes content, it
+                    // does not overrule the showroom face's own
+                    // takedown; re-publishing a rejected entry
+                    // goes through showroom review. Any other
+                    // state publishes as before.
                     self.conn
                         .execute(
-                            "UPDATE showroom SET title=?2, intro=?3, source_index_id=?4, commit_id=?5, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
-                            params![entry.id, sub.title, sub.intro, index_id, commit.id],
+                            "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
+                            params![entry.id, sub.title, sub.intro, index_id, commit_id],
                         )
                         .map_err(db_err)?;
-                    self.set_showroom_pins(&entry.id, &commit.id, &landed_pins)?;
+                    self.conn
+                        .execute(
+                            "DELETE FROM showroom_pins WHERE showroom_id=?1",
+                            params![entry.id],
+                        )
+                        .map_err(db_err)?;
                     // A trashed entry comes back as the source's
                     // single entry carrying this landing's
                     // content; leaving the overlay row in place
@@ -1047,17 +1153,16 @@ impl Store {
                     entry.id.clone()
                 }
                 None => {
-                    let rec = self.insert_showroom(
+                    let rec = self.insert_showroom_canonical(
                         &sub.title,
                         &sub.intro,
-                        Some(&index_id),
-                        Some(&commit.id),
+                        &index_id,
+                        &commit_id,
                         &sub.submitter_id,
                         "live",
                         landing_item_folder.as_deref(),
                         &sub.scope,
                     )?;
-                    self.set_showroom_pins(&rec.id, &commit.id, &landed_pins)?;
                     rec.id
                 }
             };

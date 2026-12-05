@@ -589,6 +589,44 @@ impl LocalStore {
             .ok_or_else(|| "副本已保存，但在本地演示列表中未找到".to_string())
     }
 
+    /// The canonical-born local copy (line SR3-a): a showroom
+    /// item anchored on a canonical module index in THIS
+    /// library — the org-copy materialization's auto-index —
+    /// with the index's pin board frozen over its head commit
+    /// (the SR1-a anchor shape, minted locally; no legacy
+    /// index or pins are written). Returns the created row in
+    /// exactly the shape `list_local_showroom` feeds the wall,
+    /// like `save_reordered_showroom_copy` does.
+    pub fn save_canonical_showroom_copy(
+        &self,
+        title: &str,
+        intro: &str,
+        index_id: &str,
+    ) -> Result<Value, String> {
+        let item_id = {
+            let mut store = self.store.lock().unwrap();
+            let head = store
+                .get_module_index_branch_head(index_id, "main")?
+                .ok_or_else(|| "副本索引缺少提交".to_string())?;
+            let rec = store.insert_showroom_canonical(
+                title,
+                intro,
+                index_id,
+                &head,
+                &self.owner.id,
+                "live",
+                None,
+                qimu_core::store::SCOPE_ORG_PUBLIC,
+            )?;
+            store.set_module_index_pins(index_id, &head)?;
+            rec.id
+        };
+        self.list_local_showroom(None)
+            .into_iter()
+            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(item_id.as_str()))
+            .ok_or_else(|| "副本已保存，但在本地演示列表中未找到".to_string())
+    }
+
     /// 提交到演示 (user ruling 2026-11-27): the LOCAL submit —
     /// pin an index's current resolution into THIS library's
     /// own showroom list （本地演示）. Purely local: no network,
