@@ -124,10 +124,20 @@ fn canonical_content_edit_round_trips() {
     assert!(slide_text_of(&reread).contains("编辑后的内容"));
 
     // DB final state: the content record and the entity row agree on
-    // the new hash and the edit recorded the new fingerprint.
+    // the new hash. The fingerprint expectation is the CURRENT rule,
+    // superseding the one this test was written under (line P5-1,
+    // design V2 SS1.3): a content edit recomputes all three
+    // fingerprints from the submitted bytes and the caller's
+    // fingerprint argument -- "fp-after" here -- is ignored, so the
+    // record carries the new package's own fingerprint, never the
+    // placeholder the caller sent.
     let (hash, fingerprint) = canonical_content(&root, &page.id).unwrap();
     assert_eq!(hash, new_hash);
-    assert_eq!(fingerprint, "fp-after");
+    let expected_fp = qimu_core::pptx::slides(&Package::load(&after).unwrap()).unwrap()[0]
+        .fingerprint
+        .clone();
+    assert_eq!(fingerprint, expected_fp);
+    assert_ne!(fingerprint, "fp-after");
     let listed = store.list_module_pages(&version.id, "zh").unwrap();
     assert_eq!(listed[0].content_hash, new_hash);
     assert_eq!(listed[0].title, "标题二");
