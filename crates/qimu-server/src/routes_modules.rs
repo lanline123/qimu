@@ -199,7 +199,6 @@ pub(crate) async fn update_module_page_v2(
     let user = auth(&st, &headers)?;
     let page_version = {
         let store = st.store.lock().unwrap();
-        let page = store.get_module_page(&page_id).map_err(bad)?.ok_or_else(not_found)?;
         store.get_module_version_for_page(&page_id).map_err(bad)?.ok_or_else(not_found)?
     };
     module_for_access(&st, &user, &page_version.module_id, "publish")?;
