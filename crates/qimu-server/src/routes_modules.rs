@@ -266,6 +266,29 @@ pub(crate) async fn delete_module_version_v2(
     Ok(Json(json!({ "ok": true })))
 }
 
+pub(crate) async fn delete_module_versions_batch_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(module_id): Path<String>,
+    Json(version_ids): Json<Vec<String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &module_id, "publish")?;
+    {
+        let store = st.store.lock().unwrap();
+        for version_id in &version_ids {
+            let version = store.get_module_version(version_id).map_err(bad)?.ok_or_else(not_found)?;
+            if version.module_id != module_id {
+                return Err(bad("批量删除只能包含同一模块的版本"));
+            }
+        }
+    }
+    st.store.lock().unwrap()
+        .delete_module_versions(&version_ids)
+        .map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "deleted_count": version_ids.len() })))
+}
+
 pub(crate) async fn list_module_pages_v2(
     State(st): State<St>,
     headers: HeaderMap,
