@@ -45,6 +45,8 @@ pub(crate) struct ContentState {
     pub(crate) module_selected_id: Option<String>,
     pub(crate) module_new_name: String,
     pub(crate) module_increment: String,
+    pub(crate) module_pending_formalize: Option<String>,
+    pub(crate) module_pending_move: Option<(String, String, Vec<String>)>,
     pub(crate) module_merge_source: Option<String>,
     /// Deferred host-frame restore of the bind session
     /// (user ruling 2026-12-03): the wall entry pops the
@@ -71,6 +73,8 @@ impl Default for ContentState {
             module_selected_id: None,
             module_new_name: String::new(),
             module_increment: "patch".to_string(),
+            module_pending_formalize: None,
+            module_pending_move: None,
             module_merge_source: None,
             bind_host_restore: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
