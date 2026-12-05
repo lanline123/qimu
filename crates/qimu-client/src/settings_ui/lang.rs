@@ -206,7 +206,9 @@ impl App {
             self.base_mgmt_reload_async();
         }
         let pairs = self.settings.base_mgmt.clone().unwrap_or_default();
+        let unsorted = self.settings.base_unsorted.clone();
         let mut dropped: Option<Vec<String>> = None;
+        let mut join_code: Option<String> = None;
         settings_card(ui, |ui| {
             section_title(
                 ui,
@@ -239,6 +241,53 @@ impl App {
                     .collect();
                 dropped = sort_rows(ui, &mut self.settings.base_sort, &rows, 34.0);
             }
+            if !unsorted.is_empty() {
+                // Not-yet-ranked languages (line P): in the
+                // content (canonical page groups) but not
+                // in the base table — the resolver's
+                // fallback chain cannot reach them until
+                // they hold a rank. Listing them here
+                // writes nothing; only the join button
+                // saves, appending at the end.
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(tr("未排序语言"))
+                        .size(12.5)
+                        .strong()
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                ui.label(
+                    egui::RichText::new(tr(
+                        "这些语言已在模块内容中出现，但还没进入基准顺序，回退呈现暂时用不到它们。加入后排在末尾，可再拖动调整。",
+                    ))
+                    .size(12.0)
+                    .color(palette_color(TEXT_WEAK)),
+                );
+                ui.add_space(4.0);
+                for (code, name) in &unsorted {
+                    ui.horizontal(|ui| {
+                        let label = if name == code {
+                            name.clone()
+                        } else {
+                            format!("{name}（{code}）")
+                        };
+                        ui.label(
+                            egui::RichText::new(label)
+                                .size(13.0)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.button(tr("加入排序")).clicked() {
+                                    join_code = Some(code.clone());
+                                }
+                            },
+                        );
+                    });
+                    ui.add_space(4.0);
+                }
+            }
         });
         if let Some(order) = dropped {
             // The card's working copy takes the dropped
@@ -252,6 +301,31 @@ impl App {
                     }
                 }
                 self.settings.base_mgmt = Some(next);
+            }
+            self.base_mgmt_save(order);
+        }
+        if let Some(code) = join_code {
+            // Joining ranks the language at the END of the
+            // order — the user's explicit act (opening the
+            // card never writes). The working copies move
+            // the row at once; the save's re-read confirms
+            // what actually stands.
+            let mut order: Vec<String> = pairs.iter().map(|(c, _)| c.clone()).collect();
+            if !order.contains(&code) {
+                order.push(code.clone());
+            }
+            if let Some(pos) = self
+                .settings
+                .base_unsorted
+                .iter()
+                .position(|(c, _)| *c == code)
+            {
+                let pair = self.settings.base_unsorted.remove(pos);
+                let mut cur = self.settings.base_mgmt.clone().unwrap_or_default();
+                if !cur.iter().any(|(c, _)| *c == code) {
+                    cur.push(pair);
+                }
+                self.settings.base_mgmt = Some(cur);
             }
             self.base_mgmt_save(order);
         }

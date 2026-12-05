@@ -2208,7 +2208,36 @@ impl LocalStore {
                                 .unwrap_or_else(|| c.clone())
                         })
                         .collect();
-                    Ok(json!({ "codes": codes, "names": disp }))
+                    // Canonical-only languages (line P): born
+                    // in module page groups, never registered
+                    // in the content list, so neither the
+                    // stored table nor the read's completion
+                    // names them. The card lists them as
+                    // not-yet-ranked; this read must NOT
+                    // persist them into the stored order —
+                    // only the user's explicit join writes,
+                    // through the PUT arm below.
+                    let unsorted: Vec<String> = store
+                        .module_content_languages()
+                        .into_iter()
+                        .filter(|c| !codes.contains(c))
+                        .collect();
+                    let unsorted_disp: Vec<String> = unsorted
+                        .iter()
+                        .map(|c| {
+                            names
+                                .iter()
+                                .find(|n| lang_code_of(n) == *c)
+                                .cloned()
+                                .unwrap_or_else(|| c.clone())
+                        })
+                        .collect();
+                    Ok(json!({
+                        "codes": codes,
+                        "names": disp,
+                        "unsorted_codes": unsorted,
+                        "unsorted_names": unsorted_disp,
+                    }))
                 }
                 ("PUT", ["v1", "settings", "base-languages"]) => {
                     let codes: Vec<String> = body

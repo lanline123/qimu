@@ -502,6 +502,40 @@ pub fn list_languages(conn: &Connection, version_id: &str) -> rusqlite::Result<V
     rows.collect()
 }
 
+/// Every language that exists as canonical content: the distinct
+/// languages of all module language contents (one per version and
+/// language — the page groups' languages), normalized with the
+/// base table's own rule (`lang_code_of`, the normalization
+/// `stored_base_lang_order` applies) so the two sets compare like
+/// with like, deduplicated and sorted for a deterministic
+/// listing. This is the content-side language universe the
+/// settings base-language card ranks alongside the configured
+/// list: a language born inside a canonical import lives here
+/// even when it was never registered in the `languages` setting.
+/// A connection whose canonical schema was never installed
+/// reads as empty, not an error.
+pub fn list_content_languages(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let installed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='module_language_contents')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 0;
+    if !installed {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare("SELECT DISTINCT language FROM module_language_contents")?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    let mut out: Vec<String> = Vec::new();
+    for raw in rows {
+        let code = crate::store::lang_code_of(&raw?);
+        if !code.is_empty() && !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// Resolve the language to display without changing the requested language
 /// or the version. The requested language wins when present; otherwise the
 /// caller-supplied global base-language order is applied.
@@ -2583,6 +2617,27 @@ mod tests {
         conn.execute("INSERT INTO module_versions VALUES('draft-b','m','draft',NULL,4,2)",[]).unwrap();
     }
     #[test]
+    fn content_languages_are_the_distinct_sorted_page_group_languages() {
+        let conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions(id,module_id,kind,number,created_ms) VALUES('v1','m','draft',NULL,1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions(id,module_id,kind,number,created_ms) VALUES('v2','m','draft',NULL,2)", []).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('lc-1','v1','zh')", []).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('lc-2','v1','en')", []).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('lc-3','v2','en')", []).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('lc-4','v2','ko')", []).unwrap();
+        assert_eq!(
+            list_content_languages(&conn).unwrap(),
+            vec!["en".to_string(), "ko".to_string(), "zh".to_string()]
+        );
+        // A connection without the canonical schema reads
+        // empty, not an error.
+        let bare = Connection::open_in_memory().unwrap();
+        assert!(list_content_languages(&bare).unwrap().is_empty());
+    }
+
+    #[test]
     fn merge_uses_subject_identity_combines_languages_without_language_links() {
         let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('module-a','A','',1)",[]).unwrap();
@@ -4478,6 +4533,15 @@ impl crate::store::Store {
 
     pub fn list_module_languages(&self, version_id: &str) -> Result<Vec<LanguageContent>, String> {
         list_languages(&self.conn, version_id).map_err(|e| e.to_string())
+    }
+
+    /// Every language present as canonical content (see
+    /// `list_content_languages`): the settings base card's
+    /// not-yet-ranked source. A read failure reads as no
+    /// content languages — the card simply shows no
+    /// not-yet-ranked section.
+    pub fn module_content_languages(&self) -> Vec<String> {
+        list_content_languages(&self.conn).unwrap_or_default()
     }
 
     pub fn resolve_module_language(

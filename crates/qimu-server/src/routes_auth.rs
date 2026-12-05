@@ -707,7 +707,32 @@ pub(crate) async fn base_languages(State(st): State<St>, headers: HeaderMap) -> 
                 .unwrap_or_else(|| c.clone())
         })
         .collect();
-    Ok(Json(json!({ "codes": codes, "names": disp })))
+    // Canonical-only languages (line P): the local
+    // dispatcher's own addition, mirrored so the settings
+    // card behaves the same against the server's copy —
+    // languages born in module page groups ride along as
+    // not-yet-ranked, never auto-persisted by this read.
+    let unsorted: Vec<String> = store
+        .module_content_languages()
+        .into_iter()
+        .filter(|c| !codes.contains(c))
+        .collect();
+    let unsorted_disp: Vec<String> = unsorted
+        .iter()
+        .map(|c| {
+            names
+                .iter()
+                .find(|n| lang_code_of(n) == *c)
+                .cloned()
+                .unwrap_or_else(|| c.clone())
+        })
+        .collect();
+    Ok(Json(json!({
+        "codes": codes,
+        "names": disp,
+        "unsorted_codes": unsorted,
+        "unsorted_names": unsorted_disp,
+    })))
 }
 
 #[derive(Deserialize)]

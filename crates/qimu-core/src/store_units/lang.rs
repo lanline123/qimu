@@ -704,3 +704,62 @@ impl Store {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod base_lang_order_tests {
+    use super::*;
+
+    fn temp_store(tag: &str) -> (Store, std::path::PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qimu-base-lang-{tag}-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        (store, root)
+    }
+
+    /// The settings base-language card's write must land in
+    /// the very setting the resolver reads: the
+    /// `base_languages` key holding a JSON list of codes,
+    /// and `base_lang_order` must hand the written order
+    /// back untouched (line P acceptance: write an order,
+    /// read the same order back).
+    #[test]
+    fn base_lang_order_round_trips_through_the_setting() {
+        let (store, root) = temp_store("roundtrip");
+        let want: Vec<String> = vec!["en".into(), "zh".into(), "ja".into()];
+        store.set_base_lang_order(&want).unwrap();
+        let raw = store
+            .get_setting("base_languages")
+            .unwrap()
+            .expect("the write landed in the base_languages setting");
+        assert_eq!(raw, "[\"en\",\"zh\",\"ja\"]");
+        assert_eq!(store.base_lang_order(), want);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A write normalizes display names to codes and
+    /// deduplicates; the read side then completes the
+    /// order with configured languages the table does not
+    /// name (the default content list's ja here) — the
+    /// stored value itself stays exactly what was written.
+    #[test]
+    fn base_lang_order_write_normalizes_and_read_completes() {
+        let (store, root) = temp_store("normalize");
+        store
+            .set_base_lang_order(&["\u{82f1}\u{8bed}".into(), "en".into(), "zh".into()])
+            .unwrap();
+        let raw = store
+            .get_setting("base_languages")
+            .unwrap()
+            .expect("the write landed in the base_languages setting");
+        assert_eq!(raw, "[\"en\",\"zh\"]");
+        assert_eq!(store.base_lang_order(), vec!["en", "zh", "ja"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
