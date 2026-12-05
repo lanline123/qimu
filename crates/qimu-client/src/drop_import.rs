@@ -38,9 +38,15 @@ pub(super) struct DropImportJob {
     pub(super) path: std::path::PathBuf,
     pub(super) content_folder: Option<String>,
     pub(super) index_folder: Option<String>,
-    /// When present, this file is imported as a fresh canonical
-    /// module draft instead of entering the legacy unit pipeline.
+    /// When present, the file goes through the canonical module
+    /// import (`import_module_ppt_path`) into this module.
     pub(super) module_id: Option<String>,
+    /// When present, the file is imported as NEW canonical
+    /// modules -- one per plan block (line P5-3) -- created
+    /// under this (group, folder) placement by the import
+    /// itself once its plan is settled, never eagerly at drop
+    /// time.
+    pub(super) new_module: Option<(String, String)>,
     /// The per-page plan (paste plan, user ruling
     /// 2026-12-02): set from the drop's surface at job
     /// assembly — a content (#30) drop runs per-page, an
@@ -268,6 +274,7 @@ impl App {
                         content_folder,
                         index_folder,
                         module_id: None,
+                        new_module: None,
                         per_page: scope == "content",
                     });
                 }
@@ -323,6 +330,8 @@ impl App {
     fn start_drop_job(&mut self, job: DropImportJob) {
         if let Some(module_id) = job.module_id {
             self.import_module_ppt_path(job.path, module_id);
+        } else if let Some((group_id, folder_id)) = job.new_module {
+            self.import_module_ppt_new_path(job.path, group_id, folder_id);
         } else {
             self.import_ppt_path_scoped(
                 job.path,
@@ -360,6 +369,7 @@ impl App {
             content_folder: None,
             index_folder: None,
             module_id: Some(module_id.clone()),
+            new_module: None,
             per_page: true,
         }).collect::<Vec<_>>();
         let total = jobs.len();
@@ -377,19 +387,24 @@ impl App {
     }
 
     /// OS drops on the #30 module wall (phase-4 canonical
-    /// switch, line Q): every dropped deck becomes a NEW
-    /// canonical module — named after the file — and the deck
-    /// then enters the canonical import as that module's fresh
-    /// draft. Nothing is deduplicated and no "already imported"
-    /// prompt exists on this path: dropping the same file twice
-    /// creates two modules. Folder trees in the drop keep their
-    /// landing semantics — the chain is resolved (or created) in
-    /// the shared folder table and each new module is filed
-    /// under its deck's folder. A module that cannot be created
-    /// drops its deck with it, named in the summary, never
-    /// silently rehomed. (Drops on the canonical workspace with
-    /// a module selected keep their own road — drafts into that
-    /// module, handle_module_os_drop above.)
+    /// switch, line Q): every dropped deck is imported as NEW
+    /// canonical module(s) -- the deck is opened first and its
+    /// plan decides the modules (line P5-3): one block per
+    /// module, so a sectioned deck becomes several modules
+    /// named after their sections once the plan prompt is
+    /// confirmed, and a sectionless deck the single module
+    /// named after the file, as before. The modules are
+    /// created by the import commit itself, never eagerly
+    /// here, so cancelling the plan leaves nothing behind.
+    /// Nothing is deduplicated and no "already imported"
+    /// prompt exists on this path: dropping the same file
+    /// twice creates fresh modules. Folder trees in the drop
+    /// keep their landing semantics -- the chain is resolved
+    /// (or created) in the shared folder table and each new
+    /// module is filed under its deck's folder. (Drops on the
+    /// canonical workspace with a module selected keep their
+    /// own road -- drafts into that module,
+    /// handle_module_os_drop above.)
     pub(super) fn handle_module_wall_os_drop(
         &mut self,
         paths: Vec<std::path::PathBuf>,
@@ -432,41 +447,17 @@ impl App {
                 failed_files.push(path_name(path));
                 continue;
             };
-            let name = path
-                .file_stem()
-                .map(|n| n.to_string_lossy().to_string())
-                .filter(|n| !n.trim().is_empty())
-                .unwrap_or_else(|| "未命名模块".to_string());
-            let created = self.call_work(
-                "POST",
-                "/v1/modules",
-                Some(json!({
-                    "name": name,
-                    "description": "",
-                    "group_id": self.content.import_group,
-                    "folder_id": folder.unwrap_or_default(),
-                })),
-            );
-            match created {
-                Ok(v) => {
-                    let module_id = v
-                        .get("module")
-                        .map(|m| s(m, "id"))
-                        .unwrap_or_default();
-                    if module_id.is_empty() {
-                        failed_files.push(path_name(path));
-                    } else {
-                        jobs.push(DropImportJob {
-                            path: path.clone(),
-                            content_folder: None,
-                            index_folder: None,
-                            module_id: Some(module_id),
-                            per_page: true,
-                        });
-                    }
-                }
-                Err(_) => failed_files.push(path_name(path)),
-            }
+            jobs.push(DropImportJob {
+                path: path.clone(),
+                content_folder: None,
+                index_folder: None,
+                module_id: None,
+                new_module: Some((
+                    self.content.import_group.clone(),
+                    folder.unwrap_or_default(),
+                )),
+                per_page: true,
+            });
         }
         let total = jobs.len();
         let mut it = jobs.into_iter();
@@ -478,7 +469,7 @@ impl App {
         self.drop_import_queue.extend(it);
         let mut parts: Vec<String> = Vec::new();
         if total > 0 {
-            parts.push(format!("开始拖放导入：{total} 份 PPT，每份新建一个模块"));
+            parts.push(format!("开始拖放导入：{total} 份 PPT，每份将按其章节计划新建模块"));
         }
         if created_folders > 0 {
             parts.push(format!("新建 {created_folders} 个文件夹"));
@@ -498,7 +489,7 @@ impl App {
         }
         if !failed_files.is_empty() {
             parts.push(format!(
-                "{} 未能创建模块，未导入",
+                "{} 未能新建文件夹，未导入",
                 failed_files.join("、")
             ));
         }

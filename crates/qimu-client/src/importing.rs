@@ -14,6 +14,12 @@ use super::*;
 pub(super) enum ImportEvent {
     Opened(u64, String, Vec<String>),
     Done(u64, Result<String, String>),
+    /// A canonical module import opened a deck whose plan
+    /// splits it into several blocks (line P5-3): nothing has
+    /// been written yet and `importing` stays set while the
+    /// plan prompt is up; the prompt's confirm sends the
+    /// terminal Done, its cancel clears `importing` directly.
+    ModulePlan(u64, Box<ModuleImportPlanPrompt>),
     /// Lazy import (2026-11-25): a deck finished opening — its
     /// pages are on the wall as wrappers and the durable split
     /// state exists under this pending id. Carries no generation:
@@ -104,6 +110,130 @@ impl ImportDupPrompt {
             page_count: i(d, "page_count"),
             created_ms: i(d, "created_ms"),
         }
+    }
+}
+
+/// Where a canonical module import's blocks land (line
+/// P5-3): into one existing module as drafts, or each into
+/// a new module of its own.
+#[derive(Clone)]
+pub(super) enum ModulePlanTarget {
+    ExistingModule(String),
+    NewModules { group_id: String, folder_id: String },
+}
+
+/// One plan block as the confirmation window shows it: the
+/// editable name plus the deck facts the user decides on.
+/// `pages` are the block's 0-based slide indices, carried
+/// through to the commit unchanged except by merges.
+#[derive(Clone)]
+pub(super) struct PlanBlockUi {
+    name: String,
+    pages: Vec<usize>,
+    lang: Option<String>,
+    first_page: usize,
+    last_page: usize,
+    languages: Vec<String>,
+    known: usize,
+}
+
+/// The import-plan confirmation (line P5-3, design §3.3):
+/// raised when a canonical module import's opened deck has
+/// a plan of more than one block. The open phase wrote
+/// nothing, so the prompt holds only the opened state, the
+/// editable blocks and the file to re-read at confirm time;
+/// cancelling drops it and leaves the library untouched.
+#[derive(Clone)]
+pub(super) struct ModuleImportPlanPrompt {
+    path: std::path::PathBuf,
+    filename: String,
+    target: ModulePlanTarget,
+    opened: Value,
+    blocks: Vec<PlanBlockUi>,
+}
+
+impl ModuleImportPlanPrompt {
+    /// Build the prompt from a `module-imports/open`
+    /// response (its `opened` and `plan` values).
+    fn from_open(
+        path: std::path::PathBuf,
+        filename: String,
+        target: ModulePlanTarget,
+        open_value: &Value,
+    ) -> Option<Self> {
+        let pages = open_value.get("opened")?.get("pages")?.as_array()?;
+        let plan = open_value.get("plan")?.as_array()?;
+        let mut blocks = Vec::new();
+        for block in plan {
+            let indices: Vec<usize> = block
+                .get("pages")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|i| i as usize)
+                .collect();
+            if indices.is_empty() {
+                return None;
+            }
+            let mut languages: Vec<String> = Vec::new();
+            let mut known = 0usize;
+            for &i in &indices {
+                let page = pages.get(i)?;
+                let lang = s(page, "language");
+                if !lang.is_empty() && !languages.contains(&lang) {
+                    languages.push(lang);
+                }
+                if page
+                    .get("known_page_id")
+                    .map(|v| !v.is_null())
+                    .unwrap_or(false)
+                {
+                    known += 1;
+                }
+            }
+            blocks.push(PlanBlockUi {
+                name: s(block, "name"),
+                first_page: *indices.first().unwrap(),
+                last_page: *indices.last().unwrap(),
+                pages: indices,
+                lang: block
+                    .get("lang")
+                    .and_then(Value::as_str)
+                    .map(|v| v.to_string()),
+                languages,
+                known,
+            });
+        }
+        if blocks.is_empty() {
+            return None;
+        }
+        Some(Self {
+            path,
+            filename,
+            target,
+            opened: open_value
+                .get("opened")
+                .cloned()
+                .unwrap_or(Value::Null),
+            blocks,
+        })
+    }
+
+    /// The plan as the commit routes take it.
+    fn plan_json(&self) -> Value {
+        let blocks: Vec<Value> = self
+            .blocks
+            .iter()
+            .map(|b| {
+                json!({
+                    "name": b.name,
+                    "pages": b.pages,
+                    "form": Value::Null,
+                    "lang": b.lang,
+                })
+            })
+            .collect();
+        Value::Array(blocks)
     }
 }
 
@@ -704,6 +834,117 @@ pub(super) struct ImportDeckEntries {
     pub duplicate: Option<Value>,
 }
 
+/// Commit an opened canonical import from a worker thread
+/// (line P5-3). With a plan it goes to the planned commit
+/// routes -- one draft per block into the target module, or
+/// one new module per block. Without one, an existing-module
+/// import takes the standing one-shot route unchanged, while
+/// a new-module import commits the opened default plan.
+fn module_import_commit_call(
+    local: &Option<std::sync::Arc<local_store::LocalStore>>,
+    server: &str,
+    token: Option<&str>,
+    target: &ModulePlanTarget,
+    name: &str,
+    bytes: &[u8],
+    opened_value: &Value,
+    plan_json: Option<Value>,
+) -> Result<String, String> {
+    match target {
+        ModulePlanTarget::ExistingModule(module_id) => {
+            let path = format!("/v1/modules/{module_id}/import-pptx");
+            match plan_json {
+                Some(plan) => {
+                    let body = json!({
+                        "filename": name,
+                        "data_base64": b64e(bytes),
+                        "opened": opened_value
+                            .get("opened")
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "plan": plan,
+                    });
+                    let value =
+                        work_call_thread(local, server, token, "POST", &path, Some(body))?;
+                    let drafts = value
+                        .get("versions")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    let pages =
+                        value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
+                    Ok(format!(
+                        "导入完成：已按计划创建 {drafts} 个草稿，共 {pages} 页"
+                    ))
+                }
+                None => {
+                    let body = json!({ "filename": name, "data_base64": b64e(bytes) });
+                    let value =
+                        work_call_thread(local, server, token, "POST", &path, Some(body))?;
+                    let pages =
+                        value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
+                    let version = value.get("version").cloned().unwrap_or(Value::Null);
+                    let label = if version.get("kind").and_then(Value::as_str)
+                        == Some("draft")
+                    {
+                        "新草稿"
+                    } else {
+                        "模块版本"
+                    };
+                    Ok(format!("导入完成：已创建{label}，包含 {pages} 页"))
+                }
+            }
+        }
+        ModulePlanTarget::NewModules { group_id, folder_id } => {
+            let plan = plan_json.unwrap_or_else(|| {
+                opened_value
+                    .get("plan")
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            });
+            let body = json!({
+                "filename": name,
+                "data_base64": b64e(bytes),
+                "opened": opened_value
+                    .get("opened")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+                "plan": plan,
+                "group_id": group_id,
+                "folder_id": folder_id,
+            });
+            let value = work_call_thread(
+                local,
+                server,
+                token,
+                "POST",
+                "/v1/module-imports/commit",
+                Some(body),
+            )?;
+            let modules = value
+                .get("modules")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let pages = value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
+            if modules.len() == 1 {
+                let module_name = modules[0]
+                    .get("module")
+                    .map(|m| s(m, "name"))
+                    .unwrap_or_default();
+                Ok(format!(
+                    "导入完成：已新建模块「{module_name}」，包含 {pages} 页"
+                ))
+            } else {
+                Ok(format!(
+                    "导入完成：已按计划新建 {} 个模块，共 {pages} 页",
+                    modules.len()
+                ))
+            }
+        }
+    }
+}
+
 impl App {
     /// The org sweep's tail side effect: a default import group
     /// from the first local group, when none was ever chosen.
@@ -1114,7 +1355,9 @@ impl App {
     /// Import a dropped PPTX directly into the canonical module model.
     /// The local route creates exactly one new draft per file and appends
     /// its pages as shared page entities; this path never creates legacy
-    /// units, renditions or versions.
+    /// units, renditions or versions. A deck whose sections split it
+    /// into several blocks pauses on the plan prompt first (line
+    /// P5-3): each block becomes its own draft of this module.
     pub(super) fn import_module_ppt_path(
         &mut self,
         path: std::path::PathBuf,
@@ -1123,14 +1366,57 @@ impl App {
         if !self.need_identity_local("导入模块版本") {
             return;
         }
-        let Some(local) = self.local.clone() else {
-            self.msg = "新模块版本导入目前需要本地工作区".to_string();
-            return;
-        };
+        self.start_module_import(
+            path,
+            ModulePlanTarget::ExistingModule(module_id),
+            "正在为模块创建草稿并导入",
+        );
+    }
+
+    /// Import a dropped PPTX as new canonical modules -- the
+    /// module wall's road since line P5-3: the deck is opened
+    /// first and its plan decides the modules, one block per
+    /// module, so a sectioned deck becomes several modules
+    /// after the plan prompt while a sectionless deck becomes
+    /// the single module named after the file, exactly as the
+    /// eager-create road did before.
+    pub(super) fn import_module_ppt_new_path(
+        &mut self,
+        path: std::path::PathBuf,
+        group_id: String,
+        folder_id: String,
+    ) {
+        self.start_module_import(
+            path,
+            ModulePlanTarget::NewModules { group_id, folder_id },
+            "正在新建模块并导入",
+        );
+    }
+
+    /// Shared start of both canonical module imports: read the
+    /// deck, open it on a worker thread (the open writes
+    /// nothing), then either pause on the plan prompt when the
+    /// plan has several blocks or commit the default plan at
+    /// once -- a one-block deck keeps the exact behaviour it
+    /// had before plans existed.
+    fn start_module_import(
+        &mut self,
+        path: std::path::PathBuf,
+        target: ModulePlanTarget,
+        busy_label: &str,
+    ) {
         if self.importing.is_some() {
-            self.msg = "正在导入，请稍候…".to_string();
+            self.msg = "正在导入，请稍候".to_string();
             return;
         }
+        if self.local.is_none() {
+            self.msg = "新模块版本导入目前需要本地工作区".to_string();
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "导入.pptx".to_string());
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1138,37 +1424,128 @@ impl App {
                 return;
             }
         };
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "未命名.pptx".to_string());
-        let (server, token, tx) = (self.server.clone(), self.token.clone(), self.import_tx.clone());
+        let (local, server, token, tx) = (
+            self.local.clone(),
+            self.server.clone(),
+            self.token.clone(),
+            self.import_tx.clone(),
+        );
         let gen = self.import_gen;
         let wake = self.egui_ctx.clone();
         self.importing = Some(name.clone());
-        self.msg = format!("正在为模块创建草稿并导入「{name}」…");
+        self.msg = format!("{busy_label}「{name}」…");
         std::thread::spawn(move || {
-            let body = json!({
-                "filename": name,
-                "data_base64": b64e(&bytes)
-            });
-            let path = format!("/v1/modules/{module_id}/import-pptx");
-            let result = work_call_thread(
-                &Some(local), &server, token.as_deref(), "POST", &path, Some(body)
-            );
-            let done = match result {
+            let body = json!({ "filename": name, "data_base64": b64e(&bytes) });
+            let result = match work_call_thread(
+                &local,
+                &server,
+                token.as_deref(),
+                "POST",
+                "/v1/module-imports/open",
+                Some(body),
+            ) {
                 Ok(value) => {
-                    let pages = value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-                    let version = value.get("version").cloned().unwrap_or(Value::Null);
-                    let label = if version.get("kind").and_then(Value::as_str) == Some("draft") {
-                        "新草稿"
-                    } else { "模块版本" };
-                    Ok(format!("导入完成：已创建{label}，包含 {pages} 页"))
+                    let blocks = value
+                        .get("plan")
+                        .and_then(Value::as_array)
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    if blocks > 1 {
+                        match ModuleImportPlanPrompt::from_open(
+                            path,
+                            name.clone(),
+                            target,
+                            &value,
+                        ) {
+                            Some(prompt) => {
+                                let _ = tx.send(ImportEvent::ModulePlan(
+                                    gen,
+                                    Box::new(prompt),
+                                ));
+                                None
+                            }
+                            None => Some(Err("导入计划无效".to_string())),
+                        }
+                    } else {
+                        Some(module_import_commit_call(
+                            &local,
+                            &server,
+                            token.as_deref(),
+                            &target,
+                            &name,
+                            &bytes,
+                            &value,
+                            None,
+                        ))
+                    }
                 }
-                Err(error) => Err(format!("导入失败：{error}")),
+                Err(error) => Some(Err(error)),
             };
-            let _ = tx.send(ImportEvent::Done(gen, done));
-            if let Some(ctx) = &wake { ctx.request_repaint(); }
+            if let Some(done) = result {
+                let _ = tx.send(ImportEvent::Done(
+                    gen,
+                    done.map_err(|e| format!("导入失败：{e}")),
+                ));
+            }
+            if let Some(ctx) = &wake {
+                ctx.request_repaint();
+            }
         });
-        if let Some(ctx) = &self.egui_ctx { ctx.request_repaint(); }
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
+    }
+
+    /// The plan prompt's confirm: re-read the file and commit
+    /// exactly the plan the window showed. `importing` stays
+    /// set until the terminal Done event lands, as for any
+    /// other import.
+    fn confirm_module_import_plan(&mut self, prompt: ModuleImportPlanPrompt) {
+        let Some(local) = self.local.clone() else {
+            self.importing = None;
+            self.msg = "新模块版本导入目前需要本地工作区".to_string();
+            return;
+        };
+        let bytes = match std::fs::read(&prompt.path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.importing = None;
+                self.msg = format!("读取 PPT 失败：{error}");
+                return;
+            }
+        };
+        let (server, token, tx) = (
+            self.server.clone(),
+            self.token.clone(),
+            self.import_tx.clone(),
+        );
+        let gen = self.import_gen;
+        let wake = self.egui_ctx.clone();
+        let plan_json = prompt.plan_json();
+        let opened_value = json!({ "opened": prompt.opened });
+        self.msg = format!("正在按计划导入「{}」…", prompt.filename);
+        std::thread::spawn(move || {
+            let done = module_import_commit_call(
+                &Some(local),
+                &server,
+                token.as_deref(),
+                &prompt.target,
+                &prompt.filename,
+                &bytes,
+                &opened_value,
+                Some(plan_json),
+            );
+            let _ = tx.send(ImportEvent::Done(
+                gen,
+                done.map_err(|e| format!("导入失败：{e}")),
+            ));
+            if let Some(ctx) = &wake {
+                ctx.request_repaint();
+            }
+        });
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.request_repaint();
+        }
     }
 
     /// 导入 PPT (content page action, also its toolbar slot): import
@@ -1707,6 +2084,164 @@ impl App {
             });
             if let Some(ctx) = &self.egui_ctx {
                 ctx.request_repaint();
+            }
+        }
+    }
+
+    /// Import-plan confirmation (line P5-3, design §3.3):
+    /// a canonical module import opened a deck whose sections
+    /// split it into several blocks. Nothing has been written
+    /// yet; the window lists the plan -- one row per block
+    /// with its page range, languages and already-known
+    /// pages -- and the user may rename a block, merge it
+    /// with the next one, or drop it before confirming.
+    /// Confirming commits exactly the plan shown; cancelling
+    /// (or the ✕) just drops the prompt, since the open left
+    /// nothing behind to roll back. Single-block decks never
+    /// reach this window: they commit at once, as before.
+    pub(super) fn module_import_plan_window(&mut self, ui: &mut egui::Ui) {
+        if self.module_import_plan_prompt.is_none() {
+            return;
+        }
+        let mut prompt = self.module_import_plan_prompt.take().unwrap();
+        let mut open = true;
+        let mut act: Option<&'static str> = None;
+        let mut remove_at: Option<usize> = None;
+        let mut merge_at: Option<usize> = None;
+        egui::Window::new("确认导入计划")
+            .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(660.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(620.0);
+                        ui.label(
+                            egui::RichText::new("确认导入计划")
+                                .strong()
+                                .size(19.0)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                    });
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Min),
+                        |ui| {
+                            if dlg_close_x(ui) {
+                                act = Some("cancel");
+                            }
+                        },
+                    );
+                });
+                ui.add_space(8.0);
+                let target_note = match &prompt.target {
+                    ModulePlanTarget::ExistingModule(_) => {
+                        "每一块将成为该模块的一个新草稿"
+                    }
+                    ModulePlanTarget::NewModules { .. } => {
+                        "每一块将新建一个模块"
+                    }
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "《{}》按章节分为 {} 块，{}。可改块名、把相邻两块合并、或删去不要的块；删去的块不会导入。",
+                        prompt.filename,
+                        prompt.blocks.len(),
+                        target_note,
+                    ))
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+                );
+                ui.add_space(10.0);
+                let total = prompt.blocks.len();
+                for (i, block) in prompt.blocks.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut block.name)
+                                .desired_width(170.0),
+                        );
+                        let langs = if block.languages.is_empty() {
+                            "—".to_string()
+                        } else {
+                            block.languages.join("、")
+                        };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "第 {}–{} 页 · 共 {} 页 · 语言 {} · 已在库中 {} 页",
+                                block.first_page + 1,
+                                block.last_page + 1,
+                                block.pages.len(),
+                                langs,
+                                block.known,
+                            ))
+                            .size(13.0)
+                            .color(palette_color(TEXT_MAIN)),
+                        );
+                        if total > 1 && ui.small_button("删除此块").clicked() {
+                            remove_at = Some(i);
+                        }
+                        if i + 1 < total && ui.small_button("与下一块合并").clicked() {
+                            merge_at = Some(i);
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if btn_primary(ui, "确认导入").clicked() {
+                                act = Some("confirm");
+                            }
+                            if btn_weak(ui, "取消").clicked() {
+                                act = Some("cancel");
+                            }
+                        },
+                    );
+                });
+            });
+        if !open {
+            act = Some("cancel");
+        }
+        if let Some(i) = remove_at {
+            if prompt.blocks.len() > 1 {
+                prompt.blocks.remove(i);
+            }
+        }
+        if let Some(i) = merge_at {
+            if i + 1 < prompt.blocks.len() {
+                let next = prompt.blocks.remove(i + 1);
+                let target = &mut prompt.blocks[i];
+                if target.name.trim().is_empty() {
+                    target.name = next.name;
+                }
+                if target.lang.is_none() {
+                    target.lang = next.lang;
+                }
+                target.last_page = next.last_page;
+                target.known += next.known;
+                for lang in next.languages {
+                    if !target.languages.contains(&lang) {
+                        target.languages.push(lang);
+                    }
+                }
+                target.pages.extend(next.pages);
+            }
+        }
+        match act {
+            Some("confirm") => self.confirm_module_import_plan(prompt),
+            Some(_) => {
+                self.importing = None;
+                self.msg = "已取消导入（尚未写入任何内容）".into();
+            }
+            None => {
+                self.module_import_plan_prompt = Some(prompt);
             }
         }
     }

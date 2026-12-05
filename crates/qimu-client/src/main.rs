@@ -582,6 +582,9 @@ struct App {
     /// 1): set when a lazy import is held because an existing
     /// index already carries its exact page sequence.
     import_dup_prompt: Option<ImportDupPrompt>,
+    /// Canonical import plan awaiting confirmation (line
+    /// P5-3); `importing` stays set while it is up.
+    module_import_plan_prompt: Option<ModuleImportPlanPrompt>,
     /// Page-merge confirmation (fingerprint dedup phase 2):
     /// set by the wall card's context menu or by a suspected
     /// pair's merge button; the dialog fetches nothing — the
@@ -1479,6 +1482,7 @@ impl App {
             deck_title_edit_focus: false,
             folder_delete_confirm: None,
             import_dup_prompt: None,
+            module_import_plan_prompt: None,
             page_merge: None,
             suspected_prompt: None,
             folder_deleting: None,
@@ -2736,6 +2740,21 @@ impl eframe::App for App {
                     // 待保存 entry for a retry (lan_share.rs).
                     self.lan_on_import_failed(g);
                 }
+                ImportEvent::ModulePlan(g, prompt) => {
+                    // Canonical import plan prompt (line P5-3):
+                    // the deck opened with a multi-block plan and
+                    // nothing has been written; `importing`
+                    // deliberately stays set -- the import is
+                    // paused, not finished -- and the prompt's
+                    // confirm sends the terminal Done.
+                    if g == self.import_gen {
+                        self.say(format!(
+                            "「{}」包含多个章节，请确认导入计划",
+                            prompt.filename
+                        ));
+                        self.module_import_plan_prompt = Some(*prompt);
+                    }
+                }
                 ImportEvent::LazyOpened(pending_id, dup) => {
                     // The deck is open: its pages are on the wall
                     // (refresh), the split state is adopted, and
@@ -2988,6 +3007,7 @@ impl eframe::App for App {
         self.folder_sync_window(ui);
         self.msg_clear_window(ui);
         self.import_dup_window(ui);
+        self.module_import_plan_window(ui);
         self.page_merge_window(ui);
         self.suspected_window(ui);
         self.overlay_stack_ui(ui, screen);

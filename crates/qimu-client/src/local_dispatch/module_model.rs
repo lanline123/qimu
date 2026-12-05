@@ -1,6 +1,7 @@
 //! Local-first dispatch for the canonical module/version/page/index model.
 use super::*;
 use super::payload::b64_field;
+use qimu_core::import::{ImportBlockSpec, ModuleImportOpened};
 use qimu_core::module_model::{ModuleIndexEntry, ModuleMergeRequest, VersionKind, VersionMergeRequest};
 use qimu_core::semver::Increment;
 
@@ -85,11 +86,90 @@ pub(super) fn dispatch(
                 let language = body.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
                 let bytes = b64_field(body, "data_base64")?;
                 let mut store = local.store.lock().unwrap();
+                // Planned commit (line P5-3, design §3): when the
+                // caller opened the deck first (module-imports/open)
+                // and hands the opened state back with a -- possibly
+                // adjusted -- plan, each block lands as its own
+                // draft in this module, all in one transaction. The
+                // language choice rode in with the open, so it is
+                // not repeated here. Without `opened`/`plan` the
+                // standing one-shot import runs exactly as before.
+                if let (Some(opened_v), Some(plan_v)) = (body.get("opened"), body.get("plan")) {
+                    let opened: ModuleImportOpened = serde_json::from_value(opened_v.clone())
+                        .map_err(|e| format!("导入打开状态无效：{e}"))?;
+                    let plan: Vec<ImportBlockSpec> = serde_json::from_value(plan_v.clone())
+                        .map_err(|e| format!("导入计划无效：{e}"))?;
+                    let landed = store.commit_module_import_planned(module_id, &opened, &plan, &bytes)?;
+                    let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
+                    let versions: Vec<Value> = landed
+                        .into_iter()
+                        .map(|(version, count)| json!({ "version": version, "page_count": count }))
+                        .collect();
+                    return Ok(json!({ "versions": versions, "page_count": page_count }));
+                }
                 let (version, page_count) = store.import_module_pptx(module_id, filename, &bytes, language)?;
                 Ok(json!({
                     "version": version,
                     "page_count": page_count
                 }))
+            }
+            ("POST", ["v1", "module-imports", "open"]) => {
+                // Open a deck for canonical import without writing
+                // anything (line P5-3): the response carries the
+                // opened state plus the default plan (one block per
+                // section, else one block), which the caller may
+                // adjust and hand back to a commit route. Abandoning
+                // the open leaves only the content-addressed deck
+                // blob in the file store.
+                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
+                let language = body.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+                let bytes = b64_field(body, "data_base64")?;
+                let stem = std::path::Path::new(filename)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "未命名".to_string());
+                let mut store = local.store.lock().unwrap();
+                let opened = store.open_module_import(&bytes, language, &stem)?;
+                let plan = opened.plan.clone();
+                Ok(json!({ "opened": opened, "plan": plan }))
+            }
+            ("POST", ["v1", "module-imports", "commit"]) => {
+                // Planned commit creating one NEW module per block
+                // (line P5-3, design §3.2): each block becomes a
+                // module named after it (an unnamed block after the
+                // file stem), holding one fresh draft. The group /
+                // folder placement matches POST /v1/modules.
+                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
+                let bytes = b64_field(body, "data_base64")?;
+                let opened: ModuleImportOpened = serde_json::from_value(
+                    body.get("opened").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|e| format!("导入打开状态无效：{e}"))?;
+                let plan: Vec<ImportBlockSpec> = serde_json::from_value(
+                    body.get("plan").cloned().unwrap_or(Value::Null),
+                )
+                .map_err(|e| format!("导入计划无效：{e}"))?;
+                let group = body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    .unwrap_or(&local.default_group_id);
+                let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                let stem = std::path::Path::new(filename)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "未命名".to_string());
+                let mut store = local.store.lock().unwrap();
+                let landed = store.commit_module_import_new_modules(
+                    &opened, &plan, &bytes, &stem, group, folder,
+                )?;
+                let page_count: usize = landed.iter().map(|(_, _, n)| *n).sum();
+                let modules: Vec<Value> = landed
+                    .into_iter()
+                    .map(|(module, version, count)| {
+                        json!({ "module": module, "version": version, "page_count": count })
+                    })
+                    .collect();
+                Ok(json!({ "modules": modules, "page_count": page_count }))
             }
             ("POST", ["v1", "modules", module_id, "versions"]) => {
                 let kind: VersionKind = serde_json::from_value(body.get("kind").cloned().unwrap_or(Value::Null))
@@ -1194,6 +1274,90 @@ mod tests {
         let second = module_ids[1].as_str();
         let detail_b = call(&local, "GET", &["v1","modules",second], "", json!({}));
         assert_eq!(detail_b["versions"].as_array().unwrap().len(), 1);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_import_open_and_planned_commit_land_one_draft_per_block() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"计划导入","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let deck = deck_bytes_multi(&["第一页", "第二页", "第三页"]);
+        let encoded = b64_encode(&deck);
+
+        // Open: nothing is written, the default plan for a
+        // sectionless deck is a single whole-deck block, and
+        // no page is known yet.
+        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
+            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+        }));
+        assert_eq!(opened["plan"].as_array().unwrap().len(), 1);
+        assert_eq!(opened["plan"][0]["pages"].as_array().unwrap().len(), 3);
+        assert_eq!(opened["opened"]["known_pages"], 0);
+        let detail = call(&local, "GET", &["v1","modules",module_id.as_str()], "", json!({}));
+        assert_eq!(detail["versions"].as_array().unwrap().len(), 0, "open writes nothing");
+
+        // The caller splits the plan by hand (the propose
+        // shape) and commits it: one draft per block.
+        let plan = json!([
+            {"name":"上半","pages":[0,1],"form":null,"lang":null},
+            {"name":"下半","pages":[2],"form":null,"lang":null}
+        ]);
+        let landed = call(&local, "POST", &["v1","modules",module_id.as_str(),"import-pptx"], "", json!({
+            "filename":"计划.pptx","data_base64":encoded,
+            "opened":opened["opened"].clone(),"plan":plan
+        }));
+        assert_eq!(landed["page_count"], 3);
+        let versions = landed["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0]["page_count"], 2);
+        assert_eq!(versions[1]["page_count"], 1);
+        assert_eq!(versions[0]["version"]["kind"], "draft");
+        let detail = call(&local, "GET", &["v1","modules",module_id.as_str()], "", json!({}));
+        assert_eq!(detail["versions"].as_array().unwrap().len(), 2);
+
+        // Reopening the same deck now reports every page known.
+        let reopened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
+            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+        }));
+        assert_eq!(reopened["opened"]["known_pages"], 3);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_import_commit_new_creates_a_module_per_block() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let deck = deck_bytes_multi(&["第一页", "第二页", "第三页"]);
+        let encoded = b64_encode(&deck);
+        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
+            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+        }));
+        let plan = json!([
+            {"name":"上半","pages":[0,1],"form":null,"lang":null},
+            {"name":"下半","pages":[2],"form":null,"lang":null}
+        ]);
+        let landed = call(&local, "POST", &["v1","module-imports","commit"], "", json!({
+            "filename":"计划.pptx","data_base64":encoded,
+            "opened":opened["opened"].clone(),"plan":plan,
+            "group_id":local.default_group_id.clone(),"folder_id":""
+        }));
+        assert_eq!(landed["page_count"], 3);
+        let modules = landed["modules"].as_array().unwrap();
+        assert_eq!(modules.len(), 2, "one new module per block");
+        assert_eq!(modules[0]["module"]["name"], "上半");
+        assert_eq!(modules[1]["module"]["name"], "下半");
+        assert_eq!(modules[0]["page_count"], 2);
+        assert_eq!(modules[1]["page_count"], 1);
+        let listed = call(&local, "GET", &["v1","modules"], "", json!({}));
+        assert_eq!(listed["modules"].as_array().unwrap().len(), 2);
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

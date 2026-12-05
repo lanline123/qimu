@@ -19,11 +19,21 @@ use crate::model::{EntryPolicy, Id, IndexEntry};
 use crate::pptx::{self, Package};
 use crate::store::{IndexRec, PendingImportRec, PendingPage, Store, UserRec};
 use crate::SemVer;
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 /// One block of an import request: the pages of the source deck
 /// that become one content unit (the server's `ImportBlock` wire
 /// shape, minus transport concerns).
+///
+/// The canonical import plan (fingerprint port design §3) reuses
+/// this very shape: the open phase produces a plan of these
+/// blocks and the commit phase executes the (possibly adjusted)
+/// plan it is handed. Two fields are legacy rendition concepts
+/// with no canonical counterpart: `form` is ignored by the
+/// canonical commit, and `lang`, when set, overrides the landing
+/// language of the block's pages (each page otherwise lands in
+/// the language the open phase decided for it).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImportBlockSpec {
     pub name: String,
@@ -82,6 +92,242 @@ pub struct ModuleImportOpened {
     /// How many of the deck's pages the library already knows
     /// by fingerprint.
     pub known_pages: usize,
+    /// The deck's section list, when it carries one (a hint
+    /// layer: `deck_sections` degrades to None on any
+    /// structural oddity). Serde-defaulted so an opened state
+    /// serialized before this field existed still reads.
+    #[serde(default)]
+    pub sections: Option<Vec<pptx::SectionSpan>>,
+    /// The default import plan (design §3): one block per
+    /// section, or a single block covering the whole deck
+    /// when it has no sections. The caller may adjust the
+    /// plan (rename / merge / remove blocks) and hand it back
+    /// to a planned commit; the plan is the seam the lazy
+    /// stage (P5-4) and the auto-index (P5-5) anchor on.
+    #[serde(default)]
+    pub plan: Vec<ImportBlockSpec>,
+}
+
+impl ModuleImportOpened {
+    /// How many of the given slide indices the library
+    /// already knows by fingerprint -- the plan preview's
+    /// per-block reuse count. A preview number, not a
+    /// promise: commit re-takes the reuse decision inside
+    /// its transaction.
+    pub fn known_count(&self, pages: &[usize]) -> usize {
+        pages
+            .iter()
+            .filter(|&&i| {
+                self.pages
+                    .get(i)
+                    .map(|p| p.known_page_id.is_some())
+                    .unwrap_or(false)
+            })
+            .count()
+    }
+}
+
+/// The default import plan for a deck (design §3.2): one
+/// block per section span -- an unnamed span takes the file
+/// stem, exactly as the legacy grouping mapped spans to
+/// specs -- or, for a sectionless deck, one block named
+/// after the stem covering every slide in deck order.
+pub fn default_import_plan(
+    sections: &Option<Vec<pptx::SectionSpan>>,
+    slide_count: usize,
+    stem: &str,
+) -> Vec<ImportBlockSpec> {
+    match sections {
+        Some(spans) if !spans.is_empty() => spans
+            .iter()
+            .map(|sp| ImportBlockSpec {
+                name: if sp.name.trim().is_empty() {
+                    stem.to_string()
+                } else {
+                    sp.name.clone()
+                },
+                pages: sp.pages.clone(),
+                form: None,
+                lang: None,
+            })
+            .collect(),
+        _ => vec![ImportBlockSpec {
+            name: stem.to_string(),
+            pages: (0..slide_count).collect(),
+            form: None,
+            lang: None,
+        }],
+    }
+}
+
+/// Rename one block of an import plan (a pure plan-level
+/// adjustment, design §3.3: no store is touched; the commit
+/// phase re-validates the whole plan before writing).
+pub fn plan_rename_block(
+    plan: &mut [ImportBlockSpec],
+    block: usize,
+    name: &str,
+) -> Result<(), String> {
+    let spec = plan
+        .get_mut(block)
+        .ok_or_else(|| "计划块不存在".to_string())?;
+    spec.name = name.to_string();
+    Ok(())
+}
+
+/// Merge the block after `block` into it (design §3.3's
+/// adjacent merge): the surviving block keeps its name --
+/// or takes the merged block's when its own is empty -- and
+/// its pages gain the merged block's pages in order.
+pub fn plan_merge_adjacent(
+    plan: &mut Vec<ImportBlockSpec>,
+    block: usize,
+) -> Result<(), String> {
+    if block + 1 >= plan.len() {
+        return Err("没有可合并的下一块".to_string());
+    }
+    let next = plan.remove(block + 1);
+    let target = &mut plan[block];
+    if target.name.trim().is_empty() {
+        target.name = next.name;
+    }
+    if target.lang.is_none() {
+        target.lang = next.lang;
+    }
+    target.pages.extend(next.pages);
+    Ok(())
+}
+
+/// Remove one block from an import plan; its pages are
+/// simply not imported. The last remaining block cannot be
+/// removed -- cancelling the import is the way to land
+/// nothing at all.
+pub fn plan_remove_block(
+    plan: &mut Vec<ImportBlockSpec>,
+    block: usize,
+) -> Result<ImportBlockSpec, String> {
+    if plan.len() <= 1 {
+        return Err("导入计划至少保留一块".to_string());
+    }
+    if block >= plan.len() {
+        return Err("计划块不存在".to_string());
+    }
+    Ok(plan.remove(block))
+}
+
+/// Validate a caller-adjusted import plan against the
+/// opened deck before any write: the plan must name at
+/// least one block, every block must be non-empty, every
+/// page index must be in range, and no page may appear
+/// twice. Pages the plan does not mention are not imported
+/// (a removed block's pages land nowhere).
+fn validate_import_plan(
+    opened: &ModuleImportOpened,
+    plan: &[ImportBlockSpec],
+) -> Result<(), String> {
+    if plan.is_empty() {
+        return Err("导入计划为空，导入未执行".to_string());
+    }
+    let total = opened.pages.len();
+    let mut seen = vec![false; total];
+    for block in plan {
+        if block.pages.is_empty() {
+            return Err("导入计划包含空块，导入未执行".to_string());
+        }
+        for &index in &block.pages {
+            if index >= total {
+                return Err("导入计划包含越界页码，导入未执行".to_string());
+            }
+            if seen[index] {
+                return Err("导入计划中同一页出现多次，导入未执行".to_string());
+            }
+            seen[index] = true;
+        }
+    }
+    Ok(())
+}
+
+/// Land one block's pages into a fresh draft inside the
+/// commit transaction (design §1.3's per-page step, shared
+/// by every planned-commit carrier): the reuse decision is
+/// re-taken here for every page -- an entity created earlier
+/// in this same transaction (a duplicate slide inside one
+/// deck, or an earlier block's page) is seen and reused, and
+/// only a page with no fingerprint hit anywhere is created,
+/// with its canonical content record and speaker notes.
+fn land_pages_tx(
+    conn: &Connection,
+    version_id: &str,
+    opened: &ModuleImportOpened,
+    indices: &[usize],
+    fragments: &[(String, String, String)],
+    lang_override: Option<&str>,
+) -> Result<usize, String> {
+    let mut landed = 0usize;
+    for &index in indices {
+        let plan = &opened.pages[index];
+        let (hash, text_fp, loose_fp) = &fragments[index];
+        // A language named on the block is an explicit landing
+        // decision for the whole block (the legacy chain's
+        // deck-language fill); without one, the page plan's own
+        // standing decides, exactly as the one-shot commit
+        // reads it (line P5-6).
+        let (planned_language, language_explicit) = match lang_override {
+            Some(language) if !language.trim().is_empty() => (language.trim(), true),
+            _ => (plan.language.as_str(), plan.language_explicit),
+        };
+        // The new reference's landing provenance (design V2
+        // §5): the caller named the language, or this import
+        // decided the landing itself.
+        let provenance = if language_explicit { "explicit" } else { "auto" };
+        let known = crate::module_model::find_page_id_by_fingerprint(conn, &plan.fingerprint)
+            .map_err(|e| e.to_string())?;
+        match known {
+            Some(page_id) => {
+                // Language recheck (fingerprint port design
+                // §6.2): a fingerprint-known page's landing is
+                // re-decided against the facts the library
+                // already holds for the entity -- never against
+                // this deck's text alone. An explicit language
+                // stands as planned; no existing reference is
+                // ever moved by the recheck.
+                let landing = if language_explicit {
+                    planned_language.to_string()
+                } else {
+                    let existing =
+                        crate::module_model::reference_group_languages(conn, &page_id)
+                            .map_err(|e| e.to_string())?;
+                    recheck_landing_language(planned_language, &existing)
+                };
+                crate::module_model::append_reference_prov_tx(
+                    conn,
+                    version_id,
+                    &landing,
+                    &page_id,
+                    provenance,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            None => {
+                crate::module_model::append_page_with_content_prov_tx(
+                    conn,
+                    version_id,
+                    planned_language,
+                    hash,
+                    &plan.fingerprint,
+                    text_fp,
+                    loose_fp,
+                    &plan.title,
+                    &plan.description,
+                    &plan.notes_text,
+                    provenance,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        landed += 1;
+    }
+    Ok(landed)
 }
 
 /// One created unit of a finished import (the wire shape the
@@ -433,8 +679,12 @@ impl Store {
         if self.get_module_record(module_id)?.is_none() {
             return Err("模块不存在".to_string());
         }
-        let opened = self.open_module_import(bytes, explicit_language)?;
-        let _ = filename;
+        let stem = std::path::Path::new(filename)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| filename.to_string());
+        let opened = self.open_module_import(bytes, explicit_language, &stem)?;
         self.commit_module_import(module_id, &opened, bytes)
     }
 
@@ -455,6 +705,7 @@ impl Store {
         &mut self,
         bytes: &[u8],
         explicit_language: Option<&str>,
+        stem: &str,
     ) -> Result<ModuleImportOpened, String> {
         let deck_hash = self.file_put(bytes)?;
         let package = Package::load(bytes)?;
@@ -530,38 +781,40 @@ impl Store {
                 ));
             }
         }
+        // The default plan (design §3): the deck's sections
+        // become the blocks; a sectionless deck plans as one
+        // block. Sections are a hint layer -- `deck_sections`
+        // degrades to None on oddities, and a deck that
+        // imports fine without them must not start failing
+        // over its section list.
+        let sections = pptx::deck_sections(&package).ok().flatten();
+        let plan = default_import_plan(&sections, plans.len(), stem);
         let known_pages = plans.iter().filter(|p| p.known_page_id.is_some()).count();
         Ok(ModuleImportOpened {
             pages: plans,
             deck_hash,
             known_pages,
+            sections,
+            plan,
         })
     }
 
-    /// Commit an opened canonical module import (fingerprint
-    /// port design §1.3, commit phase): create the fresh draft
-    /// and land every page in ONE transaction, so a failure
-    /// anywhere rolls the whole import back (no compensated
-    /// half-draft, unlike the per-page appends this replaces).
-    /// The reuse decision is re-taken inside the transaction
-    /// for every page: an entity created earlier in this same
-    /// commit (a duplicate slide inside one deck) is seen and
-    /// reused, and so is every entity an earlier import landed;
-    /// only a page with no fingerprint hit anywhere is created,
-    /// with its canonical content record and speaker notes.
-    /// The fragments are re-split from the caller's bytes and
-    /// matched against the plan by fingerprint, so a commit can
-    /// never land pages from a different deck than the one that
-    /// was opened.
-    pub fn commit_module_import(
+    /// Re-verify an opened import against the caller's
+    /// bytes and prepare the fragments its commit lands
+    /// (shared by every commit carrier): the deck is parsed
+    /// again and matched against the opened pages by
+    /// fingerprint, so a commit can never land pages from a
+    /// different deck than the one that was opened. Fragment
+    /// bytes are stored before the transaction
+    /// (content-addressed and idempotent; a rolled-back
+    /// commit leaves only blobs for the file GC, exactly
+    /// like an abandoned open). The fragments come back
+    /// indexed by slide position.
+    fn prepare_commit_fragments(
         &mut self,
-        module_id: &str,
         opened: &ModuleImportOpened,
         bytes: &[u8],
-    ) -> Result<(crate::module_model::ModuleVersion, usize), String> {
-        if self.get_module_record(module_id)?.is_none() {
-            return Err("模块不存在".to_string());
-        }
+    ) -> Result<Vec<(String, String, String)>, String> {
         let package = Package::load(bytes)?;
         let slide_refs = pptx::slides(&package)?;
         if slide_refs.len() != opened.pages.len() {
@@ -576,10 +829,6 @@ impl Store {
         if singles.len() != slide_refs.len() {
             return Err("拆分页数与幻灯片数不符".to_string());
         }
-        // Fragment bytes are stored before the transaction
-        // (content-addressed and idempotent; a rolled-back
-        // commit leaves only blobs for the file GC, exactly
-        // like an abandoned open).
         let mut fragments = Vec::with_capacity(singles.len());
         for single in &singles {
             let fragment = single.to_bytes()?;
@@ -588,70 +837,147 @@ impl Store {
             let loose_fp = crate::store::page_loose_fp(&fragment);
             fragments.push((hash, text_fp, loose_fp));
         }
+        Ok(fragments)
+    }
+
+    /// Commit an opened canonical module import (fingerprint
+    /// port design §1.3, commit phase): create the fresh draft
+    /// and land every page in ONE transaction, so a failure
+    /// anywhere rolls the whole import back (no compensated
+    /// half-draft, unlike the per-page appends this replaces).
+    /// This standing one-shot shape is the planned commit
+    /// (`commit_module_import_planned`) with the trivial
+    /// one-block plan covering the whole deck.
+    pub fn commit_module_import(
+        &mut self,
+        module_id: &str,
+        opened: &ModuleImportOpened,
+        bytes: &[u8],
+    ) -> Result<(crate::module_model::ModuleVersion, usize), String> {
+        let plan = vec![ImportBlockSpec {
+            name: String::new(),
+            pages: (0..opened.pages.len()).collect(),
+            form: None,
+            lang: None,
+        }];
+        let mut landed = self.commit_module_import_planned(module_id, opened, &plan, bytes)?;
+        match landed.pop() {
+            Some(only) if landed.is_empty() => Ok(only),
+            _ => Err("导入计划落地形状异常".to_string()),
+        }
+    }
+
+    /// Commit an opened import into an existing module under
+    /// a caller-supplied plan (design §3.2: into a module that
+    /// already exists, a block becomes a DRAFT of it): one
+    /// fresh draft per block, every block in ONE transaction
+    /// -- the whole commit is the atomic unit (design §7.2),
+    /// never one transaction per block, so a failure in a
+    /// later block rolls the earlier blocks back too and the
+    /// library returns to its pre-import state. Pages the
+    /// plan does not mention are not imported. Returns one
+    /// (version, landed page count) per block, in plan order.
+    pub fn commit_module_import_planned(
+        &mut self,
+        module_id: &str,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+        bytes: &[u8],
+    ) -> Result<Vec<(crate::module_model::ModuleVersion, usize)>, String> {
+        if self.get_module_record(module_id)?.is_none() {
+            return Err("模块不存在".to_string());
+        }
+        validate_import_plan(opened, plan)?;
+        let fragments = self.prepare_commit_fragments(opened, bytes)?;
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        let version = crate::module_model::create_version(
-            &tx,
-            module_id,
-            crate::module_model::VersionKind::Draft,
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-        let mut imported = 0usize;
-        for (plan, (hash, text_fp, loose_fp)) in opened.pages.iter().zip(&fragments) {
-            let known = crate::module_model::find_page_id_by_fingerprint(&tx, &plan.fingerprint)
-                .map_err(|e| e.to_string())?;
-            // The new reference's landing provenance (design
-            // V2 §5): the caller named the language, or this
-            // import decided the landing itself.
-            let provenance = if plan.language_explicit { "explicit" } else { "auto" };
-            match known {
-                Some(page_id) => {
-                    // Language recheck (fingerprint port design
-                    // §6.2): a fingerprint-known page's landing
-                    // is re-decided against the facts the
-                    // library already holds for the entity --
-                    // never against this deck's text alone. An
-                    // explicit language for this import stands
-                    // as planned; no existing reference is ever
-                    // moved by the recheck.
-                    let landing = if plan.language_explicit {
-                        plan.language.clone()
-                    } else {
-                        let existing =
-                            crate::module_model::reference_group_languages(&tx, &page_id)
-                                .map_err(|e| e.to_string())?;
-                        recheck_landing_language(&plan.language, &existing)
-                    };
-                    crate::module_model::append_reference_prov_tx(
-                        &tx,
-                        &version.id,
-                        &landing,
-                        &page_id,
-                        provenance,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-                None => {
-                    crate::module_model::append_page_with_content_prov_tx(
-                        &tx,
-                        &version.id,
-                        &plan.language,
-                        hash,
-                        &plan.fingerprint,
-                        text_fp,
-                        loose_fp,
-                        &plan.title,
-                        &plan.description,
-                        &plan.notes_text,
-                        provenance,
-                    )
-                    .map_err(|e| e.to_string())?;
-                }
-            }
-            imported += 1;
+        let mut landed = Vec::with_capacity(plan.len());
+        for block in plan {
+            let version = crate::module_model::create_version(
+                &tx,
+                module_id,
+                crate::module_model::VersionKind::Draft,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let count = land_pages_tx(
+                &tx,
+                &version.id,
+                opened,
+                &block.pages,
+                &fragments,
+                block.lang.as_deref(),
+            )?;
+            landed.push((version, count));
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok((version, imported))
+        Ok(landed)
+    }
+
+    /// Commit an opened import as NEW modules, one per plan
+    /// block (design §3.2's module-creation path: a block
+    /// becomes a module -- named after the block, an unnamed
+    /// block after the file stem -- holding one fresh draft
+    /// with the block's pages). One transaction for the whole
+    /// commit, exactly like the into-module carrier. With an
+    /// empty `group_id` the modules are created without an
+    /// organization scope (the internal constructor); the
+    /// dispatch layer passes its default group. Returns one
+    /// (module, version, landed page count) per block, in
+    /// plan order.
+    pub fn commit_module_import_new_modules(
+        &mut self,
+        opened: &ModuleImportOpened,
+        plan: &[ImportBlockSpec],
+        bytes: &[u8],
+        stem: &str,
+        group_id: &str,
+        folder_id: &str,
+    ) -> Result<
+        Vec<(
+            crate::module_model::Module,
+            crate::module_model::ModuleVersion,
+            usize,
+        )>,
+        String,
+    > {
+        validate_import_plan(opened, plan)?;
+        let fragments = self.prepare_commit_fragments(opened, bytes)?;
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let mut landed = Vec::with_capacity(plan.len());
+        for block in plan {
+            let name = if block.name.trim().is_empty() {
+                stem.trim()
+            } else {
+                block.name.trim()
+            };
+            if name.is_empty() {
+                return Err("模块名不能为空，导入未执行".to_string());
+            }
+            let module = if group_id.trim().is_empty() {
+                crate::module_model::create_module(&tx, name, "")
+            } else {
+                crate::module_model::create_module_in_group(&tx, name, "", group_id, folder_id)
+            }
+            .map_err(|e| e.to_string())?;
+            let version = crate::module_model::create_version(
+                &tx,
+                &module.id,
+                crate::module_model::VersionKind::Draft,
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let count = land_pages_tx(
+                &tx,
+                &version.id,
+                opened,
+                &block.pages,
+                &fragments,
+                block.lang.as_deref(),
+            )?;
+            landed.push((module, version, count));
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(landed)
     }
 
     /// Import stage 1 — "open" the deck (staged import, user
