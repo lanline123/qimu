@@ -43,8 +43,20 @@ impl App {
     pub(crate) fn ix_main_body(&mut self, ui: &mut egui::Ui) {
         // Line E: the canonical index surface stands in for the
         // whole legacy stack while it is open (the content wall's
-        // module-workspace pattern).
+        // module-workspace pattern). Line DF1: it is the page's
+        // default face, so this branch is the page's normal path.
         if self.index.canonical_workspace {
+            // A deep link (home recents, search, a share or
+            // showroom jump) may have pushed a legacy detail
+            // frame under this face. The face owns the page:
+            // retire the frame, so the shared chrome that still
+            // reads the legacy stack (deck-bar share / delete /
+            // view targets, the nav tree's detail-folder read)
+            // never acts on a face the user cannot see. The
+            // legacy stack itself is phase-6 deletion stock.
+            if matches!(self.index.stack.top(), IndexFrame::Detail(_)) {
+                self.index.stack.pop_to(0);
+            }
             self.canonical_index_workspace_ui(ui);
             return;
         }

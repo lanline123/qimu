@@ -58,6 +58,11 @@ pub(super) struct IndexState {
     // fields are its whole state — nothing else is cached.
     /// Whether the canonical surface stands in for the legacy
     /// index stack (the content wall's module-workspace pattern).
+    /// Line DF1: the canonical surface is the index page's
+    /// default — and only reachable — face: this starts true
+    /// and nothing on a default path turns it off (the face's
+    /// old "back to the legacy wall" exit is removed). The
+    /// legacy stack under it is phase-6 deletion stock.
     pub(super) canonical_workspace: bool,
     /// The index open in the canonical surface.
     pub(super) canonical_selected_id: Option<String>,
@@ -109,7 +114,7 @@ impl Default for IndexState {
             overview_scroll: None,
             overview_controls: IndexOverviewControls::default(),
             stack: NavStack::new(IndexFrame::Overview(OverviewState::default())),
-            canonical_workspace: false,
+            canonical_workspace: true,
             canonical_selected_id: None,
             canonical_branch: "main".to_string(),
             canonical_new_name: String::new(),
@@ -167,6 +172,14 @@ mod canonical_pick_session_tests {
         assert!(st.canonical_version_for.is_none());
         // Identity state is not interaction state.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
+    }
+
+    #[test]
+    fn canonical_index_face_is_the_default() {
+        // Line DF1: a fresh client (a fresh IndexState) stands
+        // on the canonical index surface — the legacy index
+        // stack is not a default-path face any more.
+        assert!(IndexState::default().canonical_workspace);
     }
 }
 

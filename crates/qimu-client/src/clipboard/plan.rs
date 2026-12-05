@@ -631,10 +631,22 @@ impl App {
                 }
                 ContentFrame::Wall(_) => Some(PasteLanding::Wall),
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(_) => Some(PasteLanding::IndexDetail),
-                IndexFrame::Overview(_) => Some(PasteLanding::IndexOverview),
-            },
+            Page::Index => {
+                // Line DF1: while the canonical index surface
+                // stands (the page's default face), the legacy
+                // index landings do not exist — a paste on this
+                // page runs through the face's own service
+                // (deck_bar keys / the clip_paste gate), never
+                // through the fragment landings keyed on the
+                // legacy stack below.
+                if self.index.canonical_workspace {
+                    return None;
+                }
+                match self.index.stack.top() {
+                    IndexFrame::Detail(_) => Some(PasteLanding::IndexDetail),
+                    IndexFrame::Overview(_) => Some(PasteLanding::IndexOverview),
+                }
+            }
             Page::Showroom => {
                 // The 104 slot over a deck owns the surface
                 // (its rail folds back into the deck frame

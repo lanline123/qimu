@@ -423,8 +423,13 @@ impl App {
         }
         // Index-detail entry selection takes the key first:
         // Delete removes the selected entries from the index
-        // (the sdDel slot's precedence, same here).
+        // (the sdDel slot's precedence, same here). Line DF1:
+        // the arm stands down while the canonical index
+        // surface stands — its targets belong to the legacy
+        // detail, which that face replaces; entry deletion
+        // there is the face's own in-face action.
         if self.page == Page::Index
+            && !self.index.canonical_workspace
             && !self.idx_view_switched()
             && !self.idx_entry_targets().is_empty()
         {
@@ -723,6 +728,18 @@ impl App {
             paste_log("paste_key", "pressed; canonical face -> page-ref paste");
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
             self.canonical_paste_key();
+            return;
+        }
+        // Canonical #20 face (line DF1): the canonical index
+        // surface is the index page's default face, so Ctrl+V
+        // there is the face's own service paste against the
+        // one app clipboard (spec SS5) — the fragment dispatch
+        // below keys its index landings on the legacy index
+        // stack and must never fire under this face.
+        if self.page == Page::Index && self.index.canonical_workspace {
+            paste_log("paste_key", "pressed; canonical index face -> service paste");
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            self.canonical_service_paste();
             return;
         }
         paste_log("paste_key", "pressed; all guards clear -> paste_dispatch");

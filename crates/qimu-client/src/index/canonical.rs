@@ -588,7 +588,6 @@ enum CanonicalAction {
     CloseHistory,
     PublishPins(String),
     ClearPins,
-    BackToWall,
 }
 
 impl App {
@@ -674,11 +673,10 @@ impl App {
             self.msg = "已取消剪贴板中的待粘贴内容".to_string();
         }
 
+        // Line DF1: no "back to the legacy wall" exit — this
+        // face IS the index page's wall now; leaving the page
+        // runs through the sidebar like every other page.
         ui.horizontal(|ui| {
-            if text_action(ui, "‹ 返回索引墙", palette_color(ACCENT_DEEP), 13.0) {
-                actions.push(CanonicalAction::BackToWall);
-            }
-            ui.add_space(12.0);
             ui.heading("索引（新基座）");
         });
         ui.separator();
@@ -1576,19 +1574,6 @@ impl App {
     fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, _indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
-                CanonicalAction::BackToWall => {
-                    // Leaving the workspace clears the target
-                    // (spec SS3.5); the clipboard, being app
-                    // level, is not this face's to clear (SS6.1).
-                    self.index.canonical_workspace = false;
-                    self.index.canonical_selected_id = None;
-                    self.index.canonical_history = None;
-                    self.index.canonical_pins_open = false;
-                    self.page_ref.target.leave_workspace();
-                    self.index.canonical_pick_open = false;
-                    self.index.canonical_replace_for = None;
-                    self.index.canonical_version_for = None;
-                }
                 CanonicalAction::SelectIndex(id) => {
                     if self.index.canonical_selected_id.as_deref() != Some(id.as_str()) {
                         self.index.canonical_selected_id = Some(id);
@@ -2068,7 +2053,11 @@ impl App {
             .map(canonical_clip_entry)
     }
 
-    fn canonical_service_paste(&mut self) {
+    /// The face's paste entry point — also the deck bar's
+    /// (line DF1: Ctrl+V and the paste buttons route here
+    /// while this face stands, never to the fragment landings
+    /// keyed on the legacy index stack).
+    pub(crate) fn canonical_service_paste(&mut self) {
         use crate::page_ref_state::ClipPayload;
         let Some(index_id) = self.index.canonical_selected_id.clone() else {
             return;
