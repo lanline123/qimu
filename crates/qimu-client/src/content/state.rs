@@ -105,6 +105,7 @@ pub(crate) struct MergeConfirm {
     pub(crate) simple_number: Option<String>,
 }
 
+#[derive(Default)]
 pub(crate) struct WallState {
     /// The parked merge drop confirmation, if one
     /// stands (see MergeConfirm).
