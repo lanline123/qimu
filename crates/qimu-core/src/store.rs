@@ -2579,6 +2579,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        crate::module_model::install(&conn).map_err(db_err)?;
         // Version-number uniqueness (audit L1), relaxed by
         // the binding same-number ruling (user, 2026-12-03):
         // bound counterpart versions SHARE one number, and a
