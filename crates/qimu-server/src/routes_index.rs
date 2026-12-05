@@ -422,6 +422,7 @@ fn present_showroom_rows(
         items.push(LangSwitchItem {
             version_id: anchor_id.to_string(),
             pages,
+            follow_latest: matches!(e.policy, EntryPolicy::FollowLatest),
         });
         item_rows.push(pos);
     }

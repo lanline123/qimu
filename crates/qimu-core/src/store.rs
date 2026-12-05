@@ -580,6 +580,18 @@ pub struct LangSwitchItem {
     pub version_id: String,
     #[serde(default)]
     pub pages: Option<Vec<String>>,
+    /// Whether the entry this item speaks for follows
+    /// the latest version (pin-by-number model, user
+    /// ruling 2026-12-05 13:51): a follow-latest entry
+    /// presents, in any language, THAT language's own
+    /// newest numbered version of the module — bindings
+    /// neither grant nor gate it, and the counterpart
+    /// walk below never runs for such an item. Callers
+    /// that hold the entry set it; absent / false keeps
+    /// the pinned caliber: the fed version is the
+    /// anchor and only its binding set speaks.
+    #[serde(default)]
+    pub follow_latest: bool,
 }
 
 /// One source page's fate in a language switch: the
@@ -4425,19 +4437,64 @@ impl Store {
                 // exactly as a rendition with no published
                 // version at all does today — never a silent
                 // cross-language landing.
+                //
+                // One caliber with the presentation layer
+                // (pin-by-number model, user ruling
+                // 2026-12-05 13:51): the head is read off
+                // `language_line_head` — the module-wide
+                // (form-scoped) line head the switch
+                // resolution calls for ANY presented
+                // language — with the entry's own language
+                // as the presentation. Home consumers never
+                // see a substitute: the marked fallback to
+                // another language's head is a presentation
+                // act (the switch layer's), and a module
+                // holding nothing in the anchor language
+                // resolves to nothing here, as above.
                 let stamped = lang_code_of(&entry.lang);
                 let anchor = if stamped.is_empty() {
                     self.entry_line_lang(&entry.rendition_id.0)
                 } else {
                     stamped
                 };
-                Ok(surviving.into_iter().find(|v| {
-                    v.status == "normal" && self.binding_lang_of(&v.id) == anchor
-                }))
+                let head = self
+                    .get_rendition(&entry.rendition_id.0)
+                    .ok()
+                    .and_then(|r| {
+                        self.language_line_head(&r.unit_id, &r.form, &anchor)
+                    });
+                Ok(head)
             }
             crate::model::EntryPolicy::Locked { version_id } => {
                 if let Some(v) = surviving.iter().find(|v| v.id == version_id.0) {
                     return Ok(Some(v.clone()));
+                }
+                // Identity fallback (merge model, user
+                // ruling 2026-12-05 01:29 — the as-of
+                // resolver's standing rule, now the current
+                // resolver's too): a pin names a version ID,
+                // and the row may stand outside the entry's
+                // rendition — moved into a twin rendition by
+                // a merge, or named across renditions by a
+                // switched view's quick-strip pick, which
+                // pins the NUMBER the pick stands in (user
+                // ruling 2026-12-05 13:51) and lands on
+                // whichever row of the number's set the user
+                // clicked. While the row itself survives,
+                // the pin resolves to it — never to a
+                // substitute inside a rendition the row no
+                // longer stands in. A trashed row reads as
+                // gone (get_version is trash-blind, so the
+                // overlay is checked explicitly, as the
+                // as-of resolver does), and a recalled row
+                // does not land a pin on the current face —
+                // the as-of face is the one that shows
+                // recalled pins as they were.
+                if let Ok(v) = self.get_version(&version_id.0) {
+                    let trashed = self.trashed_ids("version")?;
+                    if v.status != "recalled" && !trashed.contains(&v.id) {
+                        return Ok(Some(v));
+                    }
                 }
                 // deletion substitution over published versions
                 // only: nearest normal version at or above the

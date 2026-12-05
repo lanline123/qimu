@@ -553,53 +553,27 @@ impl App {
                     self.page = Page::Content;
                 }
                 Some(IndexDetailAction::SwitchVersion(pos, id, semver, is_latest)) => {
-                    // While a switched view stands, the
-                    // quick strip offers the PRESENTED
-                    // line's versions (user ruling
-                    // 2026-12-05 12:43: the switched view
-                    // shows the presented language's pages).
-                    // A pick lands on the base entry only
-                    // when it speaks the entry's own line
-                    // (switched_strip_pick_lands): the
-                    // presented line's latest is
-                    // follow-latest on the base entry, an
-                    // own-line version locks it as usual. A
-                    // historical version of the presented
-                    // line would pin the base entry across
-                    // renditions — resolution only ever
-                    // looks inside the entry's own
-                    // rendition, so the pin would silently
-                    // substitute — refuse it here and name
-                    // the way: 更换版本 walks the entry's
-                    // own line in #31, live while switched.
-                    let lands = if !self.idx_view_switched() {
-                        true
-                    } else {
-                        match self.index.stack.top() {
-                            IndexFrame::Detail(st) => {
-                                let rid = st
-                                    .detail
-                                    .get("resolved_entries")
-                                    .and_then(|r| r.as_array())
-                                    .and_then(|rows| rows.get(pos))
-                                    .and_then(|row| row.get("entry"))
-                                    .map(|e| s(e, "rendition_id"))
-                                    .unwrap_or_default();
-                                let own = st
-                                    .unit_versions
-                                    .get(&rid)
-                                    .map(|v| &v[..])
-                                    .unwrap_or(&[]);
-                                switched_strip_pick_lands(own, &id, is_latest)
-                            }
-                            _ => false,
-                        }
-                    };
-                    if lands {
-                        self.switch_entry_version(pos, &id, &semver, is_latest);
-                    } else {
-                        self.msg = "语言切换查看中：呈现语言的历史版本不能直接钉到原条目，请用「更换版本」选原版本线，或先切回原文".into();
-                    }
+                    // Every strip pick lands, in both views
+                    // (pin-by-number model, user ruling
+                    // 2026-12-05 13:51): the strip in the
+                    // switched view offers the PRESENTED
+                    // line's versions, and picking one pins
+                    // the NUMBER it stands in — the write
+                    // names the picked row itself, and
+                    // resolution reads the pin by identity
+                    // into that number's binding set, so a
+                    // presented line's historical version
+                    // lands exactly like an own-line one.
+                    // The presented line's latest reads as
+                    // follow-latest on the base entry, as
+                    // before. (The refusal this dispatch
+                    // used to arbitrate — a presented-line
+                    // historical pick refused with a way
+                    // out — is retired with the model that
+                    // made the pin cross renditions unsafely:
+                    // resolution no longer looks only inside
+                    // the entry's own rendition.)
+                    self.switch_entry_version(pos, &id, &semver, is_latest);
                 }
                 Some(IndexDetailAction::OpenSnapshot { commit_id, label }) => {
                     let (id, cached) = match self.index.stack.top() {

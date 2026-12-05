@@ -230,7 +230,12 @@ impl App {
     /// omitted = the version's full page order). A row
     /// with no resolved version sends an empty id and
     /// resolves to `unavailable` in the outcome, aligned
-    /// like every other row.
+    /// like every other row. A follow-latest entry flags
+    /// itself (pin-by-number model, user ruling
+    /// 2026-12-05 13:51): its presentation in any
+    /// language is that language's own line head of the
+    /// module, so the resolver must not walk the fed
+    /// version's bindings for it.
     fn lang_switch_items(&self) -> Vec<Value> {
         let detail = match self.index.stack.top() {
             IndexFrame::Detail(d) => &d.detail,
@@ -244,6 +249,14 @@ impl App {
                     .map(|row| {
                         let ver = row.get("resolved").cloned().unwrap_or(Value::Null);
                         let mut item = json!({ "version_id": s(&ver, "id") });
+                        if row
+                            .get("entry")
+                            .and_then(|e| e.get("policy"))
+                            .and_then(|p| p.as_str())
+                            == Some("follow_latest")
+                        {
+                            item["follow_latest"] = json!(true);
+                        }
                         if let Some(slots) = row
                             .get("entry")
                             .and_then(|e| e.get("excerpt_slots"))
@@ -1292,9 +1305,13 @@ impl App {
         // An entry op (user ruling 2026-12-05 12:43): the
         // base is `current_entries` — the original rows —
         // in both views, and the commit passes while
-        // switched. The quick strip's dispatch arbitrates
-        // which picks may reach this seat while switched
-        // (see switched_strip_pick_lands); the #31 swap
+        // switched. A switched strip pick pins the NUMBER
+        // the picked version stands in (user ruling
+        // 2026-12-05 13:51): the write names the picked
+        // row itself, and resolution reads the pin by
+        // identity into the number's binding set, so a
+        // presented line's historical version lands
+        // exactly like an own-line one; the #31 swap
         // session only ever names the entry's own line.
         self.commit_entries_entry_op(es, "切换版本");
     }
@@ -2520,11 +2537,12 @@ impl App {
                         // 12:43): the buttons speak, the
                         // strip speaks, and their commits
                         // land on the original entries
-                        // above. The strip's one unsafe
-                        // pick while switched (a historical
-                        // version of the PRESENTED line) is
-                        // arbitrated at the SwitchVersion
-                        // dispatch, not by greying the card.
+                        // above. A strip pick while
+                        // switched pins the picked
+                        // version's NUMBER (user ruling
+                        // 2026-12-05 13:51) — every
+                        // visible version may be picked,
+                        // no pick is refused.
                         read_only: false,
                         versions: &versions,
                         entries: &entries,

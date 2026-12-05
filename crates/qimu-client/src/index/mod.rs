@@ -1192,28 +1192,6 @@ pub(super) fn entry_removed(entries: &[Value], pos: usize) -> Option<Vec<Value>>
     Some(es)
 }
 
-/// Whether a version quick-strip pick made while a
-/// switched view stands may land on the base entry
-/// (user ruling 2026-12-05 12:43). The strip in the
-/// switched view offers the PRESENTED line's versions;
-/// a pick lands on the base entry only when it speaks
-/// the entry's own line: the presented line's latest
-/// reads as follow-latest on the base entry (a
-/// line-neutral write, always lands), and a historical
-/// pick lands when the version belongs to the entry's
-/// OWN line. A historical pick from the presented line
-/// would pin the base entry across renditions —
-/// resolution only ever looks inside the entry's own
-/// rendition, so the pin would silently substitute —
-/// and is refused at the dispatch instead.
-pub(super) fn switched_strip_pick_lands(
-    own_line: &[Value],
-    version_id: &str,
-    is_latest: bool,
-) -> bool {
-    is_latest || own_line.iter().any(|v| s(v, "id") == version_id)
-}
-
 /// The entry JSON for one picked block, written by both
 /// confirms (create-index submit, insert confirm): the
 /// block's version choice when one exists — its rendition
@@ -1439,25 +1417,6 @@ mod line_narrow_tests {
         assert_eq!(es[0]["unit_id"], serde_json::json!("u_zh"));
         assert_eq!(es[1]["unit_id"], serde_json::json!("u_c"));
         assert!(entry_removed(&base_entries(), 3).is_none());
-    }
-
-    #[test]
-    fn switched_strip_pick_landing_rules() {
-        // The presented line's latest always lands (it
-        // is follow-latest on the base entry); a
-        // historical pick lands only on the entry's own
-        // line; a historical pick from the presented
-        // (counterpart) line is refused — pinning it
-        // would cross renditions and silently
-        // substitute at resolution.
-        let own = vec![
-            serde_json::json!({"id": "zh2", "semver": "2.0.0", "lang": "zh"}),
-            serde_json::json!({"id": "zh1", "semver": "1.0.0", "lang": "zh"}),
-        ];
-        assert!(switched_strip_pick_lands(&own, "en3", true));
-        assert!(switched_strip_pick_lands(&own, "zh1", false));
-        assert!(!switched_strip_pick_lands(&own, "en3", false));
-        assert!(!switched_strip_pick_lands(&own, "gone", false));
     }
 
     #[test]

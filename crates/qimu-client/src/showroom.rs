@@ -833,7 +833,16 @@ pub(super) fn deck_lang_src(
             flat.push((version_id.clone(), slot));
         }
         spans.push((start, slots.len()));
-        items.push(json!({ "version_id": version_id, "pages": ids }));
+        let mut item = json!({ "version_id": version_id, "pages": ids });
+        // A follow-latest entry flags itself, as the
+        // index face's items do (pin-by-number model,
+        // user ruling 2026-12-05 13:51): its presentation
+        // in any language is that language's own line
+        // head of the module, not a bound counterpart.
+        if entry["entry"]["policy"].as_str() == Some("follow_latest") {
+            item["follow_latest"] = json!(true);
+        }
+        items.push(item);
     }
     if flat.len() != pages.len()
         || flat

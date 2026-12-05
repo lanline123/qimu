@@ -1424,6 +1424,133 @@ impl Store {
         Some((home, entry, pairs, uncovered))
     }
 
+    /// The head of ONE language line of a module form
+    /// (pin-by-number model, user ruling 2026-12-05
+    /// 13:51): the newest NUMBERED published version
+    /// whose effective language (`binding_lang_of`) is
+    /// `lang`, among the versions of every rendition of
+    /// the unit carrying `form`. "Newest" is the version
+    /// line's own order — highest number first, the
+    /// newer row on a tie — read off `list_versions`'
+    /// standing order per rendition (its first matching
+    /// candidate is that rendition's head for the
+    /// language) and compared across renditions. Only
+    /// formally published (normal) versions count:
+    /// follow-latest and its presentation follow
+    /// published versions only (audit M2 — the home
+    /// resolver's rule), and a normal version is a
+    /// numbered one by construction. A language the
+    /// module does not hold has no head. This is the
+    /// ONE head function: the home resolver calls it
+    /// with the entry's own language, the switch
+    /// resolution with the presented one.
+    pub fn language_line_head(
+        &self,
+        unit_id: &str,
+        form: &str,
+        lang: &str,
+    ) -> Option<VersionRec> {
+        let renditions = self.list_renditions(unit_id).ok()?;
+        let mut best: Option<VersionRec> = None;
+        for r in &renditions {
+            if r.form != form {
+                continue;
+            }
+            let versions = self.list_versions(&r.id).ok()?;
+            for v in versions {
+                if v.status != "normal" || self.binding_lang_of(&v.id) != lang {
+                    continue;
+                }
+                let better = match &best {
+                    None => true,
+                    Some(b) => {
+                        let sv = crate::semver::SemVer::parse(&v.semver)
+                            .unwrap_or(crate::semver::SemVer::new(0, 0, 0));
+                        let sb = crate::semver::SemVer::parse(&b.semver)
+                            .unwrap_or(crate::semver::SemVer::new(0, 0, 0));
+                        sv > sb || (sv == sb && v.created_ms > b.created_ms)
+                    }
+                };
+                if better {
+                    best = Some(v);
+                }
+                break;
+            }
+        }
+        best
+    }
+
+    /// Every language line head of a module form: one
+    /// (language, head) pair per language the module
+    /// holds a published numbered version in, in
+    /// discovery order. The follow-latest presentation
+    /// ranks this set when the presented language has
+    /// no head of its own.
+    fn language_line_heads(
+        &self,
+        unit_id: &str,
+        form: &str,
+    ) -> Vec<(String, VersionRec)> {
+        let mut langs: Vec<String> = Vec::new();
+        if let Ok(renditions) = self.list_renditions(unit_id) {
+            for r in &renditions {
+                if r.form != form {
+                    continue;
+                }
+                if let Ok(versions) = self.list_versions(&r.id) {
+                    for v in &versions {
+                        if v.status != "normal" {
+                            continue;
+                        }
+                        let lang = self.binding_lang_of(&v.id);
+                        if !lang.is_empty() && !langs.contains(&lang) {
+                            langs.push(lang);
+                        }
+                    }
+                }
+            }
+        }
+        langs
+            .into_iter()
+            .filter_map(|lang| {
+                self.language_line_head(unit_id, form, &lang)
+                    .map(|head| (lang, head))
+            })
+            .collect()
+    }
+
+    /// What a follow-latest entry presents in `target`
+    /// (user ruling 2026-12-05 13:51), read off the
+    /// module's standing line heads: the target
+    /// language's own head, bindings playing no part —
+    /// or, when the module holds no version in the
+    /// target language, the head of the highest-ranked
+    /// language it DOES hold, with the bool saying the
+    /// presentation fell back (the face marks it 缺译).
+    /// The ranking is the base-language order — the one
+    /// standing caliber for missing-translation
+    /// fallback (user ruling 2026-12-05 01:37), shared
+    /// with the binding set's base version so the two
+    /// layers never disagree about what stands in.
+    /// None when the module holds no published numbered
+    /// version at all.
+    fn follow_latest_present(
+        heads: &[(String, VersionRec)],
+        target: &str,
+        order: &[String],
+    ) -> Option<(VersionRec, bool)> {
+        if let Some((_, head)) = heads.iter().find(|(lang, _)| lang == target) {
+            return Some((head.clone(), false));
+        }
+        let mut ranked: Vec<&(String, VersionRec)> = heads.iter().collect();
+        ranked.sort_by(|(la, _), (lb, _)| {
+            let ra = order.iter().position(|c| c == la).unwrap_or(usize::MAX);
+            let rb = order.iter().position(|c| c == lb).unwrap_or(usize::MAX);
+            ra.cmp(&rb).then_with(|| la.cmp(lb))
+        });
+        ranked.first().map(|(_, head)| (head.clone(), true))
+    }
+
     /// Whole-index / whole-showroom language switching
     /// (langswitch line A, user ruling 2026-12-03): resolve
     /// a batch of entry page sets against one target
@@ -1466,6 +1593,18 @@ impl Store {
     /// there is no positional derivation anymore (the
     /// 2026-12-05 set model retired it); the entry-level
     /// base fallback above is the only soft landing.
+    /// An item flagged `follow_latest` never reaches
+    /// that walk (pin-by-number model, user ruling
+    /// 2026-12-05 13:51): a follow-latest entry presents
+    /// the target language's OWN line head of its module
+    /// (see `language_line_head`) — zh head 2.3, en head
+    /// 2.1 and ko head 5.6 standing unbound in one module
+    /// present 2.3 / 2.1 / 5.6 as the presentation
+    /// language moves — and when the module holds no
+    /// version in the target language, the
+    /// highest-ranked head it does hold stands in under
+    /// the missing mark, in the base fallback's result
+    /// shape. Bindings neither grant nor gate any of it.
     /// An entry switches whole or not at all — its switched
     /// form is one Locked entry on the shared home
     /// version — and a page with no counterpart, or whose
@@ -1529,6 +1668,26 @@ impl Store {
                 let member_lang = self.binding_lang_of(&member.id);
                 note_available(&mut available, &member_lang);
             }
+            // A follow-latest item's switchable surface is
+            // wider (pin-by-number model, user ruling
+            // 2026-12-05 13:51): it presents in EVERY
+            // language its module holds a line head in —
+            // bindings neither grant nor gate that — so
+            // every head language joins the union, and the
+            // heads themselves are computed once here for
+            // the presentation branch below.
+            let follow_heads: Vec<(String, VersionRec)> = if item.follow_latest {
+                let heads = self
+                    .get_rendition(&src.rendition_id)
+                    .map(|r| self.language_line_heads(&r.unit_id, &r.form))
+                    .unwrap_or_default();
+                for (lang, _) in &heads {
+                    note_available(&mut available, lang);
+                }
+                heads
+            } else {
+                Vec::new()
+            };
             let page_ids: Vec<String> = item
                 .pages
                 .clone()
@@ -1617,6 +1776,143 @@ impl Store {
                     scattered: false,
                 });
                 continue;
+            }
+            if item.follow_latest {
+                // Follow-latest presentation (pin-by-number
+                // model, user ruling 2026-12-05 13:51):
+                // the entry presents the TARGET language's
+                // own line head of its module — never a
+                // bound counterpart of the home head, and
+                // never gated by bindings at all. The
+                // counterpart walk below is the pinned
+                // caliber and does not run for this item.
+                // Pages map onto the head's pages by
+                // position (the base fallback's shape):
+                // a plain landing leaves the pairs
+                // unmarked; a fallback landing — the
+                // module holds nothing in the target
+                // language, so the highest-ranked head it
+                // does hold stands in — marks every pair,
+                // and the result rides the "missing" state
+                // with the fallback's home, exactly the
+                // binding set's base-fallback shape, so
+                // the faces read both layers identically.
+                let order = self.base_lang_order();
+                match Self::follow_latest_present(&follow_heads, &target, &order) {
+                    Some((head, fell_back)) if head.id != src.id => {
+                        let head_unit = self
+                            .get_rendition(&head.rendition_id)
+                            .map(|r| r.unit_id)
+                            .unwrap_or_default();
+                        let head_pages: Vec<String> =
+                            head.pages.iter().map(|p| p.id.clone()).collect();
+                        let mut pairs: Vec<LangSwitchPair> = Vec::new();
+                        let mut excerpt: Vec<String> = Vec::new();
+                        let mut uncovered: Vec<String> = Vec::new();
+                        for (i, pid) in page_ids.iter().enumerate() {
+                            let to = head_pages
+                                .get(i)
+                                .cloned()
+                                .unwrap_or_default();
+                            if to.is_empty() {
+                                uncovered.push(pid.clone());
+                            } else {
+                                excerpt.push(to.clone());
+                            }
+                            pairs.push(LangSwitchPair {
+                                from_page_id: pid.clone(),
+                                to_page_id: to.clone(),
+                                to_slot: if to.is_empty() {
+                                    -1
+                                } else {
+                                    i as i64
+                                },
+                                marked_missing: fell_back,
+                                backtracked: false,
+                                via_page_id: String::new(),
+                            });
+                        }
+                        let entry = crate::model::IndexEntry {
+                            unit_id: crate::model::Id(head_unit.clone()),
+                            rendition_id: crate::model::Id(
+                                head.rendition_id.clone(),
+                            ),
+                            lang: if fell_back {
+                                self.binding_lang_of(&head.id)
+                            } else {
+                                target.clone()
+                            },
+                            policy: crate::model::EntryPolicy::Locked {
+                                version_id: crate::model::Id(head.id.clone()),
+                            },
+                            locked_semver: Some(head.semver.clone()),
+                            excerpt_slots: Some(excerpt),
+                            provisional: None,
+                        };
+                        let home = PageHome {
+                            unit_id: head_unit,
+                            rendition_id: head.rendition_id.clone(),
+                            version_id: head.id.clone(),
+                            semver: head.semver.clone(),
+                            page_count: head.page_count,
+                        };
+                        if fell_back {
+                            results.push(LangSwitchEntryResult {
+                                state: "missing".into(),
+                                entry: Some(entry),
+                                home: Some(home),
+                                pairs,
+                                missing_pages: uncovered,
+                                scattered: false,
+                            });
+                        } else {
+                            results.push(LangSwitchEntryResult {
+                                state: "bound".into(),
+                                entry: Some(entry),
+                                home: Some(home),
+                                pairs,
+                                missing_pages: Vec::new(),
+                                scattered: false,
+                            });
+                        }
+                        continue;
+                    }
+                    Some((_, true)) => {
+                        // The highest-ranked head the module
+                        // holds IS the fed version itself:
+                        // the entry stands in its own
+                        // language under the mark — a plain
+                        // missing result whose pairs say
+                        // marked, the standing shape for a
+                        // fallback that lands on the source.
+                        let pairs = page_ids
+                            .iter()
+                            .map(|pid| LangSwitchPair {
+                                from_page_id: pid.clone(),
+                                to_page_id: pid.clone(),
+                                to_slot: src
+                                    .pages
+                                    .iter()
+                                    .position(|p| &p.id == pid)
+                                    .map(|n| n as i64)
+                                    .unwrap_or(-1),
+                                marked_missing: true,
+                                backtracked: false,
+                                via_page_id: String::new(),
+                            })
+                            .collect();
+                        results.push(LangSwitchEntryResult {
+                            state: "missing".into(),
+                            entry: None,
+                            home: None,
+                            pairs,
+                            missing_pages: page_ids.clone(),
+                            scattered: false,
+                        });
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let rows = rows_cache.entry(src_unit.clone()).or_insert_with(|| {
                 self.list_related_page_bindings(&src_unit).unwrap_or_default()

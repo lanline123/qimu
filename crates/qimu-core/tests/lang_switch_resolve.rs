@@ -101,6 +101,7 @@ fn item(version_id: &str) -> LangSwitchItem {
     LangSwitchItem {
         version_id: version_id.to_string(),
         pages: None,
+        follow_latest: false,
     }
 }
 
