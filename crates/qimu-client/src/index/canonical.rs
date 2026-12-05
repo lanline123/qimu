@@ -10,9 +10,11 @@
 //! `crate::page_ref_state`（线 S4）的 Target Manager /
 //! SeamAnchor / 粘贴计划类型——互斥枚举、逻辑锚点（列表身份
 //! ＋前后条目 ID）、§3.5 生命周期方法都在该模块，本面不自建
-//! 第二套目标状态。复制/剪切/粘贴的业务执行归统一操作服务
-//! （规范 §十二，另线实现）——执行入口集中在本文件末尾的
-//! 「服务接缝」一节，服务落地后在此替换函数体，UI 调用点不动。
+//! 第二套目标状态。目标与剪贴板的唯一持有者是 App 级
+//! `App::page_ref`（线 L4 挂载）：本面从那里取同一份状态。
+//! 复制/剪切/粘贴的执行实现在本文件末尾一节（线 L4 接通，
+//! 含 §4.5 的（模块，版本）粘贴——用户裁定 2026-12-06
+//! 01:21），UI 调用点全部汇入那三个函数（规范 §8.3）。
 
 use super::*;
 
@@ -83,6 +85,82 @@ pub(super) fn canonical_commit_row(entry: &Value) -> Value {
         "policy_json": s(entry, "policy_json"),
         "entry_json": s(entry, "entry_json"),
     })
+}
+
+/// The clipboard form of one stored entry (line L4): the
+/// whole commit row's fields, so a later paste can rebuild
+/// the row verbatim (a move) or stripped of its identity (a
+/// copy).
+pub(super) fn canonical_clip_entry(entry: &Value) -> crate::page_ref_state::ClipEntry {
+    crate::page_ref_state::ClipEntry {
+        entry_id: canonical_entry_id(entry),
+        module_id: canonical_entry_module_id(entry),
+        version_id: s(entry, "version_id"),
+        language: s(entry, "language"),
+        policy_json: s(entry, "policy_json"),
+        entry_json: s(entry, "entry_json"),
+    }
+}
+
+/// A commit row for a COPIED entry: everything verbatim
+/// except the payload's entry_id, which is removed — an
+/// incoming ID is honoured only when the parent head holds
+/// it, and a copy must be born with a fresh one (line O).
+/// Parse-and-patch, never rebuild (line O's invariant).
+pub(super) fn canonical_copied_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
+    let mut payload: Value =
+        serde_json::from_str(&clip.entry_json).unwrap_or_else(|_| json!({}));
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("entry_id");
+    }
+    json!({
+        "version_id": clip.version_id,
+        "language": clip.language,
+        "policy_json": clip.policy_json,
+        "entry_json": payload.to_string(),
+    })
+}
+
+/// A commit row for a MOVED entry: the stored row verbatim,
+/// entry_id included. Inside the same index the core's
+/// parent-head rule keeps the ID (the entry survives the
+/// move); across indexes the same rule mints a fresh ID
+/// there while the source entry is removed by the follow-up
+/// commit.
+pub(super) fn canonical_moved_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
+    json!({
+        "version_id": clip.version_id,
+        "language": clip.language,
+        "policy_json": clip.policy_json,
+        "entry_json": clip.entry_json,
+    })
+}
+
+/// The commit row a pasted version becomes (ruling
+/// 2026-12-06 01:21): an entry that references the module
+/// and pins the very version that was cut — policy locked,
+/// unconditionally (the pick flow's landing rule does not
+/// apply here; the user named this version). The payload
+/// starts empty; the core stamps module/version/language
+/// and a fresh entry_id into it at commit.
+pub(super) fn canonical_version_paste_row(version_id: &str, language: &str) -> Value {
+    json!({
+        "version_id": version_id,
+        "language": language,
+        "policy_json": "{\"mode\":\"locked\"}",
+        "entry_json": "{}",
+    })
+}
+
+/// Splice `new_rows` into `rows` at `at` (clamped to the
+/// list), preserving the incoming order (SS5.1/SS7.1).
+pub(super) fn canonical_spliced_rows(rows: &[Value], at: usize, new_rows: &[Value]) -> Vec<Value> {
+    let at = at.min(rows.len());
+    let mut out = Vec::with_capacity(rows.len() + new_rows.len());
+    out.extend_from_slice(&rows[..at]);
+    out.extend_from_slice(new_rows);
+    out.extend_from_slice(&rows[at..]);
+    out
 }
 
 /// The policy toggle (rulings 2026-12-05 16:10, 2026-12-06
@@ -356,6 +434,19 @@ impl App {
 
         let mut actions: Vec<CanonicalAction> = Vec::new();
 
+        // Esc cancels the pending clipboard (spec SS4.2/SS4.5:
+        // a cut state — including one that would downgrade at
+        // #20 — is cancelled by Esc and by nothing else).
+        // Overlays own Esc while any is open, so this face only
+        // answers when the overlay stack is empty.
+        if self.overlays.is_empty()
+            && !self.page_ref.clipboard.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.page_ref.clipboard.escape();
+            self.msg = "已取消剪贴板中的待粘贴内容".to_string();
+        }
+
         ui.horizontal(|ui| {
             if text_action(ui, "‹ 返回索引墙", palette_color(ACCENT_DEEP), 13.0) {
                 actions.push(CanonicalAction::BackToWall);
@@ -568,7 +659,7 @@ impl App {
 
         // Target toolbar: the one activation target (spec SS3.2)
         // and the paste entry point (spec SS5).
-        let target_text = match self.index.canonical_target.current() {
+        let target_text = match self.page_ref.target.current() {
             crate::page_ref_state::ActivationTarget::None => "当前目标：无（粘贴将失败）".to_string(),
             crate::page_ref_state::ActivationTarget::Seam(_) => "当前目标：插入缝".to_string(),
             crate::page_ref_state::ActivationTarget::Card(card) => {
@@ -580,7 +671,7 @@ impl App {
             if ui.button("粘贴").clicked() {
                 actions.push(CanonicalAction::Paste);
             }
-            if *self.index.canonical_target.current() != crate::page_ref_state::ActivationTarget::None
+            if *self.page_ref.target.current() != crate::page_ref_state::ActivationTarget::None
                 && ui.button("清除目标").clicked()
             {
                 actions.push(CanonicalAction::ClearTarget);
@@ -625,7 +716,7 @@ impl App {
                     let card = &cards[i];
                     let entry_id = canonical_entry_id(&card.stored);
                     let is_active_card = matches!(
-                        self.index.canonical_target.current(),
+                        self.page_ref.target.current(),
                         crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
                     );
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -711,7 +802,7 @@ impl App {
             after: after.clone(),
         };
         let active = matches!(
-            self.index.canonical_target.current(),
+            self.page_ref.target.current(),
             crate::page_ref_state::ActivationTarget::Seam(current) if *current == anchor
         );
         ui.horizontal(|ui| {
@@ -1112,7 +1203,7 @@ impl App {
                     self.index.canonical_selected_id = None;
                     self.index.canonical_history = None;
                     self.index.canonical_pins_open = false;
-                    self.index.canonical_target.leave_workspace();
+                    self.page_ref.target.leave_workspace();
                     self.index.canonical_pick_open = false;
                     self.index.canonical_replace_for = None;
                     self.index.canonical_version_for = None;
@@ -1120,7 +1211,7 @@ impl App {
                 CanonicalAction::SelectIndex(id) => {
                     if self.index.canonical_selected_id.as_deref() != Some(id.as_str()) {
                         self.index.canonical_selected_id = Some(id);
-                        self.index.canonical_target.leave_workspace();
+                        self.page_ref.target.leave_workspace();
                         self.index.canonical_history = None;
                         self.index.canonical_pins_open = false;
                         self.index.canonical_pick_open = false;
@@ -1139,7 +1230,7 @@ impl App {
                                 self.index.canonical_new_name.clear();
                                 if !id.is_empty() {
                                     self.index.canonical_selected_id = Some(id);
-                                    self.index.canonical_target.leave_workspace();
+                                    self.page_ref.target.leave_workspace();
                                 }
                                 self.msg = "索引已创建".to_string();
                             }
@@ -1170,14 +1261,14 @@ impl App {
                         before,
                         after,
                     };
-                    self.index.canonical_target.activate_seam(anchor);
+                    self.page_ref.target.activate_seam(anchor);
                 }
                 CanonicalAction::ActivateCard(entry_id) => {
                     let list = self.canonical_list_id();
-                    self.index.canonical_target.activate_card(list, entry_id);
+                    self.page_ref.target.activate_card(list, entry_id);
                 }
                 CanonicalAction::ClearTarget => {
-                    self.index.canonical_target.clear();
+                    self.page_ref.target.clear();
                 }
                 CanonicalAction::TogglePolicy(i) => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
@@ -1215,7 +1306,7 @@ impl App {
                     rows.remove(i);
                     if self.canonical_commit_entries(&index_id, rows, "删除条目") {
                         let list = self.canonical_list_id();
-                        self.index.canonical_target.reference_deleted(&list, &removed_id);
+                        self.page_ref.target.reference_deleted(&list, &removed_id);
                     }
                 }
                 CanonicalAction::OpenReplace(entry_id) => {
@@ -1233,7 +1324,7 @@ impl App {
                     self.index.canonical_version_for = None;
                 }
                 CanonicalAction::OpenPick => {
-                    self.index.canonical_target.picker_opened();
+                    self.page_ref.target.picker_opened();
                     self.index.canonical_pick_open = true;
                     self.index.canonical_pick_selection.clear();
                     self.index.canonical_replace_for = None;
@@ -1253,14 +1344,14 @@ impl App {
                 CanonicalAction::CancelPick => {
                     // Cancelling the picker keeps the insertion
                     // position (spec SS3.5).
-                    self.index.canonical_target.picker_cancelled();
+                    self.page_ref.target.picker_cancelled();
                     self.index.canonical_pick_open = false;
                     self.index.canonical_pick_selection.clear();
                 }
                 CanonicalAction::ConfirmPick => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
                     let list_id = self.canonical_list_id();
-                    let anchor = match self.index.canonical_target.current() {
+                    let anchor = match self.page_ref.target.current() {
                         crate::page_ref_state::ActivationTarget::Seam(anchor) if anchor.list == list_id => anchor.clone(),
                         _ => {
                             self.msg = "插入失败：没有激活的插入缝".to_string();
@@ -1332,7 +1423,7 @@ impl App {
                         // insertion position (spec SS3.5).
                         self.index.canonical_pick_open = false;
                         self.index.canonical_pick_selection.clear();
-                        self.index.canonical_target.insert_succeeded();
+                        self.page_ref.target.insert_succeeded();
                         if !skipped.is_empty() {
                             self.msg = format!("已插入 {inserted} 个模块，跳过 {} 个", skipped.len());
                         }
@@ -1436,12 +1527,12 @@ impl App {
                 }
                 CanonicalAction::CopyEntry(entry_id) => {
                     let list = self.canonical_list_id();
-                    self.index.canonical_target.activate_card(list, entry_id);
+                    self.page_ref.target.activate_card(list, entry_id);
                     self.canonical_service_copy();
                 }
                 CanonicalAction::CutEntry(entry_id) => {
                     let list = self.canonical_list_id();
-                    self.index.canonical_target.activate_card(list, entry_id);
+                    self.page_ref.target.activate_card(list, entry_id);
                     self.canonical_service_cut();
                 }
             }
@@ -1450,50 +1541,450 @@ impl App {
 }
 
 // ---------------------------------------------------------------------------
-// SERVICE SEAM — the unified page-reference operation service
-// (spec SS12) is built by a parallel line as a new module:
-// Target Manager / Clipboard Manager / Page Reference Operation
-// Service / Transaction Layer / History Manager. Copy, cut and
-// paste business logic lives there and ONLY there (spec SS8.3:
-// every entry point calls the one service). This face owns the
-// activation-target state semantics above; the three functions
-// below are the single, marked hand-off points. When the
-// service lands, replace their bodies with service calls — the
-// UI call sites do not change. Until then they report the seam
-// honestly and honour the state rules that are already this
-// face's to honour: a paste with no target fails (spec SS5),
-// and an unexecuted paste never consumes the target (SS5.2).
+// Pasteboard execution (spec SS4/SS5/SS7; SS8.3: every entry
+// point funnels into these functions and nowhere else),
+// against the ONE app-level clipboard (App::page_ref, line
+// L4). Three payload kinds arrive (page_ref_state::ClipPayload):
+//   - Versions — the SS4.5 unit as ruled 2026-12-06 01:21 is
+//     (module, version): pasting mints one fixed entry per
+//     version, in selection order, pinned at the cut version.
+//     Versions never leave their module, so a cut pasted here
+//     is executed as a copy and reported as
+//     PasteOutcome::CutDowngradedToIndex: the source stays,
+//     the cut state is NOT consumed, repeat pastes stay
+//     possible, only Esc cancels it.
+//   - Entries — this face's own currency: a copy mints fresh
+//     entries (payload entry_id stripped; the core issues new
+//     IDs, line O); a cut is a true move — within this index
+//     by re-seating the same rows in one commit, across
+//     indexes by committing the target first and the source
+//     removal second (SS7.3: never delete the source before
+//     the target exists).
+//   - PageRefs — page-level content does NOT enter #20 (the
+//     01:21 ruling: pages circulate between page groups
+//     only), so that paste fails with the state untouched.
+// Every failure leaves the target and the clipboard exactly
+// as they were (SS5.2/SS7.3); outcomes are reported through
+// PageRefState::on_paste_outcome so each side consumes by
+// its own table.
 // ---------------------------------------------------------------------------
 
 impl App {
+    /// Copy the active card's entry into the app clipboard
+    /// (SS4.3): the source entry stays; every paste mints a
+    /// fresh entry carrying a fresh ID.
     fn canonical_service_copy(&mut self) {
-        self.msg = "复制待统一操作服务接入（剪贴板为应用级状态，规范 §四）".to_string();
+        let Some(clip) = self.canonical_active_clip_entry() else {
+            self.msg = "复制失败：先点击一张条目卡片".to_string();
+            return;
+        };
+        let list = self.canonical_list_id();
+        self.page_ref.clipboard.set_copy_entries(vec![clip], list);
+        self.msg = "已复制条目：到目标索引激活插入位置后粘贴".to_string();
     }
 
+    /// Cut the active card's entry (SS4.4): registration only —
+    /// the entry leaves its source index in the paste that
+    /// truly moves it, never before.
     fn canonical_service_cut(&mut self) {
-        self.msg = "剪切待统一操作服务接入（剪贴板为应用级状态，规范 §四）".to_string();
+        let Some(clip) = self.canonical_active_clip_entry() else {
+            self.msg = "剪切失败：先点击一张条目卡片".to_string();
+            return;
+        };
+        let list = self.canonical_list_id();
+        self.page_ref.clipboard.set_cut_entries(vec![clip], list);
+        self.msg = "已剪切条目：到目标位置粘贴即完成移动".to_string();
+    }
+
+    /// The stored entry behind the active card, when the
+    /// active target is a card of THIS face's list.
+    fn canonical_active_clip_entry(&mut self) -> Option<crate::page_ref_state::ClipEntry> {
+        let index_id = self.index.canonical_selected_id.clone()?;
+        let list = self.canonical_list_id();
+        let entry_id = match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
+                card.reference_id.clone()
+            }
+            _ => return None,
+        };
+        let (stored, _) = self.canonical_head_entries(&index_id);
+        stored
+            .iter()
+            .find(|e| canonical_entry_id(e) == entry_id)
+            .map(canonical_clip_entry)
     }
 
     fn canonical_service_paste(&mut self) {
-        let Some(index_id) = self.index.canonical_selected_id.clone() else { return };
-        let plan = crate::page_ref_state::resolve_paste_target(
-            self.index.canonical_target.current(),
-            crate::page_ref_state::WorkspaceKind::Index,
-        );
-        if matches!(plan, crate::page_ref_state::PasteTargetPlan::NoTarget) {
-            // Spec SS5, last row: no target, paste fails — never
-            // a default append to the end of the list.
+        use crate::page_ref_state::ClipPayload;
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return;
+        };
+        // Spec SS5, last row: no target, paste fails — never
+        // a default append to the end of the list. A failed
+        // paste consumes nothing on either side (SS5.2).
+        if matches!(
+            self.page_ref.paste_plan(crate::page_ref_state::WorkspaceKind::Index),
+            crate::page_ref_state::PasteTargetPlan::NoTarget
+        ) {
             self.msg = "粘贴失败：没有激活的插入位置或卡片（规范 §五：不默认追加到末尾）".to_string();
             return;
         }
+        let Some(clip) = self.page_ref.clipboard.current().cloned() else {
+            self.msg = "粘贴失败：剪贴板为空".to_string();
+            return;
+        };
         let (stored, _) = self.canonical_head_entries(&index_id);
         let list_id = self.canonical_list_id();
-        match canonical_paste_position(&stored, self.index.canonical_target.current(), &list_id) {
-            None => {
-                self.msg = "粘贴失败：激活目标已失效（规范 §3.4）".to_string();
+        let Some(at) =
+            canonical_paste_position(&stored, self.page_ref.target.current(), &list_id)
+        else {
+            self.msg = "粘贴失败：激活目标已失效（规范 §3.4）".to_string();
+            return;
+        };
+        match &clip.payload {
+            ClipPayload::PageRefs(_) => {
+                self.msg = "粘贴失败：页面引用不能粘贴到索引——跨到 #20 的单位是（模块，版本）（裁定 2026-12-06 01:21）".to_string();
             }
-            Some(_) => {
-                self.msg = "粘贴待统一操作服务接入（目标位置已按规范 §五解析，激活目标保留）".to_string();
+            ClipPayload::Versions(versions) => {
+                self.canonical_paste_versions(&index_id, &stored, at, &clip, versions);
+            }
+            ClipPayload::Entries(entries) => {
+                self.canonical_paste_entries(&index_id, &stored, at, &clip, entries);
+            }
+        }
+    }
+
+    /// SS4.5 paste execution (ruling 2026-12-06 01:21): one
+    /// fixed entry per cut version, in selection order. All
+    /// validation happens before the single commit (SS7.2):
+    /// the module must be new to this index and every version
+    /// an active formal with a language group. An index holds
+    /// a module at most once (the core's commit validation,
+    /// line O), so a payload carrying several versions of its
+    /// one module cannot land as several entries — it fails
+    /// whole, naming the constraint, rather than landing
+    /// partly or silently dropping versions.
+    fn canonical_paste_versions(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        at: usize,
+        clip: &crate::page_ref_state::ClipboardState,
+        versions: &[crate::page_ref_state::ClipVersion],
+    ) {
+        use crate::page_ref_state::{ClipOp, PasteOutcome};
+        let Some(first) = versions.first() else {
+            self.msg = "粘贴失败：剪贴板为空".to_string();
+            return;
+        };
+        let module_id = first.module_id.clone();
+        if versions.iter().any(|v| v.module_id != module_id) {
+            self.msg = "粘贴失败：版本载荷跨越多个模块".to_string();
+            return;
+        }
+        if versions.len() > 1 {
+            self.msg = format!(
+                "粘贴失败：所剪 {} 个版本同属一个模块，而一个索引中同一模块只能有一条条目",
+                versions.len()
+            );
+            return;
+        }
+        if stored.iter().any(|e| canonical_entry_module_id(e) == module_id) {
+            self.msg = "粘贴失败：该模块已在本索引中".to_string();
+            return;
+        }
+        // The version must still be an active formal
+        // (fixed-purity, ruling 2026-12-06 00:12): never a
+        // draft, never one sitting in the recycle bin. The
+        // core re-validates all of this at commit (consumed
+        // versions included); this read also yields the
+        // entry's language.
+        let version_id = first.version_id.clone();
+        let Some(detail) = self
+            .call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+            .ok()
+        else {
+            self.msg = "粘贴失败：所剪版本已不存在".to_string();
+            return;
+        };
+        let version = detail.get("version").cloned().unwrap_or(Value::Null);
+        if s(&version, "id") != version_id || s(&version, "module_id") != module_id {
+            self.msg = "粘贴失败：所剪版本已不存在".to_string();
+            return;
+        }
+        let trashed = version
+            .get("trashed_ms")
+            .is_some_and(|t| !t.is_null());
+        if s(&version, "kind") != "formal" || trashed {
+            self.msg = "粘贴失败：固定条目只能指向活动正式版（草稿与回收站版本不可钉）".to_string();
+            return;
+        }
+        let languages: Vec<String> = detail
+            .get("languages")
+            .and_then(Value::as_array)
+            .map(|ls| {
+                ls.iter()
+                    .map(|l| s(l, "language"))
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let language = if !self.index.canonical_lang.is_empty()
+            && languages.iter().any(|l| l == &self.index.canonical_lang)
+        {
+            self.index.canonical_lang.clone()
+        } else {
+            languages.first().cloned().unwrap_or_default()
+        };
+        if language.is_empty() {
+            self.msg = "粘贴失败：所剪版本没有任何语言页面组".to_string();
+            return;
+        }
+        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        let rows = canonical_spliced_rows(
+            &rows,
+            at,
+            &[canonical_version_paste_row(&version_id, &language)],
+        );
+        if self.canonical_commit_entries(index_id, rows, "粘贴版本为条目") {
+            // Downgrade bookkeeping (SS4.5/SS5.2): a cut
+            // pasted here executed as a copy — reporting
+            // CutDowngradedToIndex is exactly what keeps the
+            // clipboard side from consuming the cut state.
+            let outcome = if clip.op == ClipOp::Cut {
+                PasteOutcome::CutDowngradedToIndex
+            } else {
+                PasteOutcome::CopySucceeded
+            };
+            self.page_ref.on_paste_outcome(outcome);
+            self.msg = if clip.op == ClipOp::Cut {
+                "已粘贴为固定条目（钉在所剪版本）；来源版本保留，剪切状态未消费，可重复粘贴".to_string()
+            } else {
+                "已粘贴为固定条目（钉在所复制版本）".to_string()
+            };
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+        }
+    }
+
+    /// Entry-payload paste execution (line L4). A copy mints
+    /// new entries; a cut is a true move — within this index
+    /// by re-seating the same rows in one commit, across
+    /// indexes by committing the target first and the source
+    /// removal second (SS7.3). Module collisions fail the
+    /// whole paste before any commit (SS7.2, and the core's
+    /// one-module-per-index validation).
+    fn canonical_paste_entries(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        at: usize,
+        clip: &crate::page_ref_state::ClipboardState,
+        entries: &[crate::page_ref_state::ClipEntry],
+    ) {
+        use crate::page_ref_state::{ClipOp, PasteOutcome};
+        if entries.is_empty() {
+            self.msg = "粘贴失败：剪贴板为空".to_string();
+            return;
+        }
+        let stored_modules: Vec<String> =
+            stored.iter().map(canonical_entry_module_id).collect();
+        match clip.op {
+            ClipOp::Copy => {
+                if entries.iter().any(|e| stored_modules.contains(&e.module_id)) {
+                    self.msg = "粘贴失败：所复制条目的模块已在本索引中".to_string();
+                    return;
+                }
+                let new_rows: Vec<Value> =
+                    entries.iter().map(canonical_copied_entry_row).collect();
+                let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                let rows = canonical_spliced_rows(&rows, at, &new_rows);
+                if self.canonical_commit_entries(index_id, rows, "粘贴条目（复制）") {
+                    self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+                    self.msg = format!("已粘贴 {} 条新条目", entries.len());
+                } else {
+                    self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                }
+            }
+            ClipOp::Cut => {
+                if clip.source == self.canonical_list_id() {
+                    self.canonical_move_entries_within(index_id, stored, entries);
+                } else {
+                    self.canonical_move_entries_across(index_id, stored, at, clip, entries);
+                }
+            }
+        }
+    }
+
+    /// A cut pasted back into its own index: the entries are
+    /// re-seated, not recreated — one commit carries the
+    /// whole list with their payloads verbatim, so their IDs
+    /// survive (the core's parent-head rule). The landing
+    /// position resolves against the list WITHOUT the moving
+    /// entries: the seam anchor degrades by the copy rules
+    /// (SS3.4); a card target that is itself moving fails.
+    fn canonical_move_entries_within(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        entries: &[crate::page_ref_state::ClipEntry],
+    ) {
+        use crate::page_ref_state::{ActivationTarget, AnchorResolution, PasteOutcome};
+        let cut_ids: Vec<String> = entries.iter().map(|e| e.entry_id.clone()).collect();
+        // Source verification by ID (SS6.2): every cut entry
+        // must still be in this head; unrelated reordering of
+        // the other entries is irrelevant.
+        let stored_ids: Vec<String> = stored.iter().map(canonical_entry_id).collect();
+        if cut_ids.iter().any(|id| !stored_ids.contains(id)) {
+            self.msg = "粘贴失败：所剪条目已不在本索引中".to_string();
+            return;
+        }
+        let remaining: Vec<Value> = stored
+            .iter()
+            .filter(|e| !cut_ids.contains(&canonical_entry_id(e)))
+            .cloned()
+            .collect();
+        let remaining_ids: Vec<String> =
+            remaining.iter().map(canonical_entry_id).collect();
+        let at = match self.page_ref.target.current() {
+            ActivationTarget::Seam(anchor) => match anchor.resolve_for_copy(&remaining_ids) {
+                AnchorResolution::Exact(at) | AnchorResolution::Degraded(at) => at,
+                AnchorResolution::Invalid => {
+                    self.msg = "粘贴失败：激活目标已失效（规范 §3.4）".to_string();
+                    return;
+                }
+            },
+            ActivationTarget::Card(card) => {
+                match remaining_ids.iter().position(|id| id == &card.reference_id) {
+                    Some(pos) => pos + 1,
+                    None => {
+                        self.msg = "粘贴失败：激活卡片正是所剪条目本身".to_string();
+                        return;
+                    }
+                }
+            }
+            ActivationTarget::None => {
+                self.msg = "粘贴失败：没有激活的插入位置或卡片（规范 §五）".to_string();
+                return;
+            }
+        };
+        let moved: Vec<Value> = entries.iter().map(canonical_moved_entry_row).collect();
+        let rows: Vec<Value> = remaining.iter().map(canonical_commit_row).collect();
+        let rows = canonical_spliced_rows(&rows, at, &moved);
+        if self.canonical_commit_entries(index_id, rows, "移动条目") {
+            self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+            self.msg = format!("已移动 {} 条条目", entries.len());
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+        }
+    }
+
+    /// A cut pasted from another index (or branch): a true
+    /// move across lists. The order follows SS7.3 — the
+    /// target commit lands first; only then is the source
+    /// head rewritten without the moved entries. If the
+    /// source rewrite fails after the target landed, the
+    /// split is reported honestly and the cut state is NOT
+    /// consumed.
+    fn canonical_move_entries_across(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        at: usize,
+        clip: &crate::page_ref_state::ClipboardState,
+        entries: &[crate::page_ref_state::ClipEntry],
+    ) {
+        use crate::page_ref_state::PasteOutcome;
+        // The source list key is "{index_id}#{branch}" (this
+        // face's own ListId shape); anything else is not an
+        // entry source this face can rewrite.
+        let Some((source_index, source_branch)) = clip.source.key.rsplit_once('#') else {
+            self.msg = "粘贴失败：剪切来源不是索引条目列表".to_string();
+            return;
+        };
+        if clip.source.kind != crate::page_ref_state::WorkspaceKind::Index
+            || source_index.is_empty()
+        {
+            self.msg = "粘贴失败：剪切来源不是索引条目列表".to_string();
+            return;
+        }
+        let stored_modules: Vec<String> =
+            stored.iter().map(canonical_entry_module_id).collect();
+        if entries.iter().any(|e| stored_modules.contains(&e.module_id)) {
+            self.msg = "粘贴失败：所剪条目的模块已在本索引中".to_string();
+            return;
+        }
+        // Source verification by ID (SS6.2) against the
+        // source head as it stands NOW.
+        let source_head = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{source_index}/branches/{source_branch}"),
+                None,
+            )
+            .ok();
+        let source_stored = source_head
+            .as_ref()
+            .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let source_ids: Vec<String> =
+            source_stored.iter().map(canonical_entry_id).collect();
+        if entries.iter().any(|e| !source_ids.contains(&e.entry_id)) {
+            self.msg = "粘贴失败：所剪条目已不在来源索引中".to_string();
+            return;
+        }
+        let moved: Vec<Value> = entries.iter().map(canonical_moved_entry_row).collect();
+        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        let rows = canonical_spliced_rows(&rows, at, &moved);
+        if !self.canonical_commit_entries(index_id, rows, "粘贴条目（移动自其他索引）") {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+            return;
+        }
+        // The target exists; now the source removal (SS7.3's
+        // second half), through a branch-explicit commit that
+        // does not depend on this face's current selection.
+        let cut_ids: Vec<String> = entries.iter().map(|e| e.entry_id.clone()).collect();
+        let source_rows: Vec<Value> = source_stored
+            .iter()
+            .filter(|e| !cut_ids.contains(&canonical_entry_id(e)))
+            .map(canonical_commit_row)
+            .collect();
+        if self.canonical_commit_entries_on(
+            source_index,
+            source_branch,
+            source_rows,
+            "移出条目（移动到其他索引）",
+        ) {
+            self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+            self.msg = format!("已移动 {} 条条目到本索引", entries.len());
+        } else {
+            self.msg = "条目已粘贴到本索引，但来源索引的移除失败——剪切状态已保留，请核对来源索引".to_string();
+        }
+    }
+
+    /// A commit on an explicit branch, without this face's
+    /// presentation-language response shaping: the commit
+    /// content is identical (the language field only shapes
+    /// the response's resolved read), so cross-index move
+    /// bookkeeping can write a foreign head without touching
+    /// the face's own branch/language state.
+    fn canonical_commit_entries_on(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+        rows: Vec<Value>,
+        message: &str,
+    ) -> bool {
+        let body = json!({ "message": message, "entries": rows });
+        match self.call_work(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+            Some(body),
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                self.msg = format!("提交失败：{e}");
+                false
             }
         }
     }
@@ -1657,6 +2148,75 @@ mod tests {
         let at_older = canonical_landing_entry(&versions, "v1", "zh").unwrap();
         assert_eq!(s(&at_older, "policy_json"), "{\"mode\":\"locked\"}");
         assert!(canonical_landing_entry(&versions, "v3", "zh").is_none(), "drafts are never a landing (fixed-purity)");
+    }
+
+    #[test]
+    fn version_paste_row_pins_the_cut_version() {
+        // Ruling 2026-12-06 01:21: the entry a version paste
+        // mints references the module and pins the very
+        // version that was cut — locked policy even when the
+        // version happens to be the module's latest (the pick
+        // flow's landing rule does not apply here).
+        let row = canonical_version_paste_row("v-old", "zh");
+        assert_eq!(s(&row, "version_id"), "v-old");
+        assert_eq!(s(&row, "language"), "zh");
+        assert_eq!(s(&row, "policy_json"), "{\"mode\":\"locked\"}");
+        // No identity claimed: the core stamps a fresh
+        // entry_id into the empty payload at commit.
+        assert_eq!(canonical_entry_id(&row), "");
+    }
+
+    #[test]
+    fn copied_entry_row_drops_the_entry_id_but_keeps_the_rest() {
+        // Line L4 + line O: a copy must be born with a fresh
+        // ID, so the payload's entry_id is stripped — by
+        // parse-and-patch, so every other payload field
+        // survives verbatim.
+        let stored = entry("e-stable", "v1", "{\"mode\":\"locked\"}");
+        let clip = canonical_clip_entry(&stored);
+        assert_eq!(clip.entry_id, "e-stable");
+        let row = canonical_copied_entry_row(&clip);
+        assert_eq!(canonical_entry_id(&row), "", "the copy claims no ID");
+        let payload = canonical_entry_payload(&row);
+        assert_eq!(
+            payload.get("module_id").and_then(Value::as_str),
+            Some("m1"),
+            "the patch keeps the payload's other fields"
+        );
+        assert_eq!(
+            payload.get("version_id").and_then(Value::as_str),
+            Some("v1")
+        );
+        assert_eq!(s(&row, "policy_json"), s(&stored, "policy_json"));
+    }
+
+    #[test]
+    fn moved_entry_row_keeps_the_payload_verbatim() {
+        // A move carries the stored row untouched: same-index
+        // moves keep the entry_id by the core's parent-head
+        // rule, and the patch discipline (line O) is what
+        // makes that possible — the payload is never rebuilt.
+        let stored = entry("e-stable", "v1", "{\"mode\":\"latest\"}");
+        let clip = canonical_clip_entry(&stored);
+        let row = canonical_moved_entry_row(&clip);
+        assert_eq!(s(&row, "entry_json"), s(&stored, "entry_json"));
+        assert_eq!(canonical_entry_id(&row), "e-stable");
+    }
+
+    #[test]
+    fn spliced_rows_insert_in_order_at_the_position() {
+        // SS5.1/SS7.1: multi-row pastes land contiguously, in
+        // the incoming (selection) order, at the resolved
+        // position — never re-sorted, never appended by
+        // default.
+        let rows = vec![entry("a", "v1", "{}"), entry("b", "v1", "{}")];
+        let new = vec![entry("x", "v2", "{}"), entry("y", "v2", "{}")];
+        let out = canonical_spliced_rows(&rows, 1, &new);
+        let ids: Vec<String> = out.iter().map(canonical_entry_id).collect();
+        assert_eq!(ids, ["a", "x", "y", "b"]);
+        let out = canonical_spliced_rows(&rows, 99, &new);
+        let ids: Vec<String> = out.iter().map(canonical_entry_id).collect();
+        assert_eq!(ids, ["a", "b", "x", "y"], "the position clamps to the tail");
     }
 
     #[test]

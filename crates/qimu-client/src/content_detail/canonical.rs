@@ -129,6 +129,19 @@ pub(crate) enum CanonicalAct {
     CopyVersion {
         source_id: String,
     },
+    /// Register the marked versions in the app clipboard as
+    /// a copy payload (line L4): (module, version) items in
+    /// mark order — the SS4.5 unit as ruled 2026-12-06 01:21.
+    ClipCopyVersions {
+        version_ids: Vec<String>,
+    },
+    /// The same registration as a cut. Pasting into #20
+    /// still downgrades to a copy (SS4.5: versions never
+    /// leave their module); the registration is all the cut
+    /// ever is on this wall.
+    ClipCutVersions {
+        version_ids: Vec<String>,
+    },
     TrashVersion(String),
     RestoreVersion(String),
     PurgeVersion(String),
@@ -207,6 +220,12 @@ pub(crate) struct CanonicalUnit {
     /// Two-step purge: the trashed version id whose purge is
     /// armed (the next click on it executes).
     pub purge_armed: Option<String>,
+    /// Versions marked for the app clipboard (line L4), in
+    /// click order: the SS4.5 payload's selection. The wall's
+    /// mark toggle writes it, the copy/cut buttons register
+    /// it; the clipboard itself lives on the App (page_ref),
+    /// never here.
+    pub clip_version_selection: Vec<String>,
     pub new_page_title: String,
     pub ref_page_id: String,
     pub new_language: String,
@@ -234,6 +253,7 @@ impl CanonicalUnit {
             page_counts: Vec::new(),
             dialog: None,
             purge_armed: None,
+            clip_version_selection: Vec::new(),
             new_page_title: String::new(),
             ref_page_id: String::new(),
             new_language: String::new(),
@@ -322,6 +342,12 @@ impl CanonicalUnit {
                 self.purge_armed = Some(id.clone());
             }
         }
+        self.clip_version_selection = old
+            .clip_version_selection
+            .iter()
+            .filter(|id| self.versions.iter().any(|v| &v.id == *id))
+            .cloned()
+            .collect();
     }
 }
 
@@ -501,6 +527,7 @@ impl App {
             page_counts: Vec::new(),
             dialog: None,
             purge_armed: None,
+            clip_version_selection: Vec::new(),
             new_page_title: String::new(),
             ref_page_id: String::new(),
             new_language: String::new(),
@@ -726,6 +753,40 @@ impl App {
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(Some(tr("已复制为新草稿").to_string()))
+                }
+                CanonicalAct::ClipCopyVersions { version_ids } => {
+                    let count = version_ids.len();
+                    let versions = version_ids
+                        .iter()
+                        .map(|vid| crate::page_ref_state::ClipVersion {
+                            module_id: unit_id.to_string(),
+                            version_id: vid.clone(),
+                        })
+                        .collect();
+                    let source = crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::UnitDetail,
+                        format!("module:{unit_id}"),
+                    );
+                    self.page_ref.clipboard.set_copy_versions(versions, source);
+                    Ok(Some(format!("已复制 {count} 个版本：粘贴到索引将生成钉住该版本的条目")))
+                }
+                CanonicalAct::ClipCutVersions { version_ids } => {
+                    let count = version_ids.len();
+                    let versions = version_ids
+                        .iter()
+                        .map(|vid| crate::page_ref_state::ClipVersion {
+                            module_id: unit_id.to_string(),
+                            version_id: vid.clone(),
+                        })
+                        .collect();
+                    let source = crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::UnitDetail,
+                        format!("module:{unit_id}"),
+                    );
+                    self.page_ref.clipboard.set_cut_versions(versions, source);
+                    Ok(Some(format!(
+                        "已剪切 {count} 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）"
+                    )))
                 }
                 CanonicalAct::TrashVersion(version_id) => {
                     self.call_work(
@@ -983,6 +1044,17 @@ impl App {
             return;
         }
 
+        // Esc cancels the pending clipboard (spec SS4.2/
+        // SS4.5) — including a version cut registered on this
+        // very wall. Overlays own Esc while any is open.
+        if self.overlays.is_empty()
+            && !self.page_ref.clipboard.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.page_ref.clipboard.escape();
+            self.say("已取消剪贴板中的待粘贴内容");
+        }
+
         let mut dialog_set: Option<CanonicalDialog> = None;
         let mut dialog_clear = false;
 
@@ -992,6 +1064,29 @@ impl App {
             if ui.button(tr("新建草稿")).clicked() {
                 acts.push(CanonicalAct::CreateDraft);
             }
+            // Clipboard registration for the SS4.5 unit
+            // (module, version): mark versions on their rows,
+            // then copy/cut the marked set in mark order.
+            let marked = cu.clip_version_selection.len();
+            if ui
+                .add_enabled(marked > 0, egui::Button::new(tr("复制版本")))
+                .clicked()
+            {
+                acts.push(CanonicalAct::ClipCopyVersions {
+                    version_ids: cu.clip_version_selection.clone(),
+                });
+            }
+            if ui
+                .add_enabled(marked > 0, egui::Button::new(tr("剪切版本")))
+                .clicked()
+            {
+                acts.push(CanonicalAct::ClipCutVersions {
+                    version_ids: cu.clip_version_selection.clone(),
+                });
+            }
+            if marked > 0 {
+                ui.label(format!("{} {marked}", tr("已标记")));
+            }
         });
         ui.add_space(4.0);
         let order: Vec<String> = cu.versions.iter().map(|v| v.id.clone()).collect();
@@ -999,6 +1094,26 @@ impl App {
         for (idx, v) in cu.versions.iter().enumerate() {
             let vid = v.id.clone();
             ui.horizontal(|ui| {
+                // Clipboard mark (line L4): the number is the
+                // version's place in the payload's selection
+                // order (SS7.1) — what you mark is what pastes,
+                // in this order.
+                let mark_pos = cu
+                    .clip_version_selection
+                    .iter()
+                    .position(|x| x == &vid);
+                let mark_label = match mark_pos {
+                    Some(pos) => format!("✓{}", pos + 1),
+                    None => "▢".to_string(),
+                };
+                if ui.button(mark_label).clicked() {
+                    match mark_pos {
+                        Some(pos) => {
+                            cu.clip_version_selection.remove(pos);
+                        }
+                        None => cu.clip_version_selection.push(vid.clone()),
+                    }
+                }
                 let label = if v.id == selected_id {
                     egui::RichText::new(v.label()).strong()
                 } else {

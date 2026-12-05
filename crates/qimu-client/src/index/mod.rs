@@ -61,13 +61,14 @@ pub(super) struct IndexState {
     /// Whether the canonical surface shows the pin board (the
     /// published face) instead of the working face.
     pub(super) canonical_pins_open: bool,
-    /// The face's activation target, held by the shared
-    /// state layer's Target Manager (crate::page_ref_state,
-    /// line S4): one mutex target (spec SS3.2), logical seam
-    /// anchors (SS3.3), the SS3.5 lifecycle in its methods. The
-    /// clipboard is a separate app-level state in the same
-    /// module (SS11) and is not this face's to hold.
-    pub(super) canonical_target: crate::page_ref_state::TargetManager,
+    // The face's activation target and the app clipboard are
+    // NOT held here: both live on the App as the single
+    // page_ref_state::PageRefState (spec SS11; state layer by
+    // line S4, App-level mount by line L4). The target is the
+    // shared Target Manager — one mutex target (SS3.2),
+    // logical seam anchors (SS3.3), the SS3.5 lifecycle in its
+    // methods — and the clipboard is the app-level Clipboard
+    // Manager in the same module.
     /// Whether the seam-initiated module picker is open. Opening
     /// it (the circular + on a seam, spec SS3.1) never clears the
     /// target; cancelling keeps it; a successful insert clears it.
@@ -97,7 +98,6 @@ impl Default for IndexState {
             canonical_new_name: String::new(),
             canonical_history: None,
             canonical_pins_open: false,
-            canonical_target: crate::page_ref_state::TargetManager::new(),
             canonical_pick_open: false,
             canonical_pick_selection: Vec::new(),
             canonical_replace_for: None,

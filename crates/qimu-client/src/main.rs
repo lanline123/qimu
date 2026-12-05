@@ -1023,6 +1023,13 @@ struct App {
     rendering_unit: Option<String>,
     pending_unit_reload: Option<String>,
     index: IndexState,
+    /// 页面引用操作的应用级状态（规范 §十一；线 S4 建状态层、
+    /// 线 L4 挂载）：激活目标（Target Manager）与应用级剪贴板
+    /// （Clipboard Manager）的唯一持有者。各工作面一律从这里
+    /// 取同一份状态，不再各自保存目标或剪贴板——目标的范围是
+    /// 当前工作区、剪贴板的范围是整个应用，两者的生命周期
+    /// 规则都在 page_ref_state 模块内。
+    page_ref: page_ref_state::PageRefState,
     settings: SettingsState,
     /// 媒体压缩页（#107）的全部状态（media_ui.rs）。
     media: MediaState,
@@ -1583,6 +1590,7 @@ impl App {
             rendering_unit: None,
             pending_unit_reload: None,
             index: IndexState::default(),
+            page_ref: page_ref_state::PageRefState::new(),
             settings: SettingsState {
                 grant_subject_type: "dept".into(),
                 grant_capability: "view".into(),

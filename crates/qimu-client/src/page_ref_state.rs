@@ -6,6 +6,13 @@
 //! 归核心操作服务（Page Reference Operation Service），UI 接入归
 //! 各页面线；本模块是它们之间的状态契约。
 //!
+//! 载荷种类（线 L4 扩展）：剪贴板只有一份、管理器只有一个，
+//! 但载荷有三类——页面引用（§四的原形）、索引条目（#20.1.1 的
+//! 条目级复制/剪切）、模块版本（§4.5 经用户 2026-12-06 01:21
+//! 裁定：跨到 #20 的单位是（模块，版本））。Copy/Cut 与载荷种
+//! 类正交：消费规则只看 op 与粘贴结果（§5.2），降级与否由粘
+//! 贴方按目标工作区判定、结果以 `PasteOutcome` 回报。
+//!
 //! 与旧剪贴板域（`crate::clipboard`）的关系：旧域以「片段文件＋
 //! 页面实体 ID＋槽位下标」为货币（App 的 `ppt_clip` / `pending_cut`
 //! / `clip_copy_source`），服务宿主互通与旧模型页搬移；本模块以
@@ -256,6 +263,32 @@ impl TargetManager {
     }
 }
 
+impl ClipboardState {
+    /// 页面引用载荷的只读视图：载荷不是页面引用时为空切片。
+    pub(crate) fn page_items(&self) -> &[ClipItem] {
+        match &self.payload {
+            ClipPayload::PageRefs(items) => items,
+            _ => &[],
+        }
+    }
+
+    /// 索引条目载荷的只读视图：载荷不是条目时为空切片。
+    pub(crate) fn entries(&self) -> &[ClipEntry] {
+        match &self.payload {
+            ClipPayload::Entries(entries) => entries,
+            _ => &[],
+        }
+    }
+
+    /// 版本载荷的只读视图：载荷不是版本时为空切片。
+    pub(crate) fn versions(&self) -> &[ClipVersion] {
+        match &self.payload {
+            ClipPayload::Versions(versions) => versions,
+            _ => &[],
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // Clipboard Manager（§四、§十二.2）
 // ---------------------------------------------------------------------
@@ -276,13 +309,57 @@ pub(crate) struct ClipItem {
     pub page_id: String,
 }
 
+/// 剪贴板中的一条索引条目（线 L4）：#20.1.1 条目级复制/剪切
+/// 的载荷。保存的是存储条目的完整提交行字段——粘贴时按落点
+/// 规则加工：复制剥掉 payload 里的 entry_id（核心为新条目铸
+/// 新 ID，线 O 纪律）；剪切移动原样携带（同一索引内移动时，
+/// ID 由核心按「父头部含有才保留」规则存续；跨索引移动时在
+/// 目标索引铸新 ID、来源条目随即移除）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ClipEntry {
+    /// 来源索引中这条条目的稳定 ID（线 O）。
+    pub entry_id: String,
+    pub module_id: String,
+    pub version_id: String,
+    pub language: String,
+    pub policy_json: String,
+    /// 存储条目的 payload 原文（entry_id 在其中）。
+    pub entry_json: String,
+}
+
+/// 剪贴板中的一条版本载荷（线 L4，§4.5 经用户 2026-12-06
+/// 01:21 裁定）：跨到 #20 的剪切/粘贴单位是（模块，版本）。
+/// 一个载荷内的版本同属一个模块（来源面是某模块的 #31 版本
+/// 墙），版本 ID 按用户选择顺序排列（§7.1）；粘到 #20.1.1 时
+/// 逐版本生成条目——先引用模块、再引用对应版本，fixed 钉在
+/// 所剪版本。版本永不离开所属模块：这种粘贴对 Cut 也只按复
+/// 制执行（降级），不删来源、不消费剪切状态。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct ClipVersion {
+    pub module_id: String,
+    pub version_id: String,
+}
+
+/// 剪贴板载荷（线 L4）：一份剪贴板只有一类载荷。Copy/Cut
+/// （`ClipboardState::op`）与载荷类别正交，消费规则（§5.2）
+/// 只看 op 与粘贴结果，不看载荷类别。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum ClipPayload {
+    /// 页面引用（§4.1 的原形）：（引用 ID, 实体 ID），选择顺序。
+    PageRefs(Vec<ClipItem>),
+    /// 索引条目（线 L4）：存储条目的提交行，选择顺序。
+    Entries(Vec<ClipEntry>),
+    /// 模块版本（线 L4，§4.5 裁定口径）：（模块，版本），选择顺序。
+    Versions(Vec<ClipVersion>),
+}
+
 /// 应用级单份剪贴板内容（§4.1）。始终至多一份：新复制/新剪切
 /// 整体替换旧内容（§4.2），不维护多个队列。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct ClipboardState {
     pub op: ClipOp,
-    /// 按用户选择顺序的条目（§7.1）。
-    pub items: Vec<ClipItem>,
+    /// 载荷，按用户选择顺序（§7.1）。
+    pub payload: ClipPayload,
     /// 来源列表及工作区身份（§4.1）：跨工作区粘贴时来源由此
     /// 定位，不依赖任何数组下标（§6.2）。
     pub source: ListId,
@@ -313,14 +390,20 @@ impl ClipboardManager {
         self.state.is_none()
     }
 
+    /// 整体替换的唯一入口（§4.2）：任何新复制/新剪切——不论
+    /// 载荷类别——都经这里成为唯一一份剪贴板。
+    fn set(&mut self, op: ClipOp, payload: ClipPayload, source: ListId, verify_refs: Vec<String>) {
+        self.state = Some(ClipboardState {
+            op,
+            payload,
+            source,
+            verify_refs,
+        });
+    }
+
     /// 新复制：整体替换旧复制或旧剪切（§4.2）。
     pub(crate) fn set_copy(&mut self, items: Vec<ClipItem>, source: ListId) {
-        self.state = Some(ClipboardState {
-            op: ClipOp::Copy,
-            items,
-            source,
-            verify_refs: Vec::new(),
-        });
+        self.set(ClipOp::Copy, ClipPayload::PageRefs(items), source, Vec::new());
     }
 
     /// 新剪切：整体替换旧复制或旧剪切（§4.2），并登记来源验证
@@ -328,12 +411,32 @@ impl ClipboardManager {
     /// 真正移动在粘贴提交成功后才发生（§4.4/§7.3）。
     pub(crate) fn set_cut(&mut self, items: Vec<ClipItem>, source: ListId) {
         let verify_refs = items.iter().map(|i| i.reference_id.clone()).collect();
-        self.state = Some(ClipboardState {
-            op: ClipOp::Cut,
-            items,
-            source,
-            verify_refs,
-        });
+        self.set(ClipOp::Cut, ClipPayload::PageRefs(items), source, verify_refs);
+    }
+
+    /// 条目复制（线 L4）：整体替换，载荷是存储条目的提交行。
+    pub(crate) fn set_copy_entries(&mut self, entries: Vec<ClipEntry>, source: ListId) {
+        self.set(ClipOp::Copy, ClipPayload::Entries(entries), source, Vec::new());
+    }
+
+    /// 条目剪切（线 L4）：整体替换，来源验证快照＝被剪条目的
+    /// entry_id 集（§6.2：粘贴前按 ID 核对仍在来源索引头部）。
+    pub(crate) fn set_cut_entries(&mut self, entries: Vec<ClipEntry>, source: ListId) {
+        let verify_refs = entries.iter().map(|e| e.entry_id.clone()).collect();
+        self.set(ClipOp::Cut, ClipPayload::Entries(entries), source, verify_refs);
+    }
+
+    /// 版本复制（线 L4）：整体替换，载荷是（模块，版本）列表。
+    pub(crate) fn set_copy_versions(&mut self, versions: Vec<ClipVersion>, source: ListId) {
+        self.set(ClipOp::Copy, ClipPayload::Versions(versions), source, Vec::new());
+    }
+
+    /// 版本剪切（线 L4）：整体替换，来源验证快照＝被剪版本 ID
+    /// 集。登记语义同 §4.4：版本此刻不删、不离开模块；粘到
+    /// #20 时按 §4.5 降级为复制（见 `PasteOutcome` 的消费表）。
+    pub(crate) fn set_cut_versions(&mut self, versions: Vec<ClipVersion>, source: ListId) {
+        let verify_refs = versions.iter().map(|v| v.version_id.clone()).collect();
+        self.set(ClipOp::Cut, ClipPayload::Versions(versions), source, verify_refs);
     }
 
     /// Esc：清除当前待处理剪贴板（§4.2/§4.5——降级到 #20 的待
@@ -581,10 +684,10 @@ mod tests {
         let mut c = ClipboardManager::new();
         c.set_copy(items(&["a", "b", "c"]), list(WorkspaceKind::ContentWall, "wall:30"));
         let st = c.current().expect("clipboard set");
-        let order: Vec<&str> = st.items.iter().map(|i| i.reference_id.as_str()).collect();
+        let order: Vec<&str> = st.page_items().iter().map(|i| i.reference_id.as_str()).collect();
         assert_eq!(order, ["a", "b", "c"]);
         // 实体 ID 与引用 ID 成对保存（粘贴指向原实体，不复制实体）。
-        assert_eq!(st.items[0].page_id, "page-of-a");
+        assert_eq!(st.page_items()[0].page_id, "page-of-a");
     }
 
     // ---- §十四 E：跨到 #20 ----
@@ -638,8 +741,8 @@ mod tests {
         c.set_copy(items(&["r8"]), src.clone());
         let st = c.current().expect("replaced");
         assert_eq!(st.op, ClipOp::Copy);
-        assert_eq!(st.items.len(), 1);
-        assert_eq!(st.items[0].reference_id, "r8");
+        assert_eq!(st.page_items().len(), 1);
+        assert_eq!(st.page_items()[0].reference_id, "r8");
         assert!(st.verify_refs.is_empty(), "copy carries no source verification");
         // 剪切登记时快照＝被剪引用 ID 集（§6.2 按 ID 验证）。
         let mut c = ClipboardManager::new();
@@ -673,6 +776,114 @@ mod tests {
         // 表头/表尾边界缝。
         assert_eq!(seam(None, Some("r1")).resolve_for_cut(&cur), AnchorResolution::Exact(0));
         assert_eq!(seam(Some("r3"), None).resolve_for_cut(&cur), AnchorResolution::Exact(3));
+    }
+
+    // ---- 线 L4：条目/版本载荷（§4.5 裁定口径） ----
+
+    fn clip_entries(ids: &[&str]) -> Vec<ClipEntry> {
+        ids.iter()
+            .map(|id| ClipEntry {
+                entry_id: (*id).to_string(),
+                module_id: format!("module-of-{id}"),
+                version_id: format!("version-of-{id}"),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"locked\"}".to_string(),
+                entry_json: format!("{{\"entry_id\":\"{id}\"}}"),
+            })
+            .collect()
+    }
+
+    fn clip_versions(module: &str, ids: &[&str]) -> Vec<ClipVersion> {
+        ids.iter()
+            .map(|id| ClipVersion {
+                module_id: module.to_string(),
+                version_id: (*id).to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn version_payload_keeps_selection_order_source_and_verify_snapshot() {
+        // §7.1 + §4.4：版本载荷按选择顺序原样保存（不按版本墙
+        // 顺序重排），来源面与验证快照一并登记。
+        let mut c = ClipboardManager::new();
+        let src = list(WorkspaceKind::UnitDetail, "module:m1");
+        c.set_cut_versions(clip_versions("m1", &["v3", "v1"]), src.clone());
+        let st = c.current().expect("clipboard set");
+        assert_eq!(st.op, ClipOp::Cut);
+        assert_eq!(st.source, src);
+        let got: Vec<(&str, &str)> = st
+            .versions()
+            .iter()
+            .map(|v| (v.module_id.as_str(), v.version_id.as_str()))
+            .collect();
+        assert_eq!(got, [("m1", "v3"), ("m1", "v1")]);
+        assert_eq!(st.verify_refs, ids(&["v3", "v1"]));
+        assert!(st.page_items().is_empty(), "one clipboard, one payload kind");
+        assert!(st.entries().is_empty());
+    }
+
+    #[test]
+    fn version_cut_pasted_to_index_is_not_consumed_and_only_escape_cancels() {
+        // §4.5 全行（状态侧）：降级粘贴成功不消费剪切状态、可
+        // 重复粘贴、只有 Esc 取消待剪切状态。
+        let mut s = PageRefState::new();
+        s.clipboard.set_cut_versions(
+            clip_versions("m1", &["v2"]),
+            list(WorkspaceKind::UnitDetail, "module:m1"),
+        );
+        s.target.activate_seam(seam(None, Some("x1")));
+        match s.paste_plan(WorkspaceKind::Index) {
+            PasteTargetPlan::AtSeam { downgrade, .. } => assert!(downgrade),
+            other => panic!("expected AtSeam, got {other:?}"),
+        }
+        s.on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
+        // 目标被消费（§5.2），剪切状态保留——同一载荷可再粘。
+        assert_eq!(s.target.current(), &ActivationTarget::None);
+        let st = s.clipboard.current().expect("downgraded cut survives");
+        assert_eq!(st.op, ClipOp::Cut);
+        assert_eq!(st.versions().len(), 1);
+        s.target.activate_card(list(WorkspaceKind::Index, "idx:1"), "x7");
+        s.on_paste_outcome(PasteOutcome::CutDowngradedToIndex);
+        assert!(s.clipboard.current().is_some(), "repeat paste stays possible");
+        s.clipboard.escape();
+        assert!(s.clipboard.is_empty(), "Esc is the only cancel");
+    }
+
+    #[test]
+    fn entry_payload_consumption_follows_the_same_table() {
+        // 条目载荷与页面引用载荷共用消费表（§5.2）：复制成功
+        // 保留、真正移动成功消费、失败保留。
+        let src = list(WorkspaceKind::Index, "idx:1#main");
+        let mut c = ClipboardManager::new();
+        c.set_copy_entries(clip_entries(&["e1"]), src.clone());
+        c.on_paste_outcome(PasteOutcome::CopySucceeded);
+        assert!(c.current().is_some());
+        let mut c = ClipboardManager::new();
+        c.set_cut_entries(clip_entries(&["e1", "e2"]), src.clone());
+        let st = c.current().expect("cut set");
+        assert_eq!(st.verify_refs, ids(&["e1", "e2"]), "cut verifies by entry_id");
+        c.on_paste_outcome(PasteOutcome::Failed);
+        assert!(c.current().is_some());
+        c.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+        assert!(c.current().is_none(), "a true entry move consumes the cut");
+    }
+
+    #[test]
+    fn a_new_operation_replaces_the_payload_kind_too() {
+        // §4.2：始终只有一份剪贴板——新操作连载荷类别一起替换，
+        // 不留上一类的残骸。
+        let mut c = ClipboardManager::new();
+        c.set_copy(items(&["r1"]), list(WorkspaceKind::ContentWall, "wall:30"));
+        c.set_cut_versions(
+            clip_versions("m9", &["v1"]),
+            list(WorkspaceKind::UnitDetail, "module:m9"),
+        );
+        let st = c.current().expect("replaced");
+        assert_eq!(st.op, ClipOp::Cut);
+        assert!(st.page_items().is_empty());
+        assert_eq!(st.versions().len(), 1);
+        assert_eq!(st.versions()[0].module_id, "m9");
     }
 
     // ---- §十一：状态隔离 ----
