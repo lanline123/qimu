@@ -156,8 +156,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             CHECK((kind='draft' AND number IS NULL) OR
                   (kind='formal' AND number IS NOT NULL AND length(number)>0))
          );
-         CREATE UNIQUE INDEX IF NOT EXISTS module_versions_formal_number
-            ON module_versions(module_id, number) WHERE kind='formal';
+         CREATE INDEX IF NOT EXISTS module_versions_formal_number
+             ON module_versions(module_id, number) WHERE kind='formal';
          CREATE INDEX IF NOT EXISTS module_versions_module
             ON module_versions(module_id, position, created_ms);
          CREATE TABLE IF NOT EXISTS module_version_consumptions (
@@ -168,6 +168,28 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE INDEX IF NOT EXISTS module_version_consumptions_survivor
             ON module_version_consumptions(survivor_version_id);
+         CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_insert
+         BEFORE INSERT ON module_versions
+         WHEN NEW.kind='formal'
+           AND EXISTS (
+             SELECT 1 FROM module_versions v
+             WHERE v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
+               AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+           )
+         BEGIN
+           SELECT RAISE(ABORT,'formal version number already in use');
+         END;
+         CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_update
+         BEFORE UPDATE OF module_id,kind,number ON module_versions
+         WHEN NEW.kind='formal'
+           AND EXISTS (
+             SELECT 1 FROM module_versions v
+             WHERE v.id<>NEW.id AND v.module_id=NEW.module_id AND v.number=NEW.number AND v.kind='formal'
+               AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
+           )
+         BEGIN
+           SELECT RAISE(ABORT,'formal version number already in use');
+         END;
          CREATE TABLE IF NOT EXISTS module_language_contents (
             id TEXT PRIMARY KEY,
             version_id TEXT NOT NULL REFERENCES module_versions(id) ON DELETE CASCADE,
