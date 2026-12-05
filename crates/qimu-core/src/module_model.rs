@@ -1534,6 +1534,30 @@ mod tests {
     }
 
     #[test]
+    fn version_reordering_keeps_identity_and_only_formal_moves_bump_numbers() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let d1=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let formal1=formalize_version(&mut conn,&d1.id,Increment::Patch).unwrap();
+        let d2=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let formal2=formalize_version(&mut conn,&d2.id,Increment::Patch).unwrap();
+        let before_id=formal1.id.clone();
+        let order=vec![formal2.id.clone(),formal1.id.clone()];
+        let moved=reorder_versions(&mut conn,"m",&formal1.id,&order,Some(Increment::Minor)).unwrap();
+        assert_eq!(moved.id,before_id,"moving a formal version must preserve its internal ID");
+        assert_eq!(moved.number.as_deref(),Some("1.1.0"));
+        let listed=list_versions(&conn,"m").unwrap();
+        assert_eq!(listed.iter().map(|v|v.id.as_str()).collect::<Vec<_>>(),vec![formal2.id.as_str(),formal1.id.as_str()]);
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let draft_order=vec![draft.id.clone(),formal2.id.clone(),formal1.id.clone()];
+        let moved_draft=reorder_versions(&mut conn,"m",&draft.id,&draft_order,None).unwrap();
+        assert_eq!(moved_draft.kind,VersionKind::Draft);
+        assert_eq!(moved_draft.number,None);
+        assert!(reorder_versions(&mut conn,"m",&draft.id,&draft_order,Some(Increment::Patch)).is_err());
+    }
+
+    #[test]
     fn consumed_formal_version_releases_number_for_generated_reuse() {
         let mut conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
