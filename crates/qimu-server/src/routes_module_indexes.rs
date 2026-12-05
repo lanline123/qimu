@@ -25,14 +25,10 @@ pub(crate) struct ModuleIndexBranchReq {
 
 #[derive(Deserialize)]
 pub(crate) struct ModuleIndexCommitReq {
-    #[serde(default = "default_main_branch")]
-    branch: String,
     #[serde(default)]
     message: String,
     entries: Vec<ModuleIndexEntry>,
 }
-
-fn default_main_branch() -> String { "main".into() }
 
 fn module_index_for_access(
     st: &St,
@@ -137,8 +133,11 @@ pub(crate) async fn get_module_index_branch_v2(
     let user = auth(&st, &headers)?;
     module_index_for_access(&st, &user, &index_id, "read")?;
     let store = st.store.lock().unwrap();
-    let head = store.get_module_index_branch_head(&index_id, &branch).map_err(bad)?
-        .ok_or_else(not_found)?;
+    let branches = store.list_module_index_branches(&index_id).map_err(bad)?;
+    if !branches.iter().any(|(name, _)| name == &branch) {
+        return Err(not_found());
+    }
+    let head = store.get_module_index_branch_head(&index_id, &branch).map_err(bad)?;
     let Some(commit_id) = head else {
         return Ok(Json(json!({ "branch": branch, "head": null, "entries": [] })));
     };
