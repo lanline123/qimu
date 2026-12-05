@@ -2009,7 +2009,7 @@ impl crate::store::Store {
         title: &str,
         description: &str,
     ) -> Result<Page, String> {
-        module_model::append_imported_page(
+        append_imported_page(
             &mut self.conn, version_id, language, page_id, content_hash, title, description
         ).map_err(db_err)
     }
