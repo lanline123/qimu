@@ -234,7 +234,7 @@ pub(super) fn dispatch(
                     None => Ok(json!({ "branch": branch, "head": null, "entries": [] })),
                     Some(commit_id) => {
                         let commit = store.get_module_index_commit(&commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
-                        let entries = store.read_module_index_entries(&commit_id)?;
+                        let entries = store.read_module_index_entries_resolved(&commit_id)?;
                         Ok(json!({ "branch": branch, "head": commit, "entries": entries }))
                     }
                 }
@@ -255,14 +255,14 @@ pub(super) fn dispatch(
                 let mut store = local.store.lock().unwrap();
                 let commit_id = store.commit_module_index_entries(index_id, branch, &local.owner.display_name, message, &entries)?;
                 let commit = store.get_module_index_commit(&commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
-                let entries = store.read_module_index_entries(&commit_id)?;
+                let entries = store.read_module_index_entries_resolved(&commit_id)?;
                 Ok(json!({ "commit": commit, "entries": entries }))
             }
             ("GET", ["v1", "module-indexes", index_id, "commits", commit_id]) => {
                 let store = local.store.lock().unwrap();
                 let commit = store.get_module_index_commit(commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
                 if commit.index_id != *index_id { return Err("提交不存在".into()); }
-                let entries = store.read_module_index_entries(commit_id)?;
+                let entries = store.read_module_index_entries_resolved(commit_id)?;
                 Ok(json!({ "commit": commit, "entries": entries }))
             }
             _ => Err("__NO_ROUTE__".into()),
@@ -530,6 +530,64 @@ mod tests {
         let direct = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=ja", json!({}));
         assert_eq!(direct["language"], "ja");
         assert_eq!(direct["fallback"], false);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_index_reads_resolve_latest_and_consumed_versions() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Resolution module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+
+        let draft_a = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_b = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
+            "increment":"patch"
+        }))["version"].clone();
+        assert_eq!(formal_a["number"], "1.0.0");
+        assert_eq!(formal_b["number"], "1.0.1");
+        for version in [&formal_a, &formal_b] {
+            call(&local, "POST", &["v1","module-versions",version["id"].as_str().unwrap(),"languages"], "", json!({"language":"en"}));
+        }
+
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Resolution index","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap();
+        let commit = call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
+            "message":"first","entries":[
+                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"},
+                {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
+            ]
+        }));
+        let commit_id = commit["commit"]["id"].as_str().unwrap().to_string();
+
+        // Follow-latest resolves to the greatest active formal number
+        // (1.0.1); the locked entry still points at its own version.
+        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+        assert_eq!(head["entries"][0]["version_id"], formal_b["id"]);
+        assert_eq!(head["entries"][1]["version_id"], formal_b["id"]);
+
+        // Consume 1.0.1 into the 1.0.0 subject. Both the branch head and
+        // the historical commit now resolve every entry to the survivor
+        // through the API; no stored reference is left unresolvable.
+        call(&local, "POST", &["v1","module-versions","merge"], "", json!({
+            "subject_version_id":formal_a["id"],"consumed_version_ids":[formal_b["id"]]
+        }));
+        let head_after = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+        assert_eq!(head_after["entries"][0]["version_id"], formal_a["id"]);
+        assert_eq!(head_after["entries"][1]["version_id"], formal_a["id"]);
+        let historical = call(&local, "GET", &["v1","module-indexes",index_id,"commits",&commit_id], "", json!({}));
+        assert_eq!(historical["entries"][0]["version_id"], formal_a["id"]);
+        assert_eq!(historical["entries"][1]["version_id"], formal_a["id"]);
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

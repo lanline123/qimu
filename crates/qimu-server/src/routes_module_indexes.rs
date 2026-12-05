@@ -142,7 +142,7 @@ pub(crate) async fn get_module_index_branch_v2(
         return Ok(Json(json!({ "branch": branch, "head": null, "entries": [] })));
     };
     let commit = store.get_module_index_commit(&commit_id).map_err(bad)?.ok_or_else(not_found)?;
-    let entries = store.read_module_index_entries(&commit_id).map_err(bad)?;
+    let entries = store.read_module_index_entries_resolved(&commit_id).map_err(bad)?;
     Ok(Json(json!({ "branch": branch, "head": commit, "entries": entries })))
 }
 
@@ -180,7 +180,7 @@ pub(crate) async fn commit_module_index_branch_v2(
         .map_err(bad)?;
     let store = st.store.lock().unwrap();
     let commit = store.get_module_index_commit(&commit_id).map_err(bad)?.ok_or_else(not_found)?;
-    let entries = store.read_module_index_entries(&commit_id).map_err(bad)?;
+    let entries = store.read_module_index_entries_resolved(&commit_id).map_err(bad)?;
     Ok(Json(json!({ "commit": commit, "entries": entries })))
 }
 
@@ -194,6 +194,6 @@ pub(crate) async fn get_module_index_commit_v2(
     let store = st.store.lock().unwrap();
     let commit = store.get_module_index_commit(&commit_id).map_err(bad)?.ok_or_else(not_found)?;
     if commit.index_id != index_id { return Err(not_found()); }
-    let entries = store.read_module_index_entries(&commit_id).map_err(bad)?;
+    let entries = store.read_module_index_entries_resolved(&commit_id).map_err(bad)?;
     Ok(Json(json!({ "commit": commit, "entries": entries })))
 }
