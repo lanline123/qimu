@@ -78,6 +78,9 @@ pub(crate) struct CanonicalPage {
     pub content_hash: String,
     pub title: String,
     pub description: String,
+    /// Speaker notes (讲稿) on the entity's canonical content
+    /// record, as the pages read carried them (line N1).
+    pub notes_text: String,
     /// Live references across all modules and versions —
     /// the §6.3 shared-edit notice reads this.
     pub reference_count: i64,
@@ -177,12 +180,14 @@ pub(crate) enum CanonicalAct {
         content_hash: String,
         title: String,
         description: String,
+        notes_text: String,
     },
     ReplacePageContent {
         page_id: String,
         data_base64: String,
         title: String,
         description: String,
+        notes_text: String,
     },
 }
 
@@ -231,6 +236,7 @@ pub(crate) struct CanonicalUnit {
     pub new_language: String,
     pub edit_title: String,
     pub edit_desc: String,
+    pub edit_notes: String,
     /// Byte size of the edited page's canonical content, as
     /// read through the content route when the editor opened
     /// (None until that read lands).
@@ -259,6 +265,7 @@ impl CanonicalUnit {
             new_language: String::new(),
             edit_title: String::new(),
             edit_desc: String::new(),
+            edit_notes: String::new(),
             edit_content_size: None,
         }
     }
@@ -327,6 +334,7 @@ impl CanonicalUnit {
                 if self.pages.iter().any(|p| &p.id == page_id) {
                     self.edit_title = old.edit_title.clone();
                     self.edit_desc = old.edit_desc.clone();
+                    self.edit_notes = old.edit_notes.clone();
                     self.edit_content_size = old.edit_content_size;
                     Some(CanonicalDialog::EditPage {
                         page_id: page_id.clone(),
@@ -411,6 +419,7 @@ pub(crate) fn canonical_pages_from(
             content_hash: s(p, "content_hash"),
             title: s(p, "title"),
             description: s(p, "description"),
+            notes_text: s(p, "notes_text"),
             reference_count: i(p, "reference_count"),
         })
         .collect();
@@ -533,6 +542,7 @@ impl App {
             new_language: String::new(),
             edit_title: String::new(),
             edit_desc: String::new(),
+            edit_notes: String::new(),
             edit_content_size: None,
         };
         if let Some(old) = keep {
@@ -947,6 +957,7 @@ impl App {
                         {
                             cu.edit_title = page.title.clone();
                             cu.edit_desc = page.description.clone();
+                            cu.edit_notes = page.notes_text.clone();
                             cu.edit_content_size = Some(size);
                             cu.dialog = Some(CanonicalDialog::EditPage { page_id });
                         }
@@ -958,6 +969,7 @@ impl App {
                     content_hash,
                     title,
                     description,
+                    notes_text,
                 } => {
                     self.call_work(
                         "PUT",
@@ -966,6 +978,7 @@ impl App {
                             "content_hash": content_hash,
                             "title": title,
                             "description": description,
+                            "notes_text": notes_text,
                         })),
                     )
                     .map_err(|e| e.to_string())?;
@@ -976,6 +989,7 @@ impl App {
                     data_base64,
                     title,
                     description,
+                    notes_text,
                 } => {
                     self.call_work(
                         "PUT",
@@ -985,6 +999,7 @@ impl App {
                             "fingerprint": "",
                             "title": title,
                             "description": description,
+                            "notes_text": notes_text,
                         })),
                     )
                     .map_err(|e| e.to_string())?;
@@ -1509,6 +1524,12 @@ impl App {
                                 .desired_width(240.0),
                         );
                     });
+                    ui.label(tr("讲稿"));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut cu.edit_notes)
+                            .desired_width(360.0)
+                            .desired_rows(4),
+                    );
                     ui.horizontal(|ui| {
                         if ui.button(tr("保存信息")).clicked() {
                             acts.push(CanonicalAct::SavePageMeta {
@@ -1516,6 +1537,7 @@ impl App {
                                 content_hash: page.content_hash.clone(),
                                 title: cu.edit_title.trim().to_string(),
                                 description: cu.edit_desc.trim().to_string(),
+                                notes_text: cu.edit_notes.clone(),
                             });
                         }
                         if ui.button(tr("从文件替换内容…")).clicked() {
@@ -1537,6 +1559,7 @@ impl App {
                                                     .edit_desc
                                                     .trim()
                                                     .to_string(),
+                                                notes_text: cu.edit_notes.clone(),
                                             },
                                         );
                                     }

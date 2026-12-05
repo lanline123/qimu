@@ -60,6 +60,10 @@ pub(crate) struct ModulePageCreateReq {
     data_base64: Option<String>,
     #[serde(default)]
     fingerprint: String,
+    /// Speaker notes (讲稿) recorded on the new entity's
+    /// canonical content record (line N1).
+    #[serde(default)]
+    notes_text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +82,10 @@ pub(crate) struct ModulePageUpdateReq {
     data_base64: Option<String>,
     #[serde(default)]
     fingerprint: String,
+    /// Speaker notes (讲稿) replacing the entity's recorded
+    /// notes when present (line N1); absent leaves them untouched.
+    #[serde(default)]
+    notes_text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -435,7 +443,7 @@ pub(crate) async fn append_module_page_v2(
     let page = match req.data_base64.as_deref().filter(|s| !s.is_empty()) {
         Some(encoded) => {
             let bytes = decode_page_content(encoded)?;
-            store.append_module_page_content(&version_id, &req.language, &bytes, &req.fingerprint, &req.title, &req.description)
+            store.append_module_page_content_with_notes(&version_id, &req.language, &bytes, &req.fingerprint, &req.title, &req.description, req.notes_text.as_deref().unwrap_or(""))
                 .map_err(bad)?
         }
         None => store
@@ -493,21 +501,27 @@ pub(crate) async fn update_module_page_v2(
         module_for_access(&st, &user, &version.module_id, "publish")?;
     }
     let mut store = st.store.lock().unwrap();
-    match req.data_base64.as_deref().filter(|s| !s.is_empty()) {
+    let response = match req.data_base64.as_deref().filter(|s| !s.is_empty()) {
         Some(encoded) => {
             let bytes = decode_page_content(encoded)?;
             let new_hash = store
                 .update_module_page_content(&page_id, &bytes, &req.fingerprint, &req.title, &req.description)
                 .map_err(bad)?;
-            Ok(Json(json!({ "ok": true, "content_hash": new_hash })))
+            json!({ "ok": true, "content_hash": new_hash })
         }
         None => {
             store
                 .update_module_page(&page_id, &req.content_hash, &req.title, &req.description)
                 .map_err(bad)?;
-            Ok(Json(json!({ "ok": true })))
+            json!({ "ok": true })
         }
+    };
+    // Speaker notes (讲稿) ride the same edit when the field is
+    // sent (line N1); an absent field leaves them untouched.
+    if let Some(notes_text) = &req.notes_text {
+        store.set_module_page_notes_text(&page_id, notes_text).map_err(bad)?;
     }
+    Ok(Json(response))
 }
 
 fn decode_page_content(encoded: &str) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {

@@ -311,6 +311,11 @@ impl Store {
     /// on this path — identical slides and repeat imports still get
     /// independent entities; line C: no legacy page rows either), then
     /// hangs canonical references on those per-slide page identities.
+    /// Each slide's speaker notes (讲稿) are extracted with the same
+    /// `notes_text` the legacy chain uses and recorded on the page
+    /// entity's canonical content record (line N1): the canonical
+    /// chain must not drop them. The notes never feed the language
+    /// decision, which keeps reading the slide's own full text.
     /// It deliberately creates no legacy unit/rendition/version wrappers.
     pub fn import_module_pptx(
         &mut self,
@@ -352,19 +357,21 @@ impl Store {
                     .map(str::to_string)
                     .or_else(|| self.auto_lang_for(&full_text, true, explicit_language.is_some()))
                     .unwrap_or_else(|| "zh".to_string());
+                let notes = crate::text::notes_text(&package, &slide.part);
                 let fragment = singles[index].to_bytes()?;
                 // Canonical-owned content (line C, audit S5): the
                 // slide's bytes land in the canonical content record
                 // directly — the legacy bridge (register_page_unique
                 // + append_imported_module_page) is no longer on this
                 // path and no legacy page row is created.
-                self.append_module_page_content(
+                self.append_module_page_content_with_notes(
                     &version.id,
                     &language,
                     &fragment,
                     &slide.fingerprint,
                     &title,
                     &description,
+                    &notes,
                 )?;
                 imported += 1;
             }

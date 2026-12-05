@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -78,6 +78,10 @@ pub struct Page {
     pub content_hash: String,
     pub title: String,
     pub description: String,
+    /// Speaker notes (讲稿) on the entity's canonical content
+    /// record; empty when the entity has no canonical content
+    /// record (legacy-bridged stock) or carries no notes.
+    pub notes_text: String,
     /// Number of live references across all modules and versions.
     pub reference_count: i64,
 }
@@ -266,6 +270,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             page_id TEXT PRIMARY KEY REFERENCES module_pages(id) ON DELETE CASCADE,
             content_hash TEXT NOT NULL DEFAULT '',
             fingerprint TEXT NOT NULL DEFAULT '',
+            notes_text TEXT NOT NULL DEFAULT '',
             updated_ms INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS module_page_references (
@@ -694,7 +699,10 @@ pub fn append_page(
 /// (module_page_contents) and the group reference are created in one
 /// transaction, so a canonical page is never born borrowing content
 /// from the legacy page store. This operation never deduplicates by
-/// content hash and never creates a legacy page row.
+/// content hash and never creates a legacy page row. The
+/// slide's speaker notes (讲稿) are recorded on the same
+/// content record: notes belong to the page entity, exactly
+/// like its content bytes (line N1).
 pub fn append_page_with_content(
     conn: &mut Connection,
     version_id: &str,
@@ -703,6 +711,7 @@ pub fn append_page_with_content(
     fingerprint: &str,
     title: &str,
     description: &str,
+    notes_text: &str,
 ) -> rusqlite::Result<Page> {
     let tx = conn.transaction()?;
     let (_, group) = ensure_language_group(&tx, version_id, language)?;
@@ -719,9 +728,9 @@ pub fn append_page_with_content(
         params![page_id, content_hash, title, description, now],
     )?;
     tx.execute(
-        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,updated_ms)
-         VALUES(?1,?2,?3,?4)",
-        params![page_id, content_hash, fingerprint, now],
+        "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,notes_text,updated_ms)
+         VALUES(?1,?2,?3,?4,?5)",
+        params![page_id, content_hash, fingerprint, notes_text, now],
     )?;
     tx.execute(
         "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
@@ -762,6 +771,30 @@ pub fn page_content_hash(conn: &Connection, page_id: &str) -> rusqlite::Result<O
         "SELECT content_hash FROM module_page_contents WHERE page_id=?1",
         params![page_id], |r| r.get(0),
     ).optional()
+}
+
+/// The speaker notes (讲稿) recorded on a page entity's canonical
+/// content record. `None` when the entity has no canonical content
+/// record at all (legacy-bridged stock); `Some("")` when a record
+/// exists but carries no notes.
+pub fn page_notes_text(conn: &Connection, page_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT notes_text FROM module_page_contents WHERE page_id=?1",
+        params![page_id], |r| r.get(0),
+    ).optional()
+}
+
+/// Replace the speaker notes on a page entity's canonical content
+/// record. Only an existing record is updated: a record is never
+/// fabricated for a record-less entity, because an empty-hash
+/// record would shadow the legacy read fallback in
+/// `get_module_page_content`. Returns whether a record existed.
+pub fn set_page_notes_text(conn: &Connection, page_id: &str, notes_text: &str) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE module_page_contents SET notes_text=?2, updated_ms=?3 WHERE page_id=?1",
+        params![page_id, notes_text, crate::auth::now_ms()],
+    )?;
+    Ok(changed > 0)
 }
 
 /// Replace a page entity's content and metadata in one transaction:
@@ -848,14 +881,15 @@ pub fn reference_page(
 
 fn page_by_reference(conn: &Connection, reference_id: &str) -> rusqlite::Result<Page> {
     conn.query_row(
-        "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,
+        "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
                 (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
          FROM module_pages p JOIN module_page_references r ON r.page_id=p.id
+         LEFT JOIN module_page_contents c ON c.page_id=p.id
          WHERE r.id=?1",
         params![reference_id],
         |r| Ok(Page {
             id: r.get(0)?, reference_id: r.get(1)?, group_id: r.get(2)?, position: r.get(3)?,
-            content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, reference_count: r.get(7)?,
+            content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?, reference_count: r.get(8)?,
         }),
     )
 }
@@ -2295,10 +2329,11 @@ pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id
 pub fn list_pages(conn: &Connection, version_id: &str, language: &str) -> rusqlite::Result<Vec<Page>> {
     let normalized = language.trim().to_ascii_lowercase();
     let mut stmt = conn.prepare(
-        "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,
+        "SELECT p.id,r.id,r.group_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,''),
                 (SELECT COUNT(*) FROM module_page_references x WHERE x.page_id=p.id)
          FROM module_page_references r
          JOIN module_pages p ON p.id=r.page_id
+         LEFT JOIN module_page_contents c ON c.page_id=p.id
          JOIN module_page_groups g ON g.id=r.group_id
          JOIN module_language_contents l ON l.id=g.language_content_id
          WHERE l.version_id=?1 AND l.language=?2
@@ -2306,7 +2341,7 @@ pub fn list_pages(conn: &Connection, version_id: &str, language: &str) -> rusqli
     )?;
     let rows = stmt.query_map(params![version_id, normalized], |r| Ok(Page {
         id: r.get(0)?, reference_id: r.get(1)?, group_id: r.get(2)?, position: r.get(3)?,
-        content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, reference_count: r.get(7)?,
+        content_hash: r.get(4)?, title: r.get(5)?, description: r.get(6)?, notes_text: r.get(7)?, reference_count: r.get(8)?,
     }))?;
     rows.collect()
 }
@@ -2430,6 +2465,10 @@ pub struct PageReferenceSnapshot {
     pub content_hash: String,
     pub title: String,
     pub description: String,
+    /// Speaker notes on the entity's canonical content record at
+    /// capture time (empty when the entity has no record), so a
+    /// restore that resurrects the entity does not drop them.
+    pub notes_text: String,
 }
 
 /// Capture the current state of one page reference for operation
@@ -2437,11 +2476,12 @@ pub struct PageReferenceSnapshot {
 /// longer exists.
 pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Result<Option<PageReferenceSnapshot>>{
     conn.query_row(
-        "SELECT r.id,r.group_id,r.page_id,r.position,p.content_hash,p.title,p.description
-         FROM module_page_references r JOIN module_pages p ON p.id=r.page_id WHERE r.id=?1",
+        "SELECT r.id,r.group_id,r.page_id,r.position,p.content_hash,p.title,p.description,COALESCE(c.notes_text,'')
+         FROM module_page_references r JOIN module_pages p ON p.id=r.page_id
+         LEFT JOIN module_page_contents c ON c.page_id=p.id WHERE r.id=?1",
         params![reference_id],|r|Ok(PageReferenceSnapshot{
             reference_id:r.get(0)?,group_id:r.get(1)?,page_id:r.get(2)?,position:r.get(3)?,
-            content_hash:r.get(4)?,title:r.get(5)?,description:r.get(6)?,
+            content_hash:r.get(4)?,title:r.get(5)?,description:r.get(6)?,notes_text:r.get(7)?,
         })
     ).optional()
 }
@@ -2502,9 +2542,9 @@ pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSna
             // fabricated record as a side effect of an undo.
             if entity_inserted>0{
                 tx.execute(
-                    "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,updated_ms)
-                     VALUES(?1,?2,'',?3) ON CONFLICT(page_id) DO NOTHING",
-                    params![snap.page_id,snap.content_hash,now]
+                    "INSERT INTO module_page_contents(page_id,content_hash,fingerprint,notes_text,updated_ms)
+                     VALUES(?1,?2,'',?3,?4) ON CONFLICT(page_id) DO NOTHING",
+                    params![snap.page_id,snap.content_hash,snap.notes_text,now]
                 )?;
             }
             let existing:Option<(String,String)>=tx.query_row(
@@ -3534,7 +3574,7 @@ mod tests {
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
         let v1 = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
         let v2 = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
-        let page = append_page_with_content(&mut conn, &v1.id,"zh","blob-hash","fp-1","T","").unwrap();
+        let page = append_page_with_content(&mut conn, &v1.id,"zh","blob-hash","fp-1","T","","").unwrap();
         let second = reference_page(&mut conn, &v2.id,"zh", &page.id).unwrap();
         assert_eq!(page_content_hash(&conn, &page.id).unwrap().as_deref(), Some("blob-hash"));
 
@@ -3551,6 +3591,61 @@ mod tests {
         assert_eq!(entity_rows, 0);
         let content_rows: i64 = conn.query_row("SELECT COUNT(*) FROM module_page_contents WHERE page_id=?1", params![page.id], |r| r.get(0)).unwrap();
         assert_eq!(content_rows, 0,"reclaiming the entity takes its content record in the same transaction");
+    }
+
+    #[test]
+    fn page_notes_ride_the_canonical_content_record() {
+        // Line N1: speaker notes are entity content, recorded on
+        // the same canonical content record as the page's bytes;
+        // every read of the page carries them, and the notes
+        // setter only ever touches an existing record.
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let v1=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let page=append_page_with_content(&mut conn,&v1.id,"zh","blob-hash","fp-1","T","","开场白讲稿").unwrap();
+        assert_eq!(page.notes_text,"开场白讲稿");
+        assert_eq!(page_notes_text(&conn,&page.id).unwrap().as_deref(),Some("开场白讲稿"));
+        let listed=list_pages(&conn,&v1.id,"zh").unwrap();
+        assert_eq!(listed[0].notes_text,"开场白讲稿");
+
+        assert!(set_page_notes_text(&conn,&page.id,"改过的讲稿").unwrap());
+        assert_eq!(page_notes_text(&conn,&page.id).unwrap().as_deref(),Some("改过的讲稿"));
+        // A content replacement must not clobber the notes.
+        replace_page_content(&mut conn,&page.id,"blob-hash-2","fp-2","T","").unwrap();
+        assert_eq!(page_notes_text(&conn,&page.id).unwrap().as_deref(),Some("改过的讲稿"));
+
+        // A plain append_page entity has no canonical content
+        // record: notes read as absent, the setter reports no
+        // record, and no empty-hash record is fabricated (one
+        // would shadow the legacy read fallback).
+        let plain=append_page(&mut conn,&v1.id,"zh","plain-hash","P","").unwrap();
+        assert_eq!(page_notes_text(&conn,&plain.id).unwrap(),None);
+        assert_eq!(plain.notes_text,"");
+        assert!(!set_page_notes_text(&conn,&plain.id,"无处落的讲稿").unwrap());
+        assert_eq!(page_content_hash(&conn,&plain.id).unwrap(),None);
+    }
+
+    #[test]
+    fn snapshot_restore_resurrects_the_entity_with_its_notes() {
+        // Line N1: the undo snapshot captures the notes with the
+        // rest of the content record, so when the storage layer
+        // has reclaimed the entity and a restore resurrects it,
+        // the notes come back with the record.
+        let mut conn=Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        let v1=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let page=append_page_with_content(&mut conn,&v1.id,"zh","blob-hash","fp-1","T","","不要丢的讲稿").unwrap();
+        let snap=snapshot_page_reference(&conn,&page.reference_id).unwrap().unwrap();
+        assert_eq!(snap.notes_text,"不要丢的讲稿");
+
+        delete_page(&mut conn,&page.reference_id).unwrap();
+        assert_eq!(collect_orphaned_pages(&mut conn).unwrap(),1);
+        assert_eq!(page_notes_text(&conn,&page.id).unwrap(),None);
+
+        restore_page_references(&mut conn,&[snap]).unwrap();
+        assert_eq!(page_notes_text(&conn,&page.id).unwrap().as_deref(),Some("不要丢的讲稿"));
+        let listed=list_pages(&conn,&v1.id,"zh").unwrap();
+        assert_eq!(listed[0].notes_text,"不要丢的讲稿");
     }
 
     #[test]
@@ -3579,7 +3674,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
         conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
         let v = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
-        let page = append_page_with_content(&mut conn, &v.id,"zh","blob-hash","fp-1","T","").unwrap();
+        let page = append_page_with_content(&mut conn, &v.id,"zh","blob-hash","fp-1","T","","").unwrap();
         delete_version(&mut conn, &v.id).unwrap();
         purge_version(&mut conn, &v.id).unwrap();
         let entity_rows: i64 = conn.query_row("SELECT COUNT(*) FROM module_pages WHERE id=?1", params![page.id], |r| r.get(0)).unwrap();
@@ -5139,7 +5234,7 @@ mod tests {
         install(&conn).unwrap();
         let module=create_module(&conn,"M","").unwrap();
         let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
-        let a=append_page_with_content(&mut conn,&version.id,"zh","hash-a","fp-a","A","").unwrap();
+        let a=append_page_with_content(&mut conn,&version.id,"zh","hash-a","fp-a","A","","").unwrap();
         let b=append_page(&mut conn,&version.id,"zh","hash-b","B","").unwrap();
         let snap=snapshot_page_reference(&conn,&a.reference_id).unwrap().unwrap();
         delete_page(&mut conn,&a.reference_id).unwrap();
@@ -5270,7 +5365,30 @@ impl crate::store::Store {
     /// `get_module_page_content` without touching the legacy store.
     pub fn append_module_page_content(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str) -> Result<Page, String> {
         let hash = self.file_put(bytes)?;
-        append_page_with_content(&mut self.conn, version_id, language, &hash, fingerprint, title, description).map_err(|e| e.to_string())
+        append_page_with_content(&mut self.conn, version_id, language, &hash, fingerprint, title, description, "").map_err(|e| e.to_string())
+    }
+
+    /// Canonical page content, write entry with speaker notes
+    /// (line N1): like `append_module_page_content`, and the
+    /// slide's speaker notes (讲稿) are recorded on the new
+    /// entity's canonical content record in the same transaction.
+    pub fn append_module_page_content_with_notes(&mut self, version_id: &str, language: &str, bytes: &[u8], fingerprint: &str, title: &str, description: &str, notes_text: &str) -> Result<Page, String> {
+        let hash = self.file_put(bytes)?;
+        append_page_with_content(&mut self.conn, version_id, language, &hash, fingerprint, title, description, notes_text).map_err(|e| e.to_string())
+    }
+
+    /// Speaker notes (讲稿) on a page entity's canonical content
+    /// record; None when the entity has no canonical record
+    /// (legacy-bridged stock).
+    pub fn get_module_page_notes_text(&self, page_id: &str) -> Result<Option<String>, String> {
+        page_notes_text(&self.conn, page_id).map_err(|e| e.to_string())
+    }
+
+    /// Replace the speaker notes on a page entity's canonical
+    /// content record. Record-less entities keep having no record;
+    /// the returned bool reports whether a record was updated.
+    pub fn set_module_page_notes_text(&mut self, page_id: &str, notes_text: &str) -> Result<bool, String> {
+        set_page_notes_text(&self.conn, page_id, notes_text).map_err(|e| e.to_string())
     }
 
     /// Canonical page content, edit entry: replace the shared

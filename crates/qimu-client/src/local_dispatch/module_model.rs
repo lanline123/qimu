@@ -186,7 +186,8 @@ pub(super) fn dispatch(
                 let page = if body.get("data_base64").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
                     let bytes = b64_field(body, "data_base64")?;
                     let fingerprint = body.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
-                    store.append_module_page_content(version_id, language, &bytes, fingerprint, title, description)?
+                    let notes_text = body.get("notes_text").and_then(Value::as_str).unwrap_or_default();
+                    store.append_module_page_content_with_notes(version_id, language, &bytes, fingerprint, title, description, notes_text)?
                 } else {
                     store.append_module_page(version_id, language, hash, title, description)?
                 };
@@ -208,15 +209,22 @@ pub(super) fn dispatch(
                 // content is replaced through the canonical content
                 // service (line C); the hash-only form keeps the
                 // metadata-only edit semantics.
-                if body.get("data_base64").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                let response = if body.get("data_base64").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
                     let bytes = b64_field(body, "data_base64")?;
                     let fingerprint = body.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
                     let new_hash = store.update_module_page_content(page_id, &bytes, fingerprint, title, description)?;
-                    Ok(json!({ "ok": true, "content_hash": new_hash }))
+                    json!({ "ok": true, "content_hash": new_hash })
                 } else {
                     store.update_module_page(page_id, hash, title, description)?;
-                    Ok(json!({ "ok": true }))
+                    json!({ "ok": true })
+                };
+                // Speaker notes (讲稿) ride the same edit when the
+                // caller sends the field (line N1); an absent field
+                // leaves the recorded notes untouched.
+                if let Some(notes_text) = body.get("notes_text").and_then(Value::as_str) {
+                    store.set_module_page_notes_text(page_id, notes_text)?;
                 }
+                Ok(response)
             }
             ("GET", ["v1", "module-pages", page_id, "content"]) => {
                 let store = local.store.lock().unwrap();
@@ -1396,6 +1404,49 @@ mod tests {
         let cleared = call(&local, "GET", &["v1","module-indexes",&index_id,"pins"], "language=zh", json!({}));
         assert_eq!(cleared["pin_set"], Value::Null);
         assert_eq!(cleared["entries"].as_array().unwrap().len(), 0);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_page_routes_carry_speaker_notes() {
+        // Line N1: notes are created with the page's canonical
+        // content, read back on the pages list, updated through
+        // the page edit route, and left alone by edits that do
+        // not send the field.
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Notes module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+        let version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
+            "kind":"draft"
+        }))["version"].clone();
+        let version_id = version["id"].as_str().unwrap();
+        let encoded = b64_encode(b"single-page-package");
+        let created = call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
+            "language":"en","data_base64":encoded,"fingerprint":"fp-notes","title":"Noted page","description":"","notes_text":"route notes"
+        }))["page"].clone();
+        assert_eq!(created["notes_text"], "route notes");
+        let page_id = created["id"].as_str().unwrap().to_string();
+
+        let listed = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        assert_eq!(listed["pages"][0]["notes_text"], "route notes");
+
+        call(&local, "PUT", &["v1","module-pages",&page_id], "", json!({
+            "content_hash":created["content_hash"],"title":"Noted page","description":"","notes_text":"edited notes"
+        }));
+        let after_edit = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        assert_eq!(after_edit["pages"][0]["notes_text"], "edited notes");
+
+        call(&local, "PUT", &["v1","module-pages",&page_id], "", json!({
+            "content_hash":created["content_hash"],"title":"Renamed page","description":""
+        }));
+        let after_plain_edit = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        assert_eq!(after_plain_edit["pages"][0]["notes_text"], "edited notes",
+            "an edit without the notes field must not clear the recorded notes");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
