@@ -211,12 +211,13 @@ pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
     let mut stmt = conn.prepare(
         "SELECT id,name,description,created_ms FROM modules_v2 ORDER BY created_ms,id"
     )?;
-    stmt.query_map([], |r| Ok(Module {
+    let rows = stmt.query_map([], |r| Ok(Module {
         id: r.get(0)?,
         name: r.get(1)?,
         description: r.get(2)?,
         created_ms: r.get(3)?,
-    }))?.collect()
+    }))?;
+    rows.collect()
 }
 
 /// Update the module's display metadata without changing its identity or versions.
@@ -515,7 +516,7 @@ pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec
          FROM module_versions_v2 WHERE module_id=?1
          ORDER BY created_ms,id"
     )?;
-    stmt.query_map(params![module_id], |r| {
+    let rows = stmt.query_map(params![module_id], |r| {
         let kind: String = r.get(2)?;
         Ok(ModuleVersion {
             id: r.get(0)?,
@@ -524,7 +525,8 @@ pub fn list_versions(conn: &Connection, module_id: &str) -> rusqlite::Result<Vec
             number: r.get(3)?,
             created_ms: r.get(4)?,
         })
-    })?.collect()
+    })?;
+    rows.collect()
 }
 
 /// Explicitly turn a draft into a formal version. This is the only operation
@@ -566,7 +568,7 @@ pub fn list_pages(
          WHERE l.version_id=?1 AND l.language=?2
          ORDER BY p.position"
     )?;
-    stmt.query_map(params![version_id, normalized], |r| {
+    let rows = stmt.query_map(params![version_id, normalized], |r| {
         Ok(Page {
             id: r.get(0)?,
             group_id: r.get(1)?,
@@ -575,7 +577,8 @@ pub fn list_pages(
             title: r.get(4)?,
             description: r.get(5)?,
         })
-    })?.collect()
+    })?;
+    rows.collect()
 }
 
 /// Update page metadata in place. The page occurrence ID and its position
@@ -868,6 +871,7 @@ mod tests {
     fn draft_formalization_is_explicit_and_numbers_remain_unique() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
+        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)", []).unwrap();
         let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
         assert_eq!(draft.kind, VersionKind::Draft);
         let formal = formalize_version(&mut conn, &draft.id, " 1.2 ").unwrap();
@@ -882,6 +886,7 @@ mod tests {
     fn page_order_is_a_complete_permutation_and_delete_compacts_positions() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
+        conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)", []).unwrap();
         conn.execute("INSERT INTO modules_v2 VALUES('m','M','',1)", []).unwrap();
         conn.execute("INSERT INTO module_versions_v2 VALUES('v','m','draft',NULL,1)", []).unwrap();
         for (lang_id, group_id) in [("lc","pg")] {
