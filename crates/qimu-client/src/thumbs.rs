@@ -869,20 +869,6 @@ impl App {
         }
     }
 
-    /// Clickable thumbnail (quick-switch strip / version popup). The
-    /// currently resolved version gets an accent outline.
-    pub(super) fn thumb_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        version_id: &str,
-        page: usize,
-        width: f32,
-        current: bool,
-    ) -> bool {
-        self.thumb_response(ui, version_id, page, width, current)
-            .clicked()
-    }
-
     pub(super) fn thumb_response(
         &mut self,
         ui: &mut egui::Ui,

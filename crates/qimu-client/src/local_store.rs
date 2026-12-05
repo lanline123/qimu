@@ -745,11 +745,6 @@ impl LocalStore {
         store.snapshot_unit_positions().unwrap_or_default()
     }
 
-    pub fn undo_restore_unit_positions(&self, rows: &[UnitPosition]) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_unit_positions(rows)
-    }
-
     /// Guarded position restore (multi-open §4.5): `expect` is
     /// the post-operation image the undo entry recorded; core
     /// compares the library's current positions against it and
@@ -790,13 +785,6 @@ impl LocalStore {
     pub fn undo_snapshot_unit(&self, unit_id: &str) -> Option<UnitSnapshot> {
         let store = self.store.lock().unwrap();
         store.snapshot_unit(unit_id).ok()
-    }
-
-    /// The version a merge into this unit would extend (the
-    /// merge's own resolution), snapshotted verbatim.
-    pub fn undo_snapshot_working_version(&self, unit_id: &str) -> Option<VersionRowSnap> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_working_version(unit_id).ok().flatten()
     }
 
     /// The receiving endpoint for a page move into this
@@ -926,14 +914,6 @@ impl LocalStore {
     pub fn undo_snapshot_folder_positions(&self, scope: &str) -> Vec<FolderPosition> {
         let store = self.store.lock().unwrap();
         store.snapshot_folder_positions(scope).unwrap_or_default()
-    }
-
-    pub fn undo_restore_folder_positions(
-        &self,
-        rows: &[FolderPosition],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_folder_positions(rows)
     }
 
     /// Guarded folder-position restore (multi-open §4.5): the

@@ -192,19 +192,6 @@ pub(super) fn lan_link_for(token: &str) -> String {
     format!("qimu://s/{token}")
 }
 
-/// Split a pasted token link into (locator, full token);
-/// None when the text is not a token link. The token is
-/// the flat 32-hex secret (truelink format); the
-/// locator derives from it via `lan_locator_of`.
-pub(super) fn lan_parse_link(raw: &str) -> Option<(String, String)> {
-    let token = raw.trim().strip_prefix("qimu://s/")?.trim();
-    if token.len() != 32 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let token = token.to_lowercase();
-    Some((lan_locator_of(&token), token))
-}
-
 /// Offer lookups by each of its three keys (design §9).
 fn offer_by_code(shared: &LanShared, code: &str) -> Option<LanOffer> {
     shared
@@ -283,10 +270,6 @@ impl LanService {
 
     pub(super) fn set_enabled(&self, on: bool) {
         self.shared.enabled.store(on, Ordering::SeqCst);
-    }
-
-    pub(super) fn is_enabled(&self) -> bool {
-        self.shared.enabled.load(Ordering::SeqCst)
     }
 
     pub(super) fn device_name(&self) -> &str {

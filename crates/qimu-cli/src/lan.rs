@@ -190,16 +190,6 @@ fn announce_packet(device_id: &str, name: &str) -> Value {
     })
 }
 
-/// 广播一次 announce（presence）。
-pub fn announce_once() -> Result<(), String> {
-    let s = udp_bind()?;
-    let pkt = announce_packet(&device_id(), &device_name());
-    let bytes = serde_json::to_vec(&pkt).map_err(|e| e.to_string())?;
-    s.send_to(&bytes, ("255.255.255.255", LAN_UDP_PORT))
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 /// 监听窗口内收集 announce，返回去重后的设备列表。
 pub fn peers(window: Duration) -> Result<Vec<Value>, String> {
     let s = udp_bind()?;

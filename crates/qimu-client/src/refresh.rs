@@ -1726,15 +1726,6 @@ impl App {
         }
     }
 
-    /// Mark one index's L5 slice dirty (the fine-grained form).
-    pub(super) fn changed_index_meta(&mut self, id: &str) {
-        if refresh_v2_enabled() {
-            self.dirty.mark_index(id);
-        } else {
-            self.refresh_all();
-        }
-    }
-
     /// Mark + consume immediately — for call points that read
     /// the refreshed fields later in the same function (design
     /// §2.3's read-after-write rule).
