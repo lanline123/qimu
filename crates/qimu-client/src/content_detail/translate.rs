@@ -1212,7 +1212,16 @@ fn run_local_translate(
     // from AI translation carries the machine mark from
     // birth — the pure reminder bit the 人工复核 seat later
     // clears once a human has reviewed the version.
-    let _ = store.set_review_mark(&version.id, "machine");
+    // Do not swallow persistence failures: remove the draft
+    // so callers never receive a successful, unmarked translation.
+    if let Err(mark_err) = store.set_review_mark(&version.id, "machine") {
+        if let Err(cleanup_err) = store.delete_version(&version.id) {
+            return Err(format!(
+                "译文草稿已生成，但机翻标记写入失败（{mark_err}），且清理草稿失败（{cleanup_err}）"
+            ));
+        }
+        return Err(format!("机翻标记写入失败，已回滚译文草稿：{mark_err}"));
+    }
     Ok(json!({
         "version": version,
         "rendition_id": rend.id,
