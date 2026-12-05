@@ -540,6 +540,7 @@ mod routes_auth;
 mod routes_discovery;
 mod routes_index;
 mod routes_library;
+mod routes_modules;
 mod routes_products;
 mod routes_showroom;
 mod routes_social;
@@ -551,6 +552,7 @@ pub(crate) use routes_auth::*;
 pub(crate) use routes_discovery::*;
 pub(crate) use routes_index::*;
 pub(crate) use routes_library::*;
+pub(crate) use routes_modules::*;
 pub(crate) use routes_products::*;
 pub(crate) use routes_showroom::*;
 pub(crate) use routes_social::*;
@@ -960,6 +962,14 @@ async fn main() {
             "/v1/settings/storage/migration",
             get(get_storage_migration).post(post_storage_migration),
         )
+        .route("/v1/modules", get(list_modules_v2).post(create_module_v2))
+        .route("/v1/modules/:id", get(get_module_v2).put(update_module_v2))
+        .route("/v1/modules/:module_id/versions", post(create_module_version_v2))
+        .route("/v1/module-versions/:version_id/formalize", post(formalize_module_version_v2))
+        .route("/v1/module-versions/:version_id/pages", get(list_module_pages_v2).post(append_module_page_v2))
+        .route("/v1/module-versions/:version_id/pages/reorder", post(reorder_module_pages_v2))
+        .route("/v1/module-pages/:page_id", axum::routing::put(update_module_page_v2).delete(delete_module_page_v2))
+        .route("/v1/module-versions/merge", post(merge_module_versions_v2))
         .route("/v1/units/:id/translate", post(translate_unit))
         .route("/v1/units/:id/translate-jobs", post(start_translate_job))
         .route("/v1/translate-jobs/:job_id", get(get_translate_job))
