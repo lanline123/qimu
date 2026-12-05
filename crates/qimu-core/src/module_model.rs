@@ -1485,6 +1485,35 @@ mod tests {
     }
 
     #[test]
+    fn consumed_formal_version_releases_number_for_generated_reuse() {
+        let mut conn=Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)",[]).unwrap();
+        conn.execute(
+            "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position)
+             VALUES('subject','m','formal','1.1.0',1,0),('source','m','formal','1.2.0',2,1)",[]
+        ).unwrap();
+        let duplicate=conn.execute(
+            "INSERT INTO module_versions(id,module_id,kind,number,created_ms,position)
+             VALUES('duplicate','m','formal','1.2.0',3,2)",[]
+        );
+        assert!(duplicate.is_err(),"an active formal number cannot be duplicated");
+        conn.execute(
+            "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms)
+             VALUES('source','subject',4)",[]
+        ).unwrap();
+        let draft=create_version(&conn,"m",VersionKind::Draft,None).unwrap();
+        let replacement=formalize_version(&mut conn,&draft.id,Increment::Minor).unwrap();
+        assert_eq!(replacement.number.as_deref(),Some("1.2.0"),
+            "the released number is available to the normal version-number generator");
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM module_versions WHERE module_id='m' AND number='1.2.0'",[],|r|r.get::<_,i64>(0)).unwrap(),
+            2,
+            "consumed tombstone and active replacement may retain the same business number"
+        );
+    }
+
+    #[test]
     fn language_resolution_uses_requested_then_global_base_priority_without_mutation() {
         let conn=Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
