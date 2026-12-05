@@ -222,3 +222,53 @@ fn query_value(query: &str, key: &str) -> Option<String> {
         (k == key).then(|| v.replace('+', " "))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root() -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        std::env::temp_dir().join(format!("qimu-module-dispatch-{}-{stamp}", std::process::id()))
+    }
+
+    fn call(local: &LocalStore, method: &str, path: &[&str], query: &str, body: Value) -> Value {
+        dispatch(local, method, path, query, &body).expect("canonical route is claimed")
+            .expect("canonical route succeeds")
+    }
+
+    #[test]
+    fn local_module_and_index_routes_use_the_canonical_model() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Test module","description":"","group_id":local.default_group_id,"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+        let version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
+            "kind":"draft"
+        }))["version"].clone();
+        let version_id = version["id"].as_str().unwrap();
+        call(&local, "POST", &["v1","module-versions",version_id,"languages"], "", json!({"language":"en"}));
+        call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
+            "language":"en","content_hash":"page-hash","title":"Page 1","description":""
+        }));
+        let pages = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        assert_eq!(pages["pages"].as_array().unwrap().len(), 1);
+
+        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
+            "name":"Test index","group_id":local.default_group_id,"folder_id":""
+        }))["index"].clone();
+        let index_id = index["id"].as_str().unwrap();
+        let commit = call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
+            "message":"first","entries":[{
+                "version_id":version_id,"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"
+            }]
+        }));
+        assert_eq!(commit["entries"].as_array().unwrap().len(), 1);
+        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+        assert_eq!(head["entries"].as_array().unwrap().len(), 1);
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
