@@ -218,24 +218,26 @@ pub fn ensure_language_group(
 
 /// Append a page to the unique page group for one version language.
 pub fn append_page(
-    conn: &Connection,
+    conn: &mut Connection,
     version_id: &str,
     language: &str,
     content_hash: &str,
     title: &str,
     description: &str,
 ) -> rusqlite::Result<Page> {
-    let (_,group)=ensure_language_group(conn,version_id,language)?;
-    let position: i64=conn.query_row(
+    let tx=conn.transaction()?;
+    let (_,group)=ensure_language_group(&tx,version_id,language)?;
+    let position: i64=tx.query_row(
         "SELECT COALESCE(MAX(position)+1,0) FROM module_pages_v2 WHERE group_id=?1",
         params![group.id],|r|r.get(0)
     )?;
     let id=crate::auth::new_id("page");
-    conn.execute(
+    tx.execute(
         "INSERT INTO module_pages_v2(id,group_id,position,content_hash,title,description)
          VALUES(?1,?2,?3,?4,?5,?6)",
         params![id,group.id,position,content_hash,title,description]
     )?;
+    tx.commit()?;
     Ok(Page{id,group_id:group.id,position,content_hash:content_hash.to_string(),title:title.to_string(),description:description.to_string()})
 }
 
