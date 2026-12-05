@@ -1,0 +1,26 @@
+name: module-model
+
+on:
+  pull_request:
+    paths:
+      - "crates/qimu-core/**"
+      - "crates/qimu-server/**"
+      - ".github/workflows/module-model.yml"
+  push:
+    branches:
+      - "design/module-version-page-group-foundation"
+
+jobs:
+  module-model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Test core and server
+        run: cargo test -p qimu-core -p qimu-server
