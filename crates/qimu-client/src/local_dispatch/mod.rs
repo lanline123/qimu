@@ -191,7 +191,6 @@ mod tests {
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0u16.to_le_bytes());
-            central.extend_from_slice(&0u16.to_le_bytes());
             central.extend_from_slice(&0x21u16.to_le_bytes());
             central.extend_from_slice(&crc.to_le_bytes());
             central.extend_from_slice(&size.to_le_bytes());
