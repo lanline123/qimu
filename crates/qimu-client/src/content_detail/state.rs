@@ -5,6 +5,13 @@ use super::*;
 pub(crate) struct UnitState {
     pub(crate) unit_id: String,
     pub(crate) detail: Value,
+    /// Canonical face (phase-4 line D): when the opened unit
+    /// is a canonical module, this snapshot is the body's
+    /// whole data source and every #31 read/write goes
+    /// through the canonical routes; `detail` then only
+    /// carries the synthesized header payload and `bindings`
+    /// stays empty. None on old-model frames.
+    pub(crate) canonical: Option<CanonicalUnit>,
     /// Async P1-B: the open's detail read is still in flight
     /// (the frame was pushed over an empty detail); the
     /// fill-in completes the frame or retires it.
@@ -239,6 +246,7 @@ impl UnitState {
         Self {
             unit_id: unit_id.to_string(),
             detail,
+            canonical: None,
             open_in_flight: false,
             reload_acc: None,
             entry_policy: None,

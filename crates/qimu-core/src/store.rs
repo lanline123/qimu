@@ -2579,6 +2579,25 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(db_err)?;
         conn.execute_batch(SCHEMA).map_err(db_err)?;
+        crate::module_model::install(&conn).map_err(db_err)?;
+
+        // Retired one-language trigger pair (user ruling
+        // 2026-12-06, ahead of the phase-6 old-model cleanup):
+        // versions_one_language_per_module_version_insert /
+        // _update guarded the old model's version-set invariant
+        // -- one member per language inside one numbered set.
+        // The canonical model has no such set; it keeps one
+        // page group per (version, language) by construction,
+        // so the pair is no longer installed. Stock libraries
+        // still carry the triggers in their schema (removing
+        // the CREATE code alone would leave them firing), so
+        // open drops them here, before any version-row write
+        // below could trip them.
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS versions_one_language_per_module_version_insert;
+             DROP TRIGGER IF EXISTS versions_one_language_per_module_version_update;",
+        )
+        .map_err(db_err)?;
         // Version-number uniqueness (audit L1), relaxed by
         // the binding same-number ruling (user, 2026-12-03):
         // bound counterpart versions SHARE one number, and a
@@ -2784,6 +2803,7 @@ impl Store {
             [],
         )
         .map_err(db_err)?;
+
         let store = Store {
             conn,
             root: root.to_path_buf(),
@@ -2839,7 +2859,7 @@ impl Store {
         // Base-language table baseline (user ruling
         // 2026-12-05 01:37): a library with no stored table
         // yet gets its initial one generated from the
-        // current content priority, silently (the initial
+        // content list's standing order, silently (the initial
         // build is not a round of new languages and raises
         // no notice). Best-effort like its neighbours.
         if let Err(e) = store.sync_base_languages() {
@@ -4904,30 +4924,85 @@ mod version_management_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // The matched gate under the version-set model
-    // (user ruling 2026-12-05 15:56): a version holding
-    // the same number on the same line is not a
-    // third party — carrying the number IS set
-    // membership — so the matched publish proceeds and
-    // the draft lands on the shared number, in the set
-    // with both holders. (The row-era gate refused
-    // here, when the set was read off binding rows the
-    // holder had none of.)
+    // Retired (user ruling 2026-12-06, ahead of the phase-6
+    // old-model cleanup): the one-language-per-module-version
+    // trigger pair guarded the old model's version-set
+    // invariant -- at most one member per language inside one
+    // numbered set. The canonical model has no such set; it
+    // keeps one page group per (version, language) by
+    // construction, so Store::open no longer installs the pair
+    // and drops it from stock libraries that still carry it.
+    // This test proves the unload: a library with the pair
+    // manually installed loses both triggers on open, and the
+    // insert they used to abort then goes through.
     #[test]
-    fn draft_matched_publish_admits_a_same_number_holder() {
+    fn open_drops_the_retired_one_language_triggers_from_stock_libraries() {
         let (store, root) = store();
-        insert_version_lang(&store, "holder", "r1", "2.0.0", "normal", "zh");
-        insert_version_lang(&store, "partner", "r1", "2.0.0", "normal", "en");
-        insert_unnumbered(&store, "draft", "r1");
-        let published = store
-            .publish_draft("draft", Some(""), "tester", None, Some("partner"))
+        insert_version_lang(&store, "first", "r1", "1.0.0", "normal", "zh");
+        drop(store);
+
+        // Install the retired pair by hand, exactly as a stock
+        // library carries it from the old open path.
+        let conn = Connection::open(root.join("qimu.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER versions_one_language_per_module_version_insert
+             BEFORE INSERT ON versions
+             WHEN NEW.semver <> '' AND EXISTS (
+                 SELECT 1
+                 FROM versions existing
+                 JOIN renditions existing_r ON existing_r.id = existing.rendition_id
+                 JOIN renditions new_r ON new_r.id = NEW.rendition_id
+                 WHERE existing_r.unit_id = new_r.unit_id
+                   AND existing.semver = NEW.semver
+                   AND existing.lang = NEW.lang
+                   AND existing.id <> NEW.id
+             )
+             BEGIN
+                 SELECT RAISE(ABORT, 'module version already has a member in this language');
+             END;
+
+             CREATE TRIGGER versions_one_language_per_module_version_update
+             BEFORE UPDATE OF rendition_id, semver, lang ON versions
+             WHEN NEW.semver <> '' AND EXISTS (
+                 SELECT 1
+                 FROM versions existing
+                 JOIN renditions existing_r ON existing_r.id = existing.rendition_id
+                 JOIN renditions new_r ON new_r.id = NEW.rendition_id
+                 WHERE existing_r.unit_id = new_r.unit_id
+                   AND existing.semver = NEW.semver
+                   AND existing.lang = NEW.lang
+                   AND existing.id <> NEW.id
+             )
+             BEGIN
+                 SELECT RAISE(ABORT, 'module version already has a member in this language');
+             END;",
+        )
+        .unwrap();
+        // While the pair is installed it really does abort a
+        // second zh member at the same number.
+        let blocked = conn.execute(
+            "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, status, lang) VALUES('second', 'r1', '1.0.0', 1, 0, 0, 1, 'tester', 'original', 1, '', 0, '[]', 'normal', 'zh')",
+            [],
+        );
+        assert!(
+            blocked.is_err(),
+            "the manually installed pair must still bite before open"
+        );
+        drop(conn);
+
+        // Reopening unloads the pair...
+        let store = Store::open(&root).unwrap();
+        let remaining: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN ('versions_one_language_per_module_version_insert', 'versions_one_language_per_module_version_update')",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
-        assert_eq!(published.semver, "2.0.0");
-        assert_eq!(published.status, "normal");
-        let set = store.bound_version_set("partner");
-        assert_eq!(set.len(), 3);
-        assert!(set.iter().any(|v| v.id == "holder"));
-        assert!(set.iter().any(|v| v.id == "draft"));
+        assert_eq!(remaining, 0);
+        // ...and the insert it used to abort now goes through.
+        insert_version_lang(&store, "second", "r1", "1.0.0", "normal", "zh");
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -5302,36 +5377,6 @@ mod version_management_tests {
         assert_eq!(entry.lang, "");
     }
 
-    // The matched gate's two sides under the version-set
-    // model (user ruling 2026-12-05 15:56): a same-number
-    // holder is a set member, not a third party, so the
-    // working draft formalizes onto the shared number;
-    // an unnumbered counterpart still cannot lend a
-    // number and refuses.
-    #[test]
-    fn matched_publish_admits_set_holders_and_refuses_unnumbered_partners() {
-        let (store1, root1) = store();
-        insert_version_lang(&store1, "holder", "r1", "2.0.0", "normal", "zh");
-        insert_version_lang(&store1, "partner", "r1", "2.0.0", "normal", "en");
-        insert_version(&store1, "working", "r1", "", "working");
-        let published = store1
-            .publish_working_draft("working", "", "tester", None, Some("partner"))
-            .unwrap();
-        assert_eq!(published.semver, "2.0.0");
-        drop(store1);
-        std::fs::remove_dir_all(root1).unwrap();
-
-        let (store, root) = store();
-        insert_version(&store, "working", "r1", "", "working");
-        insert_version(&store, "partnerw", "r1", "", "working");
-        assert!(
-            store
-                .publish_working_draft("working", "", "tester", None, Some("partnerw"))
-                .is_err()
-        );
-        drop(store);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }
 
 /// SHA-256 of an in-memory byte string, lowercase hex — the same

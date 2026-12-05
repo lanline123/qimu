@@ -133,6 +133,27 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "import", "lazy-dup-decision"])
             | ("POST", ["v1", "import", "lazy-claim"])
             | ("POST", ["v1", "import"])
+            | ("POST", ["v1", "modules"])
+            | ("PUT", ["v1", "modules", _])
+            | ("POST", ["v1", "modules", _, "versions"])
+            | ("POST", ["v1", "modules", _, "import-pptx"])
+            | ("POST", ["v1", "module-versions", _, "formalize"])
+            | ("DELETE", ["v1", "module-versions", _])
+            | ("POST", ["v1", "module-versions", _, "languages"])
+            | ("DELETE", ["v1", "module-versions", _, "languages", _])
+            | ("POST", ["v1", "module-versions", _, "pages"])
+            | ("POST", ["v1", "module-versions", _, "page-references"])
+            | ("POST", ["v1", "module-versions", _, "pages", "reorder"])
+            | ("POST", ["v1", "modules", _, "versions", "delete-batch"])
+            | ("POST", ["v1", "modules", _, "versions", "reorder"])
+            | ("POST", ["v1", "modules", _, "versions", "copy"])
+            | ("PUT", ["v1", "module-pages", _])
+            | ("DELETE", ["v1", "module-page-references", _])
+            | ("POST", ["v1", "module-versions", "merge"])
+            | ("POST", ["v1", "module-indexes"])
+            | ("PUT", ["v1", "module-indexes", _])
+            | ("POST", ["v1", "module-indexes", _, "branches"])
+            | ("POST", ["v1", "module-indexes", _, "branches", _, "commits"])
             | ("POST", ["v1", "units"])
             | ("POST", ["v1", "units", "move"])
             | ("POST", ["v1", "units", "export-pages"])
@@ -224,4 +245,59 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "product-folders"])
             | ("POST", ["v1", "product-folders", _, "delete"])
     )
+}
+
+
+#[cfg(test)]
+mod module_model_route_claim_tests {
+    use super::claimed_write;
+
+    #[test]
+    fn canonical_module_model_writes_are_claimed_locally() {
+        let routes = [
+            ("POST", "/v1/modules"),
+            ("PUT", "/v1/modules/module-1"),
+            ("POST", "/v1/modules/module-1/versions"),
+            ("POST", "/v1/modules/module-1/import-pptx"),
+            ("POST", "/v1/modules/module-1/versions/delete-batch"),
+            ("POST", "/v1/modules/module-1/versions/reorder"),
+            ("POST", "/v1/modules/module-1/versions/copy"),
+            ("POST", "/v1/module-versions/version-1/formalize"),
+            ("DELETE", "/v1/module-versions/version-1"),
+            ("POST", "/v1/module-versions/version-1/languages"),
+            ("DELETE", "/v1/module-versions/version-1/languages/en"),
+            ("POST", "/v1/module-versions/version-1/pages"),
+            ("POST", "/v1/module-versions/version-1/page-references"),
+            ("POST", "/v1/module-versions/version-1/pages/reorder"),
+            ("PUT", "/v1/module-pages/page-1"),
+            ("DELETE", "/v1/module-page-references/reference-1"),
+            ("POST", "/v1/module-versions/merge"),
+            ("POST", "/v1/module-indexes"),
+            ("PUT", "/v1/module-indexes/index-1"),
+            ("POST", "/v1/module-indexes/index-1/branches"),
+            ("POST", "/v1/module-indexes/index-1/branches/main/commits"),
+        ];
+
+        for (method, path) in routes {
+            assert!(
+                claimed_write(method, path),
+                "canonical local write was not claimed: {method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_model_route_claims_ignore_query_strings_but_not_other_methods() {
+        assert!(claimed_write(
+            "POST",
+            "/v1/module-versions/version-1/pages/reorder?language=zh"
+        ));
+        assert!(claimed_write(
+            "DELETE",
+            "/v1/module-page-references/reference-1?source=wall"
+        ));
+        assert!(!claimed_write("GET", "/v1/modules"));
+        assert!(!claimed_write("GET", "/v1/module-versions/version-1/pages"));
+        assert!(!claimed_write("POST", "/v1/settings/base-languages"));
+    }
 }

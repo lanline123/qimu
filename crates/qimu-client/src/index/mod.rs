@@ -6,18 +6,36 @@
 //! - `pick`：选页流——选页条、版本选页、新建索引选页与插入序入口；
 //! - `paste`：条目剪贴板——条目复制/剪切、粘贴落点与 PPT 插入；
 //! - `insert_order`：插入排序——条目插入序的确认面；
+//! - `canonical`：新基座索引面（线 E）——canonical resolved 读与
+//!   commit、钉板与发布/历史面（同一条解析链）；
 //! 本文件只留共享状态类型、语言线 helpers 与页面导航壳（ix_nav_body）。
 //! 新功能落点规矩：新职责域开新的子文件，不往 mod.rs 与既有子文件里堆；
 //! 只有跨域共用的状态类型与 helpers 才进 mod.rs。
 
 use super::*;
 
+mod canonical;
 mod detail;
 mod insert_order;
 mod overview;
 mod paste;
 mod pick;
 
+
+/// One pick in the canonical insert panel (ruling
+/// 2026-12-06 03:26: the panel is version-level and
+/// two-stage — module first, then the version strategy).
+/// A pick names the module and the strategy the new entry
+/// is born with: `version_id: None` is the module's
+/// follow-latest slot (the default, keeping the panel's
+/// established habit); `Some(id)` pins that formal version
+/// into a fixed entry. Drafts never appear as a `Some`
+/// choice (fixed-purity, ruling 2026-12-06 00:12).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalPick {
+    pub(super) module_id: String,
+    pub(super) version_id: Option<String>,
+}
 
 pub(super) struct IndexState {
     /// 概览文件夹选择（页级：概览帧与导航树共用）——双态口径
@@ -34,6 +52,58 @@ pub(super) struct IndexState {
     pub(super) overview_scroll: Option<Option<String>>,
     pub(super) overview_controls: IndexOverviewControls,
     pub(super) stack: NavStack<IndexFrame>,
+    // Line E canonical surface state (#20.1.1 on the new
+    // foundation). The surface reads and commits through the
+    // canonical module-index routes on every frame, so these
+    // fields are its whole state — nothing else is cached.
+    /// Whether the canonical surface stands in for the legacy
+    /// index stack (the content wall's module-workspace pattern).
+    /// Line DF1: the canonical surface is the index page's
+    /// default — and only reachable — face: this starts true
+    /// and nothing on a default path turns it off (the face's
+    /// old "back to the legacy wall" exit is removed). The
+    /// legacy stack under it is phase-6 deletion stock.
+    pub(super) canonical_workspace: bool,
+    /// The index open in the canonical surface.
+    pub(super) canonical_selected_id: Option<String>,
+    /// Branch the canonical surface works on.
+    pub(super) canonical_branch: String,
+    // No face-private presentation language (line L2 / language
+    // spec 2026-12-06 SS2.2): the canonical surface presents in
+    // the global content-language preference (App::pref_lang)
+    // like every other canonical face; the toolbar is its only
+    // switch.
+    /// Name draft for creating a canonical index.
+    pub(super) canonical_new_name: String,
+    /// The historical commit open in the canonical history face
+    /// (the #20.1.3 analog): a read-only resolved read of that
+    /// commit through the same chain as the working face.
+    pub(super) canonical_history: Option<String>,
+    /// Whether the canonical surface shows the pin board (the
+    /// published face) instead of the working face.
+    pub(super) canonical_pins_open: bool,
+    // The face's activation target and the app clipboard are
+    // NOT held here: both live on the App as the single
+    // page_ref_state::PageRefState (spec SS11; state layer by
+    // line S4, App-level mount by line L4). The target is the
+    // shared Target Manager — one mutex target (SS3.2),
+    // logical seam anchors (SS3.3), the SS3.5 lifecycle in its
+    // methods — and the clipboard is the app-level Clipboard
+    // Manager in the same module.
+    /// Whether the seam-initiated module picker is open. Opening
+    /// it (the circular + on a seam, spec SS3.1) never clears the
+    /// target; cancelling keeps it; a successful insert clears it.
+    pub(super) canonical_pick_open: bool,
+    /// Picks chosen in the insert panel, in the user's pick
+    /// order (spec SS7.1): confirmation inserts them at the
+    /// seam in exactly this order. One module may contribute
+    /// several picks — one per version slot (ruling
+    /// 2026-12-06 03:26).
+    pub(super) canonical_pick_selection: Vec<CanonicalPick>,
+    /// Entry ID whose module-replacement picker is open.
+    pub(super) canonical_replace_for: Option<String>,
+    /// Entry ID whose version-change picker is open.
+    pub(super) canonical_version_for: Option<String>,
 }
 
 impl Default for IndexState {
@@ -44,7 +114,72 @@ impl Default for IndexState {
             overview_scroll: None,
             overview_controls: IndexOverviewControls::default(),
             stack: NavStack::new(IndexFrame::Overview(OverviewState::default())),
+            canonical_workspace: true,
+            canonical_selected_id: None,
+            canonical_branch: "main".to_string(),
+            canonical_new_name: String::new(),
+            canonical_history: None,
+            canonical_pins_open: false,
+            canonical_pick_open: false,
+            canonical_pick_selection: Vec::new(),
+            canonical_replace_for: None,
+            canonical_version_for: None,
         }
+    }
+}
+
+impl IndexState {
+    /// End the canonical face's picker sessions for a
+    /// content-language preference rebuild (language spec
+    /// 2026-12-06 §五, line L3): the module picker closes
+    /// with its pick selection, and the module-replacement
+    /// / version-change picker tickets retire — all of
+    /// them are temporary interaction state over the old
+    /// display set. The face's identity state (the open
+    /// index, the branch, which of the working / history /
+    /// pin faces stands) is NOT interaction state and
+    /// stays; the activation target and the clipboard live
+    /// on the App's PageRefState, not here.
+    pub(super) fn clear_canonical_pick_session(&mut self) {
+        self.canonical_pick_open = false;
+        self.canonical_pick_selection.clear();
+        self.canonical_replace_for = None;
+        self.canonical_version_for = None;
+    }
+}
+
+#[cfg(test)]
+mod canonical_pick_session_tests {
+    use super::*;
+
+    #[test]
+    fn language_rebuild_ends_canonical_pick_sessions() {
+        let mut st = IndexState {
+            canonical_selected_id: Some("idx-1".to_string()),
+            canonical_pick_open: true,
+            canonical_pick_selection: vec![
+                CanonicalPick { module_id: "m1".to_string(), version_id: None },
+                CanonicalPick { module_id: "m2".to_string(), version_id: Some("v1".to_string()) },
+            ],
+            canonical_replace_for: Some("e1".to_string()),
+            canonical_version_for: Some("e2".to_string()),
+            ..Default::default()
+        };
+        st.clear_canonical_pick_session();
+        assert!(!st.canonical_pick_open);
+        assert!(st.canonical_pick_selection.is_empty());
+        assert!(st.canonical_replace_for.is_none());
+        assert!(st.canonical_version_for.is_none());
+        // Identity state is not interaction state.
+        assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
+    }
+
+    #[test]
+    fn canonical_index_face_is_the_default() {
+        // Line DF1: a fresh client (a fresh IndexState) stands
+        // on the canonical index surface — the legacy index
+        // stack is not a default-path face any more.
+        assert!(IndexState::default().canonical_workspace);
     }
 }
 

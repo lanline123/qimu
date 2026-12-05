@@ -569,6 +569,34 @@ impl App {
                             .zip(names.iter().cloned())
                             .collect();
                         self.settings.base_mgmt = Some(pairs.clone());
+                        // The not-yet-ranked section's fill
+                        // (line P): canonical content
+                        // languages the base table does not
+                        // name. An older peer that does not
+                        // send the fields reads as none.
+                        let unsorted_codes: Vec<String> = v
+                            .get("unsorted_codes")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let unsorted_names: Vec<String> = v
+                            .get("unsorted_names")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.settings.base_unsorted = unsorted_codes
+                            .iter()
+                            .cloned()
+                            .zip(unsorted_names.iter().cloned())
+                            .collect();
                         // The one merged light notice: codes
                         // this client has not seen in the
                         // base table before were appended
@@ -1070,6 +1098,14 @@ pub(super) struct SettingsState {
     pub(super) base_mgmt_state: CallState<()>,
     pub(super) base_mgmt_retry_after: Option<std::time::Instant>,
     pub(super) base_sort: SortRowsState,
+    /// Languages that exist as canonical content (module
+    /// page groups) but hold no rank in the base table
+    /// yet — the base card's not-yet-ranked section
+    /// (line P), filled from the same read payload's
+    /// `unsorted_*` fields. Joining one is an explicit
+    /// save through the base write; the card opening
+    /// alone never writes.
+    pub(super) base_unsorted: Vec<(String, String)>,
     /// Async P1-B: pre-submit snapshots of the editable
     /// settings cards whose first reads now land
     /// asynchronously — a fill-in applies only while the

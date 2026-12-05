@@ -540,6 +540,8 @@ mod routes_auth;
 mod routes_discovery;
 mod routes_index;
 mod routes_library;
+mod routes_modules;
+mod routes_module_indexes;
 mod routes_products;
 mod routes_showroom;
 mod routes_social;
@@ -551,6 +553,8 @@ pub(crate) use routes_auth::*;
 pub(crate) use routes_discovery::*;
 pub(crate) use routes_index::*;
 pub(crate) use routes_library::*;
+pub(crate) use routes_modules::*;
+pub(crate) use routes_module_indexes::*;
 pub(crate) use routes_products::*;
 pub(crate) use routes_showroom::*;
 pub(crate) use routes_social::*;
@@ -921,6 +925,10 @@ async fn main() {
         )
         .route("/v1/settings/languages", get(languages).put(put_languages))
         .route(
+            "/v1/settings/content-language",
+            get(content_language).put(put_content_language),
+        )
+        .route(
             "/v1/settings/base-languages",
             get(base_languages).put(put_base_languages),
         )
@@ -960,6 +968,50 @@ async fn main() {
             "/v1/settings/storage/migration",
             get(get_storage_migration).post(post_storage_migration),
         )
+        .route("/v1/module-indexes", get(list_module_indexes_v2).post(create_module_index_v2))
+        .route("/v1/module-indexes/:index_id", get(get_module_index_v2).put(update_module_index_v2))
+        .route("/v1/module-indexes/:index_id/branches", get(list_module_index_branches_v2).post(create_module_index_branch_v2))
+        .route("/v1/module-indexes/:index_id/branches/:branch", get(get_module_index_branch_v2))
+        .route("/v1/module-indexes/:index_id/branches/:branch/commits", get(list_module_index_commits_v2).post(commit_module_index_branch_v2))
+        .route("/v1/module-indexes/:index_id/commits/:commit_id", get(get_module_index_commit_v2))
+        .route("/v1/module-indexes/:index_id/pins", get(get_module_index_pins_v2).post(set_module_index_pins_v2).delete(clear_module_index_pins_v2))
+        .route("/v1/modules", get(list_modules_v2).post(create_module_v2))
+        .route("/v1/modules/:id", get(get_module_v2).put(update_module_v2))
+        .route("/v1/modules/:module_id/versions", post(create_module_version_v2))
+        .route("/v1/modules/:module_id/versions/reorder", post(reorder_module_versions_v2))
+        .route("/v1/modules/:module_id/versions/delete-batch", post(delete_module_versions_batch_v2))
+        .route("/v1/modules/:module_id/versions/purge-batch", post(purge_module_versions_batch_v2))
+        .route("/v1/modules/:module_id/trashed-versions", get(list_trashed_module_versions_v2))
+        .route("/v1/modules/:module_id/versions/copy", post(copy_module_version_v2))
+        .route("/v1/module-versions/:version_id/formalize", post(formalize_module_version_v2))
+        .route("/v1/module-versions/:version_id", get(get_module_version_v2).delete(delete_module_version_v2))
+        .route("/v1/module-versions/:version_id/restore", post(restore_module_version_v2))
+        .route("/v1/module-versions/:version_id/purge", post(purge_module_version_v2))
+        .route("/v1/module-versions/:version_id/languages", get(list_module_languages_v2).post(ensure_module_language_v2))
+        .route("/v1/module-versions/:version_id/languages/:language", delete(delete_module_language_v2))
+        .route("/v1/module-versions/:version_id/pages", get(list_module_pages_v2).post(append_module_page_v2))
+        .route("/v1/module-versions/:version_id/page-references", post(reference_module_page_v2))
+        .route("/v1/module-versions/:version_id/pages/reorder", post(reorder_module_pages_v2))
+        .route("/v1/module-pages/:page_id", axum::routing::put(update_module_page_v2))
+        .route("/v1/module-pages/:page_id/content", get(get_module_page_content_v2))
+        .route("/v1/module-page-references/:reference_id", axum::routing::delete(delete_module_page_reference_v2))
+        .route("/v1/module-versions/merge", post(merge_module_versions_v2))
+        .route("/v1/modules/merge", post(merge_modules_v2))
+        .route("/v1/module-pages/merge", post(merge_module_pages_v2))
+        .route("/v1/module-pages/unmerge", post(unmerge_module_pages_v2))
+        .route("/v1/modules/:module_id/import-pptx", post(import_module_pptx_v2))
+        .route("/v1/module-imports/open", post(open_module_import_v2))
+        .route("/v1/module-imports/commit", post(commit_module_import_v2))
+        .route("/v1/module-imports/open-lazy", post(open_module_import_lazy_v2))
+        .route("/v1/module-imports/pending", get(list_module_import_pending_v2))
+        .route("/v1/module-imports/index-failures", get(list_module_import_index_failures_v2))
+        .route("/v1/module-imports/index-failures/:failure_id/retry", post(retry_module_import_index_failure_v2))
+        .route("/v1/module-imports/index-failures/:failure_id/dismiss", post(dismiss_module_import_index_failure_v2))
+        .route("/v1/module-imports/:pending_id/split", post(split_module_import_page_v2))
+        .route("/v1/module-imports/:pending_id/dup-decision", post(resolve_module_lazy_duplicate_v2))
+        .route("/v1/module-imports/:pending_id/fail", post(fail_module_lazy_import_v2))
+        .route("/v1/module-imports/:pending_id/dismiss", post(dismiss_module_lazy_import_v2))
+        .route("/v1/module-imports/:pending_id", axum::routing::delete(dismiss_module_lazy_import_v2))
         .route("/v1/units/:id/translate", post(translate_unit))
         .route("/v1/units/:id/translate-jobs", post(start_translate_job))
         .route("/v1/translate-jobs/:job_id", get(get_translate_job))

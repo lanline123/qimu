@@ -1,3 +1,9 @@
+// ----------------------------------------------------------------
+// #20 index VERSION-history face — commits, the history
+// tab and branch semver helpers of an index. Not the Undo
+// history: that is `page_history.rs` (page-reference
+// operations).
+// ----------------------------------------------------------------
 use super::*;
 
 impl App {

@@ -1,3 +1,8 @@
+// ----------------------------------------------------------------
+// #101 unit (module) VERSION-history wall — the working /
+// numbered version cards of a module. Not the Undo history:
+// that is `page_history.rs` (page-reference operations).
+// ----------------------------------------------------------------
 use super::*;
 use crate::content_bind::cross_bound_lang_codes;
 use crate::content_detail::page_id_at;

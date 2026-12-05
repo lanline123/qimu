@@ -74,71 +74,11 @@ pub struct LocalStore {
     registry_path: PathBuf,
 }
 
-/// Read the holder pid from a registry file (line 1). `None` when
-/// the file is missing, unreadable, or carries no parsable pid —
-/// e.g. a registration written by the P0 build, which stored only
-/// the pid line.
-pub(crate) fn read_lock_pid(lock_path: &std::path::Path) -> Option<u32> {
-    std::fs::read_to_string(lock_path)
-        .ok()?
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-/// Is `pid` still a live process on this machine? Conservative
-/// `true` when the check itself cannot run — a registration whose
-/// holder cannot be proven dead is kept rather than pruned, so the
-/// worst case is a stale registry entry, never a wrong verdict
-/// about a live process.
-#[cfg(target_os = "windows")]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    // tasklist ships in System32 on every Windows; /FO CSV /NH keeps
-    // the output machine-readable across locales — a live holder
-    // yields one CSV row whose second field is the pid, a dead one
-    // yields only the localized INFO line. The `,"{pid}",` needle
-    // cannot match any other field: image names hold no quotes, and
-    // the memory-usage field always carries its " K" suffix.
-    let mut cmd = std::process::Command::new("cmd");
-    cmd.args([
-        "/C",
-        "tasklist",
-        "/FI",
-        &format!("PID eq {pid}"),
-        "/FO",
-        "CSV",
-        "/NH",
-    ])
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    match cmd.output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.lines().any(|l| l.contains(&format!(",\"{pid}\",")))
-        }
-        Err(_) => true,
-    }
-}
-
-/// Same contract as the Windows half; `kill -0` probes existence
-/// without signalling.
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(true)
-}
-
+/// The pid-file reader and liveness probe live in
+/// `qimu_core::proc` (shared with the CLI's local face; audit L2);
+/// re-exported here so the existing `crate::local_store::…` call
+/// sites keep working unchanged.
+pub(crate) use qimu_core::proc::{pid_alive, read_lock_pid};
 /// Register this process in the library root's instance
 /// registry (multi-open §4.0) and prune registrations whose
 /// holders are provably gone. The registry is information only —
@@ -745,11 +685,6 @@ impl LocalStore {
         store.snapshot_unit_positions().unwrap_or_default()
     }
 
-    pub fn undo_restore_unit_positions(&self, rows: &[UnitPosition]) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_unit_positions(rows)
-    }
-
     /// Guarded position restore (multi-open §4.5): `expect` is
     /// the post-operation image the undo entry recorded; core
     /// compares the library's current positions against it and
@@ -790,13 +725,6 @@ impl LocalStore {
     pub fn undo_snapshot_unit(&self, unit_id: &str) -> Option<UnitSnapshot> {
         let store = self.store.lock().unwrap();
         store.snapshot_unit(unit_id).ok()
-    }
-
-    /// The version a merge into this unit would extend (the
-    /// merge's own resolution), snapshotted verbatim.
-    pub fn undo_snapshot_working_version(&self, unit_id: &str) -> Option<VersionRowSnap> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_working_version(unit_id).ok().flatten()
     }
 
     /// The receiving endpoint for a page move into this
@@ -926,14 +854,6 @@ impl LocalStore {
     pub fn undo_snapshot_folder_positions(&self, scope: &str) -> Vec<FolderPosition> {
         let store = self.store.lock().unwrap();
         store.snapshot_folder_positions(scope).unwrap_or_default()
-    }
-
-    pub fn undo_restore_folder_positions(
-        &self,
-        rows: &[FolderPosition],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_folder_positions(rows)
     }
 
     /// Guarded folder-position restore (multi-open §4.5): the

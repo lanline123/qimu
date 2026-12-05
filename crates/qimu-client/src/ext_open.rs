@@ -379,7 +379,7 @@ impl App {
     /// for editing, and neither reads the other's setting.
     pub(super) fn ext_open_in_powerpoint(
         &mut self,
-        subject: &prototype_dialogs::ShareSubject,
+        subject: &share_dialogs::ShareSubject,
     ) {
         if self.ext_apps.powerpoint.is_none() {
             self.msg = "未检测到 PowerPoint：请先安装 PowerPoint 后再试".into();
@@ -394,7 +394,7 @@ impl App {
     /// `finish_ext_open` with the sync seats' wording.
     fn submit_ext_open(
         &mut self,
-        subject: &prototype_dialogs::ShareSubject,
+        subject: &share_dialogs::ShareSubject,
         door: ExtDoor,
     ) {
         match self.remote_submit_produce(
@@ -502,7 +502,7 @@ impl App {
     /// 用 WPS 打开 (external-open group): WPS 演示 has no
     /// bridge — the cached file is handed to wpp.exe as a
     /// plain document open (its editing view, no show).
-    pub(super) fn ext_open_in_wps(&mut self, subject: &prototype_dialogs::ShareSubject) {
+    pub(super) fn ext_open_in_wps(&mut self, subject: &share_dialogs::ShareSubject) {
         if self.ext_apps.wps.is_none() {
             self.msg = "未检测到 WPS 演示：请先安装 WPS Office 后再试".into();
             return;
@@ -517,7 +517,7 @@ impl App {
     /// modes and messages; dc_jump reports its failures).
     pub(super) fn ext_open_in_deckcraft(
         &mut self,
-        subject: &prototype_dialogs::ShareSubject,
+        subject: &share_dialogs::ShareSubject,
     ) {
         if self.ext_apps.deckcraft.is_none() {
             self.msg = "未检测到 DeckCraft 桌面应用：请先安装 DeckCraft 后再试".into();

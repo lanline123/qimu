@@ -38,6 +38,27 @@ pub(crate) struct ContentState {
     /// Content page mode: the local-cache management view
     /// (prototype #6b) replaces the wall while this is set.
     pub(crate) cache_open: bool,
+    /// Canonical module/version workspace (PR11 foundation rollout).
+    /// Since the phase-4 switch (line Q) this is the #30 wall's
+    /// default face: the wall opens on the canonical module list,
+    /// and the legacy content-wall frame remains reachable behind
+    /// the workspace's back action until phase 6 removes it. Pick
+    /// and version-swap sessions still render the legacy wall (the
+    /// guard in content_wall) — their switch is line E's.
+    pub(crate) module_workspace: bool,
+    pub(crate) module_selected_id: Option<String>,
+    pub(crate) module_new_name: String,
+    pub(crate) module_increment: String,
+    pub(crate) module_pending_formalize: Option<String>,
+    pub(crate) module_pending_move: Option<(String, String, Vec<String>)>,
+    pub(crate) module_merge_source: Option<String>,
+    /// Module-level merge source on the canonical wall (line Q):
+    /// the module whose versions will transfer into the target
+    /// module the user picks next (POST /v1/modules/merge, line
+    /// M). Separate from `module_merge_source`, which arms a
+    /// VERSION merge inside one module.
+    pub(crate) module_merge_module_source: Option<String>,
+    pub(crate) module_drag_payload: Option<(String, String)>,
     /// Deferred host-frame restore of the bind session
     /// (user ruling 2026-12-03): the wall entry pops the
     /// unit frame the #105 light was floating over, and the
@@ -59,6 +80,15 @@ impl Default for ContentState {
             scroll_intent: None,
             import_group: String::new(),
             cache_open: false,
+            module_workspace: true,
+            module_selected_id: None,
+            module_new_name: String::new(),
+            module_increment: "patch".to_string(),
+            module_pending_formalize: None,
+            module_pending_move: None,
+            module_merge_source: None,
+            module_merge_module_source: None,
+            module_drag_payload: None,
             bind_host_restore: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
@@ -221,5 +251,71 @@ pub(crate) struct WallState {
     /// paste is a gesture on this wall, so it may scroll;
     /// no scroll is ever derived from a selection change.
     pub(crate) scroll_to_unit: Option<String>,
+}
+
+impl WallState {
+    /// Drop the wall's interaction state for a
+    /// content-language preference rebuild (language spec
+    /// 2026-12-06 §五, line L3): the card selection (anchor
+    /// + multi set + the placeholder anchor) clears, the
+    /// pinned seam and every press candidate (blank / seam
+    /// / placeholder) are cancelled — an uncommitted drag
+    /// never arms out of a stale press — and the in-place
+    /// editors (folder-flow header edit, card rename) close
+    /// with their drafts discarded. What stays is not
+    /// interaction state: the search text, the per-frame
+    /// geometry caches (rebuilt by every render), the
+    /// layout metrics, and the one-shot scroll intent.
+    pub(crate) fn clear_interaction_for_language_rebuild(&mut self) {
+        self.selected = None;
+        self.multi.clear();
+        self.empty_selected = None;
+        self.pinned_seam = None;
+        self.seam_press = None;
+        self.empty_press = None;
+        self.blank_press = None;
+        self.flow_edit = None;
+        self.flow_edit_focus = false;
+        self.card_rename = None;
+        self.card_rename_focus = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_rebuild_clears_wall_interaction_state() {
+        let mut w = WallState {
+            search_text: "电池".to_string(),
+            selected: Some("u1".to_string()),
+            multi: vec!["u1".to_string(), "u2".to_string()],
+            empty_selected: Some("f1".to_string()),
+            pinned_seam: Some((Some("f1".to_string()), Some("u1".to_string()))),
+            seam_press: Some((egui::Pos2::new(1.0, 2.0), None, None)),
+            empty_press: Some((egui::Pos2::new(3.0, 4.0), "f1".to_string())),
+            blank_press: Some(egui::Pos2::new(5.0, 6.0)),
+            flow_edit: Some(FlowEdit {
+                folder_id: "f1".to_string(),
+                field: FlowField::Name,
+                text: "未保存".to_string(),
+            }),
+            card_rename: Some(("u1".to_string(), "未保存".to_string())),
+            ..Default::default()
+        };
+        w.clear_interaction_for_language_rebuild();
+        assert!(w.selected.is_none());
+        assert!(w.multi.is_empty());
+        assert!(w.empty_selected.is_none());
+        assert!(w.pinned_seam.is_none());
+        assert!(w.seam_press.is_none());
+        assert!(w.empty_press.is_none());
+        assert!(w.blank_press.is_none());
+        assert!(w.flow_edit.is_none());
+        assert!(w.card_rename.is_none());
+        // Not interaction state: the search text survives.
+        assert_eq!(w.search_text, "电池");
+    }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use super::module_model;
 use super::deck::{
     payload_with_names, query_param, resolved_entries, resolved_entries_pinned, trash_cover,
     trash_origin, unit_detail_extras,
@@ -237,6 +238,12 @@ impl LocalStore {
         };
         let seg: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
         let body = body.cloned().unwrap_or(Value::Null);
+        if let Some(result) = module_model::dispatch(self, method, &seg, q, &body) {
+            return match result {
+                Ok(value) => DispatchOutcome::Answered(Ok(value)),
+                Err(error) => DispatchOutcome::Answered(Err(error)),
+            };
+        }
         // The route match runs in a closure so its arms can use `?`
         // over the core calls; routes this face does not own — and
         // the server-owned objects above — surface as sentinels
@@ -2154,6 +2161,12 @@ impl LocalStore {
                         "languages": names,
                         "codes": codes,
                         "used_codes": used_codes,
+                        // The stored content-language
+                        // preference rides along (line L1):
+                        // the client's mirror folds it in
+                        // with the list, from whichever
+                        // store served the read.
+                        "content_language": store.content_language_preference(),
                     }))
                 }
                 ("PUT", ["v1", "settings", "languages"]) => {
@@ -2178,6 +2191,32 @@ impl LocalStore {
                     let base_appended = store.sync_base_languages()?;
                     Ok(json!({ "ok": true, "base_appended": base_appended }))
                 }
+                // ---- settings: content-language preference
+                // (language spec 2026-12-06 §二.2, line L1) ----
+                // The single-value global preference, its own
+                // setting: the toolbar Swap pick and the
+                // settings card's 设为偏好 write here, and
+                // NOTHING else is written — the content list
+                // keeps its order, the base table keeps its
+                // ranks. Same payload shape as the server's
+                // routes_auth::content_language pair.
+                ("GET", ["v1", "settings", "content-language"]) => {
+                    let store = self.lock_timed("GET /v1/settings/content-language");
+                    Ok(json!({
+                        "content_language": store.content_language_preference(),
+                        "effective": store.content_language(),
+                    }))
+                }
+                ("PUT", ["v1", "settings", "content-language"]) => {
+                    let code = body
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let store = self.lock_timed("PUT /v1/settings/content-language");
+                    let stored = store.set_content_language(&code)?;
+                    Ok(json!({ "ok": true, "content_language": stored }))
+                }
                 // ---- settings: base-language order, LOCAL
                 // card (user ruling 2026-12-05 01:37) ----
                 // The base order lives in its own settings
@@ -2188,14 +2227,14 @@ impl LocalStore {
                 // routes_auth::base_languages.
                 ("GET", ["v1", "settings", "base-languages"]) => {
                     let store = self.lock_timed("GET /v1/settings/base-languages");
-                    // Read-through sync: a language that
-                    // entered the list through a door that
-                    // bypassed the PUT arm (the profile
-                    // sweep's mirror write) is appended to
-                    // the base table's end here, so the
-                    // table the card reads is never behind
-                    // the list.
-                    let _appended = store.sync_base_languages()?;
+                    // Side-effect-free read (G-15, line L1):
+                    // this read persists NOTHING. The
+                    // completion it presents is computed in
+                    // memory by base_lang_order; writing new
+                    // arrivals into the stored table is the
+                    // write points' job — Store::open's
+                    // baseline build and the languages PUT
+                    // arm above — never a read's.
                     let names = local_language_names(&store);
                     let codes = store.base_lang_order();
                     let disp: Vec<String> = codes
@@ -2208,7 +2247,36 @@ impl LocalStore {
                                 .unwrap_or_else(|| c.clone())
                         })
                         .collect();
-                    Ok(json!({ "codes": codes, "names": disp }))
+                    // Canonical-only languages (line P): born
+                    // in module page groups, never registered
+                    // in the content list, so neither the
+                    // stored table nor the read's completion
+                    // names them. The card lists them as
+                    // not-yet-ranked; this read must NOT
+                    // persist them into the stored order —
+                    // only the user's explicit join writes,
+                    // through the PUT arm below.
+                    let unsorted: Vec<String> = store
+                        .module_content_languages()
+                        .into_iter()
+                        .filter(|c| !codes.contains(c))
+                        .collect();
+                    let unsorted_disp: Vec<String> = unsorted
+                        .iter()
+                        .map(|c| {
+                            names
+                                .iter()
+                                .find(|n| lang_code_of(n) == *c)
+                                .cloned()
+                                .unwrap_or_else(|| c.clone())
+                        })
+                        .collect();
+                    Ok(json!({
+                        "codes": codes,
+                        "names": disp,
+                        "unsorted_codes": unsorted,
+                        "unsorted_names": unsorted_disp,
+                    }))
                 }
                 ("PUT", ["v1", "settings", "base-languages"]) => {
                     let codes: Vec<String> = body

@@ -1,4 +1,5 @@
 use super::*;
+use crate::content_detail::canonical_detail_payload;
 
 // 元数据编辑与条目策略视图：MetaField / EntryPolicyView + 详情宿主。
 
@@ -116,6 +117,45 @@ impl App {
             return;
         };
         let text = text.trim().to_string();
+        // Canonical modules (phase-4 line D): the header edit
+        // writes through the canonical module route; the
+        // org-copy gate below serves the old model only.
+        if st.canonical.is_some() {
+            let (cur_name, cur_desc) = match &st.canonical {
+                Some(cu) => (s(&cu.module, "name"), s(&cu.module, "description")),
+                None => (String::new(), String::new()),
+            };
+            let unchanged = match field {
+                MetaField::Name => text.is_empty() || text == cur_name,
+                MetaField::Description => text.is_empty() || text == cur_desc,
+            };
+            if unchanged {
+                return;
+            }
+            let (name, description) = match field {
+                MetaField::Name => (text, cur_desc),
+                MetaField::Description => (cur_name, text),
+            };
+            let uid = st.unit_id.clone();
+            match self.call_work(
+                "PUT",
+                &format!("/v1/modules/{uid}"),
+                Some(json!({ "name": name, "description": description })),
+            ) {
+                Ok(resp) => {
+                    if let Some(cu) = &mut st.canonical {
+                        if let Some(m) = resp.get("module") {
+                            cu.module = m.clone();
+                        }
+                        st.detail = canonical_detail_payload(cu);
+                    }
+                }
+                Err(e) => {
+                    self.say(format!("{}：{e}", tr("保存失败")));
+                }
+            }
+            return;
+        }
         let unit = st.detail.get("unit").cloned().unwrap_or(json!({}));
         // The shown language (names-by-language): the name
         // this frame displays — and the slot a rename here

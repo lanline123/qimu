@@ -14,7 +14,7 @@ mod content;
 mod content_bind;
 mod content_detail;
 mod content_drawer;
-mod content_history;
+mod unit_version_history;
 mod content_light;
 mod control;
 mod deck_bar;
@@ -30,7 +30,7 @@ mod i18n;
 mod importing;
 mod index;
 mod index_controls;
-mod index_history;
+mod index_version_history;
 mod index_lineage;
 mod index_merge;
 mod index_snapshot;
@@ -40,11 +40,13 @@ mod menu_bar;
 mod messages;
 mod migration;
 mod full_editor;
+mod page_ref_state;
+mod page_history;
 mod palette;
 mod present;
 mod produce;
 mod products_ui;
-mod prototype_dialogs;
+mod share_dialogs;
 mod refresh;
 mod remote;
 mod review;
@@ -94,7 +96,7 @@ mod org_copy;
 mod org_write;
 mod modal_kit;
 use present::*;
-use prototype_dialogs::{
+use share_dialogs::{
     sanitize_file_stem, PullDialogState, PushDialogState, ShareCodeState, ShareDialogState,
     ShareSentState,
 };
@@ -136,7 +138,7 @@ use org_copy::{
 };
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
-use prototype_dialogs::{DialogCtx, NameProbeSite};
+use share_dialogs::{DialogCtx, NameProbeSite};
 use index_lineage::IndexGraphs;
 use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
@@ -580,6 +582,22 @@ struct App {
     /// 1): set when a lazy import is held because an existing
     /// index already carries its exact page sequence.
     import_dup_prompt: Option<ImportDupPrompt>,
+    /// Canonical import plan awaiting confirmation (line
+    /// P5-3); `importing` stays set while it is up.
+    module_import_plan_prompt: Option<ModuleImportPlanPrompt>,
+    /// Whole-deck duplicate prompt for the canonical module
+    /// import (line P5-2): set when the open phase's page
+    /// sequence exactly matches an existing canonical index;
+    /// the open response + deck bytes ride in the payload
+    /// until the user picks open-existing / import-anyway /
+    /// cancel.
+    module_dup_prompt: Option<ModuleImportDup>,
+    /// Import index-failure records (line P5-5 records, line
+    /// P5-8 surface): None until the settings storage section
+    /// first loads them; the section reloads after every
+    /// retry / dismiss so the list always shows the server's
+    /// (or local dispatch's) current records.
+    import_index_failures: Option<Vec<Value>>,
     /// Page-merge confirmation (fingerprint dedup phase 2):
     /// set by the wall card's context menu or by a suspected
     /// pair's merge button; the dialog fetches nothing — the
@@ -741,7 +759,7 @@ struct App {
     produce_ctx: std::collections::HashMap<u64, ProduceCtx>,
     /// In-flight dialog pipelines (async P3): TM token →
     /// the share-resolve / push-open / server-probe landing
-    /// context (see prototype_dialogs.rs and session.rs).
+    /// context (see share_dialogs.rs and session.rs).
     dialog_ctx: std::collections::HashMap<u64, DialogCtx>,
     /// Async P3: view-constructor supplementary-read
     /// continuations, keyed by flight token (showroom.rs).
@@ -1021,6 +1039,13 @@ struct App {
     rendering_unit: Option<String>,
     pending_unit_reload: Option<String>,
     index: IndexState,
+    /// 页面引用操作的应用级状态（规范 §十一；线 S4 建状态层、
+    /// 线 L4 挂载）：激活目标（Target Manager）与应用级剪贴板
+    /// （Clipboard Manager）的唯一持有者。各工作面一律从这里
+    /// 取同一份状态，不再各自保存目标或剪贴板——目标的范围是
+    /// 当前工作区、剪贴板的范围是整个应用，两者的生命周期
+    /// 规则都在 page_ref_state 模块内。
+    page_ref: page_ref_state::PageRefState,
     settings: SettingsState,
     /// 媒体压缩页（#107）的全部状态（media_ui.rs）。
     media: MediaState,
@@ -1104,7 +1129,7 @@ struct App {
     export_batch: Option<ExportBatch>,
     /// Page edit lock rows cache (phase 2): the #31
     /// version cards' 「编辑中」 badge reads the live rows
-    /// through here; content_history refreshes it on a
+    /// through here; unit_version_history refreshes it on a
     /// short cadence, never per frame.
     edit_lock_cache: Option<(std::time::Instant, Vec<Value>)>,
     /// Whole-file paste queue (paste plan §4.1): CF_HDROP
@@ -1225,6 +1250,15 @@ struct App {
     /// (code, label) target-language options from the server's
     /// languages setting; codes are what renditions store.
     lang_options: Vec<(String, String)>,
+    /// The global content-language preference's in-memory
+    /// mirror (language spec 2026-12-06 §二.2, line L1):
+    /// the `content_language` setting's stored code, folded
+    /// in with every languages payload and moved at once by
+    /// a successful preference write. None before the first
+    /// pick is written (or before the first payload lands):
+    /// `pref_lang` then reads the content list's head, the
+    /// preference's initial value.
+    content_lang_pref: Option<String>,
     /// DeckCraft handoff (present migration): the managed DeckCraft
     /// desktop instance, its watcher channel and generation counter,
     /// and the auto-quit preference (persisted in present.json).
@@ -1461,6 +1495,9 @@ impl App {
             deck_title_edit_focus: false,
             folder_delete_confirm: None,
             import_dup_prompt: None,
+            module_import_plan_prompt: None,
+            module_dup_prompt: None,
+            import_index_failures: None,
             page_merge: None,
             suspected_prompt: None,
             folder_deleting: None,
@@ -1581,6 +1618,7 @@ impl App {
             rendering_unit: None,
             pending_unit_reload: None,
             index: IndexState::default(),
+            page_ref: page_ref_state::PageRefState::new(),
             settings: SettingsState {
                 grant_subject_type: "dept".into(),
                 grant_capability: "view".into(),
@@ -1656,6 +1694,7 @@ impl App {
             base_lang_notice: None,
             ai_status: None,
             lang_options: Vec::new(),
+            content_lang_pref: None,
             workspace_controls: WorkspaceControls::default(),
             toast_msg: String::new(),
             toast_since: 0.0,
@@ -1811,6 +1850,11 @@ impl App {
         // the local library, so this launch re-adopts them and
         // restarts the split worker.
         app.lazy_resume();
+        // Canonical lazy import resume (line P5-4): the same
+        // discipline for the canonical model's pending
+        // records — a deck left mid-split by the last session
+        // finishes landing in the background.
+        app.module_lazy_resume();
         // Plaza wall backfill (2026-11-25): seed the showroom
         // wall from the local cache index before any refresh
         // runs, so a cold start with no reachable server still
@@ -2716,6 +2760,34 @@ impl eframe::App for App {
                     // 待保存 entry for a retry (lan_share.rs).
                     self.lan_on_import_failed(g);
                 }
+                ImportEvent::ModulePlan(g, prompt) => {
+                    // Canonical import plan prompt (line P5-3):
+                    // the deck opened with a multi-block plan and
+                    // nothing has been written; `importing`
+                    // deliberately stays set -- the import is
+                    // paused, not finished -- and the prompt's
+                    // confirm sends the terminal Done.
+                    if g == self.import_gen {
+                        self.say(format!(
+                            "「{}」包含多个章节，请确认导入计划",
+                            prompt.filename
+                        ));
+                        self.module_import_plan_prompt = Some(*prompt);
+                    }
+                }
+                ImportEvent::ModuleDuplicate(g, dup) => {
+                    // Canonical module import (line P5-2): the
+                    // open phase hit an existing index's exact
+                    // page sequence. `importing` stays set —
+                    // the import is parked, not done — until
+                    // the prompt resolves it (import-anyway
+                    // resumes to a normal Done or the plan
+                    // prompt; open-existing / cancel clear the
+                    // latch in the window).
+                    if g == self.import_gen {
+                        self.module_dup_prompt = Some(*dup);
+                    }
+                }
                 ImportEvent::LazyOpened(pending_id, dup) => {
                     // The deck is open: its pages are on the wall
                     // (refresh), the split state is adopted, and
@@ -2748,6 +2820,13 @@ impl eframe::App for App {
                 }
                 ImportEvent::LazyProgress(info) => {
                     self.lazy_on_progress(info);
+                }
+                ImportEvent::ModuleLazyResumed => {
+                    // A canonical lazy import resumed at
+                    // startup finished landing (line P5-4):
+                    // refresh the walls so its pages show.
+                    self.changed(Change::Units);
+                    self.changed(Change::Indexes);
                 }
             }
             ctx.request_repaint();
@@ -2968,6 +3047,8 @@ impl eframe::App for App {
         self.folder_sync_window(ui);
         self.msg_clear_window(ui);
         self.import_dup_window(ui);
+        self.module_import_plan_window(ui);
+        self.module_import_dup_window(ui);
         self.page_merge_window(ui);
         self.suspected_window(ui);
         self.overlay_stack_ui(ui, screen);

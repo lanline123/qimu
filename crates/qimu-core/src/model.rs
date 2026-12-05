@@ -178,10 +178,4 @@ pub struct IndexEntry {
 }
 
 impl VersionRec {
-    pub fn is_latest_among<'a>(self_id: &Id, all: impl Iterator<Item = &'a VersionRec>) -> bool {
-        all.filter(|v| v.status == VersionStatus::Normal)
-            .max_by_key(|v| v.number)
-            .map(|v| &v.id == self_id)
-            .unwrap_or(false)
-    }
 }

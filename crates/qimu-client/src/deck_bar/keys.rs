@@ -423,13 +423,37 @@ impl App {
         }
         // Index-detail entry selection takes the key first:
         // Delete removes the selected entries from the index
-        // (the sdDel slot's precedence, same here).
+        // (the sdDel slot's precedence, same here). Line DF1:
+        // the arm stands down while the canonical index
+        // surface stands — its targets belong to the legacy
+        // detail, which that face replaces; entry deletion
+        // there is the face's own in-face action.
         if self.page == Page::Index
+            && !self.index.canonical_workspace
             && !self.idx_view_switched()
             && !self.idx_entry_targets().is_empty()
         {
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
             self.idx_remove_selected_entries();
+            return;
+        }
+        // Canonical #31 face (line W): Delete removes the
+        // face's selected page references through the
+        // unified service, and the deletion is recorded
+        // for undo (§9). Checked before the old #31 page
+        // arm below, which a canonical frame must never
+        // reach (its selection belongs to the old model).
+        if let Some((unit_id, pages, ids)) = self.canonical_delete_ctx() {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+            });
+            match self.page_ref_delete(&pages, &ids) {
+                Ok(count) => {
+                    self.say(format!("已删除 {count} 条页面引用"));
+                    self.reload_canonical_frame(&unit_id);
+                }
+                Err(e) => self.say(format!("操作失败：{e}")),
+            }
             return;
         }
         // #31 page selection takes the key the same way: the
@@ -520,6 +544,25 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
+        // Canonical page-reference faces (line W): the chord
+        // belongs to the app-level page-reference history
+        // (spec §9.5). The old session stack keeps every
+        // other face; the two never mix on one face — an
+        // empty page-reference history here is a silent
+        // no-op, not a fall-through to the old stack.
+        if self.page_ref_face_active() {
+            if crate::page_history::PAGE_REF_HISTORY
+                .lock()
+                .unwrap()
+                .can_undo()
+            {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)
+                });
+                self.page_ref_history_key(true);
+            }
+            return;
+        }
         if self.undo_stack.is_empty() {
             return;
         }
@@ -583,6 +626,20 @@ impl App {
             return;
         }
         if self.delete_key_dialog_open() {
+            return;
+        }
+        // Canonical page-reference faces (line W): see
+        // undo_key — Ctrl+Y / Ctrl+Shift+Z belong to the
+        // page-reference history there.
+        if self.page_ref_face_active() {
+            if crate::page_history::PAGE_REF_HISTORY
+                .lock()
+                .unwrap()
+                .can_redo()
+            {
+                ctx.input_mut(|i| i.consume_key(mods, key));
+                self.page_ref_history_key(false);
+            }
             return;
         }
         if self.redo_stack.is_empty() {
@@ -663,6 +720,28 @@ impl App {
             paste_log("paste_key", "pressed; guard pick in flight -> swallowed");
             return;
         }
+        // Canonical #31 face (line W): paste lands through
+        // the unified page-reference service on the face's
+        // shown group (spec §5) — the fragment paste below
+        // never sees a canonical frame.
+        if self.canonical_unit_face_active() {
+            paste_log("paste_key", "pressed; canonical face -> page-ref paste");
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            self.canonical_paste_key();
+            return;
+        }
+        // Canonical #20 face (line DF1): the canonical index
+        // surface is the index page's default face, so Ctrl+V
+        // there is the face's own service paste against the
+        // one app clipboard (spec SS5) — the fragment dispatch
+        // below keys its index landings on the legacy index
+        // stack and must never fire under this face.
+        if self.page == Page::Index && self.index.canonical_workspace {
+            paste_log("paste_key", "pressed; canonical index face -> service paste");
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            self.canonical_service_paste();
+            return;
+        }
         paste_log("paste_key", "pressed; all guards clear -> paste_dispatch");
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
         self.paste_dispatch();
@@ -723,6 +802,22 @@ impl App {
             return;
         }
         if self.pick.is_some() {
+            return;
+        }
+        // Canonical #31 face (line W): the chord registers
+        // the face's click-ordered page selection in the app
+        // clipboard (spec §4) — the old fragment clipboard
+        // below never sees a canonical frame.
+        if let Some((items, source)) = self.canonical_clip_source() {
+            if items.is_empty() {
+                return;
+            }
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
+            let count = items.len();
+            self.page_ref.clipboard.set_cut(items, source);
+            self.say(format!(
+                "已剪切 {count} 页：粘贴成功后来源引用才会移除"
+            ));
             return;
         }
         let (targets, shown, _) = self.unit_page_bar_ctx();
@@ -809,6 +904,19 @@ impl App {
             return;
         }
         if self.pick.is_some() {
+            return;
+        }
+        // Canonical #31 face (line W): see cut_key — the
+        // chord registers the click-ordered page selection
+        // in the app clipboard as a copy (spec §4).
+        if let Some((items, source)) = self.canonical_clip_source() {
+            if items.is_empty() {
+                return;
+            }
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
+            let count = items.len();
+            self.page_ref.clipboard.set_copy(items, source);
+            self.say(format!("已复制 {count} 页"));
             return;
         }
         let (targets, shown, _) = self.unit_page_bar_ctx();

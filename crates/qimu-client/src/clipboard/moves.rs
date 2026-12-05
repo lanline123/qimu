@@ -49,6 +49,18 @@ impl App {
             }
             PasteRoute::Internal => {}
         }
+        // Line DF1: on the canonical index surface (the index
+        // page's default face) the paste buttons take the
+        // face's own service paste — the one app clipboard's
+        // three payloads under the face's target rules. The
+        // fragment landings below key on the legacy index
+        // stack; under the canonical face the Overview arm
+        // would otherwise mint a legacy index out of shadow
+        // state the user cannot see.
+        if self.page == Page::Index && self.index.canonical_workspace {
+            self.canonical_service_paste();
+            return;
+        }
         // In an open index detail the paste lands as ENTRIES of
         // the current index (user ruling 2026-11-27): the
         // fragment is published as content blocks through this

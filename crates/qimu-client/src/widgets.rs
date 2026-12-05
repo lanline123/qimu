@@ -288,23 +288,6 @@ pub(super) fn text_action(ui: &mut egui::Ui, label: &str, color: egui::Color32, 
     .clicked()
 }
 
-pub(super) fn text_action_enabled(
-    ui: &mut egui::Ui,
-    enabled: bool,
-    label: &str,
-    color: egui::Color32,
-    size: f32,
-) -> bool {
-    ui.add_enabled(
-        enabled,
-        egui::Button::new(egui::RichText::new(label).size(size).color(color))
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(egui::CornerRadius::same(6)),
-    )
-    .clicked()
-}
-
 /// Full-width panel row (folder tree / settings nav): the
 /// prototype's .tree button — 28px min height (final compact
 /// layer), 6px radius (tightening layer), ink text at rest, hover

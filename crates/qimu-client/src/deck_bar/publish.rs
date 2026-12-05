@@ -121,54 +121,6 @@ impl App {
         }
     }
 
-    /// 申请公开 (user ruling 2026-11-27): the organization
-    /// chain's entry — reached from the index context and
-    /// the local-demo card's right-click menu (the menu-row
-    /// button was removed, user ruling 2026-11-30) — submit
-    /// the current / selected index for admin review through
-    /// the push dialog (the 申请公开 dialog) and
-    /// push_index_to_showroom.
-    /// This is the one publish action that needs the server;
-    /// the dialog chain carries the existing gates (online,
-    /// identity, pending package, governance), so this entry
-    /// never greys — with no index in context it prompts.
-    fn apply_public(&mut self) {
-        let target: Option<(String, String)> = if self.page == Page::Index {
-            match self.index.stack.top() {
-                IndexFrame::Detail(d) => Some((
-                    d.index_id.clone(),
-                    self.indexes
-                        .iter()
-                        .find(|x| s(x, "id") == d.index_id)
-                        .map(|x| s(x, "name"))
-                        .unwrap_or_default(),
-                )),
-                IndexFrame::Overview(ov) => ov.selected.clone().map(|id| {
-                    let name = self
-                        .indexes
-                        .iter()
-                        .find(|x| s(x, "id") == id)
-                        .map(|x| s(x, "name"))
-                        .unwrap_or_default();
-                    (id, name)
-                }),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        match target {
-            Some((id, title)) => self.open_push_dialog(&id, &title),
-            None => {
-                self.msg = if self.page == Page::Index {
-                    "请先选择要申请公开的索引".into()
-                } else {
-                    "申请公开：请先打开一个索引".into()
-                };
-            }
-        }
-    }
-
     /// The publish half of sdBlockPublish (see
     /// deckbar_publish_block): the candidate search runs in
     /// the local library, the submission's home turf — an
@@ -279,7 +231,7 @@ impl App {
             };
             return;
         }
-        let pins = match crate::prototype_dialogs::preview_pins(rows) {
+        let pins = match crate::share_dialogs::preview_pins(rows) {
             Ok(pins) => pins,
             Err(e) => {
                 self.msg = format!("{saved_msg}；提交未成：{e}");

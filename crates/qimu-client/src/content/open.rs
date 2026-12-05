@@ -1,4 +1,5 @@
 use super::*;
+use crate::content_detail::{canonical_detail_payload, CanonicalUnit};
 
 // 条目打开与重读：详情栈、远程落地回填、附件与 PDF 打开。
 
@@ -46,6 +47,41 @@ impl App {
                 w.selected = Some(unit_id.to_string());
                 w.empty_selected = None;
             }
+        }
+        // Canonical face (phase-4 line D): #31 opens canonical
+        // modules only. The open reads the module through the
+        // canonical routes and lands the frame on the snapshot;
+        // a miss lands the not-migrated face. The old-model
+        // reads below (the TM unit / bindings legs) no longer
+        // run for this page — the disconnect is deliberate;
+        // the old code stays in the tree for the other faces
+        // until phase 6 removes it.
+        {
+            let mut st = UnitState::new(unit_id, json!({}));
+            match self.load_canonical_snapshot(unit_id, None) {
+                Ok(cu) => {
+                    st.detail = canonical_detail_payload(&cu);
+                    let name = s(&cu.module, "name");
+                    let number = cu
+                        .selected()
+                        .and_then(|v| v.number.clone())
+                        .unwrap_or_default();
+                    st.canonical = Some(cu);
+                    if !push {
+                        self.content.stack.pop_to(0);
+                    }
+                    self.content.stack.push(ContentFrame::Unit(st));
+                    self.note_recent("unit", unit_id, &name, &number);
+                }
+                Err(e) => {
+                    st.canonical = Some(CanonicalUnit::not_found(e));
+                    if !push {
+                        self.content.stack.pop_to(0);
+                    }
+                    self.content.stack.push(ContentFrame::Unit(st));
+                }
+            }
+            return;
         }
         // Async P1-B (DESIGN §1.4 A class): the open's reads
         // ride the TaskManager — the frame is pushed at once
@@ -195,6 +231,13 @@ impl App {
     pub(crate) fn reload_unit_detail(&mut self, unit_id: &str) {
         if self.rendering_unit.as_deref() == Some(unit_id) {
             self.pending_unit_reload = Some(unit_id.to_string());
+            return;
+        }
+        // Canonical frames reload their snapshot, never the
+        // old-model reads (phase-4 line D).
+        if matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id && st.canonical.is_some())
+        {
+            self.reload_canonical_frame(unit_id);
             return;
         }
         let same_unit = matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id);

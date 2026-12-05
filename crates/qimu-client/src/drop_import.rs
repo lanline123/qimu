@@ -38,6 +38,15 @@ pub(super) struct DropImportJob {
     pub(super) path: std::path::PathBuf,
     pub(super) content_folder: Option<String>,
     pub(super) index_folder: Option<String>,
+    /// When present, the file goes through the canonical module
+    /// import (`import_module_ppt_path`) into this module.
+    pub(super) module_id: Option<String>,
+    /// When present, the file is imported as NEW canonical
+    /// modules -- one per plan block (line P5-3) -- created
+    /// under this (group, folder) placement by the import
+    /// itself once its plan is settled, never eagerly at drop
+    /// time.
+    pub(super) new_module: Option<(String, String)>,
     /// The per-page plan (paste plan, user ruling
     /// 2026-12-02): set from the drop's surface at job
     /// assembly — a content (#30) drop runs per-page, an
@@ -203,6 +212,20 @@ impl App {
         if !self.need_identity_local("拖放导入") {
             return;
         }
+        // The #30 wall's drops left the legacy unit pipeline
+        // with the phase-4 switch (line Q): a content-scope drop
+        // always lands in the canonical module model — one fresh
+        // module per deck, one fresh draft per import — whatever
+        // face received it (the wall catch below and the sidebar
+        // folder tree's claim both pass through here). The index
+        // scope's drops run through the scoped pipeline funnel,
+        // which line P5-8 switched to the same canonical import
+        // flow: new modules in the import group, the auto-index
+        // filed into the dropped index folder.
+        if scope == "content" {
+            self.handle_module_wall_os_drop(paths, parent);
+            return;
+        }
         let scan = scan_drop(&paths);
         if scan.files.is_empty() && scan.dirs.is_empty() {
             if !scan.skipped.is_empty() {
@@ -252,6 +275,8 @@ impl App {
                         path: path.clone(),
                         content_folder,
                         index_folder,
+                        module_id: None,
+                        new_module: None,
                         per_page: scope == "content",
                     });
                 }
@@ -305,13 +330,181 @@ impl App {
     }
 
     fn start_drop_job(&mut self, job: DropImportJob) {
-        self.import_ppt_path_scoped(
-            job.path,
-            job.content_folder,
-            job.index_folder,
-            None,
-            job.per_page,
-        );
+        if let Some(module_id) = job.module_id {
+            self.import_module_ppt_path(job.path, module_id);
+        } else if let Some((group_id, folder_id)) = job.new_module {
+            self.import_module_ppt_new_path(job.path, group_id, folder_id);
+        } else {
+            self.import_ppt_path_scoped(
+                job.path,
+                job.content_folder,
+                job.index_folder,
+                None,
+                job.per_page,
+            );
+        }
+    }
+
+    /// OS drops on the canonical #31 workspace are one-file/one-draft:
+    /// each PPT in a dropped selection gets its own fresh module version.
+    /// No legacy unit or folder landing is created on this path.
+    pub(super) fn handle_module_os_drop(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        module_id: String,
+    ) {
+        if paths.is_empty() { return; }
+        if !self.need_identity_local("导入模块版本") { return; }
+        if self.local.is_none() {
+            self.say("新模块版本导入目前需要本地工作区".to_string());
+            return;
+        }
+        let scan = scan_drop(&paths);
+        if scan.files.is_empty() {
+            if !scan.skipped.is_empty() {
+                self.say(format!("已跳过非 PPT 文件：{}", scan.skipped.join("、")));
+            }
+            return;
+        }
+        let mut jobs = scan.files.into_iter().map(|(path, _)| DropImportJob {
+            path,
+            content_folder: None,
+            index_folder: None,
+            module_id: Some(module_id.clone()),
+            new_module: None,
+            per_page: true,
+        }).collect::<Vec<_>>();
+        let total = jobs.len();
+        if self.importing.is_none() && self.drop_import_queue.is_empty() {
+            if !jobs.is_empty() {
+                self.start_drop_job(jobs.remove(0));
+            }
+        }
+        self.drop_import_queue.extend(jobs);
+        let mut summary = format!("已排队 {total} 份 PPT；每份文件将创建一个全新草稿");
+        if !scan.skipped.is_empty() {
+            summary.push_str(&format!("；跳过 {} 个非 PPT 文件", scan.skipped.len()));
+        }
+        self.say(summary);
+    }
+
+    /// OS drops on the #30 module wall (phase-4 canonical
+    /// switch, line Q): every dropped deck is imported as NEW
+    /// canonical module(s) -- the deck is opened first and its
+    /// plan decides the modules (line P5-3): one block per
+    /// module, so a sectioned deck becomes several modules
+    /// named after their sections once the plan prompt is
+    /// confirmed, and a sectionless deck the single module
+    /// named after the file, as before. The modules are
+    /// created by the import commit itself, never eagerly
+    /// here, so cancelling the plan leaves nothing behind.
+    /// Page-level fingerprint reuse applies inside the
+    /// import, and the canonical import's whole-deck check
+    /// (line P5-2) runs at the open: when the deck's exact
+    /// page sequence already exists as an index, the
+    /// three-choice prompt (open existing / import anyway /
+    /// cancel) comes first — it is a hint, not a veto, and
+    /// dropping the same file twice and choosing "import
+    /// anyway" still creates fresh modules, while opening
+    /// the existing index or cancelling leaves nothing
+    /// behind on this path. Folder trees in the drop
+    /// keep their landing semantics -- the chain is resolved
+    /// (or created) in the shared folder table and each new
+    /// module is filed under its deck's folder. (Drops on the
+    /// canonical workspace with a module selected keep their
+    /// own road -- drafts into that module,
+    /// handle_module_os_drop above.)
+    pub(super) fn handle_module_wall_os_drop(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        parent: Option<String>,
+    ) {
+        let scan = scan_drop(&paths);
+        if scan.files.is_empty() && scan.dirs.is_empty() {
+            if !scan.skipped.is_empty() {
+                self.say(format!(
+                    "{} 不是可导入的 PPT 文件，已跳过",
+                    scan.skipped.join("、")
+                ));
+            }
+            return;
+        }
+        let mut cache: std::collections::HashMap<Vec<String>, Option<String>> =
+            std::collections::HashMap::new();
+        let mut created_folders = 0usize;
+        let mut failed_chains: Vec<String> = Vec::new();
+        for chain in &scan.dirs {
+            if self
+                .drop_ensure_chain("content", &parent, chain, &mut cache, &mut created_folders)
+                .is_err()
+            {
+                failed_chains.push(chain.join("/"));
+            }
+        }
+        if created_folders > 0 {
+            self.reload_folders();
+        }
+        let mut jobs: Vec<DropImportJob> = Vec::new();
+        let mut failed_files: Vec<String> = Vec::new();
+        for (path, chain) in &scan.files {
+            let folder = if chain.is_empty() {
+                Ok(parent.clone())
+            } else {
+                self.drop_ensure_chain("content", &parent, chain, &mut cache, &mut created_folders)
+            };
+            let Ok(folder) = folder else {
+                failed_files.push(path_name(path));
+                continue;
+            };
+            jobs.push(DropImportJob {
+                path: path.clone(),
+                content_folder: None,
+                index_folder: None,
+                module_id: None,
+                new_module: Some((
+                    self.content.import_group.clone(),
+                    folder.unwrap_or_default(),
+                )),
+                per_page: true,
+            });
+        }
+        let total = jobs.len();
+        let mut it = jobs.into_iter();
+        if self.importing.is_none() && self.drop_import_queue.is_empty() {
+            if let Some(first) = it.next() {
+                self.start_drop_job(first);
+            }
+        }
+        self.drop_import_queue.extend(it);
+        let mut parts: Vec<String> = Vec::new();
+        if total > 0 {
+            parts.push(format!("开始拖放导入：{total} 份 PPT，每份将按其章节计划新建模块"));
+        }
+        if created_folders > 0 {
+            parts.push(format!("新建 {created_folders} 个文件夹"));
+        }
+        if !scan.skipped.is_empty() {
+            parts.push(format!(
+                "跳过 {} 个非 PPT 文件（{}）",
+                scan.skipped.len(),
+                scan.skipped.join("、")
+            ));
+        }
+        if !failed_chains.is_empty() {
+            parts.push(format!(
+                "文件夹「{}」建立失败",
+                failed_chains.join("、")
+            ));
+        }
+        if !failed_files.is_empty() {
+            parts.push(format!(
+                "{} 未能新建文件夹，未导入",
+                failed_files.join("、")
+            ));
+        }
+        if !parts.is_empty() {
+            self.say(parts.join("；"));
+        }
     }
 
     /// Drain one queued drop import when the pipeline is idle
@@ -341,6 +534,13 @@ impl App {
         let hovered = ui.input(|i| !i.raw.hovered_files.is_empty());
         if hovered && matches!(self.page, Page::Index | Page::Content) {
             let text = self.os_drop_hint.clone().unwrap_or_else(|| {
+                if self.page == Page::Content && self.content.module_workspace {
+                    return if self.content.module_selected_id.is_some() {
+                        "松手导入：每份 PPT 创建一个全新模块草稿".to_string()
+                    } else {
+                        "请先选择目标模块，再拖入 PPT".to_string()
+                    };
+                }
                 let (scope_word, folder) = match self.page {
                     Page::Index => (
                         "索引",
@@ -362,7 +562,15 @@ impl App {
                     .map(|id| self.folder_name(id))
                     .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| "未分类".to_string());
-                format!("松手导入到{scope_word}目录「{name}」")
+                if self.page == Page::Content {
+                    // The #30 wall's drops create one new module
+                    // per deck since the phase-4 switch (line Q);
+                    // the hint names that landing, not the
+                    // retired unit-pipeline one.
+                    format!("松手导入到「{name}」：每份 PPT 新建一个模块")
+                } else {
+                    format!("松手导入到{scope_word}目录「{name}」")
+                }
             });
             if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                 egui::Area::new(egui::Id::new("os_drop_hint"))
@@ -395,12 +603,16 @@ impl App {
                 self.handle_os_drop(dropped, "index", parent);
             }
             Page::Content => {
-                let parent = self
-                    .content
-                    .folder_filter
-                    .clone()
-                    .filter(|f| !f.is_empty());
-                self.handle_os_drop(dropped, "content", parent);
+                if self.content.module_workspace {
+                    if let Some(module_id) = self.content.module_selected_id.clone() {
+                        self.handle_module_os_drop(dropped, module_id);
+                    } else {
+                        self.say("请先选择目标模块，再拖入 PPT".to_string());
+                    }
+                } else {
+                    let parent = self.content.folder_filter.clone().filter(|f| !f.is_empty());
+                    self.handle_os_drop(dropped, "content", parent);
+                }
             }
             _ => {}
         }

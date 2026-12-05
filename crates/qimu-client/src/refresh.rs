@@ -286,12 +286,19 @@ impl App {
 
     /// The language wall covers answer to (wall
     /// language-follow line, user ruling 2026-12-04): the
-    /// first code of the global content-language priority
-    /// — the same first the toolbar Swap promotes to and
-    /// the detail faces present by. Empty when no priority
-    /// is known (covers then resolve on their own line and
+    /// global content-language preference — since line L1
+    /// (language spec 2026-12-06 §二.2) a single-value
+    /// setting of its own, mirrored in `content_lang_pref`;
+    /// before the first pick is written, the content list's
+    /// head stands in as its initial value. This is THE
+    /// read every preference consumer shares (line L2's
+    /// canonical faces read it too). Empty when nothing is
+    /// known (covers then resolve on their own line and
     /// never carry a fallback mark).
     pub(super) fn pref_lang(&self) -> String {
+        if let Some(code) = &self.content_lang_pref {
+            return code.clone();
+        }
         self.lang_priority_codes()
             .first()
             .cloned()
@@ -463,8 +470,12 @@ impl App {
     }
 
     /// The wall-presentation invalidation for a global
-    /// content-language promotion (the toolbar Swap's
-    /// global seat, index_controls.rs): every cover was
+    /// content-language preference change (the toolbar
+    /// Swap's global seat, index_controls.rs; line L1
+    /// renamed it from the promotion era's
+    /// on_content_language_promoted — the write it follows
+    /// is now a single-value preference write and no list
+    /// order moves): every cover was
     /// resolved under the old preference, so the whole
     /// cover map retires, and the wall lists re-read — the
     /// index list (whose per-index pass re-resolves covers
@@ -473,10 +484,11 @@ impl App {
     /// wall (whose landing re-runs cover resolution). The
     /// walls then present the new preference immediately —
     /// no page change, no logout (user ruling 2026-12-04).
-    /// The detail faces promote through their own seats
-    /// and never come here: their presentations re-derive
-    /// on their own rails, so nothing double-fires.
-    pub(super) fn on_content_language_promoted(&mut self) {
+    /// The detail faces set the preference through their
+    /// own seats and never come here: their presentations
+    /// re-derive on their own rails, so nothing
+    /// double-fires.
+    pub(super) fn on_content_language_preference_changed(&mut self) {
         self.index_covers.clear();
         // Product wall covers follow the same rule:
         // the per-language cache retires and the wall
@@ -494,6 +506,76 @@ impl App {
                 local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
         }
         self.refresh_showroom_live();
+    }
+
+    /// The display-context half of a content-language
+    /// preference change (language spec 2026-12-06 §五,
+    /// line L3): a preference change is a FULL rebuild of
+    /// the display context, not a re-render of the old one.
+    /// Fired from the one preference write
+    /// (`set_content_language_preference`) whenever the
+    /// effective preference actually moves — a same-value
+    /// re-pick never reaches here. The wall-presentation
+    /// half (covers retiring, wall lists re-reading) stays
+    /// with `on_content_language_preference_changed` and
+    /// its standing caller; this method owns the
+    /// interaction state the old display set leaves behind:
+    ///
+    /// - The shared activation target (page-reference spec
+    ///   §3.5): a seam belongs to the old display sequence
+    ///   and its neighbours may not exist in the new one,
+    ///   so seams AND card targets clear — no cross-language
+    ///   seam migration. The app clipboard is NOT cleared:
+    ///   it is application-level content, not display
+    ///   context (§十一 keeps the two states independent,
+    ///   and §五 does not list it).
+    /// - The #20.1.1 canonical face's picker sessions end
+    ///   (its head re-reads in the new preference every
+    ///   frame, so no data reload is owed there).
+    /// - The #30 wall drops its selection, its seam and
+    ///   press candidates, and its in-place editors.
+    /// - Every canonical #31 frame in the content stack —
+    ///   standing or suspended — has its session cleared
+    ///   in place (selections, the page editor with its
+    ///   unsaved buffers, the add-page drafts) and is then
+    ///   reloaded, so its pages re-resolve under the new
+    ///   preference and the reload's own preservation
+    ///   carries the CLEARED session over.
+    ///
+    /// Nothing here writes data: no entry, version,
+    /// reference or page-group order changes, and neither
+    /// the base-language order nor the language list is
+    /// touched (line L1's byte-identity stands).
+    ///
+    /// Async inventory (§八): the canonical faces read and
+    /// write synchronously through the local dispatch /
+    /// the sync REST funnel — no TaskManager submission,
+    /// no in-flight leg exists whose late landing could
+    /// overwrite the rebuilt context (the hub's kinds all
+    /// belong to the old faces, and its session generation
+    /// already voids stale landings there). No preference
+    /// generation counter is built for a channel that does
+    /// not exist.
+    pub(super) fn rebuild_display_context_for_language_change(&mut self) {
+        self.page_ref.target.clear();
+        self.index.clear_canonical_pick_session();
+        let mut unit_ids: Vec<String> = Vec::new();
+        for frame in self.content.stack.iter_mut() {
+            match frame {
+                ContentFrame::Wall(w) => {
+                    w.clear_interaction_for_language_rebuild();
+                }
+                ContentFrame::Unit(st) => {
+                    if let Some(cu) = &mut st.canonical {
+                        cu.clear_session_for_language_rebuild();
+                        unit_ids.push(st.unit_id.clone());
+                    }
+                }
+            }
+        }
+        for uid in unit_ids {
+            self.reload_canonical_frame_by_id(&uid);
+        }
     }
 
     /// Re-read a chosen subset of the working-data lists
@@ -677,11 +759,7 @@ impl App {
         // the detail faces read their priority from. An
         // installation with no language list configured
         // keeps the raw pinned rows.
-        let head = self
-            .lang_priority_codes()
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let head = self.pref_lang();
         self.local_showroom =
             local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
         // Message center: the local mirror list + real unread
@@ -934,11 +1012,7 @@ impl App {
     /// exactly as before. A server that predates the
     /// parameters ignores them and answers raw rows.
     fn showroom_list_url(&self, state: &str) -> String {
-        let head = self
-            .lang_priority_codes()
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let head = self.pref_lang();
         if head.is_empty() {
             format!("/v1/showroom?state={state}")
         } else {
@@ -1121,6 +1195,7 @@ impl App {
         // compared against the outcome below for the cover
         // self-healing invalidation.
         let prev_priority = self.lang_priority_codes();
+        let prev_pref = self.pref_lang();
         if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
             let names: Vec<String> = l
                 .iter()
@@ -1143,21 +1218,35 @@ impl App {
                     .collect();
             }
         }
+        // The preference mirror rides the same payload
+        // (line L1): every serving face reports the stored
+        // `content_language` beside the list, so the mirror
+        // follows whichever store the client is reading —
+        // and a payload from a face that predates the field
+        // leaves the mirror standing.
+        if let Some(raw) = v.get("content_language") {
+            self.content_lang_pref = raw
+                .as_str()
+                .map(str::to_string)
+                .filter(|code| !code.is_empty());
+        }
         // Cover self-healing (#20 cover fix, 2026-12-04):
         // wall covers are keyed by (index, preference head),
         // so a payload that actually MOVES the priority
-        // retires every cover resolved under the old head —
+        // or the preference retires every cover resolved
+        // under the old head —
         // clear the map and re-mark the meta slice; the
         // frame-point pass re-resolves under the new head.
-        // This is the invalidation on_content_language_promoted
-        // performs for the Swap seat, extended to the one
+        // This is the invalidation
+        // on_content_language_preference_changed performs
+        // for the Swap seat, extended to the one
         // funnel every list load applies through (the local
         // load, a server list landing, the settings save,
         // #105's add/remove): a list that lands after a cover
         // pass already ran can no longer strand the old
         // head's covers for the rest of the session. A
         // payload that changes nothing costs nothing.
-        if self.lang_priority_codes() != prev_priority {
+        if self.lang_priority_codes() != prev_priority || self.pref_lang() != prev_pref {
             self.index_covers.clear();
             self.mark(Change::IndexMeta);
         }
@@ -1721,15 +1810,6 @@ impl App {
     pub(super) fn changed(&mut self, c: Change) {
         if refresh_v2_enabled() {
             self.dirty.mark(c);
-        } else {
-            self.refresh_all();
-        }
-    }
-
-    /// Mark one index's L5 slice dirty (the fine-grained form).
-    pub(super) fn changed_index_meta(&mut self, id: &str) {
-        if refresh_v2_enabled() {
-            self.dirty.mark_index(id);
         } else {
             self.refresh_all();
         }

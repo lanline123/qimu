@@ -488,7 +488,7 @@ impl App {
                         egui::RichText::new(format!(
                             "目标分支 {} 当前提交：{}",
                             dlg.into,
-                            super::index_history::commit_short_id(&into_head)
+                            super::index_version_history::commit_short_id(&into_head)
                         ))
                         .size(12.0)
                         .color(palette_color(TEXT_WEAK)),
@@ -553,7 +553,7 @@ impl App {
                                         ui.label(
                                             egui::RichText::new(format!(
                                                 "基点 {}",
-                                                super::index_history::commit_short_id(b)
+                                                super::index_version_history::commit_short_id(b)
                                             ))
                                             .size(11.5)
                                             .color(palette_color(TEXT_FAINT)),

@@ -516,7 +516,7 @@ pub(super) fn preview_pins(rows: &[Value]) -> Result<Vec<(IndexEntry, String)>, 
 }
 
 impl App {
-    pub(super) fn prototype_dialogs_ui(&mut self, ctx: &egui::Context) {
+    pub(super) fn share_dialogs_ui(&mut self, ctx: &egui::Context) {
         self.share_dialog_ui(ctx);
         self.pull_dialog_ui(ctx);
         self.push_dialog_ui(ctx);

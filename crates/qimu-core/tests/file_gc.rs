@@ -142,6 +142,86 @@ fn orphan_deleted_only_after_grace() {
 }
 
 #[test]
+fn canonical_page_content_blob_survives_sweep() {
+    let root = temp_root("canonical");
+    let store = Store::open(&root).unwrap();
+    // A canonical page entity's content package (line C
+    // ownership): the blob is registered ONLY in the
+    // canonical tables — module_pages.content_hash and
+    // the entity's own module_page_contents record. No
+    // legacy row points at it. Before hazard line GC1
+    // the mark set had no canonical sources at all, so
+    // this blob read as an orphan and was deleted once
+    // the grace window lapsed.
+    let content = store.file_put(b"canonical-page-content-package").unwrap();
+    // A genuinely unreferenced blob in the same store:
+    // the sweep must still reclaim it on schedule.
+    let orphan = store.file_put(b"canonical-era-orphan-bytes").unwrap();
+    raw(&root)
+        .execute_batch(&format!(
+            "INSERT INTO module_pages(id, content_hash, title) VALUES('cp1', '{content}', 'Canonical page');
+             INSERT INTO module_page_contents(page_id, content_hash, fingerprint) VALUES('cp1', '{content}', 'fp-cp1');"
+        ))
+        .unwrap();
+    reset_gc_state(&root);
+    // Mark level: the canonical hash is a reference.
+    let refs = store.referenced_file_hashes().unwrap();
+    assert!(refs.contains(&content));
+    assert!(!refs.contains(&orphan));
+    let r1 = store.sweep_orphan_files_at(T0).unwrap();
+    assert_eq!(r1.deleted, 0);
+    assert_eq!(r1.new_candidates, 1);
+    // Past the grace window: the canonical blob is
+    // still referenced and survives; the true orphan
+    // is reclaimed with its bytes accounted.
+    let r2 = store
+        .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
+        .unwrap();
+    assert_eq!(r2.deleted, 1);
+    assert_eq!(r2.freed_bytes, b"canonical-era-orphan-bytes".len() as u64);
+    assert!(store.file_path(&content).exists());
+    assert!(!store.file_path(&orphan).exists());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn each_canonical_content_hash_column_alone_protects() {
+    let root = temp_root("canonical-either");
+    let store = Store::open(&root).unwrap();
+    // Held only by module_pages.content_hash: the
+    // record-less shape (a legacy-bridged entity has a
+    // module_pages row but no module_page_contents
+    // record of its own).
+    let pages_only = store.file_put(b"pages-column-only-package").unwrap();
+    // Held only by module_page_contents.content_hash:
+    // the entity row's own column is empty, the content
+    // record carries the registration.
+    let contents_only = store.file_put(b"contents-column-only-package").unwrap();
+    raw(&root)
+        .execute_batch(&format!(
+            "INSERT INTO module_pages(id, content_hash, title) VALUES('pp1', '{pages_only}', 'Pages only');
+             INSERT INTO module_pages(id, content_hash, title) VALUES('pp2', '', 'Contents only');
+             INSERT INTO module_page_contents(page_id, content_hash, fingerprint) VALUES('pp2', '{contents_only}', 'fp-pp2');"
+        ))
+        .unwrap();
+    reset_gc_state(&root);
+    let refs = store.referenced_file_hashes().unwrap();
+    assert!(refs.contains(&pages_only));
+    assert!(refs.contains(&contents_only));
+    store.sweep_orphan_files_at(T0).unwrap();
+    let r = store
+        .sweep_orphan_files_at(T0 + FILE_GC_GRACE_MS + 1)
+        .unwrap();
+    assert_eq!(r.deleted, 0);
+    assert_eq!(r.candidates, 0);
+    assert!(store.file_path(&pages_only).exists());
+    assert!(store.file_path(&contents_only).exists());
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn reference_appearing_rescues_candidate() {
     let root = temp_root("rescue");
     let store = Store::open(&root).unwrap();

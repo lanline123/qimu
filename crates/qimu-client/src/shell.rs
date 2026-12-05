@@ -198,7 +198,7 @@ impl App {
                 );
             });
         self.workspace_control_windows(ui.ctx());
-        self.prototype_dialogs_ui(ui.ctx());
+        self.share_dialogs_ui(ui.ctx());
         self.create_index_dialog_ui(ui.ctx());
         self.media_dialogs_ui(ui.ctx());
     }
