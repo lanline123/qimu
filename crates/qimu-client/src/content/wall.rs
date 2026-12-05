@@ -427,17 +427,6 @@ impl App {
                                 Err(e) => self.msg = format!("创建草稿失败：{e}"),
                             }
                         }
-                        ui.label("正式化增量");
-                        egui::ComboBox::from_id_salt("canonical-version-increment")
-                            .selected_text(match self.content.module_increment.as_str() {
-                                "minor" => "大版本（Minor）", "major" => "新主版本（Major）",
-                                _ => "小版本（Patch）",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.content.module_increment, "patch".to_string(), "小版本（Patch）");
-                                ui.selectable_value(&mut self.content.module_increment, "minor".to_string(), "大版本（Minor）");
-                                ui.selectable_value(&mut self.content.module_increment, "major".to_string(), "新主版本（Major）");
-                            });
                     });
                     if let Some(source) = self.content.module_merge_source.clone() {
                         cols[1].horizontal(|ui| {
@@ -455,12 +444,7 @@ impl App {
                                     ui.label(egui::RichText::new(if kind == "draft" { "草稿" } else { number }).strong());
                                     ui.label(format!("位置 {}", index + 1));
                                     if kind == "draft" && ui.button("正式化").clicked() {
-                                        match self.call_work("POST", &format!("/v1/module-versions/{version_id}/formalize"), Some(json!({
-                                            "increment": self.content.module_increment
-                                        }))) {
-                                            Ok(_) => self.msg = "草稿已正式化，版本 ID 保持不变".to_string(),
-                                            Err(e) => self.msg = format!("正式化失败：{e}"),
-                                        }
+                                        self.content.module_pending_formalize = Some(version_id.clone());
                                     }
                                     if kind == "draft" && ui.small_button("删除草稿").clicked() {
                                         match self.call_work("DELETE", &format!("/v1/module-versions/{version_id}"), None) {
@@ -471,21 +455,29 @@ impl App {
                                     if index > 0 && ui.small_button("↑").clicked() {
                                         let mut ids = versions.iter().map(|v| s(v, "id")).collect::<Vec<_>>();
                                         ids.swap(index, index - 1);
-                                        let mut body = json!({"moved_version_id":version_id,"ordered_version_ids":ids});
-                                        if kind == "formal" { body["increment"] = json!(self.content.module_increment); }
-                                        match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(body)) {
-                                            Ok(_) => self.msg = "版本顺序已调整".to_string(),
-                                            Err(e) => self.msg = format!("移动版本失败：{e}"),
+                                        if kind == "formal" {
+                                            self.content.module_pending_move = Some((module_id.clone(), version_id.clone(), ids));
+                                        } else {
+                                            match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(json!({
+                                                "moved_version_id": version_id, "ordered_version_ids": ids
+                                            }))) {
+                                                Ok(_) => self.msg = "草稿顺序已调整".to_string(),
+                                                Err(e) => self.msg = format!("移动草稿失败：{e}"),
+                                            }
                                         }
                                     }
                                     if index + 1 < versions.len() && ui.small_button("↓").clicked() {
                                         let mut ids = versions.iter().map(|v| s(v, "id")).collect::<Vec<_>>();
                                         ids.swap(index, index + 1);
-                                        let mut body = json!({"moved_version_id":version_id,"ordered_version_ids":ids});
-                                        if kind == "formal" { body["increment"] = json!(self.content.module_increment); }
-                                        match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(body)) {
-                                            Ok(_) => self.msg = "版本顺序已调整".to_string(),
-                                            Err(e) => self.msg = format!("移动版本失败：{e}"),
+                                        if kind == "formal" {
+                                            self.content.module_pending_move = Some((module_id.clone(), version_id.clone(), ids));
+                                        } else {
+                                            match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(json!({
+                                                "moved_version_id": version_id, "ordered_version_ids": ids
+                                            }))) {
+                                                Ok(_) => self.msg = "草稿顺序已调整".to_string(),
+                                                Err(e) => self.msg = format!("移动草稿失败：{e}"),
+                                            }
                                         }
                                     }
                                     if self.content.module_merge_source.as_deref() == Some(version_id.as_str()) {
@@ -524,6 +516,81 @@ impl App {
                 cols[1].label("从左侧选择一个模块，查看和管理它的独立版本");
             }
         });
+
+        // Formalization and formal-version moves are explicit
+        // decisions, never implicit defaults. Draft reordering and
+        // version merging do not open this prompt.
+        if let Some(version_id) = self.content.module_pending_formalize.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("草稿正式化")
+                .collapsible(false).resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("请选择本次正式化的版本增量");
+                    egui::ComboBox::from_id_salt("formalize-increment-dialog")
+                        .selected_text(match self.content.module_increment.as_str() {
+                            "minor" => "大版本（Minor）", "major" => "新主版本（Major）",
+                            _ => "小版本（Patch）",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.content.module_increment, "patch".to_string(), "小版本（Patch）");
+                            ui.selectable_value(&mut self.content.module_increment, "minor".to_string(), "大版本（Minor）");
+                            ui.selectable_value(&mut self.content.module_increment, "major".to_string(), "新主版本（Major）");
+                        });
+                    ui.horizontal(|ui| {
+                        confirm = ui.button("确认正式化").clicked();
+                        cancel = ui.button("取消").clicked();
+                    });
+                });
+            if confirm {
+                match self.call_work("POST", &format!("/v1/module-versions/{version_id}/formalize"), Some(json!({
+                    "increment": self.content.module_increment
+                }))) {
+                    Ok(_) => self.msg = "草稿已正式化，版本 ID 保持不变".to_string(),
+                    Err(e) => self.msg = format!("正式化失败：{e}"),
+                }
+                self.content.module_pending_formalize = None;
+            } else if cancel {
+                self.content.module_pending_formalize = None;
+            }
+        }
+
+        if let Some((module_id, moved_id, ordered_ids)) = self.content.module_pending_move.clone() {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("移动正式版本")
+                .collapsible(false).resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.label("移动正式版本会生成新版本号，请选择增量");
+                    egui::ComboBox::from_id_salt("move-increment-dialog")
+                        .selected_text(match self.content.module_increment.as_str() {
+                            "minor" => "大版本（Minor）", "major" => "新主版本（Major）",
+                            _ => "小版本（Patch）",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.content.module_increment, "patch".to_string(), "小版本（Patch）");
+                            ui.selectable_value(&mut self.content.module_increment, "minor".to_string(), "大版本（Minor）");
+                            ui.selectable_value(&mut self.content.module_increment, "major".to_string(), "新主版本（Major）");
+                        });
+                    ui.horizontal(|ui| {
+                        confirm = ui.button("确认移动").clicked();
+                        cancel = ui.button("取消").clicked();
+                    });
+                });
+            if confirm {
+                match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(json!({
+                    "moved_version_id": moved_id,
+                    "ordered_version_ids": ordered_ids,
+                    "increment": self.content.module_increment
+                }))) {
+                    Ok(_) => self.msg = "正式版本已移动并生成新版本号；版本 ID 保持不变".to_string(),
+                    Err(e) => self.msg = format!("移动版本失败：{e}"),
+                }
+                self.content.module_pending_move = None;
+            } else if cancel {
+                self.content.module_pending_move = None;
+            }
+        }
     }
 
     pub(crate) fn content_wall(&mut self, ui: &mut egui::Ui, w: &mut WallState) {
