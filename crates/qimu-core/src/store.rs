@@ -2784,6 +2784,51 @@ impl Store {
             [],
         )
         .map_err(db_err)?;
+
+        // A numbered module version is a language set: within one
+        // module, one semver may contain at most one member for a
+        // given language. Renditions are storage lanes, not separate
+        // version-set namespaces, so a UNIQUE(rendition_id, semver)
+        // index cannot express this invariant. Enforce it at the
+        // database boundary as well as in the publish/bind APIs.
+        // Empty semvers are drafts and intentionally do not collide.
+        // Existing rows are not rewritten here; the trigger governs
+        // every subsequent insert or membership/number/language move.
+        conn.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS versions_one_language_per_module_version_insert
+             BEFORE INSERT ON versions
+             WHEN NEW.semver <> '' AND EXISTS (
+                 SELECT 1
+                 FROM versions existing
+                 JOIN renditions existing_r ON existing_r.id = existing.rendition_id
+                 JOIN renditions new_r ON new_r.id = NEW.rendition_id
+                 WHERE existing_r.unit_id = new_r.unit_id
+                   AND existing.semver = NEW.semver
+                   AND existing.lang = NEW.lang
+                   AND existing.id <> NEW.id
+             )
+             BEGIN
+                 SELECT RAISE(ABORT, 'module version already has a member in this language');
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS versions_one_language_per_module_version_update
+             BEFORE UPDATE OF rendition_id, semver, lang ON versions
+             WHEN NEW.semver <> '' AND EXISTS (
+                 SELECT 1
+                 FROM versions existing
+                 JOIN renditions existing_r ON existing_r.id = existing.rendition_id
+                 JOIN renditions new_r ON new_r.id = NEW.rendition_id
+                 WHERE existing_r.unit_id = new_r.unit_id
+                   AND existing.semver = NEW.semver
+                   AND existing.lang = NEW.lang
+                   AND existing.id <> NEW.id
+             )
+             BEGIN
+                 SELECT RAISE(ABORT, 'module version already has a member in this language');
+             END;"
+        )
+        .map_err(db_err)?;
+
         let store = Store {
             conn,
             root: root.to_path_buf(),
