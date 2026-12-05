@@ -401,6 +401,9 @@ pub fn register_live_index_ref(
     policy_json: &str,
 ) -> rusqlite::Result<()> {
     let version=get_version(conn,version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if resolve_version_id(conn, version_id)? != version_id {
+        return Err(rusqlite::Error::InvalidParameterName("cannot register a consumed version as an active index reference".into()));
+    }
     conn.execute(
         "INSERT INTO module_index_live_refs_v2(id,index_id,module_id,branch,commit_id,entry_position,version_id,policy_json)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -676,6 +679,9 @@ pub fn commit_index_entries(
     )?;
     for (position, entry) in entries.iter().enumerate() {
         let version = get_version(&tx,&entry.version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if resolve_version_id(&tx,&entry.version_id)? != entry.version_id {
+            return Err(rusqlite::Error::InvalidParameterName("new commits cannot add a consumed version".into()));
+        }
         let mut payload: serde_json::Value = serde_json::from_str(&entry.entry_json)
             .map_err(|_| rusqlite::Error::InvalidParameterName("entry_json must be valid JSON".into()))?;
         let object = payload.as_object_mut()
