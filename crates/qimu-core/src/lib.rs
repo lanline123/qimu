@@ -13,6 +13,7 @@ pub mod control;
 pub mod import;
 pub mod langdetect;
 pub mod manifest;
+pub mod module_model;
 pub mod model;
 pub mod personalize;
 pub mod pptx;
