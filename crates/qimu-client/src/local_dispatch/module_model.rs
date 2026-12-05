@@ -81,19 +81,6 @@ pub(super) fn dispatch(
                 store.delete_module_language(version_id, language)?;
                 Ok(json!({ "ok": true }))
             }
-            ("POST", ["v1", "module-versions", version_id, "correspondences"]) => {
-                let left = body.get("left_group_id").and_then(Value::as_str).unwrap_or_default();
-                let right = body.get("right_group_id").and_then(Value::as_str).unwrap_or_default();
-                let relation = body.get("relation").and_then(Value::as_str).unwrap_or("corresponds");
-                let store = local.store.lock().unwrap();
-                let languages = store.list_module_languages(version_id)?;
-                if !languages.iter().any(|l| l.page_group_id == left)
-                    || !languages.iter().any(|l| l.page_group_id == right) {
-                    return Err("对应关系中的页面组必须属于当前版本".into());
-                }
-                store.add_module_group_correspondence(left, right, relation)?;
-                Ok(json!({ "ok": true }))
-            }
             ("GET", ["v1", "module-versions", version_id, "pages"]) => {
                 let language = query_value(query, "language").unwrap_or_default();
                 if language.is_empty() { return Err("language 参数不能为空".into()); }
