@@ -5,6 +5,7 @@ on:
     paths:
       - "crates/qimu-core/**"
       - "crates/qimu-server/**"
+      - "crates/qimu-client/**"
       - ".github/workflows/module-model.yml"
 
 jobs:
