@@ -293,6 +293,34 @@ fn add_version(
         .unwrap()
 }
 
+fn add_draft_version(
+    store: &Store,
+    unit_id: &str,
+    form: &str,
+    lang: &str,
+    src_ver: &VersionRec,
+) -> VersionRec {
+    let rend = store.get_or_create_rendition(unit_id, form, lang).unwrap();
+    let pkgs = store.version_page_packages(src_ver).unwrap();
+    let frag = qimu_core::assemble::assemble(&pkgs[..])
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    let n = src_ver.pages.len();
+    store
+        .insert_draft_from_pages(
+            &rend.id,
+            src_ver.basis_revision,
+            "tester",
+            "",
+            &src_ver.pages,
+            &vec![String::new(); n],
+            &vec![String::new(); n],
+            &frag,
+        )
+        .unwrap()
+}
+
 fn locked(unit_id: &str, rendition_id: &str, version: &VersionRec) -> IndexEntry {
     IndexEntry {
         unit_id: Id(unit_id.to_string()),
@@ -350,6 +378,34 @@ fn check_names_the_eligible_pair() {
     assert_eq!(info.source_lang, "en");
     assert_eq!(info.anchor_version_id, tv);
     assert_eq!(info.number, "1.0.0");
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn draft_versions_do_not_block_the_unique_formal_source_version() {
+    let root = temp_root("check-src-draft");
+    let store = Store::open(&root).unwrap();
+    let group = store.create_group("G").unwrap();
+    let (t, _tr, tv, s, sr, sv) = eligible_pair(&store, &group.id);
+    let formal = store.get_version(&sv).unwrap();
+    let form = store.get_rendition(&sr).unwrap().form;
+    let draft = add_draft_version(&store, &s, &form, "en", &formal);
+    assert_eq!(draft.status, "draft");
+
+    let info = store
+        .simple_bind_check(&t, &s)
+        .expect("one formal source version remains eligible despite its draft");
+    assert_eq!(info.source_version_id, sv);
+    assert_eq!(info.anchor_version_id, tv);
+
+    let (_, _, _, _, published) = store.merge_simple_bind(&t, &s, "tester").unwrap();
+    assert_eq!(published.id, sv);
+    assert_eq!(published.status, "normal");
+    assert_eq!(published.semver, "1.0.0");
+    assert!(store.get_unit(&s).is_err());
+    assert_eq!(store.bound_version_set(&tv).len(), 2);
+
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

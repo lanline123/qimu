@@ -1469,27 +1469,38 @@ impl App {
                 Some(Drop::Merge(tid)) => {
                     let src = press.ids[0].clone();
                     // No confirmation (user ruling
-                    // 2026-12-05 17:55, superseding the
-                    // 16:19 drop confirmation): the drop
-                    // runs on release, branched by the
-                    // eligibility probe — a pair fitting
-                    // the combo's three conditions goes
-                    // through merge_simple_bind at once,
-                    // every other pair through the plain
-                    // merge (all versions become drafts).
-                    // The probe is read-only; the combo
-                    // re-checks inside its own
-                    // transaction, and a failed probe
-                    // simply lands on the plain merge.
+                    // 2026-12-05 17:55; 甲案 wording
+                    // 2026-12-05 19:09): the drop runs on
+                    // release, branched by the eligibility
+                    // probe — an eligible pair runs the
+                    // simple-bind combo at once; every other
+                    // pair runs the plain merge, and the
+                    // status line then says plainly that no
+                    // simple bind happened and which
+                    // condition failed. A failed probe lands
+                    // on the plain merge too, with the check
+                    // failure noted. The probe is read-only;
+                    // the combo re-checks inside its own
+                    // transaction.
                     let probe = self.call_work(
                         "POST",
                         &format!("/v1/units/{tid}/simple-bind-check"),
                         Some(json!({ "source_id": src })),
                     );
-                    if merge_drop_uses_simple_bind(probe.ok().as_ref()) {
-                        self.card_drag_simple_bind(&src, &tid, w);
-                    } else {
-                        self.card_drag_merge(&src, &tid, w);
+                    match probe {
+                        Ok(value) if merge_drop_uses_simple_bind(Some(&value)) => {
+                            self.card_drag_simple_bind(&src, &tid, w);
+                        }
+                        Ok(value) => {
+                            if self.card_drag_merge(&src, &tid, w) {
+                                self.msg = merge_drop_merge_notice(Some(&value));
+                            }
+                        }
+                        Err(_) => {
+                            if self.card_drag_merge(&src, &tid, w) {
+                                self.msg = merge_drop_merge_notice(None);
+                            }
+                        }
                     }
                 }
                 Some(Drop::Seam(folder, before)) => {
@@ -1514,6 +1525,32 @@ pub(crate) fn merge_drop_uses_simple_bind(probe: Option<&Value>) -> bool {
         .is_some_and(|i| !i.is_null())
 }
 
+/// The status line after a merge drop fell back to the
+/// plain merge （甲案， user ruling 2026-12-05 19:09):
+/// the merge DID happen — what did not happen is the
+/// simple bind, and the line says so, with the specific
+/// condition that failed. The probe response carries
+/// the core's reason; a response without one (an older
+/// route) falls back to the full rule, and a failed
+/// probe (None) names the check failure instead.
+fn merge_drop_merge_notice(probe: Option<&Value>) -> String {
+    if let Some(reason) = probe
+        .and_then(|v| v.get("reason"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return craft_i18n::fmt(
+            tr("已按普通合并处理，未简单绑定：{reason}"),
+            &[("reason", tr(reason))],
+        );
+    }
+    if probe.is_none() {
+        return tr("简单绑定资格检查失败，已按普通合并处理，未简单绑定").to_string();
+    }
+    tr("已按普通合并处理，未简单绑定：简单绑定条件不满足（源模块需有唯一正式版本，目标模块需只有一个正式版本号，目标版本集不能已有源语言成员）")
+        .to_string()
+}
+
 #[cfg(test)]
 mod merge_drop_branch_tests {
     use super::*;
@@ -1529,9 +1566,24 @@ mod merge_drop_branch_tests {
     }
 
     #[test]
-    fn ineligible_or_failed_probe_runs_the_plain_merge() {
-        let resp = json!({ "eligible": false, "info": null });
+    fn ineligible_probe_falls_back_to_the_plain_merge_with_the_reason() {
+        let resp = json!({
+            "eligible": false,
+            "info": null,
+            "reason": "源模块正式版本不唯一"
+        });
         assert!(!merge_drop_uses_simple_bind(Some(&resp)));
+        let notice = merge_drop_merge_notice(Some(&resp));
+        assert!(notice.contains("已按普通合并处理"));
+        assert!(notice.contains("未简单绑定"));
+        assert!(notice.contains("源模块正式版本不唯一"));
+    }
+
+    #[test]
+    fn failed_probe_falls_back_to_the_plain_merge_with_the_failure_noted() {
         assert!(!merge_drop_uses_simple_bind(None));
+        let notice = merge_drop_merge_notice(None);
+        assert!(notice.contains("资格检查失败"));
+        assert!(notice.contains("已按普通合并处理"));
     }
 }

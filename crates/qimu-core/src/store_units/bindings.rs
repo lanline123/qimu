@@ -583,30 +583,55 @@ impl Store {
     /// — attribution is the module the binding is filed
     /// under, nothing more. The value is code-normalized the
     /// same way creation defaults are.
-    /// Simple-bind eligibility (user ruling 2026-12-05
-    /// 16:19): the three conditions under which #30's
-    /// drop confirmation may offer the 「简单绑定」
-    /// combo beside the plain merge — ① the source
-    /// module holds exactly ONE version (draft or
-    /// published), ② the target module's published
-    /// versions carry exactly ONE number (one version
-    /// set), ③ the set holds no member yet in the
-    /// source version's language. All three read off
-    /// the standing block digest; any miss returns
-    /// None and only the plain merge is offered.
+    /// Simple-bind eligibility: the source must have exactly
+    /// one formal (normal, numbered) version. Draft and working
+    /// rows are not formal versions and must not silently block
+    /// the operation. When the source has no formal version yet,
+    /// a single lone draft may still be formalized by the combo;
+    /// multiple unnumbered candidates remain ambiguous.
+    ///
+    /// The target must expose exactly one published number (one
+    /// version set), and that set must not already contain the
+    /// source language. These conditions are re-checked inside
+    /// merge_simple_bind's transaction before any mutation.
     pub fn simple_bind_check(
         &self,
         target_id: &str,
         source_id: &str,
     ) -> Option<crate::store::SimpleBindInfo> {
+        self.simple_bind_probe(target_id, source_id).0
+    }
+
+    /// The diagnostic twin of `simple_bind_check`: alongside
+    /// the eligibility answer it names the ONE condition
+    /// that failed (a short source-language phrase the
+    /// caller localizes), so a drop that falls back to the
+    /// plain merge can tell the user exactly why the combo
+    /// did not run instead of reciting the whole rule.
+    /// `merge_simple_bind` re-checks through
+    /// `simple_bind_check`, so the probe and the combo can
+    /// never disagree.
+    pub fn simple_bind_probe(
+        &self,
+        target_id: &str,
+        source_id: &str,
+    ) -> (Option<crate::store::SimpleBindInfo>, Option<&'static str>) {
         if target_id.is_empty() || source_id.is_empty() || target_id == source_id {
-            return None;
+            return (None, None);
         }
+
         let src = self.block_versions(source_id);
-        if src.len() != 1 {
-            return None;
-        }
-        let (src_ver, src_lang) = &src[0];
+        let formal: Vec<&(VersionRec, String)> = src
+            .iter()
+            .filter(|(v, _)| v.status == "normal" && !v.semver.is_empty())
+            .collect();
+        let source = match formal.as_slice() {
+            [only] => *only,
+            [] if src.len() == 1 && src[0].0.status == "draft" => &src[0],
+            _ => return (None, Some("源模块正式版本不唯一")),
+        };
+        let (src_ver, src_lang) = source;
+
         let tgt = self.block_versions(target_id);
         let mut numbers: Vec<&str> = Vec::new();
         for (v, _) in &tgt {
@@ -618,27 +643,32 @@ impl Store {
             }
         }
         if numbers.len() != 1 {
-            return None;
+            return (None, Some("目标模块正式版本号不唯一"));
         }
+
         let number = numbers[0];
         let members: Vec<&(VersionRec, String)> = tgt
             .iter()
-            .filter(|(v, _)| v.semver == number)
+            .filter(|(v, _)| v.status == "normal" && v.semver == number)
             .collect();
         if members.iter().any(|(_, lang)| lang == src_lang) {
-            return None;
+            return (None, Some("目标版本集已有源语言成员"));
         }
-        let anchor = members
-            .iter()
-            .min_by(|a, b| {
-                (a.0.created_ms, a.0.id.as_str()).cmp(&(b.0.created_ms, b.0.id.as_str()))
-            })?;
-        Some(crate::store::SimpleBindInfo {
-            source_version_id: src_ver.id.clone(),
-            source_lang: src_lang.clone(),
-            anchor_version_id: anchor.0.id.clone(),
-            number: number.to_string(),
-        })
+        let anchor = match members.iter().min_by(|a, b| {
+            (a.0.created_ms, a.0.id.as_str()).cmp(&(b.0.created_ms, b.0.id.as_str()))
+        }) {
+            Some(a) => a,
+            None => return (None, None),
+        };
+        (
+            Some(crate::store::SimpleBindInfo {
+                source_version_id: src_ver.id.clone(),
+                source_lang: src_lang.clone(),
+                anchor_version_id: anchor.0.id.clone(),
+                number: number.to_string(),
+            }),
+            None,
+        )
     }
 
     /// The 「简单绑定」 combo (user ruling 2026-12-05
@@ -1086,14 +1116,17 @@ impl Store {
         Some((home, entry, pairs, uncovered))
     }
 
-    /// The head of ONE language line of a module form
+    /// The head of ONE language line of a module
     /// (pin-by-number model, user ruling 2026-12-05
     /// 13:51): the newest NUMBERED published version
     /// whose effective language (`binding_lang_of`) is
     /// `lang`, among the versions of every rendition of
-    /// the unit carrying `form`. "Newest" is the version
+    /// the unit, regardless of form. "Newest" is the version
     /// line's own order — highest number first, the
-    /// newer row on a tie — read off `list_versions`'
+    /// newer row on a tie — read across every rendition
+    /// of the module, not only the caller's rendition form.
+    /// The caller's form parameter remains for compatibility.
+    /// Read off `list_versions`'
     /// standing order per rendition (its first matching
     /// candidate is that rendition's head for the
     /// language) and compared across renditions. Only
@@ -1109,15 +1142,12 @@ impl Store {
     pub fn language_line_head(
         &self,
         unit_id: &str,
-        form: &str,
+        _form: &str,
         lang: &str,
     ) -> Option<VersionRec> {
         let renditions = self.list_renditions(unit_id).ok()?;
         let mut best: Option<VersionRec> = None;
         for r in &renditions {
-            if r.form != form {
-                continue;
-            }
             let versions = self.list_versions(&r.id).ok()?;
             for v in versions {
                 if v.status != "normal" || self.binding_lang_of(&v.id) != lang {
@@ -1142,23 +1172,20 @@ impl Store {
         best
     }
 
-    /// Every language line head of a module form: one
-    /// (language, head) pair per language the module
-    /// holds a published numbered version in, in
-    /// discovery order. The follow-latest presentation
+    /// Every language line head of a module, regardless
+    /// of rendition form: one (language, head) pair per
+    /// language the module holds a published numbered
+    /// version in, in discovery order. Follow-latest
     /// ranks this set when the presented language has
     /// no head of its own.
     fn language_line_heads(
         &self,
         unit_id: &str,
-        form: &str,
+        _form: &str,
     ) -> Vec<(String, VersionRec)> {
         let mut langs: Vec<String> = Vec::new();
         if let Ok(renditions) = self.list_renditions(unit_id) {
             for r in &renditions {
-                if r.form != form {
-                    continue;
-                }
                 if let Ok(versions) = self.list_versions(&r.id) {
                     for v in &versions {
                         if v.status != "normal" {
@@ -1175,7 +1202,7 @@ impl Store {
         langs
             .into_iter()
             .filter_map(|lang| {
-                self.language_line_head(unit_id, form, &lang)
+                self.language_line_head(unit_id, _form, &lang)
                     .map(|head| (lang, head))
             })
             .collect()
