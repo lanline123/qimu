@@ -1651,8 +1651,8 @@ mod tests {
     fn merge_reanchors_all_branch_heads_without_rewriting_history_or_entry_policy() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
-        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1),('mb','B','',1)", []).unwrap();
-        conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1,0),('source','mb','draft',NULL,2,0),('other','ma','formal','2.0',3,1)", []).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('subject','ma','formal','1.0',1,0),('source','ma','draft',NULL,2,1),('other','ma','formal','2.0',3,2)", []).unwrap();
         conn.execute("INSERT INTO module_language_contents VALUES('source-zh','source','zh'),('other-en','other','en')", []).unwrap();
         conn.execute("INSERT INTO module_page_groups VALUES('source-zh-group','source-zh'),('other-en-group','other-en')", []).unwrap();
 
