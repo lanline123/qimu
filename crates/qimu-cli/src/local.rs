@@ -2855,9 +2855,10 @@ fn thumb_cache_dir(root: &Path, key: &str) -> PathBuf {
 }
 
 /// 一个页实体的缩略图落缓存（0.png）：单页包存在时渲染整包
-/// （包只有一页）；只有懒导入底稿时按 --out 写单页 PNG（不进
-/// 缓存——与客户端「仅会话内返回」同一口径），无 --out 则报错。
-fn render_page_thumb(ctx: &LibCtx, page_id: &str, out: Option<&str>) -> Result<PathBuf, String> {
+/// （包只有一页）；无实体包直接报错（旧懒导入的底稿渲染路径
+/// 已随其链退役，六阶段批次 1）。`_out` 是历史参数（原底稿
+/// 路径的单页 PNG 落点），为兼容调用方保留签名、现不再使用。
+fn render_page_thumb(ctx: &LibCtx, page_id: &str, _out: Option<&str>) -> Result<PathBuf, String> {
     let store = &ctx.store;
     let cache_dir = thumb_cache_dir(&ctx.root, page_id);
     let cached = qimu_render::epoch_dir(&cache_dir).join("0.png");
