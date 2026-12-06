@@ -937,6 +937,7 @@ impl App {
             cur: 0,
             speaker,
             blackout: false,
+            menu_open: false,
             started: std::time::Instant::now(),
         }));
     }
@@ -984,6 +985,7 @@ impl App {
         let mut exit = false;
         let mut toggle_speaker = false;
         let mut toggle_black = false;
+        let mut menu_open_now = false;
         egui::Area::new(egui::Id::new("presenter"))
             .fixed_pos(screen.min)
             .order(egui::Order::Foreground)
@@ -1113,7 +1115,7 @@ impl App {
                 if resp.clicked() && !p.speaker {
                     p.cur = (p.cur + 1).min(p.pages.len() - 1);
                 }
-                resp.context_menu(|ui| {
+                let menu_resp = resp.context_menu(|ui| {
                     if ui
                         .button(if p.blackout {
                             tr("黑屏 ✓")
@@ -1141,7 +1143,9 @@ impl App {
                         ui.close();
                     }
                 });
+                menu_open_now = menu_resp.is_some();
             });
+        p.menu_open = menu_open_now;
         if toggle_black {
             p.blackout = !p.blackout;
         }

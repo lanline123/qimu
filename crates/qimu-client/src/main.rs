@@ -2825,9 +2825,19 @@ impl App {
                         hosted_show::HostedShow::restore_host_ui(ui.ctx());
                     }
                 }
-                Some(Overlay::Present(_)) => {
-                    self.overlays.pop();
-                    self.end_present(ui);
+                Some(Overlay::Present(st)) => {
+                    // The show's own context menu is the
+                    // presenter's one in-show layer: while it
+                    // stands open this press is the menu's —
+                    // the popup machinery closes it in this
+                    // frame's render — and the show exits
+                    // only on a later Esc (one press, one
+                    // layer; user ruling 2026-12-07, the same
+                    // layering the hosted guest's Esc runs).
+                    if !st.menu_open {
+                        self.overlays.pop();
+                        self.end_present(ui);
+                    }
                 }
                 Some(Overlay::DeckInfo(_)) => {
                     self.overlays.pop();

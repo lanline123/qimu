@@ -28,5 +28,14 @@ pub(super) struct PresentState {
     pub(super) cur: usize,
     pub(super) speaker: bool,
     pub(super) blackout: bool,
+    /// Whether the show's right-click context menu stood
+    /// open at the last render (recorded by present_ui
+    /// from the menu call's return): the overlay stack's
+    /// Esc routing reads it so a press with the menu open
+    /// closes the menu only, and the show itself exits on
+    /// a later Esc — the in-show layering the 2026-12-07
+    /// exit ruling sets for both show views (the hosted
+    /// guest layers its own Esc the same way).
+    pub(super) menu_open: bool,
     pub(super) started: std::time::Instant,
 }
