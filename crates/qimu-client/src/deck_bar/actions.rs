@@ -943,13 +943,46 @@ impl App {
         // consolidation ruling) once held the bar's entries
         // for the two pastes, copy, cut, the two combines
         // and ungroup — all of them clip_* methods of the
-        // legacy clipboard domain. They retired with that
-        // domain (phase 6 line R4, ruling D3; the R9
-        // BlockPublish precedent): the surfaces they acted
-        // on are canonical now, and the canonical faces run
-        // their copy / cut / paste through the unified
-        // clipboard in-face. What remains of the group is
+        // legacy clipboard domain. Their handlers retired
+        // with that domain (phase 6 line R4, ruling D3):
+        // the surfaces they acted on are canonical now, and
+        // the canonical faces run their copy / cut / paste
+        // through the unified clipboard in-face. The seven
+        // slots themselves stay (user ruling 2026-12-06,
+        // line R4-FIX — the full-set ruling: a picked slot
+        // may stand placeholder but is never deleted), so
+        // they render as placeholders in their old seats
+        // below and light up when a canonical equivalent
+        // lands. What remains live of the group is
         // 清空选择 and 删除 below.
+        // The bar lays out right-to-left, so the slots are
+        // added in reverse of their reading order — read
+        // visually (left to right) the group is: 清空选择 ·
+        // 删除 · 组合为模块 · 组合为索引 · 解除组合 ·
+        // 剪切 · 复制 · 整组成块 · 逐页成块.
+        self.deckbar_placeholder(
+            ui,
+            ChromeIcon::PasteSplit,
+            "逐页成块：剪贴板每页各成一个模块",
+        );
+        self.deckbar_placeholder(
+            ui,
+            ChromeIcon::PasteGroup,
+            "整组成块：剪贴板各页合为一个多页组块",
+        );
+        self.deckbar_placeholder(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板");
+        self.deckbar_placeholder(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板");
+        self.deckbar_placeholder(ui, ChromeIcon::Split, "解除组合：将多页模块拆为单页块");
+        self.deckbar_placeholder(
+            ui,
+            ChromeIcon::NewIndex,
+            "组合为索引：将选中的多个模块组合为一个新索引",
+        );
+        self.deckbar_placeholder(
+            ui,
+            ChromeIcon::Combine,
+            "组合为模块：将选中的多个模块组合为一个新模块",
+        );
         // sdDel — wired on every page (user ruling 2026-11-25):
         // whatever object the current context has selected is
         // the target — a showroom entry (open deck or plaza
@@ -1202,12 +1235,13 @@ impl App {
     /// handler when the feature lands. It is painted by hand
     /// rather than through the disabled tool button because a
     /// disabled scope swallows hover — the tooltip must still
-    /// work. Registry: currently empty — sdPasteSplit,
-    /// sdPasteGroup, sdCopyPpt, sdCutPpt and sdCombine lit up
-    /// with the clipboard package, and sdBlockPublish, the
-    /// last entry, lit up with the P3 submission chain
-    /// (deckbar_publish_block). The helper stays for any
-    /// future slot.
+    /// work. Registry: the seven selection / PPT-clipboard
+    /// seats (the two pastes, copy, cut, the two combines
+    /// and ungroup) — lit up with the clipboard package,
+    /// their handlers retired with the legacy clipboard
+    /// domain (phase 6 line R4), and the slots restored as
+    /// placeholders by line R4-FIX (user ruling 2026-12-06)
+    /// until canonical equivalents land.
     fn deckbar_placeholder(&mut self, ui: &mut egui::Ui, icon: ChromeIcon, label: &str) {
         let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
         let glyph = palette_color(TEXT_WEAK).gamma_multiply(0.5);
