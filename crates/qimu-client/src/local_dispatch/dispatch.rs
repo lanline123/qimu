@@ -1292,6 +1292,81 @@ impl LocalStore {
                         None => return Err(UNHANDLED.to_string()),
                     }
                 }
+                ("GET", ["v1", "presentations", id]) => {
+                    // The canonical presentation object of an
+                    // item THIS library holds (line VP): the
+                    // local seat of the server channel's detail
+                    // door, in the same wire shape — the item
+                    // plus its resolved entry/page sequence from
+                    // core's unified resolution read. An item
+                    // this library does not hold is an
+                    // organization presentation: fall through to
+                    // REST, which serves it under the item
+                    // access rule or 404s in its own words.
+                    let lang = query_param(q, "lang");
+                    let store = self.store.lock().unwrap();
+                    let item = match store.get_showroom(id) {
+                        Ok(Some(item)) => item,
+                        _ => return Err(UNHANDLED.to_string()),
+                    };
+                    let Some(index_id) = item.canon_index_id.clone() else {
+                        return Err(UNHANDLED.to_string());
+                    };
+                    let presentation = store.read_canon_presentation(
+                        &index_id,
+                        item.canon_commit_id.as_deref(),
+                        lang.as_deref(),
+                    )?;
+                    let mut item_value =
+                        serde_json::to_value(&item).unwrap_or(Value::Null);
+                    item_value["submitted_by_id"] = json!(item.submitted_by.clone());
+                    if item.submitted_by == self.owner.id {
+                        item_value["submitted_by"] =
+                            json!(self.owner.display_name.clone());
+                    }
+                    let mut presentation_value =
+                        serde_json::to_value(&presentation).unwrap_or(Value::Null);
+                    presentation_value["page_count"] = json!(presentation.page_count());
+                    Ok(json!({
+                        "item": item_value,
+                        "presentation": presentation_value,
+                    }))
+                }
+                ("GET", ["v1", "presentations", id, "fetch"]) => {
+                    // The fetch bundle of a locally held
+                    // presentation (line VP): the local seat of
+                    // the server channel's fetch door — the
+                    // format-2 manifest + page bytes a landing
+                    // consumes, in the same wire shape. A miss
+                    // falls through to REST like the detail arm.
+                    let lang = query_param(q, "lang");
+                    let held = {
+                        let store = self.store.lock().unwrap();
+                        matches!(store.get_showroom(id), Ok(Some(_)))
+                    };
+                    if !held {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let (manifest, files) =
+                        self.canon_fetch_of_item(id, lang.as_deref())?;
+                    let files: Vec<Value> = files
+                        .into_iter()
+                        .map(|(content_hash, bytes)| {
+                            json!({
+                                "content_hash": content_hash,
+                                "data_base64": base64::Engine::encode(
+                                    &base64::engine::general_purpose::STANDARD,
+                                    &bytes,
+                                ),
+                            })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "item_id": id,
+                        "manifest": manifest,
+                        "files": files,
+                    }))
+                }
                 // ---- attachments (P4) ----
                 ("POST", ["v1", "attachments"]) => {
                     // Attachments hang off units and indexes — this

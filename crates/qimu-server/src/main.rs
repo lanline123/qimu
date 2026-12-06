@@ -504,6 +504,7 @@ mod routes_library;
 mod routes_modules;
 mod routes_module_indexes;
 mod routes_products;
+mod routes_presentations;
 mod routes_showroom;
 mod routes_social;
 mod routes_stats;
@@ -517,6 +518,7 @@ pub(crate) use routes_library::*;
 pub(crate) use routes_modules::*;
 pub(crate) use routes_module_indexes::*;
 pub(crate) use routes_products::*;
+pub(crate) use routes_presentations::*;
 pub(crate) use routes_showroom::*;
 pub(crate) use routes_social::*;
 pub(crate) use routes_stats::*;
@@ -1046,6 +1048,9 @@ async fn main() {
         .route("/v1/versions/:id/replace-content", post(replace_version_content))
         .route("/v1/showroom/:id/export", post(export_showroom))
         .route("/v1/showroom/:id/export-pdf", post(export_showroom_pdf))
+        .route("/v1/presentations", get(list_presentations))
+        .route("/v1/presentations/:id", get(get_presentation))
+        .route("/v1/presentations/:id/fetch", get(fetch_presentation))
         .route(
             "/v1/custom-groups",
             get(list_custom_groups).post(create_custom_group),

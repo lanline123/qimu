@@ -643,6 +643,84 @@ impl LocalStore {
         store.land_paste_fragment(&self.default_group_id, name, bytes, language)
     }
 
+    /// The canonical presentation of a showroom item THIS
+    /// library holds (line VP): the item's anchor read
+    /// through core's unified resolution chain into the
+    /// entry/page sequence — the local seat of the same
+    /// object the server's member-side channel serves for
+    /// organization items. None when this library does not
+    /// hold the item or the item carries no canonical
+    /// anchor.
+    pub fn canon_presentation_of_item(
+        &self,
+        item_id: &str,
+        language: Option<&str>,
+    ) -> Option<qimu_core::canon_presentation::CanonPresentation> {
+        let store = self.store.lock().unwrap();
+        let item = store.get_showroom(item_id).ok()??;
+        let index_id = item.canon_index_id.as_ref()?;
+        store
+            .read_canon_presentation(
+                index_id,
+                item.canon_commit_id.as_deref(),
+                language,
+            )
+            .ok()
+    }
+
+    /// The fetch bundle of a presentation THIS library
+    /// holds (line VP): the format-2 manifest + page bytes
+    /// a landing consumes — the local counterpart of the
+    /// server channel's fetch door, in the same shape.
+    pub fn canon_fetch_of_item(
+        &self,
+        item_id: &str,
+        language: Option<&str>,
+    ) -> Result<
+        (
+            qimu_core::store::CanonSubmissionManifest,
+            Vec<(String, Vec<u8>)>,
+        ),
+        String,
+    > {
+        let store = self.store.lock().unwrap();
+        let item = store
+            .get_showroom(item_id)?
+            .ok_or_else(|| "本地库中没有这份演示".to_string())?;
+        let index_id = item
+            .canon_index_id
+            .clone()
+            .ok_or_else(|| "该演示不是新版索引发布，没有新版演示对象".to_string())?;
+        store.build_canon_presentation_fetch(
+            &index_id,
+            item.canon_commit_id.as_deref(),
+            language,
+        )
+    }
+
+    /// Land a fetched presentation bundle into THIS
+    /// library (line VP): the relay model's landing for
+    /// received presentations — core mints fresh local
+    /// canonical stock (modules, formal versions carrying
+    /// the resolved numbers, an index committing the
+    /// entries as carried) in the library's default group,
+    /// authored by the library's owner. The landed copy is
+    /// local stock from birth: it is edited and re-published
+    /// from here, never written back to its source.
+    pub fn land_canon_presentation(
+        &self,
+        manifest: &qimu_core::store::CanonSubmissionManifest,
+        files: &std::collections::HashMap<String, Vec<u8>>,
+    ) -> Result<qimu_core::canon_presentation::CanonLanding, String> {
+        let store = self.store.lock().unwrap();
+        store.land_canon_presentation(
+            manifest,
+            files,
+            &self.default_group_id,
+            &self.owner.display_name,
+        )
+    }
+
     /// The page group one landed version language lives in
     /// (line G7): a fragment landing's unified-clipboard
     /// source list is keyed by this group, the same identity

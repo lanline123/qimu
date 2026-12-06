@@ -8,6 +8,8 @@
 mod account_menu;
 mod cards;
 mod cache_crypto;
+#[allow(dead_code)] // Line VP: object + channel laid; faces migrate onto it next wave
+mod canon_present;
 mod chrome_icons;
 mod community;
 mod content;

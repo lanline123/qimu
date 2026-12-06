@@ -1,0 +1,557 @@
+//! Canonical presentations: the member-side object of a
+//! published showroom item (line VP, the P0 prerequisite of
+//! plan VG).
+//!
+//! A published presentation is a showroom item anchored on a
+//! canonical module index (line SR1-a). The publish side has
+//! been canonical since SR1; what was missing is the
+//! browse/receive side: one typed object that resolves the
+//! anchor through the SAME unified resolution chain the
+//! #20.1.3 published face serves (`read_showroom_canon_entries`
+//! — pin board first, anchored commit behind it), expanded
+//! entry by entry into the page sequence the presentation
+//! actually shows, plus the two transports built on that read:
+//!
+//! - the fetch bundle (`build_canon_presentation_fetch`): the
+//!   presentation in the format-2 canonical vocabulary
+//!   (`CanonSubmissionManifest` + page bytes keyed by content
+//!   hash) — the exact shape the submission landing consumes,
+//!   so a fetched presentation and a reviewed submission speak
+//!   one language;
+//! - the landing (`land_canon_presentation`): the relay
+//!   model's core act for received content — copy the bundle
+//!   into THIS store as fresh local canonical objects (new
+//!   modules, formal versions carrying the exact numbers the
+//!   presentation resolved, a new index committing the
+//!   entries as carried), page entities reused by fingerprint
+//!   through the import kernel's per-page step. The copy is
+//!   local stock from birth: later edits happen on it, never
+//!   back into the source (there is no write-back road).
+//!
+//! The presentation a fetch carries is the presentation AS
+//! PRESENTED: one language group per (resolved version,
+//! landed language) pair its entries present — never the
+//! source versions' unpresented groups, which were no part
+//! of what was published and approved.
+
+use crate::module_model::{ModuleIndexEntry, VersionKind};
+use crate::store::{CanonSubmissionManifest, Store};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+
+/// One page of a canonical presentation, in presentation
+/// order within its entry. Identity fields name the SOURCE
+/// store's objects; a landed copy re-mints its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonPresentationPage {
+    pub page_id: String,
+    pub reference_id: String,
+    pub position: i64,
+    pub title: String,
+    pub notes_text: String,
+    /// The page entity's exact content fingerprint (the
+    /// import reuse key); empty for record-less stock.
+    pub fingerprint: String,
+    /// The canonical content record's content hash (the
+    /// file-store key of the single-page package bytes).
+    pub content_hash: String,
+}
+
+/// One entry of a canonical presentation: the stored entry
+/// read through the unified resolution chain, so
+/// `version_id` is the version the presentation lands on
+/// NOW and `language` the language it lands in — the same
+/// facts the #20.1.3 published face renders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonPresentationEntry {
+    pub entry_id: String,
+    pub module_id: String,
+    pub module_name: String,
+    /// The resolved version's identity and formal number
+    /// (a resolved entry always lands on a formal version;
+    /// the number is None only for stock that broke that
+    /// invariant).
+    pub version_id: String,
+    pub version_number: Option<String>,
+    pub language: String,
+    pub policy_json: String,
+    pub follow_latest: bool,
+    /// The resolved entry payload, verbatim (its embedded
+    /// identity fields already rewritten by the chain).
+    pub entry_json: String,
+    pub pages: Vec<CanonPresentationPage>,
+}
+
+/// A published canonical presentation: one showroom item's
+/// anchor resolved into its entry/page sequence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonPresentation {
+    pub index_id: String,
+    pub index_name: String,
+    /// The commit the anchor froze at publish time (the pin
+    /// board, when one exists, is the read's first source;
+    /// this is its fallback rung).
+    pub commit_id: Option<String>,
+    pub requested_language: Option<String>,
+    pub entries: Vec<CanonPresentationEntry>,
+}
+
+impl CanonPresentation {
+    pub fn page_count(&self) -> usize {
+        self.entries.iter().map(|e| e.pages.len()).sum()
+    }
+
+    /// The flattened page sequence of the whole
+    /// presentation, in presentation order: (entry position,
+    /// page) pairs — the sequence detail faces and players
+    /// consume.
+    pub fn page_sequence(&self) -> Vec<(usize, &CanonPresentationPage)> {
+        let mut out = Vec::with_capacity(self.page_count());
+        for (pos, entry) in self.entries.iter().enumerate() {
+            for page in &entry.pages {
+                out.push((pos, page));
+            }
+        }
+        out
+    }
+
+    /// The distinct languages this read landed in, in entry
+    /// order (the wall summary's language set).
+    pub fn languages(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for entry in &self.entries {
+            if !entry.language.is_empty() && !out.contains(&entry.language) {
+                out.push(entry.language.clone());
+            }
+        }
+        out
+    }
+}
+
+/// What a landing minted: the new local index and commit,
+/// plus the source→landed identity maps for modules and
+/// versions (the caller's receipt; the landed objects are
+/// ordinary local stock afterwards).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanonLanding {
+    pub index_id: String,
+    pub commit_id: String,
+    pub module_ids: Vec<(String, String)>,
+    pub version_ids: Vec<(String, String)>,
+}
+
+fn entry_payload_str(entry_json: &str, key: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(entry_json)
+        .ok()
+        .and_then(|v| {
+            v.get(key)
+                .and_then(|x| x.as_str())
+                .map(|x| x.to_string())
+        })
+        .unwrap_or_default()
+}
+
+impl Store {
+    /// Resolve one canonical anchor (index + frozen commit)
+    /// into its presentation object: the pin-board-first
+    /// unified resolution read, expanded with each resolved
+    /// version's pages in the entry's landed language. This
+    /// is the read every member-side consumer shares, so a
+    /// published deck, the published face and a landed copy
+    /// can never disagree about what the presentation is.
+    pub fn read_canon_presentation(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        requested_language: Option<&str>,
+    ) -> Result<CanonPresentation, String> {
+        let index = self
+            .get_module_index(index_id)?
+            .ok_or_else(|| "演示锚定的索引不存在".to_string())?;
+        let resolved = self.read_showroom_canon_entries(
+            index_id,
+            commit_id,
+            requested_language,
+        )?;
+        let mut entries = Vec::with_capacity(resolved.len());
+        for entry in &resolved {
+            let version = self
+                .get_module_version(&entry.version_id)?
+                .ok_or_else(|| "演示条目无法解析到版本".to_string())?;
+            let module_id = {
+                let from_payload = entry_payload_str(&entry.entry_json, "module_id");
+                if from_payload.is_empty() {
+                    version.module_id.clone()
+                } else {
+                    from_payload
+                }
+            };
+            let module_name = self
+                .get_module_record(&module_id)?
+                .map(|m| m.name)
+                .unwrap_or_default();
+            let pages = self
+                .list_module_pages(&entry.version_id, &entry.language)?
+                .into_iter()
+                .map(|p| CanonPresentationPage {
+                    page_id: p.id,
+                    reference_id: p.reference_id,
+                    position: p.position,
+                    title: p.title,
+                    notes_text: p.notes_text,
+                    fingerprint: p.fingerprint,
+                    content_hash: p.content_hash,
+                })
+                .collect();
+            entries.push(CanonPresentationEntry {
+                entry_id: entry_payload_str(&entry.entry_json, "entry_id"),
+                module_id,
+                module_name,
+                version_id: entry.version_id.clone(),
+                version_number: version.number.clone(),
+                language: entry.language.clone(),
+                policy_json: entry.policy_json.clone(),
+                follow_latest: crate::module_model::entry_policy_is_latest(
+                    &entry.policy_json,
+                ),
+                entry_json: entry.entry_json.clone(),
+                pages,
+            });
+        }
+        Ok(CanonPresentation {
+            index_id: index.id,
+            index_name: index.name,
+            commit_id: commit_id.map(|c| c.to_string()),
+            requested_language: requested_language.map(|l| l.to_string()),
+            entries,
+        })
+    }
+
+    /// Build the fetch bundle of one canonical presentation:
+    /// the presentation as a format-2 canonical manifest plus
+    /// the page bytes it names, keyed by the SHA-256 of each
+    /// single-page package. Versions travel with exactly the
+    /// language groups the presentation presents (see the
+    /// module doc); a page whose entity carries no canonical
+    /// content record cannot travel and fails the whole
+    /// fetch — a partial bundle would land a presentation
+    /// that is not the one that was published.
+    pub fn build_canon_presentation_fetch(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        requested_language: Option<&str>,
+    ) -> Result<(CanonSubmissionManifest, Vec<(String, Vec<u8>)>), String> {
+        let presentation =
+            self.read_canon_presentation(index_id, commit_id, requested_language)?;
+        let mut modules: Vec<crate::store::CanonSubmissionModule> = Vec::new();
+        let mut versions: Vec<crate::store::CanonSubmissionVersion> = Vec::new();
+        let mut entries: Vec<crate::store::CanonSubmissionEntry> = Vec::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut file_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut group_built: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        for entry in &presentation.entries {
+            let version = self
+                .get_module_version(&entry.version_id)?
+                .ok_or_else(|| "演示条目无法解析到版本".to_string())?;
+            if version.kind != VersionKind::Formal {
+                return Err("演示条目解析到的版本不是正式版，不能取用".into());
+            }
+            let number = version
+                .number
+                .clone()
+                .ok_or_else(|| "演示条目解析到的正式版没有版本号".to_string())?;
+            if !modules.iter().any(|m| m.id == entry.module_id) {
+                let module = self
+                    .get_module_record(&entry.module_id)?
+                    .ok_or_else(|| "演示条目引用的模块不存在".to_string())?;
+                modules.push(crate::store::CanonSubmissionModule {
+                    id: module.id.clone(),
+                    name: module.name.clone(),
+                    description: module.description.clone(),
+                });
+            }
+            let vpos = match versions.iter().position(|v| v.id == entry.version_id) {
+                Some(p) => p,
+                None => {
+                    versions.push(crate::store::CanonSubmissionVersion {
+                        id: entry.version_id.clone(),
+                        module_id: entry.module_id.clone(),
+                        number,
+                        created_ms: version.created_ms,
+                        groups: Vec::new(),
+                    });
+                    versions.len() - 1
+                }
+            };
+            if group_built.insert((entry.version_id.clone(), entry.language.clone())) {
+                let mut pages = Vec::with_capacity(entry.pages.len());
+                for page in &entry.pages {
+                    if page.fingerprint.is_empty() {
+                        return Err(format!(
+                            "演示页面缺少内容指纹，不能取用：{}",
+                            page.page_id
+                        ));
+                    }
+                    let bytes = self
+                        .get_module_page_content(&page.page_id)?
+                        .ok_or_else(|| {
+                            format!("演示页面内容不存在：{}", page.page_id)
+                        })?;
+                    let mut h = Sha256::new();
+                    h.update(&bytes);
+                    let content_hash = format!("{:x}", h.finalize());
+                    if file_seen.insert(content_hash.clone()) {
+                        files.push((content_hash.clone(), bytes));
+                    }
+                    pages.push(crate::store::CanonSubmissionPage {
+                        fingerprint: page.fingerprint.clone(),
+                        content_hash,
+                        notes_text: page.notes_text.clone(),
+                    });
+                }
+                versions[vpos]
+                    .groups
+                    .push(crate::store::CanonSubmissionGroup {
+                        language: entry.language.clone(),
+                        pages,
+                    });
+            }
+            entries.push(crate::store::CanonSubmissionEntry {
+                entry: ModuleIndexEntry {
+                    version_id: entry.version_id.clone(),
+                    language: entry.language.clone(),
+                    policy_json: entry.policy_json.clone(),
+                    entry_json: entry.entry_json.clone(),
+                },
+            });
+        }
+        let manifest = CanonSubmissionManifest {
+            format: 2,
+            index_name: presentation.index_name.clone(),
+            commit: crate::store::CanonSubmissionCommit {
+                branch: "main".to_string(),
+                message: String::new(),
+                entries,
+            },
+            modules,
+            versions,
+        };
+        Ok((manifest, files))
+    }
+
+    /// Land a fetched presentation bundle into THIS store as
+    /// fresh local canonical objects (the relay model's
+    /// landing for received presentations): one module per
+    /// bundle module, one formal version per bundle version
+    /// carrying the exact number the presentation resolved —
+    /// formalized through the standing exact-number door the
+    /// submission landing uses — pages landed one by one
+    /// through the import kernel's per-page step (entities
+    /// reused by fingerprint), and a new index in `group_id`
+    /// committing the entries as carried through the standing
+    /// commit path, so every commit-time validation (version
+    /// slots, fixed purity, stable entry IDs) applies to a
+    /// landing exactly as it does to an editor's commit. A
+    /// follow-latest entry must present, in its own language,
+    /// exactly the version the bundle carried — the drift
+    /// check the submission landing runs — anything else
+    /// fails the whole landing and writes nothing.
+    pub fn land_canon_presentation(
+        &self,
+        manifest: &CanonSubmissionManifest,
+        files: &HashMap<String, Vec<u8>>,
+        group_id: &str,
+        author: &str,
+    ) -> Result<CanonLanding, String> {
+        if manifest.format != 2 {
+            return Err(format!(
+                "不支持的演示包格式：{}（需要 format 2）",
+                manifest.format
+            ));
+        }
+        let mut version_ids: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for v in &manifest.versions {
+            version_ids.insert(v.id.as_str());
+            if v.number.trim().is_empty() {
+                return Err("演示包清单不一致：版本缺少正式版本号".into());
+            }
+            for g in &v.groups {
+                for pg in &g.pages {
+                    if pg.fingerprint.is_empty() || pg.content_hash.is_empty() {
+                        return Err(format!(
+                            "演示包清单不一致：版本 {} 的语言组 {} 有页面缺少指纹或内容哈希",
+                            v.id, g.language
+                        ));
+                    }
+                    let bytes = files.get(&pg.content_hash).ok_or_else(|| {
+                        format!("演示包缺少页面内容：{}", pg.content_hash)
+                    })?;
+                    let mut h = Sha256::new();
+                    h.update(bytes);
+                    if format!("{:x}", h.finalize()) != pg.content_hash {
+                        return Err(format!(
+                            "演示包页面内容哈希不符：{}",
+                            pg.content_hash
+                        ));
+                    }
+                }
+            }
+        }
+        for e in &manifest.commit.entries {
+            if !version_ids.contains(e.entry.version_id.as_str()) {
+                return Err("演示包清单不一致：索引条目引用了未声明的版本".into());
+            }
+        }
+
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| e.to_string())?;
+        let attempt = || -> Result<CanonLanding, String> {
+            let mut module_map: HashMap<String, String> = HashMap::new();
+            for m in &manifest.modules {
+                let module = crate::module_model::create_module_in_group(
+                    &self.conn,
+                    &m.name,
+                    &m.description,
+                    group_id,
+                    "",
+                )
+                .map_err(|e| e.to_string())?;
+                module_map.insert(m.id.clone(), module.id);
+            }
+            let mut version_map: HashMap<String, String> = HashMap::new();
+            for v in &manifest.versions {
+                let module_id = module_map[v.module_id.as_str()].clone();
+                let draft = crate::module_model::create_version(
+                    &self.conn,
+                    &module_id,
+                    VersionKind::Draft,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                for g in &v.groups {
+                    let language = g.language.trim().to_ascii_lowercase();
+                    for pg in &g.pages {
+                        let bytes = &files[&pg.content_hash];
+                        self.land_page_package_into_version(
+                            &draft.id,
+                            &language,
+                            bytes,
+                            &pg.fingerprint,
+                            &pg.notes_text,
+                        )?;
+                    }
+                }
+                crate::module_model::formalize_version_with_number(
+                    &self.conn,
+                    &draft.id,
+                    &v.number,
+                )
+                .map_err(|e| e.to_string())?;
+                self.conn
+                    .execute(
+                        "UPDATE module_versions SET created_ms=?2 WHERE id=?1",
+                        rusqlite::params![draft.id, v.created_ms],
+                    )
+                    .map_err(|e| e.to_string())?;
+                version_map.insert(v.id.clone(), draft.id);
+            }
+            let base_order = self.base_lang_order();
+            let mut entries: Vec<ModuleIndexEntry> = Vec::new();
+            for e in &manifest.commit.entries {
+                let landed_version_id =
+                    version_map[e.entry.version_id.as_str()].clone();
+                let language = e.entry.language.trim().to_ascii_lowercase();
+                if crate::module_model::entry_policy_is_latest(&e.entry.policy_json)
+                {
+                    let landed_version = crate::module_model::get_version(
+                        &self.conn,
+                        &landed_version_id,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "演示包落地版本不存在".to_string())?;
+                    let resolved =
+                        crate::module_model::latest_active_formal_version_for_language(
+                            &self.conn,
+                            &landed_version.module_id,
+                            &language,
+                            &base_order,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    match resolved {
+                        Some(res) if res.version.id == landed_version_id => {}
+                        _ => {
+                            return Err(format!(
+                                "演示包清单不一致：跟随最新条目落地后将展示与取用时不一致的版本（条目解析版本 {}）",
+                                e.entry.version_id
+                            ));
+                        }
+                    }
+                }
+                entries.push(ModuleIndexEntry {
+                    version_id: landed_version_id,
+                    language,
+                    policy_json: e.entry.policy_json.clone(),
+                    entry_json: e.entry.entry_json.clone(),
+                });
+            }
+            let index_id = crate::auth::new_id("idx");
+            let now = crate::auth::now_ms();
+            self.conn
+                .execute(
+                    "INSERT INTO module_indexes(id, name, group_id, folder_id, created_ms) VALUES(?1,?2,?3,?4,?5)",
+                    rusqlite::params![
+                        index_id,
+                        manifest.index_name,
+                        group_id,
+                        "",
+                        now
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            self.conn
+                .execute(
+                    "INSERT INTO module_index_branches(index_id, name, head_commit_id, created_ms) VALUES(?1,'main',NULL,?2)",
+                    rusqlite::params![index_id, now],
+                )
+                .map_err(|e| e.to_string())?;
+            let message = if manifest.commit.message.trim().is_empty() {
+                "演示落地"
+            } else {
+                manifest.commit.message.as_str()
+            };
+            let commit_id = crate::module_model::commit_index_entries_tx(
+                &self.conn,
+                &index_id,
+                "main",
+                author,
+                message,
+                &entries,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(CanonLanding {
+                index_id,
+                commit_id,
+                module_ids: module_map.into_iter().collect(),
+                version_ids: version_map.into_iter().collect(),
+            })
+        };
+        match attempt() {
+            Ok(landing) => {
+                self.conn
+                    .execute_batch("COMMIT")
+                    .map_err(|e| e.to_string())?;
+                Ok(landing)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+}
