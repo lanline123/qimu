@@ -159,7 +159,11 @@ fn paste_index_and_canonical_deck_present_the_pasted_sequence() {
     store.set_module_index_pins(&index.id, &commit).unwrap();
 
     assert_eq!(rec.canon_index_id.as_deref(), Some(index.id.as_str()));
-    assert_eq!(count(&conn, "showroom_pins"), 0);
+    assert_eq!(
+        count(&conn, "sqlite_master WHERE type='table' AND name='showroom_pins'"),
+        0,
+        "the retired showroom_pins table must not exist (R14)"
+    );
     let presented = store
         .read_showroom_canon_entries(&index.id, Some(&commit), None)
         .unwrap();

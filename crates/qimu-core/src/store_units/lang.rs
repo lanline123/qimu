@@ -80,36 +80,6 @@ impl Store {
             .map(|v| (*v).clone()))
     }
 
-    pub fn set_use_sel(
-        &self,
-        unit_id: &str,
-        rendition_id: &str,
-        version_id: Option<&str>,
-    ) -> SResult<()> {
-        match version_id {
-            Some(vid) => {
-                let ver = self.get_version(vid)?;
-                if ver.rendition_id != rendition_id {
-                    return Err("选用版本不属于该形态".into());
-                }
-                self.conn
-                    .execute(
-                        "INSERT OR REPLACE INTO version_use_sel(unit_id, rendition_id, version_id) VALUES(?1,?2,?3)",
-                        params![unit_id, rendition_id, vid],
-                    )
-                    .map_err(db_err)?;
-            }
-            None => {
-                self.conn
-                    .execute(
-                        "DELETE FROM version_use_sel WHERE unit_id=?1 AND rendition_id=?2",
-                        params![unit_id, rendition_id],
-                    )
-                    .map_err(db_err)?;
-            }
-        }
-        Ok(())
-    }
 
     /// Explicit history language mounts of a unit (the
     /// prototype's 历史_LANG): which translation hangs on

@@ -566,22 +566,6 @@ impl LocalStore {
         store.page_containers(page_id).unwrap_or_default()
     }
 
-    /// Atomic cross-version page move for the deferred-cut
-    /// channels (stage 1): thin wrapper over core's
-    /// `move_version_pages` — draft / working endpoints only,
-    /// same-language lines, bindings follow page entities,
-    /// one transaction, `MoveReport` for the caller's summary
-    /// and undo registration.
-    pub fn move_version_pages(
-        &self,
-        src_version_id: &str,
-        dst_version_id: &str,
-        page_ids: &[String],
-        dst_pos: Option<usize>,
-    ) -> Result<qimu_core::store_units::MoveReport, String> {
-        let store = self.store.lock().unwrap();
-        store.move_version_pages(src_version_id, dst_version_id, page_ids, dst_pos)
-    }
 
     /// Duplicate classification for the message center
     /// (paste dedup, user rulings 2026-12-02): the preferred

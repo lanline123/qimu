@@ -1,30 +1,6 @@
 use super::*;
 
 impl Store {
-    /// The governed page-reorder entry (the #101 wall drag):
-    /// a draft or working version reorders in place; a
-    /// PUBLISHED version's drag first seeds the unnumbered
-    /// working draft from it and lands the new order there —
-    /// published history is never rewritten (user ruling
-    /// 2026-11-25: drag on any version, the result is a new
-    /// version — here, the unnumbered draft awaiting its
-    /// number). Returns the version that now holds the order.
-    pub fn reorder_version_pages(
-        &self,
-        version_id: &str,
-        page_ids: &[String],
-        author: &str,
-    ) -> SResult<VersionRec> {
-        let ver = self.get_version(version_id)?;
-        match ver.status.as_str() {
-            "draft" | "working" => self.reorder_draft_pages(version_id, page_ids),
-            "normal" => {
-                let w = self.seed_working_draft(&ver.rendition_id, author)?;
-                self.reorder_draft_pages(&w.id, page_ids)
-            }
-            _ => Err("该版本不可调整页序".into()),
-        }
-    }
 
     /// Insert the pages of `fragment` into a DRAFT version's
     /// page sequence at `at` (clamped to the sequence; the
@@ -192,30 +168,6 @@ impl Store {
         self.get_version(version_id)
     }
 
-    /// The governed page-insert entry (the #101 paste
-    /// landing): a draft or working version inserts in place;
-    /// a PUBLISHED version's insert first seeds the unnumbered
-    /// working draft from it and lands the pages there —
-    /// published history is never rewritten (the reorder
-    /// entry's rule, user ruling 2026-11-25, carried to
-    /// inserts). Returns the version that now holds the pages.
-    pub fn insert_version_pages(
-        &self,
-        version_id: &str,
-        at: usize,
-        fragment: &[u8],
-        author: &str,
-    ) -> SResult<VersionRec> {
-        let ver = self.get_version(version_id)?;
-        match ver.status.as_str() {
-            "draft" | "working" => self.insert_draft_pages(version_id, at, fragment),
-            "normal" => {
-                let w = self.seed_working_draft(&ver.rendition_id, author)?;
-                self.insert_draft_pages(&w.id, at, fragment)
-            }
-            _ => Err("该版本不可插入页面".into()),
-        }
-    }
 
     // ---------- version tags (collaborative tagging, spec §3.6) ----------
 

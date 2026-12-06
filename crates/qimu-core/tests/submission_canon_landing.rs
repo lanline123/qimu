@@ -367,7 +367,14 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(presented[2].version_id, b20_id);
 
     // Zero new rows in every legacy object table.
-    for table in ["units", "renditions", "versions", "indexes_tbl", "showroom_pins"] {
+    // R14: the legacy showroom_pins table itself is retired —
+    // a canonical landing runs against a schema without it.
+    assert_eq!(
+        table_count(&root, "sqlite_master WHERE type='table' AND name='showroom_pins'"),
+        0,
+        "the retired showroom_pins table must not exist"
+    );
+    for table in ["units", "renditions", "versions", "indexes_tbl"] {
         assert_eq!(table_count(&root, table), 0, "legacy table {table} gained rows");
     }
 
@@ -415,7 +422,7 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     assert_eq!(board2.pins[0].version_id, entries2[0].version_id);
     let item2 = store.get_showroom_any(&item_id).unwrap().unwrap();
     assert_eq!(item2.canon_commit_id.as_deref(), Some(head2.as_str()));
-    for table in ["units", "renditions", "versions", "indexes_tbl", "showroom_pins"] {
+    for table in ["units", "renditions", "versions", "indexes_tbl"] {
         assert_eq!(table_count(&root, table), 0, "legacy table {table} gained rows");
     }
     drop(store);

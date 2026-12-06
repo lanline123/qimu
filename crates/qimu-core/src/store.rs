@@ -855,117 +855,6 @@ pub struct IndexRec {
     pub seat: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct MergeAutoChange {
-    /// Entry key: "{unit_id}:{rendition_id}#{occurrence}".
-    pub key: String,
-    pub unit_id: String,
-    pub rendition_id: String,
-    /// `"theirs"` (source branch change auto-merged into target),
-    /// `"ours"` (target branch change kept), or
-    /// `"both"` (both sides converged to the same change).
-    pub side: String,
-    /// `"added"` | `"updated"` | `"removed"`
-    pub kind: String,
-    pub base: Option<IndexEntry>,
-    pub ours: Option<IndexEntry>,
-    pub theirs: Option<IndexEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum MergeResolution {
-    /// `"ours"` or `"theirs"`
-    Side(String),
-    /// Manual selection of form (`rendition_id`) and version policy.
-    Entry(IndexEntry),
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MergeConflict {
-    /// Entry key: "{unit_id}:{rendition_id}#{occurrence}".
-    pub key: String,
-    pub unit_id: String,
-    pub rendition_id: String,
-    pub base: Option<IndexEntry>,
-    pub ours: Option<IndexEntry>,
-    pub theirs: Option<IndexEntry>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MergePreview {
-    pub base_commit: Option<String>,
-    pub from_head: String,
-    pub into_head: String,
-    pub clean: bool,
-    /// Auto-merged entries (conflicts excluded until adjudicated).
-    pub merged: Vec<IndexEntry>,
-    pub auto_changes: Vec<MergeAutoChange>,
-    pub conflicts: Vec<MergeConflict>,
-    pub unit_names: std::collections::HashMap<String, String>,
-    pub rendition_labels: std::collections::HashMap<String, String>,
-}
-
-/// In-memory commit overlay used by the batch merge preview: virtual
-/// commit id -> its parents / its entries. A serial merge queue's
-/// intermediate states are commits that will never exist until the
-/// queue is executed, but the next step still has to trace them to
-/// find a true common base. Nothing here is ever persisted.
-#[derive(Default)]
-struct SimGraph {
-    parents: std::collections::HashMap<String, Vec<String>>,
-    entries: std::collections::HashMap<String, Vec<IndexEntry>>,
-}
-
-/// One branch in a merge queue that was not merged, with the reason
-/// (already merged, same head as the target, queue stopped earlier).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MergeBatchSkip {
-    pub branch: String,
-    pub reason: String,
-}
-
-/// One step of a serial merge queue. `into_head` is the target head
-/// this step merged into: the real target head for the first step, the
-/// previous step's simulated commit afterwards.
-#[derive(Debug, Clone, Serialize)]
-pub struct MergeBatchStep {
-    pub from_branch: String,
-    pub from_head: String,
-    pub into_head: String,
-    pub base_commit: Option<String>,
-    pub clean: bool,
-    /// The target branch's entries after this step (conflict entries
-    /// excluded — they still await adjudication).
-    pub merged: Vec<IndexEntry>,
-    pub auto_changes: Vec<MergeAutoChange>,
-    pub conflicts: Vec<MergeConflict>,
-}
-
-/// Preview of a whole merge queue (§3.3 batch merge). `blocked_at` is
-/// the 0-based index of the first step that conflicts; the queue stops
-/// there, because every later step would be merging into a state that
-/// does not exist until the blocked one is adjudicated.
-#[derive(Debug, Clone, Serialize)]
-pub struct MergeBatchPreview {
-    pub into_branch: String,
-    pub into_head: String,
-    pub steps: Vec<MergeBatchStep>,
-    pub blocked_at: Option<usize>,
-    pub clean: bool,
-    pub skipped: Vec<MergeBatchSkip>,
-    pub unit_names: std::collections::HashMap<String, String>,
-    pub rendition_labels: std::collections::HashMap<String, String>,
-}
-
-/// Result of executing a merge queue: the merge commits created, in
-/// queue order, plus the branches that were skipped.
-#[derive(Debug, Clone, Serialize)]
-pub struct MergeBatchOutcome {
-    pub commits: Vec<CommitRec>,
-    pub into_head: String,
-    pub skipped: Vec<MergeBatchSkip>,
-}
 
 /// Resolve an index entry's excerpt selection to page positions
 /// in its resolved version. Excerpt tokens are page entity ids
@@ -1012,21 +901,6 @@ pub fn excerpt_positions(version: &VersionRec, tokens: &[String]) -> Vec<usize> 
     chosen
 }
 
-/// Occurrence-suffixed keys so the same block used twice in one index
-/// merges instance by instance.
-fn entry_keys(entries: &[IndexEntry]) -> Vec<String> {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    entries
-        .iter()
-        .map(|e| {
-            let base = format!("{}:{}", e.unit_id.0, e.rendition_id.0);
-            let n = counts.entry(base.clone()).or_default();
-            let key = format!("{base}#{n}");
-            *n += 1;
-            key
-        })
-        .collect()
-}
 
 fn split_entry_key(key: &str) -> (String, String) {
     key.split_once(':')
@@ -1039,122 +913,6 @@ fn split_entry_key(key: &str) -> (String, String) {
         .unwrap_or_default()
 }
 
-fn change_kind(before: Option<&IndexEntry>, after: Option<&IndexEntry>) -> &'static str {
-    match (before, after) {
-        (None, Some(_)) => "added",
-        (Some(_), None) => "removed",
-        _ => "updated",
-    }
-}
-
-/// The three-way merge itself. `resolutions` maps a conflict key to
-/// `"ours"`, `"theirs"`, or a manually chosen `IndexEntry`; without a
-/// valid resolution the entry stays a conflict.
-fn compute_merge(
-    base: &[IndexEntry],
-    ours: &[IndexEntry],
-    theirs: &[IndexEntry],
-    resolutions: Option<&std::collections::HashMap<String, MergeResolution>>,
-) -> (Vec<IndexEntry>, Vec<MergeAutoChange>, Vec<MergeConflict>) {
-    use std::collections::HashMap;
-    let (bk, ok, tk) = (entry_keys(base), entry_keys(ours), entry_keys(theirs));
-    let bmap: HashMap<&str, &IndexEntry> = bk.iter().map(|k| k.as_str()).zip(base.iter()).collect();
-    let omap: HashMap<&str, &IndexEntry> = ok.iter().map(|k| k.as_str()).zip(ours.iter()).collect();
-    let tmap: HashMap<&str, &IndexEntry> =
-        tk.iter().map(|k| k.as_str()).zip(theirs.iter()).collect();
-
-    let mut decided: HashMap<String, Option<IndexEntry>> = HashMap::new();
-    let mut auto_changes: Vec<MergeAutoChange> = Vec::new();
-    let mut conflicts: Vec<MergeConflict> = Vec::new();
-    let mut all_keys: Vec<String> = ok.clone();
-    // Hash-based dedup: a merge queue replays this per branch, and the
-    // linear `contains` scan made a large index quadratic per step.
-    let mut seen_keys: HashSet<&str> = ok.iter().map(String::as_str).collect();
-    for k in tk.iter().chain(bk.iter()) {
-        if seen_keys.insert(k.as_str()) {
-            all_keys.push(k.clone());
-        }
-    }
-    for key in &all_keys {
-        let (b, o, t) = (
-            bmap.get(key.as_str()).copied(),
-            omap.get(key.as_str()).copied(),
-            tmap.get(key.as_str()).copied(),
-        );
-        let (unit_id, rendition_id) = split_entry_key(key);
-        let decision = if o == t {
-            if b != o {
-                auto_changes.push(MergeAutoChange {
-                    key: key.clone(),
-                    unit_id,
-                    rendition_id,
-                    side: "both".into(),
-                    kind: change_kind(b, o).into(),
-                    base: b.cloned(),
-                    ours: o.cloned(),
-                    theirs: t.cloned(),
-                });
-            }
-            o.cloned()
-        } else if b == o {
-            auto_changes.push(MergeAutoChange {
-                key: key.clone(),
-                unit_id,
-                rendition_id,
-                side: "theirs".into(),
-                kind: change_kind(b, t).into(),
-                base: b.cloned(),
-                ours: o.cloned(),
-                theirs: t.cloned(),
-            });
-            t.cloned()
-        } else if b == t {
-            auto_changes.push(MergeAutoChange {
-                key: key.clone(),
-                unit_id,
-                rendition_id,
-                side: "ours".into(),
-                kind: change_kind(b, o).into(),
-                base: b.cloned(),
-                ours: o.cloned(),
-                theirs: t.cloned(),
-            });
-            o.cloned()
-        } else {
-            match resolutions.and_then(|r| r.get(key.as_str())) {
-                Some(MergeResolution::Side(s)) if s == "ours" => o.cloned(),
-                Some(MergeResolution::Side(s)) if s == "theirs" => t.cloned(),
-                Some(MergeResolution::Entry(entry)) if entry.unit_id.0 == unit_id => {
-                    Some(entry.clone())
-                }
-                _ => {
-                    conflicts.push(MergeConflict {
-                        key: key.clone(),
-                        unit_id,
-                        rendition_id,
-                        base: b.cloned(),
-                        ours: o.cloned(),
-                        theirs: t.cloned(),
-                    });
-                    continue;
-                }
-            }
-        };
-        decided.insert(key.clone(), decision);
-    }
-    // Result order: the target branch's order first, then entries that
-    // only exist on the source branch, in source order.
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut ordered = Vec::new();
-    for k in ok.iter().chain(tk.iter()) {
-        if seen.insert(k.to_string()) {
-            if let Some(Some(e)) = decided.get(k.as_str()) {
-                ordered.push(e.clone());
-            }
-        }
-    }
-    (ordered, auto_changes, conflicts)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitRec {
@@ -1187,19 +945,6 @@ pub struct IndexBranchLineage {
     pub created_by: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexGraphCommit {
-    pub id: String,
-    pub branch: String,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IndexGraph {
-    pub branches: Vec<IndexBranchLineage>,
-    pub commits: Vec<IndexGraphCommit>,
-    pub tags: Vec<IndexTagRec>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexTagRec {
@@ -1468,18 +1213,6 @@ pub struct IndexEntryRebind {
     pub new_entry: IndexEntry,
 }
 
-/// One showroom pin the absorb route re-pointed at the
-/// absorbed version's born row: the pin keeps its item and
-/// position; only the version it pins changes. (A pin a
-/// LIVE item holds refuses the merge outright — the
-/// publish-pin guard — so only non-live pins ever migrate.)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ShowroomPinRebind {
-    pub showroom_id: String,
-    pub pos: i64,
-    pub old_version_id: String,
-    pub new_version_id: String,
-}
 
 /// Every reference ONE whole-unit merge
 /// (`merge_unit_into_target`) re-pointed at the
@@ -1492,7 +1225,6 @@ pub struct ShowroomPinRebind {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MergeRebinds {
     pub index_entries: Vec<IndexEntryRebind>,
-    pub showroom_pins: Vec<ShowroomPinRebind>,
     /// Page-binding rows whose FILING unit the merge
     /// model rework (user ruling 2026-12-05) moved from
     /// the dissolved source to the surviving target:
@@ -1551,7 +1283,6 @@ pub struct SimpleBindInfo {
 impl MergeRebinds {
     pub fn is_empty(&self) -> bool {
         self.index_entries.is_empty()
-            && self.showroom_pins.is_empty()
             && self.bindings_moved.is_empty()
             && self.moved_renditions.is_empty()
             && self.use_sel_before.is_empty()
@@ -2359,12 +2090,10 @@ CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY, index_id TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, parent_type TEXT NOT NULL, parent_id TEXT NOT NULL, filename TEXT NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL, uploader TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS version_tags(id TEXT PRIMARY KEY, version_id TEXT NOT NULL, dim TEXT NOT NULL, value TEXT NOT NULL, strength TEXT NOT NULL DEFAULT 'fits', author TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS showroom(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', source_index_id TEXT, commit_id TEXT, submitted_by TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', created_ms INTEGER NOT NULL, scope TEXT NOT NULL DEFAULT 'org_public', folder_id TEXT, canon_index_id TEXT, canon_commit_id TEXT);
-CREATE TABLE IF NOT EXISTS showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
 CREATE TABLE IF NOT EXISTS unit_publications(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, version_id TEXT NOT NULL DEFAULT '', page_id TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, owner_id TEXT NOT NULL, decided_by TEXT NOT NULL, decided_ms INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'live');
 CREATE TABLE IF NOT EXISTS submissions(id TEXT PRIMARY KEY, title TEXT NOT NULL, intro TEXT NOT NULL DEFAULT '', submitter_id TEXT NOT NULL, submitter_name TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', note TEXT NOT NULL DEFAULT '', review_note TEXT NOT NULL DEFAULT '', reviewed_by TEXT NOT NULL DEFAULT '', reviewed_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, supersedes TEXT, source_index_id TEXT, landed_index_id TEXT, landed_showroom_id TEXT, entry_count INTEGER NOT NULL DEFAULT 0, page_count INTEGER NOT NULL DEFAULT 0, land_error TEXT NOT NULL DEFAULT '', manifest_json TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS review_events(id TEXT PRIMARY KEY, subject_kind TEXT NOT NULL, subject_id TEXT NOT NULL, gate TEXT NOT NULL, actor_id TEXT NOT NULL, actor_name TEXT NOT NULL, decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL DEFAULT '', versions_json TEXT NOT NULL DEFAULT '[]', at_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS trash_items(id TEXT PRIMARY KEY, kind TEXT NOT NULL, object_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', deleted_by TEXT NOT NULL DEFAULT '', deleted_ms INTEGER NOT NULL DEFAULT 0, UNIQUE(kind, object_id));
-CREATE TABLE IF NOT EXISTS assemblies(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, entries_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS page_bindings(id TEXT PRIMARY KEY, unit_id TEXT NOT NULL, from_version_id TEXT NOT NULL, from_slot INTEGER NOT NULL, to_version_id TEXT NOT NULL, to_slot INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'manual', author TEXT NOT NULL, created_ms INTEGER NOT NULL, lang TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY, fp TEXT NOT NULL, hash TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', desc TEXT NOT NULL DEFAULT '', text_fp TEXT NOT NULL DEFAULT '', loose_fp TEXT NOT NULL DEFAULT '', thumb_phash TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS page_aliases(loser_id TEXT PRIMARY KEY, winner_id TEXT NOT NULL, author TEXT NOT NULL, created_ms INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '');
@@ -2480,6 +2209,28 @@ impl Store {
              DROP TRIGGER IF EXISTS versions_one_language_per_module_version_update;",
         )
         .map_err(db_err)?;
+
+        // Retired old-model tables, one-time DROP (batch 7,
+        // user ruling D10, 2026-12-06): assemblies (the R11
+        // retirement left only its DDL), showroom_pins (the
+        // legacy pin rows of the old showroom anchor — the
+        // canonical publish path writes module-index pins,
+        // never this table) and pending_imports (the pre-I-1
+        // import holding table, unreferenced since) are gone.
+        // Their CREATE statements left the schema above with
+        // this line, so fresh libraries never build them;
+        // stock libraries lose them here. DROP TABLE IF EXISTS
+        // keeps the segment idempotent — after the first open
+        // it is a permanent no-op, in the same shape as the
+        // retired-trigger drop above. The remaining old-model
+        // tables stay: the organization layer's units /
+        // versions / indexes service faces still read and
+        // write them (see line R14's report).
+        let _ = conn.execute_batch(
+            "DROP TABLE IF EXISTS assemblies;
+             DROP TABLE IF EXISTS showroom_pins;
+             DROP TABLE IF EXISTS pending_imports;",
+        );
         // Version-number uniqueness (audit L1), relaxed by
         // the binding same-number ruling (user, 2026-12-03):
         // bound counterpart versions SHARE one number, and a
@@ -2587,7 +2338,6 @@ impl Store {
             ("page_bindings", "to_page_id", "TEXT NOT NULL DEFAULT ''"),
             ("page_bindings", "lang", "TEXT NOT NULL DEFAULT ''"),
             ("page_bindings", "sort", "INTEGER NOT NULL DEFAULT 0"),
-            ("showroom_pins", "commit_id", "TEXT NOT NULL DEFAULT ''"),
             ("users", "must_change_password", "INTEGER NOT NULL DEFAULT 0"),
             ("pages", "desc", "TEXT NOT NULL DEFAULT ''"),
             ("pages", "text_fp", "TEXT NOT NULL DEFAULT ''"),
@@ -3146,52 +2896,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn index_graph(&self, index_id: &str) -> SResult<IndexGraph> {
-        let mut branches = self
-            .conn
-            .prepare(
-                "SELECT name, head_commit, source_index_id, source_branch, fork_commit_id, created_ms, created_by
-             FROM index_branches WHERE index_id=?1 ORDER BY name <> 'main', rowid",
-            )
-            .map_err(db_err)?;
-        let branches = branches
-            .query_map(params![index_id], |row| {
-                Ok(IndexBranchLineage {
-                    name: row.get(0)?,
-                    head_commit: row.get(1)?,
-                    source_index_id: row.get(2)?,
-                    source_branch: row.get(3)?,
-                    fork_commit_id: row.get(4)?,
-                    created_ms: row.get(5)?,
-                    created_by: row.get(6)?,
-                })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        let mut commits = self
-            .conn
-            .prepare(
-                "SELECT id, branch, message FROM index_commits WHERE index_id=?1 ORDER BY rowid",
-            )
-            .map_err(db_err)?;
-        let commits = commits
-            .query_map(params![index_id], |row| {
-                Ok(IndexGraphCommit {
-                    id: row.get(0)?,
-                    branch: row.get(1)?,
-                    message: row.get(2)?,
-                })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(IndexGraph {
-            branches,
-            commits,
-            tags: self.list_tags(index_id)?,
-        })
-    }
 
     /// Move an index into a folder; `folder_id` None moves it into
     /// 未分类 (folder_id set to NULL).
@@ -3493,454 +3197,6 @@ impl Store {
             .map_err(db_err)
     }
 
-    /// Ancestor commit IDs of `commit_id` in BFS DAG order (following both
-    /// `parent_id` and `merge_parent_id`), starting with `commit_id` itself.
-    pub fn ancestors(&self, commit_id: &str) -> SResult<Vec<String>> {
-        self.ancestors_with_amends(commit_id, &SimGraph::default())
-    }
-
-    /// `ancestors`, but commit ids unknown to the store may be answered
-    /// from `sim`. The batch merge preview replays a serial merge queue
-    /// in memory before anything is written, so the target head after
-    /// step N is a commit that does not exist yet; without this the
-    /// next step could not trace its way back to a real common base
-    /// and would fall back to the fork point of the whole queue,
-    /// re-raising conflicts already adjudicated one step earlier.
-    fn ancestors_with_amends(&self, commit_id: &str, sim: &SimGraph) -> SResult<Vec<String>> {
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut queue = std::collections::VecDeque::new();
-        seen.insert(commit_id.to_string());
-        queue.push_back(commit_id.to_string());
-        while let Some(cid) = queue.pop_front() {
-            let parents: Vec<String> = match sim.parents.get(&cid) {
-                Some(ps) => ps.clone(),
-                None => {
-                    let c = self.get_commit(&cid)?;
-                    [c.parent_id, c.merge_parent_id].into_iter().flatten().collect()
-                }
-            };
-            out.push(cid);
-            for next in parents {
-                if seen.insert(next.clone()) {
-                    queue.push_back(next);
-                }
-            }
-            if out.len() > 2000 {
-                // Silent truncation made merge_base quietly
-                // miss the true common ancestor and report a
-                // wall of phantom conflicts (audit L4); an
-                // explicit error is the honest failure mode.
-                return Err("提交祖先链超过 2000 层，无法完整遍历".into());
-            }
-        }
-        Ok(out)
-    }
-
-    /// Nearest common ancestor of two commits (the fork point), if any.
-    pub fn merge_base(&self, a: &str, b: &str) -> SResult<Option<String>> {
-        self.merge_base_with_amends(a, b, &SimGraph::default())
-    }
-
-    fn merge_base_with_amends(
-        &self,
-        a: &str,
-        b: &str,
-        sim: &SimGraph,
-    ) -> SResult<Option<String>> {
-        let b_set: std::collections::HashSet<String> =
-            self.ancestors_with_amends(b, sim)?.into_iter().collect();
-        for cand in self.ancestors_with_amends(a, sim)? {
-            if b_set.contains(&cand) {
-                return Ok(Some(cand));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Entry-level three-way merge preview (§3.10): `ours` = the target
-    /// branch head, `theirs` = the source branch head, base = fork point.
-    /// Entries are keyed by (unit, rendition, occurrence) so a block used
-    /// twice merges instance by instance. One-sided changes merge
-    /// automatically; two-sided changes to the same entry are conflicts
-    /// for a human to adjudicate — slide content is never merged.
-    pub fn preview_merge(
-        &self,
-        index_id: &str,
-        from_branch: &str,
-        into_branch: &str,
-    ) -> SResult<MergePreview> {
-        let from_head = self
-            .branch_head(index_id, from_branch)?
-            .ok_or_else(|| format!("分支 {from_branch} 尚无提交"))?;
-        let into_head = self
-            .branch_head(index_id, into_branch)?
-            .ok_or_else(|| format!("分支 {into_branch} 尚无提交"))?;
-        let base_id = self.merge_base(&from_head, &into_head)?;
-        let base_entries = match &base_id {
-            Some(b) => self.get_commit(b)?.entries,
-            None => Vec::new(),
-        };
-        let ours = self.get_commit(&into_head)?.entries;
-        let theirs = self.get_commit(&from_head)?.entries;
-        let (merged, auto_changes, conflicts) = compute_merge(&base_entries, &ours, &theirs, None);
-        let mut unit_names = std::collections::HashMap::new();
-        let mut rendition_labels = std::collections::HashMap::new();
-        for entry in base_entries.iter().chain(ours.iter()).chain(theirs.iter()) {
-            if !unit_names.contains_key(&entry.unit_id.0) {
-                if let Ok(u) = self.get_unit(&entry.unit_id.0) {
-                    unit_names.insert(entry.unit_id.0.clone(), u.name);
-                }
-            }
-            if !rendition_labels.contains_key(&entry.rendition_id.0) {
-                if let Ok(r) = self.get_rendition(&entry.rendition_id.0) {
-                    let label = if r.lang.is_empty() {
-                        r.form
-                    } else {
-                        format!("{} · {}", r.form, r.lang)
-                    };
-                    rendition_labels.insert(entry.rendition_id.0.clone(), label);
-                }
-            }
-        }
-        Ok(MergePreview {
-            base_commit: base_id,
-            from_head,
-            into_head,
-            clean: conflicts.is_empty(),
-            merged,
-            auto_changes,
-            conflicts,
-            unit_names,
-            rendition_labels,
-        })
-    }
-
-    /// Execute a merge: applies the three-way merge, filling conflicts
-    /// from `resolutions` (key -> `"ours"` | `"theirs"`).
-    pub fn execute_merge(
-        &self,
-        index_id: &str,
-        from_branch: &str,
-        into_branch: &str,
-        author: &str,
-        resolutions: &std::collections::HashMap<String, String>,
-    ) -> SResult<CommitRec> {
-        let mapped: std::collections::HashMap<String, MergeResolution> = resolutions
-            .iter()
-            .map(|(k, v)| (k.clone(), MergeResolution::Side(v.clone())))
-            .collect();
-        self.execute_merge_resolved(index_id, from_branch, into_branch, author, &mapped)
-    }
-
-    /// Execute a merge supporting `"ours"`, `"theirs"`, or manual
-    /// per-entry `IndexEntry` resolutions. Fails listing any conflict
-    /// left unresolved or invalid. Creates the merge commit on the target
-    /// branch; the source head is recorded in the commit message.
-    pub fn execute_merge_resolved(
-        &self,
-        index_id: &str,
-        from_branch: &str,
-        into_branch: &str,
-        author: &str,
-        resolutions: &std::collections::HashMap<String, MergeResolution>,
-    ) -> SResult<CommitRec> {
-        let preview = self.preview_merge(index_id, from_branch, into_branch)?;
-        if preview.from_head == preview.into_head {
-            return Err("两个分支指向同一提交，无需合并".into());
-        }
-        if preview.base_commit.as_deref() == Some(preview.from_head.as_str()) {
-            return Err("来源分支的提交已全部合入目标分支，无需重复合并".into());
-        }
-        let mut normalized = resolutions.clone();
-        for (key, res) in &mut normalized {
-            if let MergeResolution::Entry(entry) = res {
-                let rend = self.get_rendition(&entry.rendition_id.0)?;
-                if rend.unit_id != entry.unit_id.0 {
-                    return Err(format!("冲突条目 {key} 所选形态不属于该内容块"));
-                }
-                if let EntryPolicy::Locked { version_id } = &entry.policy {
-                    let ver = self.get_version(&version_id.0)?;
-                    if ver.rendition_id != entry.rendition_id.0 {
-                        return Err(format!("冲突条目 {key} 所选版本不属于所选形态"));
-                    }
-                    if entry
-                        .locked_semver
-                        .as_deref()
-                        .is_none_or(|s| s.is_empty())
-                    {
-                        entry.locked_semver = Some(ver.semver.clone());
-                    }
-                }
-            }
-        }
-        let base_entries = match &preview.base_commit {
-            Some(b) => self.get_commit(b)?.entries,
-            None => Vec::new(),
-        };
-        let ours = self.get_commit(&preview.into_head)?.entries;
-        let theirs = self.get_commit(&preview.from_head)?.entries;
-        let (merged, _, conflicts) =
-            compute_merge(&base_entries, &ours, &theirs, Some(&normalized));
-        if !conflicts.is_empty() {
-            let keys: Vec<&str> = conflicts.iter().map(|c| c.key.as_str()).collect();
-            return Err(format!("仍有未裁决的冲突条目：{}", keys.join("、")));
-        }
-        self.create_commit_with_merge_parent(
-            index_id,
-            into_branch,
-            author,
-            &format!(
-                "合并分支 {from_branch}（源提交 {}）",
-                &preview.from_head[..preview.from_head.len().min(12)]
-            ),
-            merged,
-            Some(&preview.from_head),
-        )
-    }
-
-    /// Entries of a commit id that may live only in the batch preview's
-    /// `sim` overlay.
-    fn entries_of_sim(&self, commit_id: &str, sim: &SimGraph) -> SResult<Vec<IndexEntry>> {
-        match sim.entries.get(commit_id) {
-            Some(e) => Ok(e.clone()),
-            None => Ok(self.get_commit(commit_id)?.entries),
-        }
-    }
-
-    /// Preview merging a queue of source branches into `into_branch`,
-    /// replayed serially (§3.3 batch merge): step N merges into the
-    /// result of step N−1, exactly like Git's serial merge queue. Two
-    /// branches touching different entries therefore merge clean one
-    /// after another; two branches touching the same entry stop the
-    /// queue at the later one instead of letting it silently overwrite
-    /// the earlier, already-accepted merge.
-    ///
-    /// Nothing is written: steps are simulated in memory, so the whole
-    /// queue can be shown ("branch 1 clean, branch 2 conflicts on X")
-    /// before a single commit exists.
-    pub fn preview_merge_batch(
-        &self,
-        index_id: &str,
-        from_branches: &[String],
-        into_branch: &str,
-    ) -> SResult<MergeBatchPreview> {
-        let into_head = self
-            .branch_head(index_id, into_branch)?
-            .ok_or_else(|| format!("分支 {into_branch} 尚无提交"))?;
-        let mut sim = SimGraph::default();
-        let mut sim_head = into_head.clone();
-        let mut sim_entries = self.get_commit(&into_head)?.entries;
-        let mut steps: Vec<MergeBatchStep> = Vec::new();
-        let mut skipped: Vec<MergeBatchSkip> = Vec::new();
-        let mut blocked_at: Option<usize> = None;
-        let mut broken = false;
-
-        for from in from_branches {
-            if broken {
-                let at = blocked_at.map(|i| i + 1).unwrap_or(0);
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: format!("队列在第 {at} 个分支处中断，尚未预览"),
-                });
-                continue;
-            }
-            if from == into_branch {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "与目标分支相同".into(),
-                });
-                continue;
-            }
-            let Some(from_head) = self.branch_head(index_id, from)? else {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "源分支尚无提交".into(),
-                });
-                continue;
-            };
-            if from_head == sim_head {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "与目标分支当前提交相同".into(),
-                });
-                continue;
-            }
-            let base_id = self.merge_base_with_amends(&from_head, &sim_head, &sim)?;
-            if base_id.as_deref() == Some(from_head.as_str()) {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "提交已全部合入目标分支".into(),
-                });
-                continue;
-            }
-            let base_entries = match &base_id {
-                Some(b) => self.entries_of_sim(b, &sim)?,
-                None => Vec::new(),
-            };
-            let theirs = self.get_commit(&from_head)?.entries;
-            let (merged, auto_changes, conflicts) =
-                compute_merge(&base_entries, &sim_entries, &theirs, None);
-            let clean = conflicts.is_empty();
-            steps.push(MergeBatchStep {
-                from_branch: from.clone(),
-                from_head: from_head.clone(),
-                into_head: sim_head.clone(),
-                base_commit: base_id,
-                clean,
-                merged: merged.clone(),
-                auto_changes,
-                conflicts,
-            });
-            if !clean {
-                blocked_at = Some(steps.len() - 1);
-                broken = true;
-                continue;
-            }
-            // The state a later step merges into: a virtual two-parent
-            // commit, so its ancestors stay traceable for merge_base.
-            let vid = format!("sim-merge-{}", steps.len());
-            sim.parents
-                .insert(vid.clone(), vec![sim_head.clone(), from_head.clone()]);
-            sim.entries.insert(vid.clone(), merged.clone());
-            sim_head = vid;
-            sim_entries = merged;
-        }
-
-        let mut unit_names = std::collections::HashMap::new();
-        let mut rendition_labels = std::collections::HashMap::new();
-        for step in &steps {
-            for entry in step
-                .merged
-                .iter()
-                .chain(step.auto_changes.iter().flat_map(|c| {
-                    [c.base.as_ref(), c.ours.as_ref(), c.theirs.as_ref()].into_iter().flatten()
-                }))
-                .chain(step.conflicts.iter().flat_map(|c| {
-                    [c.base.as_ref(), c.ours.as_ref(), c.theirs.as_ref()].into_iter().flatten()
-                }))
-            {
-                if !unit_names.contains_key(&entry.unit_id.0) {
-                    if let Ok(u) = self.get_unit(&entry.unit_id.0) {
-                        unit_names.insert(entry.unit_id.0.clone(), u.name);
-                    }
-                }
-                if !rendition_labels.contains_key(&entry.rendition_id.0) {
-                    if let Ok(r) = self.get_rendition(&entry.rendition_id.0) {
-                        let label = if r.lang.is_empty() {
-                            r.form
-                        } else {
-                            format!("{} · {}", r.form, r.lang)
-                        };
-                        rendition_labels.insert(entry.rendition_id.0.clone(), label);
-                    }
-                }
-            }
-        }
-
-        Ok(MergeBatchPreview {
-            into_branch: into_branch.to_string(),
-            into_head,
-            clean: blocked_at.is_none(),
-            steps,
-            blocked_at,
-            skipped,
-            unit_names,
-            rendition_labels,
-        })
-    }
-
-    /// Execute a serial merge queue: every source branch merges into the
-    /// result of the previous one, all inside a single transaction. A
-    /// conflict anywhere rolls the whole queue back — the target branch
-    /// either receives every clean merge or none of them, never a
-    /// half-landed queue whose base assumptions no longer hold.
-    ///
-    /// `resolutions` is keyed by source branch, then by conflict entry
-    /// key, so two branches conflicting on the same entry can be
-    /// adjudicated independently.
-    pub fn execute_merge_batch(
-        &self,
-        index_id: &str,
-        from_branches: &[String],
-        into_branch: &str,
-        author: &str,
-        resolutions: &std::collections::HashMap<
-            String,
-            std::collections::HashMap<String, MergeResolution>,
-        >,
-    ) -> SResult<MergeBatchOutcome> {
-        if from_branches.is_empty() {
-            return Err("合并队列为空".into());
-        }
-        let tx = self.conn.unchecked_transaction().map_err(db_err)?;
-        let mut commits = Vec::new();
-        let mut skipped = Vec::new();
-        for from in from_branches {
-            if from == into_branch {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "与目标分支相同".into(),
-                });
-                continue;
-            }
-            let Some(from_head) = self.branch_head(index_id, from)? else {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "源分支尚无提交".into(),
-                });
-                continue;
-            };
-            // Re-read the target head every step: the previous merge
-            // advanced it, and that is exactly the state this step must
-            // merge into (serial queue, not parallel overlays).
-            let into_head = self
-                .branch_head(index_id, into_branch)?
-                .ok_or_else(|| format!("分支 {into_branch} 尚无提交"))?;
-            if from_head == into_head {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "与目标分支当前提交相同".into(),
-                });
-                continue;
-            }
-            if self.merge_base(&from_head, &into_head)?.as_deref() == Some(from_head.as_str()) {
-                skipped.push(MergeBatchSkip {
-                    branch: from.clone(),
-                    reason: "提交已全部合入目标分支".into(),
-                });
-                continue;
-            }
-            let empty = std::collections::HashMap::new();
-            let res = resolutions.get(from).unwrap_or(&empty);
-            let c = self
-                .execute_merge_resolved(index_id, from, into_branch, author, res)
-                .map_err(|e| format!("合入「{from}」失败：{e}"))?;
-            commits.push(c);
-        }
-        let into_head = self.branch_head(index_id, into_branch)?.unwrap_or_default();
-        tx.commit().map_err(db_err)?;
-        Ok(MergeBatchOutcome {
-            commits,
-            into_head,
-            skipped,
-        })
-    }
-
-    /// Commit history of a branch, newest first (walks the parent chain).
-    pub fn list_commits(&self, index_id: &str, branch: &str) -> SResult<Vec<CommitRec>> {
-        let mut out = Vec::new();
-        let mut cur = self.branch_head(index_id, branch)?;
-        while let Some(cid) = cur {
-            let c = self.get_commit(&cid)?;
-            cur = c.parent_id.clone();
-            out.push(c);
-            if out.len() > 500 {
-                break;
-            }
-        }
-        Ok(out)
-    }
 
     pub fn create_tag(&self, index_id: &str, branch: &str, name: &str) -> SResult<IndexTagRec> {
         // One name, one tag (audit L8): a duplicate (index,
@@ -4541,67 +3797,6 @@ impl Store {
         }
     }
 
-    /// The as-of version line of one rendition (snapshot
-    /// design §1.3): the versions that stood as published
-    /// content at `as_of_ms`, in `list_versions` order
-    /// (number descending — newest first). The candidate
-    /// rule is `resolve_entry_version_at`'s own: the
-    /// version's `published_ms` stamp is set and not
-    /// after the moment, and its status is normal or
-    /// recalled (a version published by then but recalled
-    /// since WAS live at that moment). Drafts / working /
-    /// rejected never count — they were never published
-    /// content — and a version first published after the
-    /// moment never counts either: the line is the
-    /// rendition's past, never its present, so a caller
-    /// filling a historical face from it cannot leak a
-    /// later version into an earlier moment.
-    ///
-    /// `present_id` names the one version the caller is
-    /// presenting from this line (a locked pin — which
-    /// the as-of resolution itself returns regardless of
-    /// the time filter — or a language counterpart picked
-    /// by the standing-number rule, whose line may have
-    /// been added after the moment): it rides the line
-    /// even when its own stamp falls outside the window,
-    /// so the presenting face can always mark what is on
-    /// screen. It only ever admits a row of this very
-    /// rendition (the list it filters), never a stranger.
-    pub fn version_line_at(
-        &self,
-        rendition_id: &str,
-        as_of_ms: i64,
-        present_id: Option<&str>,
-    ) -> SResult<Vec<VersionRec>> {
-        let versions = self.list_versions(rendition_id)?;
-        // The publish stamps ride along in a side map, as
-        // in `resolve_entry_version_at`: the VersionRec
-        // row shape stays untouched.
-        let stamps: std::collections::HashMap<String, i64> = {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT id, published_ms FROM versions WHERE rendition_id=?1",
-                )
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(params![rendition_id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })
-                .map_err(db_err)?;
-            rows.collect::<Result<_, _>>().map_err(db_err)?
-        };
-        Ok(versions
-            .into_iter()
-            .filter(|v| {
-                if present_id == Some(v.id.as_str()) {
-                    return true;
-                }
-                let p = stamps.get(&v.id).copied().unwrap_or(0);
-                p > 0 && p <= as_of_ms && (v.status == "normal" || v.status == "recalled")
-            })
-            .collect())
-    }
 }
 
 #[cfg(test)]
@@ -4865,6 +4060,92 @@ mod version_management_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // R14 (batch 7, user ruling D10): the retired
+    // old-model tables are out of the schema — a fresh
+    // library never creates them, while the canonical
+    // module tables install as usual.
+    #[test]
+    fn open_never_creates_the_retired_old_model_tables() {
+        let (store, root) = store();
+        for table in ["assemblies", "showroom_pins", "pending_imports"] {
+            let n: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 0, "retired table {table} must not be created");
+        }
+        for table in ["module_versions", "module_page_groups"] {
+            let n: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "canonical table {table} must exist");
+        }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // R14 (batch 7, user ruling D10): a stock library
+    // still carrying the retired tables (with rows, as an
+    // old build left them) loses all three on open, stays
+    // fully usable, and a second open is a clean no-op —
+    // the DROP segment is guarded and idempotent.
+    #[test]
+    fn open_drops_retired_old_model_tables_from_stock_libraries() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "qimu-r14-stock-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let conn = Connection::open(root.join("qimu.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE assemblies(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL, entries_json TEXT NOT NULL, created_ms INTEGER NOT NULL);
+                 INSERT INTO assemblies VALUES('a1', 'u1', 'legacy', '[]', 1);
+                 CREATE TABLE showroom_pins(showroom_id TEXT NOT NULL, pos INTEGER NOT NULL, version_id TEXT NOT NULL, commit_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(showroom_id, pos));
+                 INSERT INTO showroom_pins VALUES('s1', 0, 'v1', 'c1');
+                 CREATE TABLE pending_imports(id TEXT PRIMARY KEY, payload TEXT NOT NULL DEFAULT '');
+                 INSERT INTO pending_imports VALUES('p1', '{}');",
+            )
+            .unwrap();
+        }
+        let table_count = |store: &Store| -> i64 {
+            store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('assemblies', 'showroom_pins', 'pending_imports')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let store = Store::open(&root).unwrap();
+        assert_eq!(table_count(&store), 0, "stock tables must be dropped");
+        // The store is fully usable after the drop.
+        store
+            .create_folder("r14-check", None, "showroom", None)
+            .unwrap();
+        drop(store);
+        // Idempotent: reopening changes nothing and errors
+        // on nothing.
+        let store = Store::open(&root).unwrap();
+        assert_eq!(table_count(&store), 0);
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn drag_reassigns_numbers_without_changing_version_identity() {
         let (store, root) = store();
@@ -5116,7 +4397,13 @@ mod version_management_tests {
         insert_version_lang(&store, "zh1", "r1", "1.0.0", "normal", "zh");
         insert_version_lang(&store, "en1", "r1", "1.0.0", "normal", "en");
         insert_version_lang(&store, "en9", "r1", "9.0.0", "normal", "en");
-        store.set_use_sel("u1", "r1", Some("en1")).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO version_use_sel(unit_id, rendition_id, version_id) VALUES('u1', 'r1', 'en1')",
+                [],
+            )
+            .unwrap();
         // Default list order puts zh on top: the marker on
         // the English version is inert.
         let using = store.line_using_version("u1", "r1").unwrap().unwrap();

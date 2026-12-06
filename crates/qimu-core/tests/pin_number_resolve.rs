@@ -229,28 +229,6 @@ fn pinned_number_takes_the_same_number_member() {
     assert!(r.missing_pages.is_empty());
 }
 
-/// Unbinding the English member (renumbering it out
-/// of the set) returns the English presentation to
-/// missing. This asserts on resolution state and
-/// homes, never on the departed version's new number.
-#[test]
-fn unbinding_the_member_returns_the_pinned_presentation_to_fallback() {
-    let root = temp_root("pin-unbound");
-    seed_three_lines(&root);
-    let store = Store::open(&root).unwrap();
-    store.unbind_version_from_set("u", "v-en20").unwrap();
-    assert_ne!(
-        store.get_version("v-en20").unwrap().semver,
-        "2.0.0",
-        "the departed member left the set's number"
-    );
-
-    let out = store
-        .lang_switch_resolve(&[item("v-zh20", false)], "en");
-    let r = &out.entries[0];
-    assert_eq!(r.state, "missing");
-    assert!(r.home.is_none());
-}
 
 /// The presented language does not exist in the
 /// module at all (Japanese, and the module holds

@@ -132,8 +132,8 @@ fn canon_publish_writes_anchor_and_module_pins_but_no_legacy_showroom_pins() {
     assert_eq!(
         count(
             &conn,
-            "SELECT COUNT(*) FROM showroom_pins WHERE showroom_id=?1",
-            &rec.id
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            "showroom_pins"
         ),
         0,
         "a canonical publish must not write legacy showroom_pins"
@@ -314,8 +314,8 @@ fn canon_reanchor_updates_the_standing_row_and_refuses_legacy_rows() {
     assert_eq!(
         count(
             &conn,
-            "SELECT COUNT(*) FROM showroom_pins WHERE showroom_id=?1",
-            &rec.id
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            "showroom_pins"
         ),
         0
     );

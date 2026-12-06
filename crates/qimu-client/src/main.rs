@@ -146,7 +146,7 @@ use share_dialogs::{DialogCtx, NameProbeSite};
 use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
-    FolderDeleteSnapshot, FolderPosition, IndexGraph, IndexPosition, MergeRebinds, PageBindingRec,
+    FolderDeleteSnapshot, FolderPosition, IndexPosition, MergeRebinds, PageBindingRec,
     TrashRec, UnitPosition, UnitSnapshot, VerTagRec,
     VersionLineSnap, VersionRowSnap,
 };
