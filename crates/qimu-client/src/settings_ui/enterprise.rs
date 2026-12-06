@@ -263,10 +263,7 @@ impl App {
 
             // ---- create a dispatched product ----
             ui.label(
-                egui::RichText::new(tr("新建下发产品"))
-                    .size(13.0)
-                    .strong()
-                    .color(palette_color(TEXT_MAIN)),
+                mini_title_text(tr("新建下发产品")),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -337,10 +334,7 @@ impl App {
 
             // ---- dispatched folders ----
             ui.label(
-                egui::RichText::new(tr("下发文件夹"))
-                    .size(13.0)
-                    .strong()
-                    .color(palette_color(TEXT_MAIN)),
+                mini_title_text(tr("下发文件夹")),
             );
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -399,10 +393,7 @@ impl App {
 
             // ---- the catalog itself ----
             ui.label(
-                egui::RichText::new(tr("下发产品"))
-                    .size(13.0)
-                    .strong()
-                    .color(palette_color(TEXT_MAIN)),
+                mini_title_text(tr("下发产品")),
             );
             ui.add_space(4.0);
             let items = self.settings.pd_admin_items.clone();

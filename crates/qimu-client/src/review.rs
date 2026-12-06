@@ -1677,12 +1677,7 @@ impl App {
             if let Some(events) = payload["review_events"].as_array() {
                 if !events.is_empty() {
                     ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(tr("审核记录"))
-                            .size(12.5)
-                            .strong()
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(mini_title_text(tr("审核记录")));
                     for ev in events {
                         let gate = match s(ev, "gate").as_str() {
                             "dept" => tr("部门审核"),

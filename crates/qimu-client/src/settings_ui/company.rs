@@ -89,7 +89,7 @@ impl App {
                 });
 
             ui.add_space(12.0);
-            ui.label(egui::RichText::new("其他公司材料").strong().size(13.5));
+            ui.label(mini_title_text("其他公司材料"));
             ui.add_space(4.0);
             let mut materials = parse_company_materials(
                 self.settings
@@ -158,18 +158,14 @@ impl App {
                 .get("caretaker")
                 .cloned()
                 .unwrap_or_default();
-            ui.label(
-                egui::RichText::new(format!(
-                    "公司资料管理员：{}",
-                    if caretaker.is_empty() {
-                        "未指定（由超管直接维护）"
-                    } else {
-                        &caretaker
-                    }
-                ))
-                .strong()
-                .size(13.0),
-            );
+            ui.label(mini_title_text(format!(
+                "公司资料管理员：{}",
+                if caretaker.is_empty() {
+                    "未指定（由超管直接维护）"
+                } else {
+                    &caretaker
+                }
+            )));
             if is_super && !users.is_empty() {
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {

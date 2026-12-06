@@ -280,10 +280,7 @@ impl App {
     /// 缓存路径（本机设置）、本地库诊断、数据目录搬迁与旧库处置。
     pub(crate) fn cache_path_ui(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            egui::RichText::new("缓存路径（本机设置）")
-                .strong()
-                .size(15.5)
-                .color(palette_color(TEXT_MAIN)),
+            section_title_text("缓存路径（本机设置）"),
         );
         ui.add_space(4.0);
         ui.label(
@@ -356,10 +353,7 @@ impl App {
         });
         ui.add_space(12.0);
         ui.label(
-            egui::RichText::new("本地库")
-                .strong()
-                .size(14.0)
-                .color(palette_color(TEXT_MAIN)),
+            mini_title_text("本地库"),
         );
         ui.add_space(4.0);
         let local_diag = match &self.local {
@@ -402,10 +396,7 @@ impl App {
         );
         ui.add_space(12.0);
         ui.label(
-            egui::RichText::new("数据目录")
-                .strong()
-                .size(14.0)
-                .color(palette_color(TEXT_MAIN)),
+            mini_title_text("数据目录"),
         );
         ui.add_space(4.0);
         ui.label(
@@ -464,10 +455,7 @@ impl App {
         }
         ui.add_space(8.0);
         ui.label(
-            egui::RichText::new("自定义数据根目录")
-                .strong()
-                .size(12.5)
-                .color(palette_color(TEXT_MAIN)),
+            mini_title_text("自定义数据根目录"),
         );
         ui.add_space(4.0);
         ui.label(
@@ -562,10 +550,7 @@ impl App {
         });
         ui.add_space(12.0);
         ui.label(
-            egui::RichText::new("旧库处置（升级搬迁后）")
-                .strong()
-                .size(14.0)
-                .color(palette_color(TEXT_MAIN)),
+            mini_title_text("旧库处置（升级搬迁后）"),
         );
         ui.add_space(4.0);
         let policy = local_store::read_bootstrap().policy();

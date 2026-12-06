@@ -1032,13 +1032,9 @@ impl App {
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
                                                 ui.set_width((left_width - 26.0).max(120.0));
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "中文原文对照（中文 {zver}）"
-                                                    ))
-                                                    .size(12.5)
-                                                    .strong(),
-                                                );
+                                                ui.label(mini_title_text(format!(
+                                                    "中文原文对照（中文 {zver}）"
+                                                )));
                                                 ui.add_space(4.0);
                                                 ui.add(
                                                     egui::Label::new(
@@ -1124,13 +1120,9 @@ impl App {
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
                                                 ui.set_width((left_width - 26.0).max(120.0));
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        "历史版本（含合并来的变体）",
-                                                    )
-                                                    .size(12.5)
-                                                    .strong(),
-                                                );
+                                                ui.label(mini_title_text(
+                                                    "历史版本（含合并来的变体）",
+                                                ));
                                                 ui.add_space(4.0);
                                                 for var in &variants {
                                                     let vtitle = s(var, "title");
@@ -1260,7 +1252,7 @@ impl App {
                                 // the real device even though
                                 // the boxes already agreed.
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("多语言").strong().size(14.5));
+                                    ui.label(mini_title_text("多语言"));
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {

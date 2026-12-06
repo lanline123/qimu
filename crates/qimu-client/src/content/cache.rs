@@ -14,12 +14,7 @@ impl App {
     /// not yet a behavior difference.
     pub(crate) fn content_cache_body(&mut self, ui: &mut egui::Ui) {
         body_frame().show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(tr("本地缓存"))
-                    .strong()
-                    .size(16.0)
-                    .color(palette_color(TEXT_MAIN)),
-            );
+            ui.label(title_text(tr("本地缓存")));
             ui.add_space(8.0);
             let entries = self.cache_entries.clone();
             let used_bytes: i64 = entries.iter().map(|e| i(e, "bytes")).sum();

@@ -113,12 +113,7 @@ pub(super) fn confirm_pop(
                 .show(ui, |ui| {
                     ui.set_width(width - 24.0);
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(
-                        egui::RichText::new(title)
-                            .strong()
-                            .size(13.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(panel_title_text(title));
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
@@ -192,6 +187,91 @@ pub(super) fn page_title_bar<R>(
         })
 }
 
+/// ============================================================
+/// 标题组件（title kit）：全站内容页标题的唯一式样定义
+/// （用户 2026-12-06 定案：全站标题同一个样式，把式样抽
+/// 离出来、全站调用）。四档口径同源一处，任何面不得再手
+/// 写标题的字号/字重/颜色字面量：
+/// - 页面/弹窗标题 `title_text`：18px strong、TEXT_MAIN
+///   （即 std_title 的文本口径；cards.rs 的 std_title_text
+///   委托于此，std_title 行机与双击改名仍在 cards.rs）。
+/// - 分区/组头标题 `section_title_text`：15px strong、
+///   TEXT_MAIN（group_header 名行的口径）。
+/// - 面板标题 `panel_title_text`：strong、TEXT_MAIN、不带
+///   字号（随正文）——内联面板/对话框首行标题的口径。
+/// - 小节标题 `mini_title_text`：12.5px strong、TEXT_MAIN
+///   （modal_kit::section_label 的口径，其本体委托于此）。
+/// 备注小字 `title_note_text`：12px、TEXT_WEAK（组头备注
+/// 的同行跟排口径）。标题下细线 `title_rule`：标题行下方
+/// TITLE_LINE_GAP 后一条 1px 全宽 SEPARATOR 实线；线距对
+/// 账取组头口径的名下 4px 为全站唯一值（std_title 口径本
+/// 无线，其 5+15 的 B 段下距不变——取舍见 UL 报告）。
+/// ============================================================
+
+pub(super) const TITLE_PAGE_SIZE: f32 = 18.0;
+pub(super) const TITLE_SECTION_SIZE: f32 = 15.0;
+pub(super) const TITLE_MINI_SIZE: f32 = 12.5;
+pub(super) const TITLE_NOTE_SIZE: f32 = 12.0;
+pub(super) const TITLE_LINE_GAP: f32 = 4.0;
+
+pub(super) fn title_text(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .strong()
+        .size(TITLE_PAGE_SIZE)
+        .color(palette_color(TEXT_MAIN))
+}
+
+pub(super) fn section_title_text(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .strong()
+        .size(TITLE_SECTION_SIZE)
+        .color(palette_color(TEXT_MAIN))
+}
+
+pub(super) fn panel_title_text(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .strong()
+        .color(palette_color(TEXT_MAIN))
+}
+
+pub(super) fn mini_title_text(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .strong()
+        .size(TITLE_MINI_SIZE)
+        .color(palette_color(TEXT_MAIN))
+}
+
+pub(super) fn title_note_text(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text.into())
+        .size(TITLE_NOTE_SIZE)
+        .color(palette_color(TEXT_WEAK))
+}
+
+/// The title rule: a 1px full-width SEPARATOR rule sitting
+/// TITLE_LINE_GAP below the title row. The paint is ANCHORED
+/// to the title row's rect (user ruling 2026-12-06 18:09:
+/// the rule belongs under the title, 4px below the name) —
+/// a sequential add_space + allocate path leaves the rule's
+/// slot to the layout's spacing arithmetic and the rendered
+/// rule drifts up onto the title row (line UK's diagnosis,
+/// group_header carries a (12, 12) spacing pin that made the
+/// drift bite there). The (gap + 1) slot is still allocated
+/// so what follows clears the rule. Returns the rule's rect.
+pub(super) fn title_rule(ui: &mut egui::Ui, title_row: egui::Rect) -> egui::Rect {
+    let width = ui.available_width();
+    let _ = ui.allocate_exact_size(
+        egui::vec2(width, TITLE_LINE_GAP + 1.0),
+        egui::Sense::hover(),
+    );
+    let line = egui::Rect::from_min_size(
+        egui::pos2(title_row.min.x, title_row.bottom() + TITLE_LINE_GAP),
+        egui::vec2(width, 1.0),
+    );
+    ui.painter()
+        .rect_filled(line, 0.0, palette_color(SEPARATOR));
+    line
+}
+
 /// The one wall group header (user rulings 2026-12-05:
 /// every wall's group headers take the #30 form, flattened
 /// later the same day): the folder / group name on the
@@ -227,19 +307,10 @@ pub(super) fn group_header(
     // size, no indent. `depth` stays in the signature so
     // no caller moves; it no longer shapes the drawing.
     let _ = depth;
-    let name_size = 15.0;
     let saved_spacing = ui.spacing().item_spacing;
     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
     let row = ui.horizontal(|ui| {
-        let _ = ui.add(
-            egui::Label::new(
-                egui::RichText::new(name)
-                    .strong()
-                    .size(name_size)
-                    .color(palette_color(TEXT_MAIN)),
-            )
-            .sense(egui::Sense::click()),
-        );
+        let _ = ui.add(egui::Label::new(section_title_text(name)).sense(egui::Sense::click()));
         if let Some(note) = note {
             ui.add_space(4.0);
             if note.is_empty() {
@@ -249,43 +320,21 @@ pub(super) fn group_header(
                 // 2026-11-24 empty-text ruling keeps).
                 let _ = ui.add(
                     egui::Label::new(
-                        egui::RichText::new(tr("添加备注"))
-                            .size(12.0)
+                        title_note_text(tr("添加备注"))
                             .color(palette_color(TEXT_WEAK).gamma_multiply(0.55)),
                     )
                     .sense(egui::Sense::click()),
                 );
             } else {
-                let _ = ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(note)
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    )
-                    .sense(egui::Sense::click()),
-                );
+                let _ = ui.add(egui::Label::new(title_note_text(note)).sense(egui::Sense::click()));
             }
         }
         extra(ui);
     });
-    // The rule is pinned to the name row (user ruling
-    // 2026-12-06 18:09: the rule belongs under the title,
-    // 4px below the name): the sequential add_space +
-    // allocate path left the rule's slot to the layout's
-    // spacing arithmetic — this function itself pins item
-    // spacing to (12, 12) above — and the rendered rule
-    // drifted up onto the title row instead of sitting
-    // under it. The 5px slot (4 gap + 1 rule) is still
-    // allocated so what follows clears the rule; the paint
-    // is anchored at the row's bottom + 4.
+    // The rule is pinned to the name row through the
+    // title kit's anchored paint (title_rule).
     let row_rect = row.response.rect;
-    let width = ui.available_width();
-    let _ = ui.allocate_exact_size(egui::vec2(width, 5.0), egui::Sense::hover());
-    let line = egui::Rect::from_min_size(
-        egui::pos2(row_rect.min.x, row_rect.bottom() + 4.0),
-        egui::vec2(width, 1.0),
-    );
-    ui.painter().rect_filled(line, 0.0, palette_color(SEPARATOR));
+    let line = title_rule(ui, row_rect);
     ui.spacing_mut().item_spacing = saved_spacing;
     row_rect.union(line)
 }

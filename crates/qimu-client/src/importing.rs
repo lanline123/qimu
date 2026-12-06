@@ -1343,12 +1343,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(620.0);
-                        ui.label(
-                            egui::RichText::new("确认导入计划")
-                                .strong()
-                                .size(19.0)
-                                .color(palette_color(TEXT_MAIN)),
-                        );
+                        ui.label(title_text("确认导入计划"));
                     });
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Min),
@@ -1686,19 +1681,14 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_width(700.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("将两页合并为同一页")
-                            .strong()
-                            .size(19.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(title_text("将两页合并为同一页"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {
                             act = Some("cancel");
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal_top(|ui| {
                     for side in [&d.a, &d.b] {
                         ui.vertical(|ui| {
@@ -1872,19 +1862,14 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.set_width(640.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("发现疑似重复的页面")
-                            .strong()
-                            .size(19.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(title_text("发现疑似重复的页面"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {
                             close = true;
                         }
                     });
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(format!(
                         "发现 {} 组疑似同一页的不同版本：内容高度相似（文字、版式或画面相近），但并不完全一致。仅作提示，不会自动合并；确认是同一页时可点「合并」核对。",

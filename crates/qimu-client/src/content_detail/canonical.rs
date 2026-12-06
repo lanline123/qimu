@@ -1915,11 +1915,7 @@ impl App {
         };
         if !cu.found {
             ui.add_space(16.0);
-            ui.label(
-                egui::RichText::new(tr("这个模块不在新基座中"))
-                    .size(15.0)
-                    .strong(),
-            );
+            ui.label(section_title_text(tr("这个模块不在新基座中")));
             ui.label(tr(
                 "＃31 已切换到新基座：旧模型模块不再从这里打开。待模块墙切换完成后，这里只处理新基座模块。",
             ));
@@ -1945,7 +1941,7 @@ impl App {
 
         // ---- version wall ----
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tr("版本")).size(15.0).strong());
+            ui.label(section_title_text(tr("版本")));
             if ui.button(tr("新建草稿")).clicked() {
                 acts.push(CanonicalAct::CreateDraft);
             }
@@ -2164,7 +2160,7 @@ impl App {
                 let vid = version_id.clone();
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(egui::RichText::new(tr("草稿转正：选择版本增量")).strong());
+                    ui.label(panel_title_text(tr("草稿转正：选择版本增量")));
                     ui.horizontal(|ui| {
                         for (label, inc) in [
                             (tr("小修改"), "patch"),
@@ -2191,10 +2187,9 @@ impl App {
                 let (vid, target) = (version_id.clone(), *target_index);
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(tr("移动正式版本：改号保 ID（移动≠合并）"))
-                            .strong(),
-                    );
+                    ui.label(panel_title_text(tr(
+                        "移动正式版本：改号保 ID（移动≠合并）",
+                    )));
                     ui.horizontal(|ui| {
                         for (label, inc) in [
                             (tr("小修改"), "patch"),
@@ -2227,7 +2222,7 @@ impl App {
                 let consumed = consumed_id.clone();
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(egui::RichText::new(tr("合并到（主体保留，被合并版本消耗，不询问增量）")).strong());
+                    ui.label(panel_title_text(tr("合并到（主体保留，被合并版本消耗，不询问增量）")));
                     ui.horizontal(|ui| {
                         for v in cu.versions.iter() {
                             if v.id == consumed {
@@ -2266,10 +2261,9 @@ impl App {
                 };
                 ui.add_space(6.0);
                 egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(tr("合并页面：选择保留的页面（另一页在各处的引用全部改指到它，另一页实体保留）"))
-                            .strong(),
-                    );
+                    ui.label(panel_title_text(tr(
+                        "合并页面：选择保留的页面（另一页在各处的引用全部改指到它，另一页实体保留）",
+                    )));
                     ui.horizontal(|ui| {
                         if ui
                             .button(format!("{} {}", tr("保留"), title_of(&first)))
@@ -2301,7 +2295,7 @@ impl App {
         // ---- recycle bin ----
         if !cu.trashed.is_empty() {
             ui.add_space(10.0);
-            ui.label(egui::RichText::new(tr("回收站")).size(14.0).strong());
+            ui.label(section_title_text(tr("回收站")));
             for v in cu.trashed.iter() {
                 let vid = v.id.clone();
                 ui.horizontal(|ui| {
@@ -2339,11 +2333,11 @@ impl App {
         };
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{} · {}", tr("页面"), version.label()))
-                    .size(15.0)
-                    .strong(),
-            );
+            ui.label(section_title_text(format!(
+                "{} · {}",
+                tr("页面"),
+                version.label()
+            )));
             for (lang, count) in cu.page_counts.clone() {
                 let text = format!("{lang} ({count})");
                 let rich = if lang == cu.pages_language {
@@ -2884,7 +2878,7 @@ impl App {
             let page = cu.pages.iter().find(|p| p.id == pid).cloned();
             ui.add_space(6.0);
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(egui::RichText::new(tr("编辑页面（全局共享实体）")).strong());
+                ui.label(panel_title_text(tr("编辑页面（全局共享实体）")));
                 if let Some(page) = &page {
                     if page.reference_count > 1 {
                         ui.label(

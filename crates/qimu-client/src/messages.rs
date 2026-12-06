@@ -421,12 +421,7 @@ impl App {
                 ui.set_width(420.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("清除消息")
-                            .strong()
-                            .size(19.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(title_text("清除消息"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {
                             cancel = true;

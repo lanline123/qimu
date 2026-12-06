@@ -85,7 +85,7 @@ impl App {
                 // display size.
                 let font = egui::FontId::new(
                     match field {
-                        MetaField::Name => 18.0,
+                        MetaField::Name => TITLE_PAGE_SIZE,
                         MetaField::Description => 13.0,
                     },
                     egui::FontFamily::Proportional,

@@ -927,12 +927,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(22, 20))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new(tr("消息中心"))
-                        .size(20.0)
-                        .strong()
-                        .color(palette_color(TEXT_MAIN)),
-                );
+                ui.label(title_text(tr("消息中心")));
                 ui.add_space(12.0);
                 if list.is_empty() {
                     return;

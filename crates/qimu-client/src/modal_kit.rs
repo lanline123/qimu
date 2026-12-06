@@ -61,21 +61,9 @@ pub(super) fn show<T>(
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(
-                        egui::RichText::new(spec.title)
-                            .strong()
-                            .size(19.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(title_text(spec.title));
                     if let Some(subtitle) = spec.subtitle {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(subtitle)
-                                    .size(12.0)
-                                    .color(palette_color(TEXT_WEAK)),
-                            )
-                            .wrap(),
-                        );
+                        ui.add(egui::Label::new(title_note_text(subtitle)).wrap());
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -102,12 +90,7 @@ pub(super) fn show<T>(
 }
 
 pub(super) fn section_label(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .strong()
-            .size(12.5)
-            .color(palette_color(TEXT_MAIN)),
-    );
+    ui.label(mini_title_text(text));
 }
 
 pub(super) fn choice_row(ui: &mut egui::Ui, title: &str, subtitle: &str, selected: bool) -> bool {

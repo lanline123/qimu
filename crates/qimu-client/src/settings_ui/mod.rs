@@ -86,12 +86,10 @@ pub(super) fn note_rt(text: impl Into<String>, size: f32) -> egui::RichText {
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(
-        egui::RichText::new(tr(title))
-            .strong()
-            .size(15.5)
-            .color(palette_color(TEXT_MAIN)),
-    );
+    // The title text is the title kit's section caliber
+    // (widgets.rs, user ruling 2026-12-06); the subtitle
+    // keeps the settings note form below the title.
+    ui.label(section_title_text(tr(title)));
     if !subtitle.is_empty() {
         ui.add_space(3.0);
         ui.label(
@@ -640,12 +638,7 @@ impl App {
             self.settings.section = 0;
         }
         let current = sections[self.settings.section];
-        ui.label(
-            egui::RichText::new(tr("设置分区"))
-                .size(13.0)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
-        );
+        ui.label(mini_title_text(tr("设置分区")));
         ui.add_space(4.0);
         let groups: &[(&str, &[(&str, ChromeIcon)])] = &[
             (
@@ -842,7 +835,7 @@ impl App {
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                    ui.heading(tr(current));
+                    ui.label(title_text(tr(current)));
                     ui.add_space(14.0);
                     match current {
                         "个人偏好" => self.settings_personal_prefs(ui),

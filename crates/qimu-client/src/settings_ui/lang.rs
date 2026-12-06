@@ -251,10 +251,7 @@ impl App {
                 // saves, appending at the end.
                 ui.add_space(10.0);
                 ui.label(
-                    egui::RichText::new(tr("未排序语言"))
-                        .size(12.5)
-                        .strong()
-                        .color(palette_color(TEXT_MAIN)),
+                    mini_title_text(tr("未排序语言")),
                 );
                 ui.label(
                     egui::RichText::new(tr(

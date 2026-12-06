@@ -445,14 +445,13 @@ impl App {
 /// 对象，不给改名（同一行机的展示形态，双击无动作）。
 /// ============================================================
 
-/// The std_title's text caliber: 18px strong in the main
-/// text colour — the one rendering every std_title surface
-/// shows.
+/// The std_title's text caliber — the title kit's page
+/// caliber (widgets.rs `title_text`: 18px strong in the
+/// main text colour), kept under this name for the
+/// standing call sites; the style itself is defined once
+/// in the title kit (user ruling 2026-12-06).
 pub(super) fn std_title_text(text: &str) -> egui::RichText {
-    egui::RichText::new(text.to_string())
-        .strong()
-        .size(18.0)
-        .color(palette_color(TEXT_MAIN))
+    title_text(text)
 }
 
 /// Which rename channel a std_title opening's

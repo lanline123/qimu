@@ -105,7 +105,7 @@ impl App {
 
     pub(super) fn home_recent_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(tr("最近使用")).size(13.0).strong());
+            ui.label(mini_title_text(tr("最近使用")));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.home_recent_query)

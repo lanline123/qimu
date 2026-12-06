@@ -452,11 +452,7 @@ impl App {
                 // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(st.title.clone())
-                    .size(18.0)
-                    .strong(),
-            );
+            ui.label(title_text(st.title.clone()));
             ui.add_space(6.0);
             // The reorder boundary, stated on the page (the
             // view registers no drag machinery at all: a

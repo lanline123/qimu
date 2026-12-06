@@ -459,7 +459,7 @@ impl App {
                 });
                 ui.add_space(28.0);
                 ui.vertical(|ui| {
-                    ui.label(egui::RichText::new("个人绑定预览").strong().size(15.0));
+                    ui.label(mini_title_text("个人绑定预览"));
                     ui.add_space(8.0);
                     let p = &self.settings.profile;
                     let get = |k: &str| p.get(k).cloned().unwrap_or_default();

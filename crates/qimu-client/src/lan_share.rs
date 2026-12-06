@@ -787,12 +787,7 @@ impl App {
         if self.lan_pending.is_empty() {
             return;
         }
-        ui.label(
-            egui::RichText::new(tr("待保存 · 局域网分享"))
-                .strong()
-                .size(13.0)
-                .color(palette_color(TEXT_MAIN)),
-        );
+        ui.label(mini_title_text(tr("待保存 · 局域网分享")));
         ui.add_space(6.0);
         let pending = self.lan_pending.clone();
         for item in &pending {

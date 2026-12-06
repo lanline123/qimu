@@ -181,11 +181,11 @@ impl App {
     /// drag-merge between version rows — lives here exactly as
     /// it did in the two-column workspace; only its seat moved.
     fn module_version_panel(&mut self, ui: &mut egui::Ui, module_id: &str) {
-        ui.heading("版本管理");
+        ui.label(section_title_text("版本管理"));
         if let Some(detail) = self.call_work("GET", &format!("/v1/modules/{module_id}"), None).ok() {
             let module = detail.get("module").cloned().unwrap_or(Value::Null);
             let versions = detail.get("versions").and_then(Value::as_array).cloned().unwrap_or_default();
-            ui.label(egui::RichText::new(s(&module, "name")).strong().size(17.0));
+            ui.label(title_text(s(&module, "name")));
             ui.horizontal(|ui| {
                 if ui.button("＋ 新建草稿").clicked() {
                     match self.call_work("POST", &format!("/v1/modules/{module_id}/versions"), Some(json!({"kind":"draft"}))) {

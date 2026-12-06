@@ -923,12 +923,7 @@ impl App {
             })
             .sum();
 
-        ui.label(
-            egui::RichText::new(tr("状态"))
-                .size(13.0)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
-        );
+        ui.label(mini_title_text(tr("状态")));
         ui.add_space(4.0);
         let status_rows: [(&str, usize, usize); 4] = [
             ("全部图片", total, 0),
@@ -951,12 +946,7 @@ impl App {
             }
         }
         ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(tr("格式"))
-                .size(13.0)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
-        );
+        ui.label(mini_title_text(tr("格式")));
         ui.add_space(4.0);
         let format_rows: [(&str, usize, usize); 4] = [
             ("全部", total, 0),

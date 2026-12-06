@@ -20,12 +20,7 @@ impl App {
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new(tr("待审队列"))
-                            .size(15.0)
-                            .strong()
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(section_title_text(tr("待审队列")));
                     ui.add_space(10.0);
                     for sub in self.submissions_pending.clone() {
                         // Landing + audience, resolved before the row

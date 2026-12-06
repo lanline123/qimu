@@ -1753,12 +1753,7 @@ impl App {
                 ui.set_width(520.0);
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("同步服务器目录")
-                            .strong()
-                            .size(19.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+                    ui.label(title_text("同步服务器目录"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {
                             cancel = true;
@@ -2030,24 +2025,9 @@ impl App {
                         ui.set_width(600.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(
-                                egui::RichText::new("删除文件夹「")
-                                    .strong()
-                                    .size(19.0)
-                                    .color(palette_color(TEXT_MAIN)),
-                            );
-                            ui.label(
-                                egui::RichText::new(&name)
-                                    .strong()
-                                    .size(19.0)
-                                    .color(ACCENT),
-                            );
-                            ui.label(
-                                egui::RichText::new("」？")
-                                    .strong()
-                                    .size(19.0)
-                                    .color(palette_color(TEXT_MAIN)),
-                            );
+                            ui.label(title_text("删除文件夹「"));
+                            ui.label(title_text(&name).color(ACCENT));
+                            ui.label(title_text("」？"));
                         });
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {

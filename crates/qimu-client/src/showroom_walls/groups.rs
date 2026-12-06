@@ -24,13 +24,10 @@ impl App {
             .unwrap_or_default();
         let g = space.get("group").cloned().unwrap_or(json!({}));
         let gid = s(&g, "id");
-        ui.label(
-            egui::RichText::new(craft_i18n::fmt(
-                tr("{name} · 组长 {owner}"),
-                &[("name", &s(&g, "name")), ("owner", &s(&g, "owner_name"))],
-            ))
-            .strong(),
-        );
+        ui.label(panel_title_text(craft_i18n::fmt(
+            tr("{name} · 组长 {owner}"),
+            &[("name", &s(&g, "name")), ("owner", &s(&g, "owner_name"))],
+        )));
         let members = g
             .get("members")
             .and_then(|m| m.as_array())

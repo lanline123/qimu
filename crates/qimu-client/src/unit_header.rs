@@ -98,7 +98,7 @@ impl App {
                         badge_texts,
                         intro_w,
                     ) = {
-                        let font18 = egui::FontId::new(18.0, egui::FontFamily::Proportional);
+                        let font18 = egui::FontId::new(TITLE_PAGE_SIZE, egui::FontFamily::Proportional);
                         let font13 = egui::FontId::new(13.0, egui::FontFamily::Proportional);
                         let font11 = egui::FontId::new(11.0, egui::FontFamily::Proportional);
                         let text_w = |t: &str, font: &egui::FontId| -> f32 {

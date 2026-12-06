@@ -1864,12 +1864,7 @@ impl App {
         let mut submit = false;
         egui::Modal::new(egui::Id::new("force-change-password")).show(ui.ctx(), |ui| {
             ui.set_width(360.0);
-            ui.label(
-                egui::RichText::new(tr("修改密码"))
-                    .strong()
-                    .size(19.0)
-                    .color(palette_color(TEXT_MAIN)),
-            );
+            ui.label(title_text(tr("修改密码")));
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(tr(
@@ -2914,12 +2909,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(320.0);
-                        ui.label(
-                            egui::RichText::new(&c.title)
-                                .strong()
-                                .size(19.0)
-                                .color(palette_color(TEXT_MAIN)),
-                        );
+                        ui.label(title_text(&c.title));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if dlg_close_x(ui) {

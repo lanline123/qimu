@@ -809,16 +809,11 @@ impl App {
                                         // the local file
                                         // otherwise.
                                         let token_link = state.link.starts_with("qimu://");
-                                        ui.label(
-                                            egui::RichText::new(tr(if token_link {
-                                                "分享链接"
-                                            } else {
-                                                "本地分享文件"
-                                            }))
-                                            .strong()
-                                            .size(13.5)
-                                            .color(palette_color(TEXT_MAIN)),
-                                        );
+                                        ui.label(mini_title_text(tr(if token_link {
+                                            "分享链接"
+                                        } else {
+                                            "本地分享文件"
+                                        })));
                                         ui.label(
                                             egui::RichText::new(tr(if token_link {
                                                 "把链接发给同事，对方在演示厅「粘贴链接 / 分享码」获取即可保存或打开，30 天内有效。"

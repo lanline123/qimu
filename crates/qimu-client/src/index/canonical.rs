@@ -1164,10 +1164,10 @@ impl App {
         // Line DF1: no "back to the legacy wall" exit — this
         // face IS the index page's wall now; leaving the page
         // runs through the sidebar like every other page.
-        ui.horizontal(|ui| {
-            ui.heading("索引（新基座）");
+        let title_row = ui.horizontal(|ui| {
+            ui.label(title_text("索引（新基座）"));
         });
-        ui.separator();
+        title_rule(ui, title_row.response.rect);
 
         let mut create = false;
         ui.horizontal(|ui| {
@@ -1275,7 +1275,7 @@ impl App {
         // back button alone (back convergence, user ruling
         // 2026-12-06 17:50).
         if selected_id.is_none() {
-            ui.heading(format!("索引列表（{}）", listed));
+            ui.label(title_text(format!("索引列表（{}）", listed)));
             egui::ScrollArea::vertical()
                 .id_salt("canonical-index-list")
                 .show(ui, |ui| {
@@ -1612,10 +1612,10 @@ impl App {
             // right-click menu opens.
             if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(s(current, "name")).strong());
+                    ui.label(title_text(s(current, "name")));
                     let note = s(current, "note");
                     if !note.is_empty() {
-                        ui.label(egui::RichText::new(note).small().weak());
+                        ui.label(title_note_text(note));
                     }
                 });
                 ui.horizontal(|ui| {
@@ -1745,7 +1745,7 @@ impl App {
         actions: &mut Vec<CanonicalAction>,
     ) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("新建索引（本地）").strong());
+            ui.label(panel_title_text("新建索引（本地）"));
             ui.label("在上方填写名称，索引建在本机库中；需要共享时，把建好的索引推送为演示，再在发布时选择公开范围。");
             ui.label("建在文件夹：");
             let priority = self.lang_priority_codes();
@@ -1790,7 +1790,7 @@ impl App {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             match manage.kind {
                 CanonicalIndexManageKind::Rename => {
-                    ui.label(egui::RichText::new("重命名索引").strong());
+                    ui.label(panel_title_text("重命名索引"));
                     ui.add(
                         egui::TextEdit::singleline(&mut manage.name)
                             .hint_text("输入索引名称")
@@ -1807,7 +1807,7 @@ impl App {
                     });
                 }
                 CanonicalIndexManageKind::Note => {
-                    ui.label(egui::RichText::new(format!("编辑备注 · {}", manage.name)).strong());
+                    ui.label(panel_title_text(format!("编辑备注 · {}", manage.name)));
                     ui.add(
                         egui::TextEdit::multiline(&mut manage.note)
                             .hint_text("备注显示在索引名之后")
@@ -1825,7 +1825,7 @@ impl App {
                     });
                 }
                 CanonicalIndexManageKind::MoveFolder => {
-                    ui.label(egui::RichText::new(format!("移动到文件夹 · {}", manage.name)).strong());
+                    ui.label(panel_title_text(format!("移动到文件夹 · {}", manage.name)));
                     let priority = self.lang_priority_codes();
                     if ui
                         .selectable_label(manage.folder_id.is_empty(), "未分类（根目录）")
@@ -1850,7 +1850,7 @@ impl App {
                     }
                 }
                 CanonicalIndexManageKind::Delete => {
-                    ui.label(egui::RichText::new(format!("删除索引「{}」？", manage.name)).strong());
+                    ui.label(panel_title_text(format!("删除索引「{}」？", manage.name)));
                     ui.label("该索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。");
                     ui.horizontal(|ui| {
                         if ui.button("删除").clicked() {
@@ -1896,9 +1896,10 @@ impl App {
         };
         let mut keep = true;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(format!("发布到演示厅 · {}", publish.title)).strong(),
-            );
+            ui.label(panel_title_text(format!(
+                "发布到演示厅 · {}",
+                publish.title
+            )));
             ui.add_space(4.0);
             // ── Where it lands ──
             ui.label("发布到文件夹");
@@ -2477,7 +2478,7 @@ impl App {
             } else {
                 "选择要插入的模块与版本（按点击顺序插入）"
             };
-            ui.label(egui::RichText::new(heading).strong());
+            ui.label(panel_title_text(heading));
             for module in modules {
                 let module_id = s(module, "id");
                 let detail = self
@@ -2579,7 +2580,7 @@ impl App {
             .map(canonical_stored_entry_slot)
             .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("模块更换（单选）").strong());
+            ui.label(panel_title_text("模块更换（单选）"));
             for module in modules {
                 let module_id = s(module, "id");
                 if module_id == current_module {
@@ -2674,7 +2675,7 @@ impl App {
             .map(canonical_stored_entry_slot)
             .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("更换版本（正式版）").strong());
+            ui.label(panel_title_text("更换版本（正式版）"));
             if let Some(detail) = self
                 .call_work("GET", &format!("/v1/modules/{module_id}"), None)
                 .ok()
@@ -2740,7 +2741,7 @@ impl App {
                 .ok()
                 .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
-            ui.label(format!("历史提交（{}）", commits.len()));
+            ui.label(panel_title_text(format!("历史提交（{}）", commits.len())));
             egui::ScrollArea::vertical()
                 .id_salt("canonical-commit-list")
                 .show(ui, |ui| {

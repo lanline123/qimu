@@ -616,17 +616,8 @@ impl App {
         let items = self.pd_filtered_items();
         page_title_bar(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(tr("产品"))
-                        .size(15.0)
-                        .strong()
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.label(
-                    egui::RichText::new(format!("{} 个产品", items.len()))
-                        .size(12.0)
-                        .color(palette_color(TEXT_WEAK)),
-                );
+                ui.label(title_text(tr("产品")));
+                ui.label(title_note_text(format!("{} 个产品", items.len())));
             });
         });
         ui.add_space(12.0);
@@ -791,10 +782,7 @@ impl App {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new(tr("新建产品"))
-                        .size(13.0)
-                        .strong()
-                        .color(palette_color(TEXT_MAIN)),
+                    mini_title_text(tr("新建产品")),
                 );
                 ui.add_space(6.0);
                 ui.add(
@@ -1668,10 +1656,7 @@ impl App {
 
             // ---- materials ----
             ui.label(
-                egui::RichText::new(format!("{}（{}）", tr("相关材料"), materials.len()))
-                    .size(13.5)
-                    .strong()
-                    .color(palette_color(TEXT_MAIN)),
+                mini_title_text(format!("{}（{}）", tr("相关材料"), materials.len())),
             );
             ui.add_space(8.0);
             if materials.is_empty() {
@@ -1690,10 +1675,7 @@ impl App {
             if editable {
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(tr("添加材料"))
-                        .size(13.5)
-                        .strong()
-                        .color(palette_color(TEXT_MAIN)),
+                    mini_title_text(tr("添加材料")),
                 );
                 ui.add_space(6.0);
                 if let Some(next) = segmented(
@@ -1999,10 +1981,7 @@ impl App {
         // reading through the standing read paths until line
         // R7b removes those arms.
         ui.label(
-            egui::RichText::new(tr("新索引（点一行添加）"))
-                .size(12.0)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
+            mini_title_text(tr("新索引（点一行添加）")),
         );
         ui.add_space(4.0);
         let canon_indexes = self.pd_canonical_indexes(st).to_vec();
@@ -2034,10 +2013,7 @@ impl App {
         }
         ui.add_space(10.0);
         ui.label(
-            egui::RichText::new(tr("模块版本（点一行添加其最新正式版）"))
-                .size(12.0)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
+            mini_title_text(tr("模块版本（点一行添加其最新正式版）")),
         );
         ui.add_space(4.0);
         let canon_modules = self.pd_canonical_modules(st).to_vec();

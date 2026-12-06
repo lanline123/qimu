@@ -456,7 +456,7 @@ impl App {
             ui.separator();
             ui.add_space(10.0);
             ui.label(
-                egui::RichText::new(if is_super {
+                mini_title_text(if is_super {
                     tr("创建新成员账号")
                 } else {
                     // A dept_admin's form is the relay model's
@@ -464,9 +464,7 @@ impl App {
                     // role and department are already clamped to
                     // member + own subtree above and server-side.
                     tr("添加本部门员工")
-                })
-                .strong()
-                .size(13.5),
+                }),
             );
             ui.add_space(6.0);
             if !is_super {
@@ -688,10 +686,7 @@ impl App {
         settings_card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(tr("内容组授权清单"))
-                        .strong()
-                        .size(15.5)
-                        .color(palette_color(TEXT_MAIN)),
+                    section_title_text(tr("内容组授权清单")),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(tr("刷新授权列表")).clicked() {
@@ -855,10 +850,7 @@ impl App {
         // account is the ticket into the organization, never a
         // sync channel for local material.
         ui.label(
-            egui::RichText::new("关于账号")
-                .strong()
-                .size(14.0)
-                .color(palette_color(TEXT_MAIN)),
+            section_title_text("关于账号"),
         );
         ui.add_space(4.0);
         ui.label(
@@ -868,10 +860,7 @@ impl App {
         );
         ui.add_space(14.0);
         ui.label(
-            egui::RichText::new("已保存的服务器")
-                .strong()
-                .size(16.0)
-                .color(palette_color(TEXT_MAIN)),
+            section_title_text("已保存的服务器"),
         );
         ui.add_space(6.0);
         if self.conns.is_empty() {
@@ -1011,10 +1000,7 @@ impl App {
         ui.separator();
         ui.add_space(10.0);
         ui.label(
-            egui::RichText::new("添加服务器")
-                .strong()
-                .size(16.0)
-                .color(palette_color(TEXT_MAIN)),
+            section_title_text("添加服务器"),
         );
         ui.add_space(6.0);
         let mut fetch_name = false;
@@ -1096,10 +1082,7 @@ impl App {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.label(
-                egui::RichText::new("局域网发现")
-                    .strong()
-                    .size(16.0)
-                    .color(palette_color(TEXT_MAIN)),
+                section_title_text("局域网发现"),
             );
             if self.disc_scanning {
                 ui.label(
@@ -1167,10 +1150,7 @@ impl App {
         }
         ui.add_space(14.0);
         ui.label(
-            egui::RichText::new("软件更新")
-                .strong()
-                .size(16.0)
-                .color(palette_color(TEXT_MAIN)),
+            section_title_text("软件更新"),
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
