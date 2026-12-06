@@ -423,8 +423,10 @@ impl App {
         self.deckbar_delete_selection(targets);
     }
 
-    /// Keyboard Ctrl+Z → the session undo stack (user ruling
-    /// 2026-11-25). Same three gates as the Delete key, for the
+    /// Keyboard Ctrl+Z → the page-reference history on
+    /// canonical faces (the old session undo stack retired
+    /// with line R5F under ruling D4). Same three gates as
+    /// the Delete key, for the
     /// same reasons:
     /// - a plain Ctrl+Z press, first press only (key repeats
     ///   are ignored: holding the chord down must not burn
@@ -445,6 +447,7 @@ impl App {
     ///   confirm or the login window at the wall behind it.
     /// An empty stack is a silent no-op. On a hit the key is
     /// consumed so nothing downstream re-reads the press.
+    /// Off the canonical faces the chord is inert.
     pub(crate) fn undo_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -476,10 +479,8 @@ impl App {
         }
         // Canonical page-reference faces (line W): the chord
         // belongs to the app-level page-reference history
-        // (spec §9.5). The old session stack keeps every
-        // other face; the two never mix on one face — an
-        // empty page-reference history here is a silent
-        // no-op, not a fall-through to the old stack.
+        // (spec §9.5) — an empty page-reference history here
+        // is a silent no-op.
         if self.page_ref_face_active() {
             if crate::page_history::PAGE_REF_HISTORY
                 .lock()
@@ -493,15 +494,12 @@ impl App {
             }
             return;
         }
-        if self.undo_stack.is_empty() {
-            return;
-        }
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z));
-        self.do_undo();
     }
 
     /// Keyboard Ctrl+Y (and its alias Ctrl+Shift+Z) → the
-    /// session redo stack (user ruling 2026-11-25). The gates
+    /// page-reference history's redo on canonical faces (the
+    /// old session redo stack retired with line R5F under
+    /// ruling D4). The gates
     /// are `undo_key`'s three, verbatim and for the same
     /// reasons: first press only with repeats ignored, no
     /// widget focus (a focused TextEdit keeps both chords for
@@ -572,11 +570,6 @@ impl App {
             }
             return;
         }
-        if self.redo_stack.is_empty() {
-            return;
-        }
-        ctx.input_mut(|i| i.consume_key(mods, key));
-        self.do_redo();
     }
 
     /// Keyboard Ctrl+V → the paste dispatch (paste plan

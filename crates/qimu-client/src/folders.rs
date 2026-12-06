@@ -1389,16 +1389,6 @@ impl App {
         let Some(edit) = self.folder_edit.take() else {
             return;
         };
-        // Undo (Ctrl+Z): a rename's pre-image is the current
-        // name in the loaded folder list; a creation's inverse
-        // needs only the new folder's id (from the response).
-        let old_name = edit.target.as_ref().and_then(|id| {
-            self.folders
-                .iter()
-                .find(|f| s(f, "id") == *id)
-                .map(|f| s(f, "name"))
-        });
-        let name_for_label = name.clone();
         match &edit.target {
             Some(id) => {
                 match self.call_work(
@@ -1408,15 +1398,6 @@ impl App {
                 ) {
                     Ok(_) => {
                         self.msg = "已重命名".into();
-                        if let Some(old) = old_name {
-                            self.push_undo(
-                                format!("重命名文件夹「{old}」"),
-                                UndoAction::FolderRenamed {
-                                    id: id.clone(),
-                                    old_name: old,
-                                },
-                            );
-                        }
                         self.reload_folders();
                     }
                     Err(e) => self.msg = format!("重命名失败：{e}"),
@@ -1433,15 +1414,8 @@ impl App {
                         "after_id": edit.after
                     })),
                 ) {
-                    Ok(v) => {
+                    Ok(_) => {
                         self.msg = "已新建文件夹".into();
-                        let new_id = s(&v, "id");
-                        if !new_id.is_empty() {
-                            self.push_undo(
-                                format!("新建文件夹「{name_for_label}」"),
-                                UndoAction::FolderCreated { id: new_id },
-                            );
-                        }
                         self.reload_folders();
                     }
                     Err(e) => self.msg = format!("新建失败：{e}"),
@@ -1458,22 +1432,6 @@ impl App {
         if !self.need_identity_local("移动文件夹") {
             return;
         }
-        // Undo snapshot (Ctrl+Z): move_folder renumbers only
-        // its own scope's tree, so the pre-image is that scope's
-        // folder positions, taken before the call.
-        let scope = self
-            .folders
-            .iter()
-            .find(|f| s(f, "id") == id)
-            .map(|f| s(f, "scope"))
-            .unwrap_or_default();
-        let undo_positions = self.local.as_ref().and_then(|l| {
-            if scope.is_empty() {
-                None
-            } else {
-                Some(l.undo_snapshot_folder_positions(&scope))
-            }
-        });
         match self.call_work(
             "POST",
             &format!("/v1/folders/{id}/move"),
@@ -1481,22 +1439,6 @@ impl App {
         ) {
             Ok(_) => {
                 self.msg = "已移动文件夹".into();
-                if let Some(positions) = undo_positions {
-                    // Post-image (multi-open §4.5): the scope's
-                    // tree positions with the move in effect —
-                    // the undo's guard image. A move never
-                    // changes the folder's scope, so the scope
-                    // read above still names the right tree.
-                    let post = self
-                        .local
-                        .as_ref()
-                        .map(|l| l.undo_snapshot_folder_positions(&scope))
-                        .unwrap_or_default();
-                    self.push_undo(
-                        "移动文件夹".to_string(),
-                        UndoAction::FolderMoved { positions, post },
-                    );
-                }
                 self.reload_folders();
             }
             Err(e) => self.msg = format!("移动失败：{e}"),
@@ -2186,20 +2128,6 @@ impl App {
                 self.folder_deleting = Some((id.clone(), mode.to_string()));
                 let gen = self.folder_del_gen;
                 let local = self.local.clone();
-                // Undo snapshot (Ctrl+Z): the delete's pre-image,
-                // captured NOW, before the worker runs — after
-                // the delete lands, the folder rows it must
-                // restore no longer exist to be read. The drain
-                // turns the snapshot into a stack entry when the
-                // delete reports success (and drops it on
-                // failure). When the delete will be served by
-                // REST fallback (no local library) there is no
-                // snapshot and no entry — the undo system's
-                // declared local-only scope.
-                self.folder_del_undo = local
-                    .as_ref()
-                    .and_then(|l| l.undo_snapshot_folder_delete(&id, mode == "trash"))
-                    .map(|snap| (id.clone(), name.clone(), snap));
                 let server = self.server.clone();
                 let token = self.token.clone();
                 let tx = self.folder_del_tx.clone();

@@ -295,12 +295,9 @@ impl App {
     /// is untouched and stays on the plaza wall). Each one
     /// resolves its library row id from library_refs by item
     /// id and replays the exact call the card's removed
-    /// 「移除」 button used to make. Library successes also
-    /// stay out of the undo recording below: a bookmark
-    /// removal has no local trash row to snapshot and no
-    /// wired inverse (re-adding is the pull dialog's job) —
-    /// the same class as the organization showroom rows that
-    /// drop out inside record_trash_undo.
+    /// 「移除」 button used to make. A bookmark removal has
+    /// no local trash row to snapshot (re-adding is the pull
+    /// dialog's job).
     pub(crate) fn deckbar_delete_selection(&mut self, targets: Vec<DelTarget>) {
         if targets.is_empty() {
             return;
@@ -349,43 +346,6 @@ impl App {
             .iter()
             .filter(|t| !failed.contains(t.id.as_str()))
             .collect();
-        // Undo (Ctrl+Z): the batch records as ONE entry,
-        // however it mixed. A purely local batch keeps the
-        // long-standing recording (the locally-held trash rows
-        // among the successes). A batch that removed server
-        // decks locally records a RemovedDecks entry instead:
-        // the local successes' trash rows plus the removed
-        // decks' ids, whose inverse lifts their shadows.
-        if !succeeded.is_empty() {
-            let undo_label = if succeeded.len() == 1 {
-                format!("删除「{}」", succeeded[0].label)
-            } else {
-                format!("删除 {} 项", succeeded.len())
-            };
-            if removed_org.is_empty() {
-                let pairs: Vec<(&str, &str)> = succeeded
-                    .iter()
-                    .map(|t| (t.kind, t.id.as_str()))
-                    .collect();
-                self.record_trash_undo(undo_label, &pairs);
-            } else if self.undo_suspend == 0 {
-                let rows: Vec<TrashRec> = match &self.local {
-                    Some(local) => succeeded
-                        .iter()
-                        .filter(|t| !removed_org.contains(&t.id))
-                        .filter_map(|t| local.undo_trash_find(t.kind, &t.id))
-                        .collect(),
-                    None => Vec::new(),
-                };
-                self.push_undo(
-                    undo_label,
-                    UndoAction::RemovedDecks {
-                        rows,
-                        org_ids: removed_org.clone(),
-                    },
-                );
-            }
-        }
         let mut version_gone = false;
         for t in &succeeded {
             match t.kind {

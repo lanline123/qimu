@@ -401,43 +401,6 @@ impl App {
             }
         });
 
-        ui.add_space(12.0);
-        settings_card(ui, |ui| {
-            section_title(
-                ui,
-                "撤回步数",
-                "Ctrl+Z 撤回 / Ctrl+Y 重做的操作步数（仅限本机库内操作）。",
-            );
-            ui.horizontal(|ui| {
-                ui.label(tr("保留历史步数"));
-                let resp = ui.add(egui::DragValue::new(&mut self.undo_limit).range(0..=200));
-                ui.label(tr("步"));
-                if resp.changed() {
-                    save_client_settings(json!({ "undo_limit": self.undo_limit }));
-                    let limit = self.undo_limit.max(0) as usize;
-                    while self.undo_stack.len() > limit {
-                        self.undo_stack.remove(0);
-                    }
-                    while self.redo_stack.len() > limit {
-                        self.redo_stack.remove(0);
-                    }
-                    self.say(if self.undo_limit <= 0 {
-                        "撤回已关闭".to_string()
-                    } else {
-                        format!("撤回步数已设为 {} 步", self.undo_limit)
-                    });
-                }
-            });
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new(
-                    "移动、并入、删除、组合、粘贴与文件夹操作等可按 Ctrl+Z 逐步撤回，按 Ctrl+Y（或 Ctrl+Shift+Z）重做刚撤回的操作（本次运行内有效）。设为 0 关闭撤回与重做；调小步数会立即丢弃最早的记录。",
-                )
-                .size(11.5)
-                .line_height(Some(11.5 * SETTINGS_NOTE_LINE_HEIGHT))
-                .color(palette_color(TEXT_WEAK)),
-            );
-        });
     }
 
     pub(crate) fn settings_profile(&mut self, ui: &mut egui::Ui) {

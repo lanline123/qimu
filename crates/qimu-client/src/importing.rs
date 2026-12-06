@@ -1806,13 +1806,6 @@ impl App {
                 Some(json!({ "winner_id": d.winner, "loser_id": loser })),
             ) {
                 Ok(_) => {
-                    self.push_undo(
-                        "合并页面".into(),
-                        UndoAction::PageMerged {
-                            loser_id: loser,
-                            winner_id: d.winner.clone(),
-                        },
-                    );
                     self.thumbs.clear();
                     self.msg = "已合并为同一页".into();
                     self.changed(Change::Units);

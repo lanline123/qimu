@@ -331,10 +331,6 @@ pub(super) enum RemoteKind {
     SettingsAiStatusSilent,
     // ---- Pipelines and semantically sensitive chains
     // (async P3, DESIGN §5-P3) ----
-    /// Undo/redo replay chain (trash/undo.rs): one
-    /// `CallReq::WorkChain` per replayed arm; the continuation
-    /// rides `App::undo_ctx`.
-    UndoChain,
     /// Materialization pipeline (org_copy.rs): res_key = the
     /// showroom item id; the continuations ride
     /// `App::mat_ctx`.
@@ -436,13 +432,6 @@ pub(super) fn is_review_write_kind(kind: RemoteKind) -> bool {
             | RemoteKind::ReviewSubmissionAct
             | RemoteKind::ReviewWithdraw
     )
-}
-
-/// Whether a kind is the undo/redo replay chain (P3): its
-/// continuation rides `App::undo_ctx`, taken out at the
-/// drain's door under the same rule as the other contexts.
-pub(super) fn is_undo_kind(kind: RemoteKind) -> bool {
-    matches!(kind, RemoteKind::UndoChain)
 }
 
 /// Whether a kind is the materialization pipeline (P3): its
@@ -1720,11 +1709,6 @@ impl App {
         // a landing the generation check voids must still
         // retire its context, or the surface that submitted
         // would wait on a landing that never comes.
-        let undo_ctx = if is_undo_kind(ev.kind) {
-            self.undo_ctx.remove(&ev.token)
-        } else {
-            None
-        };
         let mat_ctx = if is_mat_kind(ev.kind) {
             self.mat_ctx.remove(&ev.token)
         } else {
@@ -1935,7 +1919,6 @@ impl App {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
             // ---- async P3: pipelines and sensitive chains ----
-            RemoteKind::UndoChain => self.on_undo_chain_landed(ev.outcome, undo_ctx),
             RemoteKind::MatPipeline => self.on_mat_landed(ev.outcome, mat_ctx),
             RemoteKind::CachePull => self.on_cache_pull_landed(ev),
             RemoteKind::ProduceShowroomPptx

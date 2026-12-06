@@ -5,7 +5,7 @@
 //! Every item is an `impl Store` block; no call site changes.
 //!
 //! Submodules:
-//! - `undo`: undo snapshots & restores (the client Ctrl+Z faces).
+//! - `snapshots`: whole-object capture faces for the merge family.
 //! - `groups`: custom groups and department reachability.
 //! - `products`: products, product folders and materials.
 //! - `sharing`: shares, link shares, library and access checks.
@@ -20,4 +20,4 @@ mod groups;
 mod products;
 mod profile;
 mod sharing;
-mod undo;
+mod snapshots;

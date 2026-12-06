@@ -1768,9 +1768,7 @@ impl App {
     /// local dispatch like every #105 write (the split is a
     /// local-library write — #105's module data is read
     /// from the local store, so what is split is always
-    /// the local module, never a server original); the
-    /// response's split record becomes the composite undo
-    /// entry verbatim, so one Ctrl+Z merges the line back.
+    /// the local module, never a server original).
     pub(crate) fn split_out_module(
         &mut self,
         light: &mut LightState,
@@ -1807,27 +1805,8 @@ impl App {
             &format!("/v1/units/{unit_id}/split-out-line"),
             Some(json!({ "lang": code, "name": new_name })),
         ) {
-            Ok(resp) => {
-                match serde_json::from_value::<SplitOutRecord>(
-                    resp.get("record").cloned().unwrap_or(Value::Null),
-                ) {
-                    Ok(record) => {
-                        self.push_undo(
-                            format!("拆出模块《{new_name}》"),
-                            UndoAction::SplitOutLine { record },
-                        );
-                        self.msg = format!("已拆出为独立模块《{new_name}》");
-                    }
-                    Err(_) => {
-                        // The split is committed; only the
-                        // undo record failed to decode. Say
-                        // so plainly rather than reporting a
-                        // failure that did not happen.
-                        self.msg = format!(
-                            "已拆出为独立模块《{new_name}》（撤销记录读取失败，本次拆出不可撤销）"
-                        );
-                    }
-                }
+            Ok(_) => {
+                self.msg = format!("已拆出为独立模块《{new_name}》");
                 self.refresh_light_targets(light);
                 let framed = match self.content.stack.top() {
                     ContentFrame::Unit(st) => st.unit_id == unit_id,

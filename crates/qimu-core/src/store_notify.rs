@@ -2512,8 +2512,9 @@ impl Store {
     /// 17:11) — the mirror of the whole-unit merge above:
     /// where a merge dissolves a source INTO a target, the
     /// split moves a whole language line OUT into a newborn
-    /// module in the same folder, and one composite undo
-    /// (`undo_split_out_language_line`) merges it back.
+    /// module in the same folder. (The split once carried
+    /// a composite undo; that machine retired with line
+    /// R5F under ruling D4.)
     ///
     /// What moves is the WHOLE line under the standing
     /// effective-language caliber (`binding_lang_of`: the

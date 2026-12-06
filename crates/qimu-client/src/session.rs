@@ -1359,14 +1359,6 @@ impl App {
         self.overlays
             .retain(|o| !matches!(o, Overlay::DeckInfo(_) | Overlay::Confirm(_)));
         self.folder_delete_confirm = None;
-        // Undo stack: entries snapshot the previous context's
-        // local operations; an account reset starts the stack
-        // empty (the same discipline as the DirtySet reset), and
-        // a pending folder-delete snapshot belongs to the old
-        // context too.
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.folder_del_undo = None;
         // Message center: the mirror list is visibility-filtered
         // by owner, so the previous identity's list must not
         // linger; the pull cursor belongs to that identity too

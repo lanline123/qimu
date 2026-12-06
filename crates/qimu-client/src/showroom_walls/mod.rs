@@ -971,14 +971,6 @@ impl App {
         }
         let moved = entries.len();
         let name = s(&folder, "name");
-        self.push_undo(
-            if moved == 1 {
-                tr("把演示移入文件夹").to_string()
-            } else {
-                craft_i18n::fmt(tr("把 {n} 份演示移入文件夹"), &[("n", &moved.to_string())])
-            },
-            UndoAction::DeckFolderFiled { library, entries },
-        );
         self.changed(if library {
             Change::Library
         } else {
@@ -996,9 +988,9 @@ impl App {
 
     /// Replace the merged 全部 wall's manual seat order,
     /// persisted with the client settings like the filing
-    /// maps (the setter deck_order_move and its undo / redo
-    /// arms all run through, so a restore can never disagree
-    /// with a drop about where the order lives).
+    /// maps (the setter deck_order_move runs through here,
+    /// so a write can never disagree with a drop about
+    /// where the order lives).
     pub(super) fn set_all_wall_seats(&mut self, seats: Vec<String>) {
         if seats == self.all_wall_seats {
             return;
@@ -1066,26 +1058,17 @@ impl App {
         if next == order {
             return;
         }
-        let prev = self.all_wall_seats.clone();
         let moved = ids.len();
         self.set_all_wall_seats(next);
-        self.push_undo(
-            if moved == 1 {
-                tr("移动演示").to_string()
-            } else {
-                craft_i18n::fmt(tr("移动 {n} 份演示"), &[("n", &moved.to_string())])
-            },
-            UndoAction::DeckOrderMoved { seats: prev },
-        );
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
     }
 
     /// Replace the restored 全部 wall's manual seat
     /// order, persisted under `uni_wall_seats`:
     /// set_all_wall_seats' discipline on the 全部 wall's
-    /// own list (the setter uni_order_move and its undo /
-    /// redo arms all run through, so a restore can never
-    /// disagree with a drop about where the order lives).
+    /// own list (the setter uni_order_move runs through
+    /// here, so a write can never disagree with a drop
+    /// about where the order lives).
     pub(super) fn set_uni_seats(&mut self, seats: Vec<String>) {
         if seats == self.uni_seats {
             return;
@@ -1145,17 +1128,8 @@ impl App {
         if next == order {
             return;
         }
-        let prev = self.uni_seats.clone();
         let moved = ids.len();
         self.set_uni_seats(next);
-        self.push_undo(
-            if moved == 1 {
-                tr("移动演示").to_string()
-            } else {
-                craft_i18n::fmt(tr("移动 {n} 份演示"), &[("n", &moved.to_string())])
-            },
-            UndoAction::UniOrderMoved { seats: prev },
-        );
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
     }
 
@@ -1631,14 +1605,6 @@ impl App {
         }
         let moved = entries.len();
         let name = s(&folder, "name");
-        self.push_undo(
-            if moved == 1 {
-                tr("把演示移入文件夹").to_string()
-            } else {
-                craft_i18n::fmt(tr("把 {n} 份演示移入文件夹"), &[("n", &moved.to_string())])
-            },
-            UndoAction::InboxFolderFiled { entries },
-        );
         self.changed(Change::Inbox);
         self.msg = if moved == 1 {
             craft_i18n::fmt(tr("已把演示移入文件夹「{folder}」"), &[("folder", &name)])

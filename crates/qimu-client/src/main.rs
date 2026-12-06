@@ -147,7 +147,7 @@ use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
     FolderDeleteSnapshot, FolderPosition, IndexGraph, IndexPosition, MergeRebinds, PageBindingRec,
-    RenditionRec, SplitOutRecord, TrashRec, UnitPosition, UnitSnapshot, VerTagRec,
+    TrashRec, UnitPosition, UnitSnapshot, VerTagRec,
     VersionLineSnap, VersionRowSnap,
 };
 use refresh::*;
@@ -703,11 +703,6 @@ struct App {
     /// submission withdrawal (see review.rs). Same Pending
     /// discipline as the org writes.
     review_write_ctx: std::collections::HashMap<u64, ReviewWriteCtx>,
-    /// In-flight undo/redo replay chains (async P3): TM
-    /// token → the replayed arm's continuation (see
-    /// trash/undo.rs). The entry retires when its event
-    /// lands (or is voided at the drain's door).
-    undo_ctx: std::collections::HashMap<u64, UndoChainCtx>,
     /// In-flight materialization pipelines (async P3): TM
     /// token → the waiting entrances' continuations (see
     /// org_copy.rs). Several entrances can ride one flight
@@ -1180,31 +1175,6 @@ struct App {
     /// of the three applications, cached for the session —
     /// the deck bar reads it every frame, never re-probes.
     ext_apps: ExtAppPresence,
-    /// Session undo stack (Ctrl+Z): newest entry last. Bounded
-    /// by `undo_limit`; pushing past the limit drops the oldest
-    /// entries. Session-only — never persisted (see UndoAction).
-    undo_stack: Vec<UndoEntry>,
-    /// Session redo stack (Ctrl+Y): newest entry last, bounded
-    /// by the same `undo_limit`. Filled only by `do_undo`'s
-    /// symmetric captures; cleared whenever a new undoable
-    /// operation records (and on account reset, with the undo
-    /// stack). Session-only — never persisted (see RedoAction).
-    redo_stack: Vec<RedoEntry>,
-    /// The stack's depth limit (设置 → 演示偏好「撤回步数」,
-    /// client-settings.json `undo_limit`, default 30; 0 = off).
-    undo_limit: i64,
-    /// Recording suspension counter: composite operations
-    /// (ungroup, cut) that internally trash through the shared
-    /// trash_add funnel raise this while they run, so the funnel
-    /// does not record their sub-steps — the composite records
-    /// one entry of its own.
-    undo_suspend: u32,
-    /// Pre-image of an in-flight folder delete, captured when
-    /// the user picks a mode in the delete dialog (before the
-    /// worker thread runs): (folder id, folder name, snapshot).
-    /// The per-frame drain turns it into a stack entry when the
-    /// delete reports success and drops it on failure.
-    folder_del_undo: Option<(String, String, FolderDeleteSnapshot)>,
     /// The direct show road's resident model store
     /// (direct_show.rs): page models by content fingerprint
     /// (L1) and whole decks by content key (L2), held for
@@ -1392,7 +1362,6 @@ impl App {
             sweep_flights: SweepFlights::default(),
             org_write_ctx: std::collections::HashMap::new(),
             review_write_ctx: std::collections::HashMap::new(),
-            undo_ctx: std::collections::HashMap::new(),
             mat_ctx: std::collections::HashMap::new(),
             mat_in_flight: std::collections::HashMap::new(),
             produce_ctx: std::collections::HashMap::new(),
@@ -1561,11 +1530,6 @@ impl App {
             dc_presenter_pending_restore: None,
             present_engine: load_present_engine(),
             ext_apps: detect_ext_apps(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            undo_limit: load_undo_limit(),
-            undo_suspend: 0,
-            folder_del_undo: None,
             plaza_item_folders: load_plaza_item_folders(),
             library_item_folders: load_library_item_folders(),
             show_models: direct_show::ShowModelStore::new(),
@@ -2399,27 +2363,8 @@ impl eframe::App for App {
                         // on this UI-thread drain were the
                         // remaining delete freeze (round 2).
                         self.refresh_after_folder_delete(&mode);
-                        // Undo (Ctrl+Z): the delete landed — its
-                        // pre-image (captured when the mode was
-                        // picked) becomes a stack entry.
-                        if let Some((fid, fname, snap)) = self.folder_del_undo.take() {
-                            if fid == id {
-                                self.push_undo(
-                                    format!("删除文件夹「{fname}」"),
-                                    UndoAction::FolderDeleted { snap },
-                                );
-                            }
-                        }
                     }
                     Err(e) => {
-                        if self
-                            .folder_del_undo
-                            .as_ref()
-                            .map(|(fid, _, _)| fid == &id)
-                            .unwrap_or(false)
-                        {
-                            self.folder_del_undo = None;
-                        }
                         self.msg = format!("删除失败：{e}");
                     }
                 }
@@ -2711,13 +2656,15 @@ impl eframe::App for App {
         // show is live.
         self.deckbar_delete_key(ui.ctx());
 
-        // Keyboard Ctrl+Z → the session undo stack (gates and
-        // execution live in shell.rs::undo_key). Same placement
-        // as the Delete key, for the same reason.
+        // Keyboard Ctrl+Z → the page-reference history (gates
+        // and execution live in deck_bar/keys.rs::undo_key).
+        // Same placement as the Delete key, for the same
+        // reason.
         self.undo_key(ui.ctx());
 
-        // Keyboard Ctrl+Y / Ctrl+Shift+Z → the session redo
-        // stack (shell.rs::redo_key). The chords are disjoint
+        // Keyboard Ctrl+Y / Ctrl+Shift+Z → the page-reference
+        // history's redo (deck_bar/keys.rs::redo_key). The
+        // chords are disjoint
         // from Ctrl+Z's (undo_key excludes Shift and never sees
         // Y), so the two handlers can run back to back.
         self.redo_key(ui.ctx());

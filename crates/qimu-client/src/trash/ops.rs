@@ -25,9 +25,8 @@ impl App {
         // org_remove_local: shadowed, cache bundle dropped),
         // the server original is never written, and the
         // removal cannot fail for want of a server. The
-        // inverse is lifting the shadow, recorded as this
-        // delete's undo; the deck returns through the
-        // server-directory sync. Local decks, and every unit
+        // deck returns through the server-directory sync.
+        // Local decks, and every unit
         // / index / version, go through the local face below
         // with no network at all.
         if kind == "showroom"
@@ -42,15 +41,6 @@ impl App {
                 .map(|x| s(x, "title"))
                 .unwrap_or_default();
             self.org_remove_local(object_id);
-            if self.undo_suspend == 0 {
-                self.push_undo(
-                    format!("删除演示稿「{name}」"),
-                    UndoAction::RemovedDecks {
-                        rows: Vec::new(),
-                        org_ids: vec![object_id.to_string()],
-                    },
-                );
-            }
             self.say(tr("已从本地移除，服务器原件保留"));
             self.changed(Change::ShowroomLive);
             return true;
@@ -63,37 +53,6 @@ impl App {
         ) {
             Ok(_) => {
                 self.say("已移入回收站，可随时恢复");
-                // Undo (Ctrl+Z): every single-item delete that
-                // lands in the local library records its trash
-                // row, so the detail pages' and cards' delete
-                // buttons are as undoable as the bottom bar's
-                // batch. Composite operations suspend recording
-                // while they run their sub-steps through here.
-                let undo_label = match kind {
-                    "unit" => format!("删除模块「{}」", self.unit_name(object_id)),
-                    "index" => {
-                        let name = self
-                            .indexes
-                            .iter()
-                            .find(|x| s(x, "id") == object_id)
-                            .map(|x| s(x, "name"))
-                            .unwrap_or_default();
-                        format!("删除索引「{name}」")
-                    }
-                    "showroom" => {
-                        let name = self
-                            .showroom_live
-                            .iter()
-                            .chain(self.local_showroom.iter())
-                            .find(|x| s(x, "id") == object_id)
-                            .map(|x| s(x, "title"))
-                            .unwrap_or_default();
-                        format!("删除演示稿「{name}」")
-                    }
-                    "version" => "删除历史版本".to_string(),
-                    _ => "移入回收站".to_string(),
-                };
-                self.record_trash_undo(undo_label, &[(kind, trash_id.as_str())]);
                 self.trash.loaded = false;
                 // Phase-1 (design §3.1 point 18): the source
                 // slice follows the trashed kind (this funnel
@@ -133,7 +92,7 @@ impl App {
     /// local removal (the 15:36 exception in trash_add), so
     /// they cannot fail and create no trash row. Returns the
     /// failures as (target, reason) plus the ids of the server
-    /// decks removed locally (for the caller's undo record and
+    /// decks removed locally (for the caller's
     /// result wording); successes only mark the trash stale —
     /// the caller refreshes once, scoped to the kinds that
     /// actually went away (refresh_after_trash_delete).
