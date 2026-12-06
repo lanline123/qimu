@@ -637,12 +637,12 @@ mod tests {
         let d1 = store.create_module_version(&module.id, VersionKind::Draft, None).unwrap();
         store.append_module_page(&d1.id, "zh", "hash-e1", "E1", "").unwrap();
         let v1 = store
-            .formalize_module_version(&d1.id, qimu_core::module_model::Increment::Patch)
+            .formalize_module_version(&d1.id, qimu_core::semver::Increment::Patch)
             .unwrap();
         let d2 = store.create_module_version(&module.id, VersionKind::Draft, None).unwrap();
         store.append_module_page(&d2.id, "zh", "hash-e2", "E2", "").unwrap();
         let v2 = store
-            .formalize_module_version(&d2.id, qimu_core::module_model::Increment::Patch)
+            .formalize_module_version(&d2.id, qimu_core::semver::Increment::Patch)
             .unwrap();
         let index_id = store.create_module_index("EI").unwrap();
         (index_id, v1.id, v2.id)
