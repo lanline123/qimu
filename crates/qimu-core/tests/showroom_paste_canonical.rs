@@ -128,7 +128,7 @@ fn paste_index_and_canonical_deck_present_the_pasted_sequence() {
     // The paste index (the client composition's core steps):
     // one follow-latest entry anchored on the paste draft.
     let index = store
-        .create_module_index_in_group("剪贴板演示", "", "")
+        .create_module_index_in_group("剪贴板演示", "g1", "")
         .unwrap();
     let entry = ModuleIndexEntry {
         version_id: landing.version_id.clone(),
