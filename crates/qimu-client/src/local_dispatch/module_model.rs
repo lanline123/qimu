@@ -1,4 +1,5 @@
 //! Local-first dispatch for the canonical module/version/page/index model.
+use super::deck::query_param;
 use super::payload::b64_field;
 use super::*;
 use qimu_core::import::{ImportBlockSpec, ModuleImportOpened};
@@ -16,6 +17,26 @@ pub(super) fn dispatch(
 ) -> Option<Result<Value, String>> {
     let result = (|| -> Result<Value, String> {
         match (method, seg) {
+            ("GET", ["v1", "module-search"]) => {
+                // The canonical search (line VL, VG item 23):
+                // the search window's one call. Hits are
+                // computed over the local canonical library
+                // only — modules, indexes and page entities
+                // as first-class hits (core
+                // `search_module_model`). The legacy
+                // /v1/search arm in the sibling dispatcher
+                // keeps serving the old store for its
+                // remaining readers and is NOT consulted
+                // here. `language` is the caller's
+                // presentation language: it resolves each
+                // module hit's cover the way the #30 wall
+                // resolves it and never filters hits.
+                let query = query_param(query, "q").unwrap_or_default();
+                let language = query_param(query, "language").unwrap_or_default();
+                let store = local.store.lock().unwrap();
+                let hits = store.search_module_model(&query, &language)?;
+                Ok(json!({ "hits": hits }))
+            }
             ("GET", ["v1", "modules"]) => {
                 let store = local.store.lock().unwrap();
                 let modules = store.list_module_records()?;
@@ -4559,6 +4580,60 @@ mod tests {
         assert_eq!(committed["page_count"], 2);
         assert_eq!(committed["versions"].as_array().unwrap().len(), 1);
         assert_eq!(committed["versions"][0]["version"]["kind"], "formal");
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_module_search_route_returns_canonical_hits() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Searchlight module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_id = draft["id"].as_str().unwrap().to_string();
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &draft_id, "pages"],
+            "",
+            json!({
+                "language":"en","content_hash":"h1","title":"Searchlight page","description":""
+            }),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({"name":"Searchlight index"}),
+        );
+        let hits = call(
+            &local,
+            "GET",
+            &["v1", "module-search"],
+            "q=searchlight&language=en",
+            json!({}),
+        );
+        let kinds: Vec<&str> = hits["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["kind"].as_str().unwrap())
+            .collect();
+        assert!(kinds.contains(&"module"), "hits: {kinds:?}");
+        assert!(kinds.contains(&"index"), "hits: {kinds:?}");
+        assert!(kinds.contains(&"page"), "hits: {kinds:?}");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

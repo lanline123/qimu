@@ -2287,6 +2287,239 @@ pub fn list_indexes(conn: &Connection) -> rusqlite::Result<Vec<ModuleIndex>> {
     rows.collect()
 }
 
+/// One hit of the canonical search (line VL, VG item 23):
+/// a module, an index, or a page entity of the canonical
+/// model, as a first-class search result. The legacy store
+/// search (`Store::search` over old units) is a different
+/// funnel for a different model and is not consulted here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleSearchHit {
+    /// "module" / "index" / "page".
+    pub kind: String,
+    /// The hit object's own stable id (module / index /
+    /// page entity).
+    pub id: String,
+    /// Display title: the module's name, the index's name,
+    /// or the page entity's title.
+    pub title: String,
+    /// The secondary line: the module's description, the
+    /// index's note, or — for a page — the owning module's
+    /// name plus the descriptor of the version the chosen
+    /// reference stands in ("{module} · v{number}" /
+    /// "{module} · 草稿").
+    pub detail: String,
+    /// Page hits only: the module the chosen live
+    /// reference's version belongs to (the drill target).
+    /// Empty for module and index hits.
+    pub module_id: String,
+    /// Page hits only: the version the chosen reference
+    /// stands in. Empty otherwise.
+    pub version_id: String,
+    /// The language the hit presents in: for a module, the
+    /// language its cover version was resolved in; for a
+    /// page, the language of the group the chosen
+    /// reference stands in. Empty when nothing resolves.
+    pub language: String,
+    /// The version whose first page paints the hit card's
+    /// cover: for a module, its follow-latest resolution
+    /// for the requested language, or — with no formal
+    /// resolution — its newest draft's resolution (the
+    /// #30 wall's cover rule, lines A2/UH); for a page,
+    /// the version the chosen reference stands in. Index
+    /// hits carry none: an index cover is its first
+    /// entry's resolution, which the #20 wall's own
+    /// snapshot chain computes; the search does not
+    /// re-derive it. Empty when nothing resolves.
+    pub cover_version_id: String,
+}
+
+/// The canonical search (line VL): modules and indexes
+/// match on name (and description / note) by
+/// case-insensitive substring, page entities match on the
+/// text the canonical model persists for them — title,
+/// description and speaker notes (`module_page_contents.
+/// notes_text`). Full slide-body text is NOT persisted
+/// for canonical pages (only its fingerprints are), so
+/// body text is not searchable here; that is a named
+/// gap, not a silent one (line VL report).
+///
+/// A page hit stands on ONE of the entity's live
+/// references — a formal version's reference preferred,
+/// then the newest version's — because a hit must have
+/// somewhere to drill to: entities with no live reference
+/// (in an active, unconsumed, untrashed version) do not
+/// surface. `requested_language` / `base_languages` only
+/// resolve module covers (the follow-latest rule); they
+/// never filter hits. Each kind is capped at 50 hits.
+pub fn search_module_model(
+    conn: &Connection,
+    query: &str,
+    requested_language: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<Vec<ModuleSearchHit>> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let contains = |text: &str| text.to_lowercase().contains(&needle);
+    let mut hits: Vec<ModuleSearchHit> = Vec::new();
+
+    for module in list_modules(conn)? {
+        if hits.len() >= 50 {
+            break;
+        }
+        if !contains(&module.name) && !contains(&module.description) {
+            continue;
+        }
+        let (cover_version_id, language) = match latest_active_formal_version_for_language(
+            conn,
+            &module.id,
+            requested_language,
+            base_languages,
+        )? {
+            Some(res) => (res.version.id, res.language),
+            None => {
+                // Draft-cover rule (line UH): the newest
+                // draft lends the card its cover when it
+                // resolves in a language.
+                let versions = list_versions(conn, &module.id)?;
+                let newest_draft = versions
+                    .iter()
+                    .filter(|v| v.kind == VersionKind::Draft)
+                    .max_by(|a, b| {
+                        (a.created_ms, a.position, a.id.as_str()).cmp(&(
+                            b.created_ms,
+                            b.position,
+                            b.id.as_str(),
+                        ))
+                    });
+                match newest_draft {
+                    Some(draft) => {
+                        match resolve_language(conn, &draft.id, requested_language, base_languages)?
+                        {
+                            Some(lc) => (draft.id.clone(), lc.language),
+                            None => (String::new(), String::new()),
+                        }
+                    }
+                    None => (String::new(), String::new()),
+                }
+            }
+        };
+        hits.push(ModuleSearchHit {
+            kind: "module".to_string(),
+            id: module.id.clone(),
+            title: module.name.clone(),
+            detail: module.description.clone(),
+            module_id: String::new(),
+            version_id: String::new(),
+            language,
+            cover_version_id,
+        });
+    }
+
+    let mut index_hits = 0;
+    for index in list_indexes(conn)? {
+        if index_hits >= 50 {
+            break;
+        }
+        if !contains(&index.name) && !contains(&index.note) {
+            continue;
+        }
+        index_hits += 1;
+        hits.push(ModuleSearchHit {
+            kind: "index".to_string(),
+            id: index.id.clone(),
+            title: index.name.clone(),
+            detail: index.note.clone(),
+            module_id: String::new(),
+            version_id: String::new(),
+            language: String::new(),
+            cover_version_id: String::new(),
+        });
+    }
+
+    // Page entities: SQL LIKE over the persisted text
+    // (the legacy search's escaping discipline), then one
+    // live reference per entity as the drill anchor.
+    let escaped = needle
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let like = format!("%{escaped}%");
+    let mut stmt = conn.prepare(
+        "SELECT p.id, p.title, p.description FROM module_pages p
+         LEFT JOIN module_page_contents c ON c.page_id = p.id
+         WHERE p.title LIKE ?1 ESCAPE '\\'
+            OR p.description LIKE ?1 ESCAPE '\\'
+            OR COALESCE(c.notes_text, '') LIKE ?1 ESCAPE '\\'
+         ORDER BY p.created_ms DESC, p.id",
+    )?;
+    let pages = stmt
+        .query_map(params![like], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut page_hits = 0;
+    for (page_id, title, _description) in pages {
+        if page_hits >= 50 {
+            break;
+        }
+        let anchor = conn.query_row(
+            "SELECT m.id, m.name, v.id, v.kind, v.number, lc.language
+             FROM module_page_references r
+             JOIN module_page_groups g ON g.id = r.group_id
+             JOIN module_language_contents lc ON lc.id = g.language_content_id
+             JOIN module_versions v ON v.id = lc.version_id
+             JOIN modules m ON m.id = v.module_id
+             WHERE r.page_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c
+                               WHERE c.version_id = v.id)
+               AND NOT EXISTS (SELECT 1 FROM module_version_trash t
+                               WHERE t.version_id = v.id)
+             ORDER BY (v.kind = 'formal') DESC, v.created_ms DESC, r.position ASC
+             LIMIT 1",
+            params![page_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        );
+        let (module_id, module_name, version_id, kind, number, language) = match anchor {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => continue,
+            Err(e) => return Err(e),
+        };
+        let version_label = match kind.as_str() {
+            "formal" => format!("v{}", number.unwrap_or_default()),
+            _ => "草稿".to_string(),
+        };
+        page_hits += 1;
+        hits.push(ModuleSearchHit {
+            kind: "page".to_string(),
+            id: page_id,
+            title,
+            detail: format!("{module_name} · {version_label}"),
+            module_id: module_id.clone(),
+            version_id: version_id.clone(),
+            language,
+            cover_version_id: version_id,
+        });
+    }
+
+    Ok(hits)
+}
+
 /// Write an index's management fields (rename / move /
 /// note, line DF4 gap G4). The three travel together: both
 /// route faces treat an absent field as empty, so every
@@ -5206,6 +5439,57 @@ mod tests {
         delete_version(&mut conn,"formal-a").unwrap();
         assert!(get_version(&conn,"formal-a").unwrap().unwrap().trashed_ms.is_some());
         assert!(get_version(&conn,"formal-b").unwrap().unwrap().trashed_ms.is_none());
+    }
+
+    #[test]
+    fn search_module_model_finds_modules_indexes_and_pages() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "Alpha Deck", "quarterly notes").unwrap();
+        let draft = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let page = append_page(
+            &mut conn,
+            &draft.id,
+            "en",
+            "hash-a",
+            "Budget Overview",
+            "",
+        )
+        .unwrap();
+        // Speaker notes live on the entity's content record.
+        conn.execute(
+            "INSERT INTO module_page_contents(page_id, notes_text)
+             VALUES(?1, 'secret needle words')",
+            params![page.id],
+        )
+        .unwrap();
+        let formal = formalize_version(&mut conn, &draft.id, Increment::Minor).unwrap();
+        create_index(&mut conn, "Alpha Index").unwrap();
+        let base = vec!["en".to_string()];
+
+        // Module by name; the cover is the formal resolution.
+        let hits = search_module_model(&conn, "alpha deck", "en", &base).unwrap();
+        let m = hits.iter().find(|h| h.kind == "module").expect("module hit");
+        assert_eq!(m.id, module.id);
+        assert_eq!(m.cover_version_id, formal.id);
+
+        // Index by name.
+        let hits = search_module_model(&conn, "alpha index", "en", &base).unwrap();
+        assert!(hits.iter().any(|h| h.kind == "index"));
+
+        // Page by title, anchored on its formal version.
+        let hits = search_module_model(&conn, "budget", "en", &base).unwrap();
+        let p = hits.iter().find(|h| h.kind == "page").expect("page hit");
+        assert_eq!(p.module_id, module.id);
+        assert_eq!(p.version_id, formal.id);
+        assert!(p.detail.starts_with("Alpha Deck · v"));
+
+        // Page by speaker notes.
+        let hits = search_module_model(&conn, "needle", "en", &base).unwrap();
+        assert!(hits.iter().any(|h| h.kind == "page"));
+
+        // No match anywhere.
+        assert!(search_module_model(&conn, "zzz", "en", &base).unwrap().is_empty());
     }
 
     #[test]
@@ -8723,6 +9007,21 @@ impl crate::store::Store {
 
     pub fn list_module_indexes(&self) -> Result<Vec<ModuleIndex>, String> {
         list_indexes(&self.conn).map_err(|e| e.to_string())
+    }
+
+    /// The canonical search (line VL): modules, indexes
+    /// and page entities of the canonical model as
+    /// first-class hits. The base-language order is the
+    /// persisted one — the same store the settings card
+    /// writes — and only resolves module covers.
+    pub fn search_module_model(
+        &self,
+        query: &str,
+        requested_language: &str,
+    ) -> Result<Vec<ModuleSearchHit>, String> {
+        let order = self.base_lang_order();
+        search_module_model(&self.conn, query, requested_language, &order)
+            .map_err(|e| e.to_string())
     }
 
     pub fn update_module_index(&self, index_id: &str, name: &str, folder_id: &str, note: &str) -> Result<(), String> {
