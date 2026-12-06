@@ -1068,6 +1068,56 @@ mod publish_scope_route_tests {
     }
 
     #[tokio::test]
+    async fn super_admin_publish_waits_in_his_own_queue_until_he_confirms_it() {
+        // User ruling 2026-12-07 01:38 (line XD): EVERY
+        // publish travels the approval chain — a super
+        // admin's included. His submission enters at the
+        // admin gate (never live at submit time), waits in
+        // his own pending queue, and takes effect only
+        // when he confirms it there himself: the
+        // self-review is a real step, not an auto-pass at
+        // submit time.
+        let cast = fixture("super-self");
+        let Json(value) = submit_showroom(
+            State(cast.st.clone()),
+            headers(&cast.super_tok),
+            Json(ShowroomReq {
+                title: "管理员发布".to_string(),
+                intro: None,
+                source_index_id: None,
+                canon_index_id: Some(cast.index_id.clone()),
+                canon_commit_id: None,
+                published_tag_id: None,
+                pinned_versions: None,
+                folder_id: None,
+                folder_name: None,
+                scope: Some("org_public".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        let id = s(&value, "id");
+        // Not live at submit time — for anyone.
+        assert_eq!(value["state"], "pending_admin");
+        assert!(!list_ids(&cast, Some(&cast.outsider_tok), Some("live"))
+            .await
+            .contains(&id));
+        assert!(!list_ids(&cast, None, Some("live")).await.contains(&id));
+        // It waits in the super's own pending queue.
+        assert!(list_ids(&cast, Some(&cast.super_tok), Some("pending"))
+            .await
+            .contains(&id));
+        // His own confirmation at the admin gate is the
+        // step that publishes it — to the whole
+        // organization, guests included (org_public).
+        review(&cast, &cast.super_tok, &id, "live", "").await.unwrap();
+        assert!(list_ids(&cast, Some(&cast.outsider_tok), Some("live"))
+            .await
+            .contains(&id));
+        assert!(list_ids(&cast, None, Some("live")).await.contains(&id));
+    }
+
+    #[tokio::test]
     async fn rejected_publish_stays_with_the_submitter_and_the_reviewer() {
         let cast = fixture("reject");
         let item = submit(&cast, "dept").await;
