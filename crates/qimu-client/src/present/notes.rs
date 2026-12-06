@@ -406,6 +406,52 @@ impl App {
         }
     }
 
+    /// Build the 备注视图 payload for the canonical #31
+    /// face's shown language group (line UD, gap G-U7):
+    /// the rows are the face's own page reads, mapped by
+    /// the caller from its CanonicalPage rows — the
+    /// ShowroomPage sequence, the row titles, and each
+    /// row's canonical save base (canon_notes, keyed
+    /// exactly as canon_notes_pages keys a canon-anchored
+    /// deck's). The view's save arm then writes through
+    /// PUT /v1/module-pages/{page_id} (save_present_
+    /// script's canonical arm) with no showroom item and
+    /// no legacy scripts array involved. Builds WITHOUT
+    /// touching the notes slot.
+    pub(crate) fn build_canonical_pages_notes(
+        &self,
+        title: &str,
+        pages: &[ShowroomPage],
+        titles: Vec<String>,
+        canon_notes: std::collections::HashMap<(String, usize), CanonNoteRef>,
+    ) -> SrPresentState {
+        let edits = pages.iter().map(|p| p.note.clone()).collect();
+        SrPresentState {
+            item: json!({ "title": title }),
+            pages: pages.to_vec(),
+            titles,
+            scripts: std::collections::HashMap::new(),
+            edits,
+            editing: None,
+            edit_focus: false,
+            edit_failed: None,
+            note_tracks: std::collections::HashMap::new(),
+            canon_notes,
+            page_press: None,
+            page_drag: None,
+            order_locked: false,
+            script_on: true,
+            saved_once: false,
+            home: self.page,
+            host: NotesHost::Plain,
+            title: title.to_string(),
+            view_key: format!("pages:{title}"),
+            index_id: String::new(),
+            branch: String::new(),
+            view_order: None,
+        }
+    }
+
     /// Build the 备注视图 payload for a wall-context Unit
     /// target (#7c's one picked entry, the #6 wall's one
     /// picked block, a wall's single picked page): the

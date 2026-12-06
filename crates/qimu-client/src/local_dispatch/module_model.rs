@@ -513,7 +513,35 @@ pub(super) fn dispatch(
                     .get_module_record(&version.module_id)?
                     .ok_or_else(|| "模块不存在".to_string())?;
                 let languages = store.list_module_languages(version_id)?;
-                Ok(json!({ "module": module, "version": version, "languages": languages }))
+                // Presentation facts for the #31 version cards
+                // (line UD): per-language page counts and the
+                // version's review mark, read from the same
+                // store under the same lock — the face's card
+                // strip shows both, and neither rides any other
+                // route. A mark read failure omits the mark
+                // (display only), never the version itself.
+                let page_counts: Vec<Value> = languages
+                    .iter()
+                    .map(|l| {
+                        let count = store
+                            .list_module_pages(version_id, &l.language)
+                            .map(|pages| pages.len())
+                            .unwrap_or(0);
+                        json!({ "language": l.language, "page_count": count })
+                    })
+                    .collect();
+                let review_mark = store
+                    .get_review_mark(version_id)
+                    .ok()
+                    .flatten()
+                    .map(|m| json!({ "source": m.source }));
+                Ok(json!({
+                    "module": module,
+                    "version": version,
+                    "languages": languages,
+                    "page_counts": page_counts,
+                    "review_mark": review_mark,
+                }))
             }
             ("GET", ["v1", "module-versions", version_id, "languages"]) => {
                 let store = local.store.lock().unwrap();

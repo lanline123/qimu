@@ -51,6 +51,25 @@ pub fn local_stage_image(
             }
         }
     }
+    // Canonical module versions (line UD, gap G-U7): an id
+    // the legacy tables do not hold may be a module version
+    // id — the same resolution the thumbnail channel's
+    // module_page_thumb performs (version id + group slot,
+    // through the unified language fallback), at stage
+    // resolution: the page entity's canonical content
+    // package rendered whole. A miss here (not a canonical
+    // version here, no resolvable page, no canonical
+    // content) falls through to the legacy fragment path
+    // below, unchanged.
+    if let Some((page_id, _language, _content_hash)) =
+        local.module_version_page(version_id, page, None)
+    {
+        if let Some(bytes) = local.module_page_package_bytes(&page_id) {
+            if let Some(img) = render_stage_image(&bytes, 0, target_px_w) {
+                return Some(img);
+            }
+        }
+    }
     let frag = local.version_fragment(version_id)?;
     render_stage_image(&frag, page, target_px_w)
 }

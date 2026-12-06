@@ -46,6 +46,17 @@ pub(crate) struct CanonicalVersion {
     pub number: Option<String>,
     pub position: i64,
     pub languages: Vec<CanonicalLanguage>,
+    /// Page count per language group, as the version detail
+    /// read carried it (line UD — the version cards show the
+    /// group overview with its counts). Empty until that
+    /// read lands (the versions list itself carries none).
+    pub page_counts: Vec<(String, usize)>,
+    /// The version's review mark source ("machine" /
+    /// "manual"), as the version detail read carried it
+    /// (line UD — the version card's chip). The mark itself
+    /// lives in core's version_review_marks (line SR2-b);
+    /// this is only its display copy.
+    pub review_mark: Option<String>,
 }
 
 impl CanonicalVersion {
@@ -496,7 +507,38 @@ pub(crate) fn canonical_version_from(v: &Value) -> CanonicalVersion {
             .map(str::to_string),
         position: i(v, "position"),
         languages: Vec::new(),
+        page_counts: Vec::new(),
+        review_mark: None,
     }
+}
+
+/// The version detail read's per-language page counts
+/// (line UD): [{language, page_count}] in group order.
+pub(crate) fn canonical_page_counts_from(
+    resp: &Value,
+) -> Vec<(String, usize)> {
+    resp.get("page_counts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            (
+                s(c, "language"),
+                i(c, "page_count").max(0) as usize,
+            )
+        })
+        .collect()
+}
+
+/// The version detail read's review mark (line UD): the
+/// mark's source wording, None when the version carries
+/// no mark.
+pub(crate) fn canonical_review_mark_from(resp: &Value) -> Option<String> {
+    resp.get("review_mark")
+        .and_then(|m| m.get("source"))
+        .and_then(Value::as_str)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
 }
 
 pub(crate) fn canonical_versions_from(resp: &Value) -> Vec<CanonicalVersion> {
@@ -639,6 +681,10 @@ impl App {
                 None,
             ) {
                 v.languages = canonical_languages_from(&lresp);
+                // The version cards' presentation facts ride
+                // the same read (line UD).
+                v.page_counts = canonical_page_counts_from(&lresp);
+                v.review_mark = canonical_review_mark_from(&lresp);
             }
         }
         let trashed = self
@@ -1930,102 +1976,184 @@ impl App {
         ui.add_space(4.0);
         let order: Vec<String> = cu.versions.iter().map(|v| v.id.clone()).collect();
         let selected_id = cu.selected_version.clone().unwrap_or_default();
-        for (idx, v) in cu.versions.iter().enumerate() {
-            let vid = v.id.clone();
-            ui.horizontal(|ui| {
-                // Clipboard mark (line L4): the number is the
-                // version's place in the payload's selection
-                // order (SS7.1) — what you mark is what pastes,
-                // in this order.
-                let mark_pos = cu
-                    .clip_version_selection
-                    .iter()
-                    .position(|x| x == &vid);
-                let mark_label = match mark_pos {
-                    Some(pos) => format!("✓{}", pos + 1),
-                    None => "▢".to_string(),
-                };
-                if ui.button(mark_label).clicked() {
-                    match mark_pos {
-                        Some(pos) => {
-                            cu.clip_version_selection.remove(pos);
-                        }
-                        None => cu.clip_version_selection.push(vid.clone()),
-                    }
-                }
-                let label = if v.id == selected_id {
-                    egui::RichText::new(v.label()).strong()
-                } else {
-                    egui::RichText::new(v.label())
-                };
-                if ui.button(label).clicked() {
-                    acts.push(CanonicalAct::SelectVersion(vid.clone()));
-                }
-                if !v.languages.is_empty() {
-                    let chips = v
-                        .languages
-                        .iter()
-                        .map(|l| l.language.clone())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    ui.label(
-                        egui::RichText::new(chips)
-                            .size(11.0)
-                            .color(egui::Color32::GRAY),
-                    );
-                }
-                if !v.is_formal() {
-                    if ui.button(tr("转正…")).clicked() {
-                        dialog_set = Some(CanonicalDialog::Formalize {
-                            version_id: vid.clone(),
+        // The module's in-use version, for the card mark
+        // (line UD): the same derivation the face's default
+        // selection uses — the greatest active formal
+        // number, else the first version in wall order.
+        let in_use_id = canonical_default_version(&cu.versions);
+        // Version cards (line UD): the wall's versions as
+        // cards again — the number, the language-group
+        // overview with page counts, the review chip and
+        // the in-use mark ride the head; clicking the head
+        // selects the version (the row's label button, in
+        // card form). Every management action keeps the
+        // seat order and the act it always had, in the row
+        // under the facts. Presentation only: no act, no
+        // runner, no route changes here.
+        let prev_spacing = ui.spacing().item_spacing;
+        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+        ui.horizontal_wrapped(|ui| {
+            for (idx, v) in cu.versions.iter().enumerate() {
+                let vid = v.id.clone();
+                let is_selected = vid == selected_id;
+                let is_in_use = in_use_id.as_deref() == Some(vid.as_str());
+                egui::Frame::NONE
+                    .fill(palette_color(PANEL_BG))
+                    .stroke(egui::Stroke::new(
+                        1.5,
+                        if is_selected {
+                            ACCENT
+                        } else {
+                            palette_color(LINE_34)
+                        },
+                    ))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(224.0);
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                let label = if is_selected {
+                                    egui::RichText::new(v.label()).strong()
+                                } else {
+                                    egui::RichText::new(v.label())
+                                };
+                                if ui.selectable_label(is_selected, label).clicked() {
+                                    acts.push(CanonicalAct::SelectVersion(
+                                        vid.clone(),
+                                    ));
+                                }
+                                if is_in_use {
+                                    chip(
+                                        ui,
+                                        tr("在用"),
+                                        egui::Color32::WHITE,
+                                        ACCENT,
+                                    );
+                                }
+                                if let Some(source) = &v.review_mark {
+                                    Self::paint_review_chip(ui, source);
+                                }
+                            });
+                            // Language-group overview: one
+                            // segment per group — the code
+                            // and its page count (the code
+                            // alone until the count read
+                            // lands).
+                            let overview = if v.languages.is_empty() {
+                                tr("无语言组").to_string()
+                            } else {
+                                v.languages
+                                    .iter()
+                                    .map(|l| {
+                                        match v
+                                            .page_counts
+                                            .iter()
+                                            .find(|(lang, _)| {
+                                                lang == &l.language
+                                            })
+                                        {
+                                            Some((_, count)) => format!(
+                                                "{} {count}{}",
+                                                l.language,
+                                                tr("页")
+                                            ),
+                                            None => l.language.clone(),
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            };
+                            ui.label(
+                                egui::RichText::new(overview)
+                                    .size(11.0)
+                                    .color(egui::Color32::GRAY),
+                            );
+                            ui.horizontal(|ui| {
+                                // Clipboard mark (line L4):
+                                // the number is the version's
+                                // place in the payload's
+                                // selection order (SS7.1) —
+                                // what you mark is what
+                                // pastes, in this order.
+                                let mark_pos = cu
+                                    .clip_version_selection
+                                    .iter()
+                                    .position(|x| x == &vid);
+                                let mark_label = match mark_pos {
+                                    Some(pos) => format!("✓{}", pos + 1),
+                                    None => "▢".to_string(),
+                                };
+                                if ui.button(mark_label).clicked() {
+                                    match mark_pos {
+                                        Some(pos) => {
+                                            cu.clip_version_selection.remove(pos);
+                                        }
+                                        None => cu.clip_version_selection
+                                            .push(vid.clone()),
+                                    }
+                                }
+                                if !v.is_formal() {
+                                    if ui.button(tr("转正…")).clicked() {
+                                        dialog_set =
+                                            Some(CanonicalDialog::Formalize {
+                                                version_id: vid.clone(),
+                                            });
+                                    }
+                                }
+                                if ui.button("↑").clicked() && idx > 0 {
+                                    let mut ids = order.clone();
+                                    ids.swap(idx, idx - 1);
+                                    if v.is_formal() {
+                                        dialog_set = Some(CanonicalDialog::Move {
+                                            version_id: vid.clone(),
+                                            target_index: idx - 1,
+                                        });
+                                    } else {
+                                        acts.push(CanonicalAct::MoveVersion {
+                                            version_id: vid.clone(),
+                                            ordered_ids: ids,
+                                            increment: None,
+                                        });
+                                    }
+                                }
+                                if ui.button("↓").clicked() && idx + 1 < order.len() {
+                                    let mut ids = order.clone();
+                                    ids.swap(idx, idx + 1);
+                                    if v.is_formal() {
+                                        dialog_set = Some(CanonicalDialog::Move {
+                                            version_id: vid.clone(),
+                                            target_index: idx + 1,
+                                        });
+                                    } else {
+                                        acts.push(CanonicalAct::MoveVersion {
+                                            version_id: vid.clone(),
+                                            ordered_ids: ids,
+                                            increment: None,
+                                        });
+                                    }
+                                }
+                                if ui.button(tr("合并到…")).clicked() {
+                                    dialog_set = Some(CanonicalDialog::MergePick {
+                                        consumed_id: vid.clone(),
+                                    });
+                                }
+                                if ui.button(tr("复制")).clicked() {
+                                    acts.push(CanonicalAct::CopyVersion {
+                                        source_id: vid.clone(),
+                                    });
+                                }
+                                if ui.button(tr("删除")).clicked() {
+                                    acts.push(CanonicalAct::TrashVersion(
+                                        vid.clone(),
+                                    ));
+                                }
+                            });
                         });
-                    }
-                }
-                if ui.button("↑").clicked() && idx > 0 {
-                    let mut ids = order.clone();
-                    ids.swap(idx, idx - 1);
-                    if v.is_formal() {
-                        dialog_set = Some(CanonicalDialog::Move {
-                            version_id: vid.clone(),
-                            target_index: idx - 1,
-                        });
-                    } else {
-                        acts.push(CanonicalAct::MoveVersion {
-                            version_id: vid.clone(),
-                            ordered_ids: ids,
-                            increment: None,
-                        });
-                    }
-                }
-                if ui.button("↓").clicked() && idx + 1 < order.len() {
-                    let mut ids = order.clone();
-                    ids.swap(idx, idx + 1);
-                    if v.is_formal() {
-                        dialog_set = Some(CanonicalDialog::Move {
-                            version_id: vid.clone(),
-                            target_index: idx + 1,
-                        });
-                    } else {
-                        acts.push(CanonicalAct::MoveVersion {
-                            version_id: vid.clone(),
-                            ordered_ids: ids,
-                            increment: None,
-                        });
-                    }
-                }
-                if ui.button(tr("合并到…")).clicked() {
-                    dialog_set = Some(CanonicalDialog::MergePick {
-                        consumed_id: vid.clone(),
                     });
-                }
-                if ui.button(tr("复制")).clicked() {
-                    acts.push(CanonicalAct::CopyVersion { source_id: vid.clone() });
-                }
-                if ui.button(tr("删除")).clicked() {
-                    acts.push(CanonicalAct::TrashVersion(vid.clone()));
-                }
-            });
-        }
+            }
+        });
+        ui.spacing_mut().item_spacing = prev_spacing;
         if cu.versions.is_empty() {
             ui.label(tr("这个模块还没有版本。"));
         }
@@ -2241,6 +2369,124 @@ impl App {
                 .color(egui::Color32::GRAY),
             );
         }
+        // View entries for the shown group (line UD, gap
+        // G-U7): the views over this version's shown
+        // language group, fed by the face's own page rows.
+        // Thumbnails and the normal view ride the unified
+        // opener's Pages door — the page sequence is the
+        // (version id, group slot) shape those doors eat,
+        // the tiles resolve through the UA channel and the
+        // normal view's stage through the canonical stage
+        // leg (local_stage_image); its notes ride read-only
+        // there, the Pages door's standing posture. The
+        // notes view builds from the same rows with their
+        // canonical save bases, so its edits land through
+        // PUT /v1/module-pages/{id}. Play / presenter
+        // assemble the version's deck through the standing
+        // canonical material export and open on bytes (the
+        // Pages door's own show legs are legacy-only). The
+        // full-screen editor and the #105 light stay
+        // unconnected: both eat legacy version payloads
+        // (rendition / fragment / edit-lock) with no
+        // canonical equivalent — line UD's report carries
+        // the per-view verdicts.
+        {
+            let view_title = format!(
+                "{} · {}",
+                s(&cu.module, "name"),
+                version.label()
+            );
+            let view_pages: Vec<ShowroomPage> = cu
+                .pages
+                .iter()
+                .enumerate()
+                .map(|(slot, p)| ShowroomPage {
+                    version_id: version.id.clone(),
+                    slot,
+                    note: p.notes_text.clone(),
+                })
+                .collect();
+            let has_pages = !view_pages.is_empty();
+            let mut show_mode: Option<DcMode> = None;
+            ui.horizontal(|ui| {
+                ui.label(tr("视图"));
+                let target = BarViewTarget::Pages {
+                    title: view_title.clone(),
+                    pages: view_pages.clone(),
+                };
+                if ui
+                    .add_enabled(has_pages, egui::Button::new(tr("缩略")))
+                    .clicked()
+                {
+                    self.open_view(ui, ViewKind::Thumbnails, &target);
+                }
+                if ui
+                    .add_enabled(has_pages, egui::Button::new(tr("普通")))
+                    .clicked()
+                {
+                    self.open_view(ui, ViewKind::Normal, &target);
+                }
+                if ui
+                    .add_enabled(has_pages, egui::Button::new(tr("备注")))
+                    .clicked()
+                {
+                    let titles: Vec<String> =
+                        cu.pages.iter().map(|p| p.title.clone()).collect();
+                    let mut canon_notes: HashMap<
+                        (String, usize),
+                        CanonNoteRef,
+                    > = HashMap::new();
+                    for (slot, p) in cu.pages.iter().enumerate() {
+                        canon_notes.insert(
+                            (version.id.clone(), slot),
+                            CanonNoteRef {
+                                page_id: p.id.clone(),
+                                content_hash: p.content_hash.clone(),
+                                title: p.title.clone(),
+                                description: p.description.clone(),
+                            },
+                        );
+                    }
+                    let st = self.build_canonical_pages_notes(
+                        &view_title,
+                        &view_pages,
+                        titles,
+                        canon_notes,
+                    );
+                    self.install_notes_slot(st);
+                }
+                if ui
+                    .add_enabled(has_pages, egui::Button::new(tr("播放")))
+                    .clicked()
+                {
+                    show_mode = Some(DcMode::Play);
+                }
+                if ui
+                    .add_enabled(has_pages, egui::Button::new(tr("演示者")))
+                    .clicked()
+                {
+                    show_mode = Some(DcMode::Presenter);
+                }
+            });
+            if let Some(mode) = show_mode {
+                match self.local.as_ref().and_then(|l| {
+                    l.assemble_product_material_deck(
+                        "module_version",
+                        &version.id,
+                    )
+                }) {
+                    Some(Ok((bytes, count))) => {
+                        self.open_deck_views(&view_title, &bytes, count, mode, 0);
+                    }
+                    Some(Err(e)) => {
+                        self.say(format!("{}：{e}", tr("演示失败")));
+                    }
+                    None => {
+                        self.say(tr("本地库未打开，无法演示"));
+                    }
+                }
+            }
+        }
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut cu.new_language)
@@ -2440,79 +2686,183 @@ impl App {
             }
             let refs: Vec<String> =
                 cu.pages.iter().map(|p| p.reference_id.clone()).collect();
-            // Toggle requests from the row closures land
+            // Toggle requests from the brick closures land
             // after the loop (the loop borrows the rows, so
             // the selection cannot mutate inside it).
             let mut ref_toggles: Vec<String> = Vec::new();
-            for (slot, p) in cu.pages.iter().enumerate() {
-                let page = p.clone();
-                ui.horizontal(|ui| {
-                    // Selection toggle (line W): the number
-                    // is the reference's place in the
-                    // click-ordered selection (§7.1); the
-                    // click also activates the row as the
-                    // paste target's card (§3.2).
-                    let sel_pos = cu
-                        .selected_refs
-                        .iter()
-                        .position(|r| r == &page.reference_id);
-                    let toggle_label = match sel_pos {
-                        Some(pos) => format!("✓{}", pos + 1),
-                        None => "▢".to_string(),
-                    };
-                    if ui.button(toggle_label).clicked() {
-                        ref_toggles.push(page.reference_id.clone());
-                    }
-                    ui.label(format!("{}.", slot + 1));
-                    let title = if page.title.is_empty() {
-                        tr("（无标题）").to_string()
-                    } else {
-                        page.title.clone()
-                    };
-                    ui.label(title);
-                    if page.reference_count > 1 {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {} {}",
-                                tr("共享 · 被引用"),
-                                page.reference_count,
-                                tr("处")
+            // Page bricks (line UD): the shown group's pages
+            // as a brick wall again, in the old #31 wall's
+            // own caliber — the shared showroom_columns rule
+            // at the 280 minimum, the flush-top framed thumb
+            // (its image resolves through the UA channel by
+            // group order: version id + slot), the frame
+            // stroke the only border (accent while the
+            // reference stands in the selection). Identity
+            // stays the reference's (§2.2/§2.3): the same
+            // entity twice in the group is two bricks, each
+            // with its own selection place and its own
+            // reorder / remove seats — the brick is a skin
+            // over the standing gestures, never a second
+            // semantics.
+            let page_total = cu.pages.len();
+            let version_id = version.id.clone();
+            let (cols, cell_w) = showroom_columns(ui, 280.0);
+            let inner_w = (cell_w - 4.0).max(120.0);
+            let prev_spacing = ui.spacing().item_spacing;
+            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+            for row_start in (0..page_total).step_by(cols) {
+                let row_end = (row_start + cols).min(page_total);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for slot in row_start..row_end {
+                        let page = cu.pages[slot].clone();
+                        // Selection toggle (line W): the
+                        // number is the reference's place in
+                        // the click-ordered selection
+                        // (§7.1); the click also activates
+                        // the brick as the paste target's
+                        // card (§3.2).
+                        let sel_pos = cu
+                            .selected_refs
+                            .iter()
+                            .position(|r| r == &page.reference_id);
+                        egui::Frame::NONE
+                            .fill(palette_color(PANEL_BG))
+                            .stroke(egui::Stroke::new(
+                                1.5,
+                                if sel_pos.is_some() {
+                                    ACCENT
+                                } else {
+                                    palette_color(LINE_34)
+                                },
                             ))
-                            .size(11.0)
-                            .color(egui::Color32::GRAY),
-                        );
-                    }
-                    if ui.button("↑").clicked() && slot > 0 {
-                        let mut ids = refs.clone();
-                        ids.swap(slot, slot - 1);
-                        acts.push(CanonicalAct::ReorderPages {
-                            version_id: version.id.clone(),
-                            language: cu.pages_language.clone(),
-                            ordered_reference_ids: ids,
-                        });
-                    }
-                    if ui.button("↓").clicked() && slot + 1 < refs.len() {
-                        let mut ids = refs.clone();
-                        ids.swap(slot, slot + 1);
-                        acts.push(CanonicalAct::ReorderPages {
-                            version_id: version.id.clone(),
-                            language: cu.pages_language.clone(),
-                            ordered_reference_ids: ids,
-                        });
-                    }
-                    if ui.button(tr("编辑…")).clicked() {
-                        acts.push(CanonicalAct::OpenPageEditor {
-                            page_id: page.id.clone(),
-                        });
-                    }
-                    if ui.button(tr("移除引用")).clicked() {
-                        acts.push(CanonicalAct::RemoveReference(
-                            page.reference_id.clone(),
-                        ));
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::same(0))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.set_width(inner_w);
+                                    let title = if page.title.is_empty() {
+                                        tr("（无标题）").to_string()
+                                    } else {
+                                        page.title.clone()
+                                    };
+                                    let resp = self.thumb_response_art_framed(
+                                        ui,
+                                        &version_id,
+                                        slot,
+                                        inner_w,
+                                        &format!(
+                                            "{} / {}",
+                                            slot + 1,
+                                            page_total
+                                        ),
+                                        &title,
+                                    );
+                                    if resp.clicked() {
+                                        ref_toggles
+                                            .push(page.reference_id.clone());
+                                    }
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin {
+                                            left: 8,
+                                            right: 8,
+                                            top: 6,
+                                            bottom: 8,
+                                        })
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let toggle_label = match sel_pos {
+                                                    Some(pos) => {
+                                                        format!("✓{}", pos + 1)
+                                                    }
+                                                    None => "▢".to_string(),
+                                                };
+                                                if ui.button(toggle_label).clicked()
+                                                {
+                                                    ref_toggles.push(
+                                                        page.reference_id.clone(),
+                                                    );
+                                                }
+                                                ui.label(format!("{}.", slot + 1));
+                                                ui.add(
+                                                    egui::Label::new(title)
+                                                        .truncate(),
+                                                );
+                                            });
+                                            if page.reference_count > 1 {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} {} {}",
+                                                        tr("共享 · 被引用"),
+                                                        page.reference_count,
+                                                        tr("处")
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(egui::Color32::GRAY),
+                                                );
+                                            }
+                                            ui.horizontal(|ui| {
+                                                if ui.button("↑").clicked()
+                                                    && slot > 0
+                                                {
+                                                    let mut ids = refs.clone();
+                                                    ids.swap(slot, slot - 1);
+                                                    acts.push(
+                                                        CanonicalAct::ReorderPages {
+                                                            version_id: version
+                                                                .id
+                                                                .clone(),
+                                                            language: cu
+                                                                .pages_language
+                                                                .clone(),
+                                                            ordered_reference_ids: ids,
+                                                        },
+                                                    );
+                                                }
+                                                if ui.button("↓").clicked()
+                                                    && slot + 1 < refs.len()
+                                                {
+                                                    let mut ids = refs.clone();
+                                                    ids.swap(slot, slot + 1);
+                                                    acts.push(
+                                                        CanonicalAct::ReorderPages {
+                                                            version_id: version
+                                                                .id
+                                                                .clone(),
+                                                            language: cu
+                                                                .pages_language
+                                                                .clone(),
+                                                            ordered_reference_ids: ids,
+                                                        },
+                                                    );
+                                                }
+                                                if ui.button(tr("编辑…")).clicked() {
+                                                    acts.push(
+                                                        CanonicalAct::OpenPageEditor {
+                                                            page_id: page
+                                                                .id
+                                                                .clone(),
+                                                        },
+                                                    );
+                                                }
+                                                if ui.button(tr("移除引用")).clicked()
+                                                {
+                                                    acts.push(
+                                                        CanonicalAct::RemoveReference(
+                                                            page.reference_id
+                                                                .clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                        });
+                                });
+                            });
                     }
                 });
             }
-            // Apply the row toggles (§7.1 order) and the
+            ui.spacing_mut().item_spacing = prev_spacing;
+            // Apply the brick toggles (§7.1 order) and the
             // target activation that rides each click (§3.2).
             for rid in ref_toggles {
                 cu.toggle_ref_selection(&rid);
@@ -2719,6 +3069,41 @@ mod tests {
     }
 
     #[test]
+    fn version_detail_facts_parse_counts_and_review_mark() {
+        // Line UD: the version detail read carries the
+        // card facts — per-language page counts and the
+        // review mark — beside the language groups.
+        let resp = json!({
+            "version_id": "f1",
+            "languages": [
+                { "id": "lc1", "version_id": "f1", "language": "zh", "page_group_id": "g-zh" },
+                { "id": "lc2", "version_id": "f1", "language": "en", "page_group_id": "g-en" },
+            ],
+            "page_counts": [
+                { "language": "zh", "page_count": 12 },
+                { "language": "en", "page_count": 8 },
+            ],
+            "review_mark": { "source": "machine" },
+        });
+        let counts = canonical_page_counts_from(&resp);
+        assert_eq!(
+            counts,
+            [("zh".to_string(), 12), ("en".to_string(), 8)]
+        );
+        assert_eq!(
+            canonical_review_mark_from(&resp).as_deref(),
+            Some("machine")
+        );
+        // A read without the facts (an older payload shape)
+        // parses to no counts and no mark, never a panic.
+        let bare = json!({ "version_id": "f1", "languages": [] });
+        assert!(canonical_page_counts_from(&bare).is_empty());
+        assert_eq!(canonical_review_mark_from(&bare), None);
+        let unmarked = json!({ "review_mark": null });
+        assert_eq!(canonical_review_mark_from(&unmarked), None);
+    }
+
+    #[test]
     fn languages_attach_per_version_from_detail_payload() {
         let resp = json!({
             "version_id": "f1",
@@ -2846,6 +3231,8 @@ mod tests {
             kind: "draft".to_string(),
             number: None,
             position: 0,
+            page_counts: Vec::new(),
+            review_mark: None,
             languages: vec![
                 CanonicalLanguage {
                     language: "zh".to_string(),
