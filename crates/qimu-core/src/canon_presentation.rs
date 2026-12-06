@@ -18,6 +18,11 @@
 //!   hash) — the exact shape the submission landing consumes,
 //!   so a fetched presentation and a reviewed submission speak
 //!   one language;
+//! - the submission bundle
+//!   (`build_module_index_submission_package`): an index as
+//!   SUBMITTED for review (line XM0) — the same manifest
+//!   vocabulary, but each resolved version travels whole,
+//!   with every language group it owns;
 //! - the landing (`land_canon_presentation`): the relay
 //!   model's core act for received content — copy the bundle
 //!   into THIS store as fresh local canonical objects (new
@@ -156,6 +161,29 @@ fn entry_payload_str(entry_json: &str, key: &str) -> String {
                 .map(|x| x.to_string())
         })
         .unwrap_or_default()
+}
+
+/// Drop the pin-board provenance keys a pins-resolved entry
+/// payload carries (`pinned_version_id` / `pin_commit_id`):
+/// they name THIS store's board and its frozen commit, so a
+/// bundle leaving the store must not carry them — the
+/// receiving side freezes its own board (the same drop
+/// `copy_canon_presentation` performs). Payloads without the
+/// keys (and non-object payloads) ride verbatim.
+fn entry_json_without_pin_provenance(entry_json: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(entry_json) {
+        Ok(mut payload) if payload.is_object() => {
+            let object = payload.as_object_mut().expect("payload checked as object");
+            let dropped = object.remove("pinned_version_id").is_some()
+                | object.remove("pin_commit_id").is_some();
+            if dropped {
+                payload.to_string()
+            } else {
+                entry_json.to_string()
+            }
+        }
+        _ => entry_json.to_string(),
+    }
 }
 
 impl Store {
@@ -411,6 +439,202 @@ impl Store {
             commit: crate::store::CanonSubmissionCommit {
                 branch: "main".to_string(),
                 message: String::new(),
+                entries,
+            },
+            modules,
+            versions,
+        };
+        Ok((manifest, files))
+    }
+
+    /// Build the submission package of one canonical index
+    /// (line XM0): the index as SUBMITTED for review, in the
+    /// same format-2 vocabulary the fetch bundle speaks — the
+    /// exact body `POST /v1/submissions` stages and
+    /// `land_submission` consumes.
+    ///
+    /// The frozen set is the index's pin board when one
+    /// exists, else the caller's commit, else the main branch
+    /// head — read through the same unified resolution chain
+    /// every other consumer shares
+    /// (`read_showroom_canon_entries`: pin board first,
+    /// anchored commit behind it), so the package names
+    /// exactly the versions a publish freeze would freeze.
+    /// The manifest's commit carries the frozen commit's own
+    /// branch and message.
+    ///
+    /// One deliberate difference from the fetch bundle: a
+    /// submission carries each resolved version WHOLE —
+    /// every language group the version owns, in full —
+    /// because the landed index is re-resolved in whatever
+    /// language each later viewer asks for; the fetch
+    /// bundle's presented-language-only groups would strand
+    /// the landed copy in a single language. An empty group
+    /// (a language content with no pages left) carries
+    /// nothing and is skipped; a version left with no group
+    /// at all fails the packaging, as the landing would
+    /// refuse it.
+    ///
+    /// Entries ride as the chain resolved them — policy
+    /// verbatim, so a follow-latest entry stays follow-latest
+    /// and a fixed entry stays fixed on its resolved version
+    /// (the landing's drift check and commit-path slot
+    /// validation consume exactly this shape) — except the
+    /// pin-board provenance keys, which name this store's
+    /// board and are dropped (see
+    /// `entry_json_without_pin_provenance`).
+    ///
+    /// The package is landing-shaped by construction: format
+    /// 2, entries non-empty, every manifest version with at
+    /// least one non-empty language group and no repeated
+    /// language, every page declared by fingerprint + the
+    /// SHA-256 of its bytes, and the file list covering
+    /// precisely the hashes the manifest names. A page with
+    /// no fingerprint or no canonical content record fails
+    /// the whole packaging — a partial package would land an
+    /// index that is not the one the submitter sees.
+    pub fn build_module_index_submission_package(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+    ) -> Result<(CanonSubmissionManifest, Vec<(String, Vec<u8>)>), String> {
+        let index = self
+            .get_module_index(index_id)?
+            .ok_or_else(|| "投稿的索引不存在".to_string())?;
+        // The frozen commit: the pin board's own commit when
+        // a board exists (the board is the standing freeze and
+        // the resolution read prefers it over any commit),
+        // else the caller's commit — validated against the
+        // index — else the main branch head.
+        let pin_set = self.list_module_index_pins(index_id)?;
+        let frozen_commit_id = match &pin_set {
+            Some(set) => Some(set.commit_id.clone()),
+            None => match commit_id {
+                Some(id) => {
+                    let commit = self
+                        .get_module_index_commit(id)?
+                        .ok_or_else(|| "投稿的索引提交不存在".to_string())?;
+                    if commit.index_id != index_id {
+                        return Err("投稿的索引提交不属于该索引".into());
+                    }
+                    Some(id.to_string())
+                }
+                None => self.get_module_index_branch_head(index_id, "main")?,
+            },
+        };
+        let frozen_commit = match &frozen_commit_id {
+            Some(id) => self.get_module_index_commit(id)?,
+            None => None,
+        };
+        let resolved =
+            self.read_showroom_canon_entries(index_id, frozen_commit_id.as_deref(), None)?;
+        if resolved.is_empty() {
+            return Err("投稿的索引没有任何条目".into());
+        }
+        let mut modules: Vec<crate::store::CanonSubmissionModule> = Vec::new();
+        let mut versions: Vec<crate::store::CanonSubmissionVersion> = Vec::new();
+        let mut entries: Vec<crate::store::CanonSubmissionEntry> = Vec::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut file_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut version_built: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in &resolved {
+            let version = self
+                .get_module_version(&entry.version_id)?
+                .ok_or_else(|| "投稿条目无法解析到版本".to_string())?;
+            if version.kind != VersionKind::Formal {
+                return Err("投稿条目解析到的版本不是正式版，不能投稿".into());
+            }
+            let number = version
+                .number
+                .clone()
+                .ok_or_else(|| "投稿条目解析到的正式版没有版本号".to_string())?;
+            if !modules.iter().any(|m| m.id == version.module_id) {
+                let module = self
+                    .get_module_record(&version.module_id)?
+                    .ok_or_else(|| "投稿条目引用的模块不存在".to_string())?;
+                modules.push(crate::store::CanonSubmissionModule {
+                    id: module.id.clone(),
+                    name: module.name.clone(),
+                    description: module.description.clone(),
+                });
+            }
+            let vpos = match versions.iter().position(|v| v.id == entry.version_id) {
+                Some(p) => p,
+                None => {
+                    versions.push(crate::store::CanonSubmissionVersion {
+                        id: entry.version_id.clone(),
+                        module_id: version.module_id.clone(),
+                        number,
+                        created_ms: version.created_ms,
+                        groups: Vec::new(),
+                    });
+                    versions.len() - 1
+                }
+            };
+            if version_built.insert(entry.version_id.clone()) {
+                // The whole version travels: every language
+                // group it owns, each in reference order —
+                // never only the group this read landed in.
+                let mut groups = Vec::new();
+                for content in self.list_module_languages(&entry.version_id)? {
+                    let pages = self.list_module_pages(&entry.version_id, &content.language)?;
+                    if pages.is_empty() {
+                        continue;
+                    }
+                    let mut group_pages = Vec::with_capacity(pages.len());
+                    for page in &pages {
+                        if page.fingerprint.is_empty() {
+                            return Err(format!("投稿页面缺少内容指纹，不能投稿：{}", page.id));
+                        }
+                        let bytes = self
+                            .get_module_page_content(&page.id)?
+                            .ok_or_else(|| format!("投稿页面内容不存在：{}", page.id))?;
+                        let mut h = Sha256::new();
+                        h.update(&bytes);
+                        let content_hash = format!("{:x}", h.finalize());
+                        if file_seen.insert(content_hash.clone()) {
+                            files.push((content_hash.clone(), bytes));
+                        }
+                        group_pages.push(crate::store::CanonSubmissionPage {
+                            fingerprint: page.fingerprint.clone(),
+                            content_hash,
+                            notes_text: page.notes_text.clone(),
+                        });
+                    }
+                    groups.push(crate::store::CanonSubmissionGroup {
+                        language: content.language.clone(),
+                        pages: group_pages,
+                    });
+                }
+                if groups.is_empty() {
+                    return Err(format!(
+                        "投稿条目解析到的版本没有任何页面，不能投稿：{}",
+                        entry.version_id
+                    ));
+                }
+                versions[vpos].groups = groups;
+            }
+            entries.push(crate::store::CanonSubmissionEntry {
+                entry: ModuleIndexEntry {
+                    version_id: entry.version_id.clone(),
+                    language: entry.language.clone(),
+                    policy_json: entry.policy_json.clone(),
+                    entry_json: entry_json_without_pin_provenance(&entry.entry_json),
+                },
+            });
+        }
+        let manifest = CanonSubmissionManifest {
+            format: 2,
+            index_name: index.name.clone(),
+            commit: crate::store::CanonSubmissionCommit {
+                branch: frozen_commit
+                    .as_ref()
+                    .map(|c| c.branch.clone())
+                    .unwrap_or_else(|| "main".to_string()),
+                message: frozen_commit
+                    .as_ref()
+                    .map(|c| c.message.clone())
+                    .unwrap_or_default(),
                 entries,
             },
             modules,
