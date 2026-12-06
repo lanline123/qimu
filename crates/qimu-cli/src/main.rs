@@ -492,23 +492,6 @@ enum ShowroomCommand {
         #[arg(long)]
         state: Option<String>,
     },
-    Submit {
-        #[arg(long)]
-        title: String,
-        #[arg(long)]
-        intro: Option<String>,
-        /// Canonical index id (canon anchor; the legacy
-        /// source_index_id form retired with line I-6).
-        #[arg(long)]
-        index: Option<String>,
-        #[arg(long)]
-        commit: Option<String>,
-    },
-    Review {
-        id: String,
-        #[arg(long)]
-        state: String,
-    },
     Export {
         id: String,
         #[arg(long, default_value = "personal")]
@@ -590,13 +573,18 @@ enum SubmissionsCommand {
     },
     /// 看一份投稿的清单（GET /v1/submissions/{id}/manifest）。
     Get { id: String },
-    /// 建投稿：本地构建投稿包（main 分支发布标签钉版）后
-    /// 一次 POST 提交。--tag 给标签名，缺省最高语义版本。
+    /// 建投稿：本地构建投稿包（module index，canonical
+    /// 组包）后一次 POST 提交。冻结提交缺省钉板优先、
+    /// 无钉板取 main 头，--commit 显式指定（钉板在时仍以
+    /// 钉板为准）。--folder/--scope 随包旅行，落地时服务
+    /// 端按名归夹、按范围定可见。
     Create {
+        /// Module index id（canonical 索引；旧 index＋发布
+        /// 标签的源解析已随 XM3 退役）。
         #[arg(long)]
         index: String,
         #[arg(long)]
-        tag: Option<String>,
+        commit: Option<String>,
         #[arg(long)]
         title: String,
         #[arg(long)]
@@ -605,6 +593,14 @@ enum SubmissionsCommand {
         note: Option<String>,
         #[arg(long)]
         supersedes: Option<String>,
+        /// 落地归夹的文件夹名（服务端按名解析，未命中落
+        /// 未分类）。
+        #[arg(long)]
+        folder: Option<String>,
+        /// 公开范围（org_public / parent_org / dept_sub /
+        /// dept / group:<id>；缺省 org_public）。
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// 通过并落地（super；land_submission 在服务端执行）。
     Land {
@@ -1531,26 +1527,6 @@ fn run() -> Result<i32, String> {
                     let q = state.map(|s| format!("?state={s}")).unwrap_or_default();
                     print(&ctx.call("GET", &format!("/v1/showroom{q}"), None)?)
                 }
-                ShowroomCommand::Submit {
-                    title,
-                    intro,
-                    index,
-                    commit,
-                } => print(&ctx.call(
-                    "POST",
-                    "/v1/showroom",
-                    Some(json!({
-                        "title": title,
-                        "intro": intro,
-                        "canon_index_id": index,
-                        "canon_commit_id": commit,
-                    })),
-                )?),
-                ShowroomCommand::Review { id, state } => print(&ctx.call(
-                    "POST",
-                    &format!("/v1/showroom/{id}/review"),
-                    Some(json!({ "state": state })),
-                )?),
                 ShowroomCommand::Export { id, kind, out } => {
                     let r = ctx.call(
                         "POST",
@@ -1768,15 +1744,17 @@ fn run() -> Result<i32, String> {
                 }
                 SubmissionsCommand::Create {
                     index,
-                    tag,
+                    commit,
                     title,
                     intro,
                     note,
                     supersedes,
+                    folder,
+                    scope,
                 } => {
-                    // 一次构建一次提交：钉版在构建时点解析，无预览漂移窗口。
+                    // 一次构建一次提交：冻结在构建时点解析，无预览漂移窗口。
                     let (manifest, files) =
-                        local::build_submission_package(&cli.library, &index, tag.as_deref())?;
+                        local::build_submission_package(&cli.library, &index, commit.as_deref())?;
                     print(&ctx.call(
                         "POST",
                         "/v1/submissions",
@@ -1786,6 +1764,8 @@ fn run() -> Result<i32, String> {
                             "note": note,
                             "supersedes": supersedes,
                             "source_index_id": index,
+                            "folder_name": folder,
+                            "scope": scope,
                             "manifest": manifest,
                             "files": files,
                         })),

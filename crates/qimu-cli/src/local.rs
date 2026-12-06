@@ -645,30 +645,6 @@ pub enum ShowroomCmd {
     },
     /// 演示条目详情（canon 锚行带 canon_index_id/canon_commit_id）。
     Get { id: String },
-    /// 推送 canonical 索引到本地演示：冻结钉板 + 写 canon 锚
-    /// （与客户端「推送到演示厅」同一 core 序列；同一索引重推
-    /// 即更新原行）。--scope 缺省 org_public（与旧口径一致），
-    /// 公开范围在此选、经审核后生效（裁定 2026-12-06 11:03）。
-    Submit {
-        /// canonical 索引 id（--index，与旧口径同位）。
-        #[arg(long)]
-        index: String,
-        #[arg(long)]
-        title: Option<String>,
-        #[arg(long)]
-        commit: Option<String>,
-        #[arg(long)]
-        folder: Option<String>,
-        #[arg(long)]
-        scope: Option<String>,
-    },
-    Review {
-        id: String,
-        #[arg(long)]
-        state: String,
-        #[arg(long)]
-        note: Option<String>,
-    },
     SetState {
         id: String,
         #[arg(long)]
@@ -1695,7 +1671,6 @@ fn indexes_cmd(ctx: &mut LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, Stri
 }
 
 fn showroom_cmd(ctx: &mut LibCtx, out: &Out, cmd: ShowroomCmd) -> Result<i32, String> {
-    let author = ctx.author().to_string();
     let store = &mut ctx.store;
     match cmd {
         ShowroomCmd::List { state } => {
@@ -1712,60 +1687,6 @@ fn showroom_cmd(ctx: &mut LibCtx, out: &Out, cmd: ShowroomCmd) -> Result<i32, St
                 .get_showroom(&id)?
                 .ok_or_else(|| "演示条目不存在".to_string())?;
             out.data(&val(&item), format!("{} · {}", item.id, item.title));
-        }
-        ShowroomCmd::Submit {
-            index,
-            title,
-            commit,
-            folder,
-            scope,
-        } => {
-            // 与客户端「推送到演示厅」同一 core 序列（线 SR1/SR3）：
-            // 冻结钉板 → 按 canon 锚找既有行 → 更新锚或新建行。
-            // 同一索引重推即更新原行（不建重复行）。
-            let idx = store
-                .get_module_index(&index)?
-                .ok_or_else(|| "索引不存在".to_string())?;
-            let commit_id = match commit {
-                Some(c) => c,
-                None => store
-                    .get_module_index_branch_head(&index, "main")?
-                    .ok_or_else(|| "索引尚无提交，无法推送到演示".to_string())?,
-            };
-            let title = title.unwrap_or_else(|| idx.name.clone());
-            let scope = match scope {
-                Some(s) => store.validate_showroom_scope(&s, &ctx.owner.id)?,
-                None => qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
-            };
-            store.set_module_index_pins(&index, &commit_id)?;
-            let existing = store
-                .list_showroom(None)?
-                .into_iter()
-                .find(|it| it.canon_index_id.as_deref() == Some(index.as_str()));
-            let item = match existing {
-                Some(rec) => {
-                    store.update_showroom_canon_anchor(&rec.id, &title, &commit_id)?;
-                    store.get_showroom(&rec.id)?.unwrap_or(rec)
-                }
-                None => store.insert_showroom_canonical(
-                    &title,
-                    "",
-                    &index,
-                    &commit_id,
-                    &author,
-                    "live",
-                    folder.as_deref(),
-                    &scope,
-                )?,
-            };
-            out.data(
-                &val(&item),
-                format!("已推送到本地演示 {} · {}", item.id, item.title),
-            );
-        }
-        ShowroomCmd::Review { id, state, note } => {
-            store.review_showroom(&id, &state, note.as_deref().unwrap_or(""), &author)?;
-            out.ok("审核状态已更新");
         }
         ShowroomCmd::SetState { id, state } => {
             store.set_showroom_state(&id, &state)?;
@@ -2569,61 +2490,27 @@ pub fn land_product_snapshot(
 
 // ---------------- 二期：投稿包构建 ----------------
 
-/// 投稿包构建（`qimu submissions create` 调用）：与客户端
-/// local_store::build_submission_package 同一 core 序列——
-/// main 分支的发布标签（--tag 给标签名；缺省取最高语义版本
-/// 的 main 标签）→ 提交 → 每条目按当前解析钉版（钉版在构建
-/// 时点解析，一次构建一次提交，无预览漂移窗口；版本须与
-/// 条目形态一致且 status 为 normal）→ 解析结果交
-/// `Store::build_canon_submission_package` 组 format 2
-/// canonical 清单（line SR3-a 清单重构）。返回 (manifest, files)。
+/// 投稿包构建（`qimu submissions create` 调用）：源是本机库
+/// 的 module index（canonical），组包走 core 的
+/// `Store::build_module_index_submission_package`（line
+/// XM0，与客户端投稿对话框同一条组包路）——冻结提交的选
+/// 法沿统一口径：钉板优先、无钉板用调用方给的 commit、再
+/// 无取 main 头；条目走统一解析链，每个解析版本整版全语
+/// 言组入包，产 format 2 清单＋按 content_hash 的文件集
+/// （哈希→base64 的线形在本函数转）。返回 (manifest, files)。
+/// 旧 index 家族源解析（get_index/list_tags/get_commit/
+/// resolve_entry_version → 旧 build_canon_submission_package）
+/// 随 line XM3 退役（XL 点名项 3 结案）；投稿命令长期保留
+/// （D9），组包恒 format 2、落地侧拒收非 2 的实证不变。
 pub fn build_submission_package(
     library: &Option<String>,
     index_id: &str,
-    tag_name: Option<&str>,
+    commit_id: Option<&str>,
 ) -> Result<(Value, Value), String> {
     let ctx = LibCtx::open(library)?;
-    let store = &ctx.store;
-    let index = store.get_index(index_id)?;
-    let mut tags: Vec<_> = store
-        .list_tags(index_id)?
-        .into_iter()
-        .filter(|t| t.branch == "main")
-        .collect();
-    let tag = match tag_name {
-        Some(name) => tags
-            .iter()
-            .find(|t| t.name == name)
-            .cloned()
-            .ok_or_else(|| format!("标签不存在：{name}"))?,
-        None => {
-            tags.sort_by(|a, b| {
-                qimu_core::semver::SemVer::parse(&b.name)
-                    .ok()
-                    .cmp(&qimu_core::semver::SemVer::parse(&a.name).ok())
-            });
-            tags.into_iter()
-                .next()
-                .ok_or_else(|| "主分支尚无发布标签".to_string())?
-        }
-    };
-    let commit = store.get_commit(&tag.commit_id)?;
-    let mut resolutions: Vec<(qimu_core::model::IndexEntry, qimu_core::store::VersionRec)> =
-        Vec::new();
-    for e in &commit.entries {
-        let version = store
-            .resolve_entry_version(e)?
-            .ok_or_else(|| "有条目暂无可用版本，无法投稿".to_string())?;
-        if version.rendition_id != e.rendition_id.0 {
-            return Err("条目解析与发布版本不匹配".into());
-        }
-        if version.status != "normal" {
-            return Err("投稿摘要中的内容块版本已失效，请重新发布后再提交".into());
-        }
-        resolutions.push((e.clone(), version));
-    }
-    let (manifest, files) =
-        store.build_canon_submission_package(&index.name, &commit.message, &resolutions)?;
+    let (manifest, files) = ctx
+        .store
+        .build_module_index_submission_package(index_id, commit_id)?;
     let files = files
         .into_iter()
         .map(|(hash, bytes)| {
