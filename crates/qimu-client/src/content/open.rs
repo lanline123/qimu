@@ -33,7 +33,6 @@ impl App {
         if !push {
             if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
                 w.selected = Some(unit_id.to_string());
-                w.empty_selected = None;
             }
         }
         // Canonical face (phase-4 line D): #31 opens canonical
@@ -123,7 +122,6 @@ impl App {
         self.content.stack.pop_to(0);
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
             w.selected = None;
-            w.empty_selected = None;
         }
     }
 

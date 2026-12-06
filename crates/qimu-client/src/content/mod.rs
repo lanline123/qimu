@@ -19,7 +19,6 @@ mod meta;
 mod open;
 mod create;
 mod wall;
-mod paste;
 mod cache;
 
 // 对外再导出：与拆分前平文件的根可见面逐项相等。

@@ -316,7 +316,6 @@ impl App {
                 if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
                     w.selected = Some(unit_id.clone());
                     w.multi.clear();
-                    w.empty_selected = None;
                     w.scroll_to_unit = Some(unit_id);
                 }
             }

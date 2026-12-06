@@ -87,28 +87,6 @@ pub(super) struct ModuleVersionDrag {
 }
 
 
-/// Drag-and-drop payload for a #31 page wall card dragged out
-/// to the sidebar folder tree (user ruling 2026-12-02): the
-/// block and shown version the press started in, and the page
-/// entity being carried. Set when the wall's long-press drag
-/// arms (the PagePress in `App::unit_thumbs_ui`) and consumed
-/// by the folder tree, exactly the CardDrag division of labour
-/// — a separate payload type from CardDrag, whose ids name
-/// whole blocks, so a page drag and a block drag can never
-/// read each other. `slot` is the display slot the press
-/// started on; it addresses the shown version's sequence at
-/// press time and is only used for the source frame's
-/// selection fix-up after the move (the move itself names
-/// the page by entity id).
-#[derive(Clone)]
-pub(super) struct PageFolderDrag {
-    pub(super) unit_id: String,
-    pub(super) version_id: String,
-    pub(super) page_id: String,
-    pub(super) slot: usize,
-}
-
-
 /// One in-progress press on an index overview card, tracked
 /// by `App::index_overview` — the CardPress pattern on the
 /// shared LongPressGate: the press must rest for

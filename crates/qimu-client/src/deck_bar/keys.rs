@@ -408,35 +408,13 @@ impl App {
             }
             return;
         }
-        // #31 page selection takes the key the same way: the
-        // pages leave the shown working version — and with a
-        // published selection the key explains, but never
-        // falls through to the block-level targets behind it.
-        let (page_targets, page_shown, page_editable) = self.unit_page_bar_ctx();
-        if !page_targets.is_empty() {
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
-            if page_editable {
-                let (uid, vid) = match self.content.stack.top() {
-                    ContentFrame::Unit(st) => (
-                        st.unit_id.clone(),
-                        page_shown
-                            .as_ref()
-                            .map(|v| s(v, "id"))
-                            .unwrap_or_default(),
-                    ),
-                    _ => (String::new(), String::new()),
-                };
-                if self.clip_delete_working_pages(&uid, &vid, &page_targets) {
-                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        st.page_anchor = None;
-                        st.page_sel.clear();
-                    }
-                }
-            } else {
-                self.say("已发布版本的页面不能删除（请在草稿中操作）");
-            }
-            return;
-        }
+        // (The legacy #31 page arm below the canonical one —
+        // clip_delete_working_pages over the shown version —
+        // retired with the legacy clipboard domain, line R4:
+        // its target set read the old rendition payload,
+        // which the canonical detail payload no longer
+        // carries, so the arm had been inert on every live
+        // frame; canonical page deletion is the arm above.)
         let targets = self.deckbar_delete_targets();
         if targets.is_empty() {
             return;
@@ -601,8 +579,11 @@ impl App {
         self.do_redo();
     }
 
-    /// Keyboard Ctrl+V → the PPT paste dispatch (paste plan
-    /// §2.4). Gates are `undo_key`'s three verbatim, plus the
+    /// Keyboard Ctrl+V → the paste dispatch (paste plan
+    /// §2.4; since line R4 the dispatch is the canonical
+    /// faces' service paste above plus the external / file
+    /// channels below). Gates are `undo_key`'s three
+    /// verbatim, plus the
     /// paste-specific ones the plan names:
     /// - a plain Ctrl+V press, first press only (repeats
     ///   ignored), no Shift/Alt (and no `command` exclusion —
@@ -687,30 +668,58 @@ impl App {
             self.canonical_service_paste();
             return;
         }
-        paste_log("paste_key", "pressed; all guards clear -> paste_dispatch");
+        // Line R4: the fragment dispatch (paste_dispatch)
+        // retired with the legacy clipboard domain (ruling
+        // D3). What remains for the faces that reach here is
+        // the external channel and the Explorer file
+        // channel, routed by the same user32 evidence the
+        // unified arbitration routed on: host slides -> the
+        // external dispatch; deck files -> the shared file
+        // landing table; anything else has no landing here
+        // (the unified clipboard's payloads belong to the
+        // canonical faces, which divert above).
+        paste_log("paste_key", "pressed; all guards clear -> external/file routing");
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
-        self.paste_dispatch();
+        let Some(landing) = self.paste_landing() else {
+            return;
+        };
+        let bridge = qimu_bridge::platform_bridge();
+        let probe = bridge.clipboard_probe();
+        if probe_has_host_slides(&probe) {
+            paste_log("paste_key", "host slide evidence -> external dispatch");
+            self.paste_dispatch_external();
+            return;
+        }
+        if probe.has_files {
+            let files = bridge.read_clipboard_files();
+            if files.iter().any(|f| {
+                f.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
+            }) {
+                paste_log("paste_key", "deck files -> file landing table");
+                self.paste_files_landing(landing, files);
+                return;
+            }
+        }
+        self.say_clip_miss(&ClipMiss::InAppEmpty);
     }
 
-    /// Keyboard Ctrl+X → register a deferred cut over
-    /// the #31 page selection (phase 2): the fragment is
-    /// stored and the PendingCut record stands; the
-    /// source pages do not move until a paste consumes
-    /// the record (phase 3). Any shown version may be the
-    /// source (internalclip fix 2026-12-02 — the record
-    /// names a published version as-is and the landings
-    /// resolve its endpoint to the working draft). With
-    /// no page selection the chord falls through to the
-    /// #30 wall's block selection (the same fix): the
-    /// keyboard twin of the bar's wall cut button, same
-    /// clip_copy_units immediate-trash semantics and the
-    /// same post-success multi clear. With neither, the
-    /// chord does nothing and is not consumed. The gates
-    /// are paste_key's: first press only with repeats
-    /// ignored, no widget focus (a focused TextEdit keeps
-    /// Ctrl+X for its own text), no modal dialog,
-    /// follow-up prompt or pick in flight. On a hit the
-    /// press is consumed.
+    /// Keyboard Ctrl+X → cut the canonical #31 face's
+    /// page selection into the unified clipboard (spec
+    /// §4): the selection registers as a Cut payload and
+    /// the source references leave only when a paste
+    /// consumes them. (The legacy fragment deferred cut
+    /// and the #30 wall block fall-through retired with
+    /// the legacy clipboard domain, phase 6 line R4,
+    /// ruling D3: every live Unit frame is canonical, and
+    /// the wall's selection belongs to the canonical
+    /// workspace, whose operations are in-face.) With no
+    /// canonical selection the chord does nothing and is
+    /// not consumed. The gates are paste_key's: first
+    /// press only with repeats ignored, no widget focus
+    /// (a focused TextEdit keeps Ctrl+X for its own text),
+    /// no modal dialog, follow-up prompt or pick in
+    /// flight. On a hit the press is consumed.
     pub(crate) fn cut_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -759,54 +768,18 @@ impl App {
             ));
             return;
         }
-        let (targets, shown, _) = self.unit_page_bar_ctx();
-        if targets.is_empty() {
-            // #30 wall block selection (internalclip fix
-            // 2026-12-02): the bar button's wall arm, keyed —
-            // same store-then-trash call, and on success the
-            // same multi clear the button performs on the
-            // Wall frame (the anchor selection is the
-            // button's to leave standing too).
-            let wall = self.wall_bar_targets();
-            if wall.is_empty() {
-                return;
-            }
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
-            if self.clip_copy_units(&wall, true) {
-                if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
-                    w.multi.clear();
-                }
-            }
-            return;
-        }
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
-        let prep = match self.content.stack.top() {
-            ContentFrame::Unit(st) => Some((
-                st.unit_id.clone(),
-                shown.as_ref().map(|v| s(v, "id")).unwrap_or_default(),
-            )),
-            _ => None,
-        };
-        if let Some((uid, vid)) = prep {
-            if !uid.is_empty() && !vid.is_empty() {
-                self.clip_register_pending_cut(&uid, &vid, &targets);
-            }
-        }
+        // No canonical selection: the chord does nothing
+        // and is not consumed (the legacy fall-throughs
+        // retired with the domain, see the doc above).
     }
 
-    /// Keyboard Ctrl+C → copy the #31 page selection to
-    /// the PPT clipboard (phase 2): the keyboard twin of
-    /// the bar's copy button for page selections — any
-    /// version serves, copying out of a published
-    /// snapshot is a read. The store inside retires any
-    /// standing pending cut (clip_store's rule: a fresh
-    /// copy replaces the clipboard, so the cut record
-    /// describing the old fragment retires with it).
-    /// Gates and consumption are cut_key's. With no page
-    /// selection the chord falls through to the #30
-    /// wall's block selection (internalclip fix
-    /// 2026-12-02), the bar button's wall copy keyed —
-    /// no selection state changes on a copy.
+    /// Keyboard Ctrl+C → copy the canonical #31 face's
+    /// page selection into the unified clipboard (spec
+    /// §4): the selection registers as a Copy payload.
+    /// (The legacy fragment copy and the #30 wall block
+    /// fall-through retired with the legacy clipboard
+    /// domain, phase 6 line R4, ruling D3 — see cut_key.)
+    /// Gates and consumption are cut_key's.
     pub(crate) fn copy_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -852,31 +825,9 @@ impl App {
             self.say(format!("已复制 {count} 页"));
             return;
         }
-        let (targets, shown, _) = self.unit_page_bar_ctx();
-        if targets.is_empty() {
-            // #30 wall block selection (internalclip fix
-            // 2026-12-02): the bar button's wall copy arm,
-            // keyed — same clip_copy_units call.
-            let wall = self.wall_bar_targets();
-            if wall.is_empty() {
-                return;
-            }
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
-            self.clip_copy_units(&wall, false);
-            return;
-        }
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
-        let prep = match (self.content.stack.top(), &shown) {
-            (ContentFrame::Unit(st), Some(shown)) => Some((
-                st.unit_id.clone(),
-                s(shown, "id"),
-                self.unit_name(&st.unit_id),
-            )),
-            _ => None,
-        };
-        if let Some((uid, vid, source)) = prep {
-            self.clip_copy_pages(&uid, &vid, &targets, &source);
-        }
+        // No canonical selection: the chord does nothing
+        // and is not consumed (the legacy fall-throughs
+        // retired with the domain, see cut_key).
     }
 
     /// Whether an in-progress pointer/keyboard interaction owns
@@ -904,13 +855,9 @@ impl App {
                 return true;
             }
         }
-        // A pinned paste seam on the content wall retires with
-        // this same press in the render pass (paste plan §2.2).
-        if let ContentFrame::Wall(st) = self.content.stack.top() {
-            if st.pinned_seam.is_some() {
-                return true;
-            }
-        }
+        // (The content wall's pinned paste seam owned Esc
+        // here too until it retired with the legacy
+        // clipboard domain, line R4.)
         // A pinned insertion seam on the index detail's entry
         // wall retires with this same press in the render pass
         // (B line — the content wall's rule above, carried to

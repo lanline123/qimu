@@ -124,40 +124,20 @@ impl App {
             Some(Overlay::PageEdit(pe)) => (true, pe.dirty()),
             _ => (false, false),
         };
-        // PPT clipboard snapshot: the content wall's selection
-        // drives copy / cut / combine / ungroup and the
-        // clear-selection slot, the clipboard's own content
-        // drives the two pastes. (The wall once had its own
-        // selection strip; the 2026-11-25 consolidation ruling
-        // removed it — this group is the one entry point.) The
-        // wall target set: the ctrl-click multi set when
-        // non-empty, else the anchor selection as a one-block
-        // set. Copy targets, in order: the wall selection, the
-        // open deck, a plaza-selected deck
-        // (prototype: 演示厅复制选中整套稿的全部页).
-        let (wall_targets, wall_multi): (Vec<String>, Vec<String>) = if self.page == Page::Content {
+        // The content wall's multi-selection set — the
+        // count, clear-selection and delete slots below read
+        // it. (The bar's legacy clipboard slots that acted on
+        // the wall's full target set — copy / cut / combine /
+        // ungroup — retired with the legacy clipboard domain,
+        // phase 6 line R4, ruling D3; the canonical wall's own
+        // operations are in-face.)
+        let wall_multi: Vec<String> = if self.page == Page::Content {
             match self.content.stack.top() {
-                ContentFrame::Wall(w) => {
-                    let targets = if !w.multi.is_empty() {
-                        w.multi.clone()
-                    } else if let Some(sel) = &w.selected {
-                        vec![sel.clone()]
-                    } else {
-                        Vec::new()
-                    };
-                    (targets, w.multi.clone())
-                }
-                ContentFrame::Unit(st) => {
-                    let targets = if st.unit_id.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![st.unit_id.clone()]
-                    };
-                    (targets, Vec::new())
-                }
+                ContentFrame::Wall(w) => w.multi.clone(),
+                _ => Vec::new(),
             }
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
         // Index-detail entry selection (user ruling
         // 2026-11-27): while the index detail is the open
@@ -174,24 +154,11 @@ impl App {
         // legacy index detail; the canonical face's entry
         // operations are in-face, so this set stands empty.
         let entry_targets: Vec<usize> = Vec::new();
-        // #31 page selection (the detail's two page faces —
-        // the page wall and the version wall's working
-        // card): while a unit detail is the open frame, its
-        // page multi-selection is a deck-bar target set of
-        // its own. Copy takes the SHOWN version's pages (the
-        // page wall's working ?? latest); DELETE still
-        // requires that version to be a draft / working one
-        // (unit_page_cut_ok below), while CUT registration
-        // accepts any shown version since the internalclip
-        // fix (2026-12-02): the record names the version
-        // as-is and every landing resolves the move's
-        // source endpoint to the working draft first, so a
-        // published version's pages move for real without
-        // the sealed snapshot ever being rewritten.
-        let (unit_page_targets, unit_page_shown, unit_page_editable) =
-            self.unit_page_bar_ctx();
-        let unit_page_cut_ok = !unit_page_targets.is_empty() && unit_page_editable;
-        let unit_page_cut_reg_ok = !unit_page_targets.is_empty();
+        // (The #31 page target set that fed the bar's copy /
+        // cut / page-delete slots retired with the legacy
+        // clipboard domain, line R4 — see the wall set note
+        // above; the canonical face's page operations are
+        // in-face.)
         // The two walls that gained the shared selection
         // model (user ruling 2026-11-30): the index
         // overview's and the showroom wall's multi sets —
@@ -205,39 +172,9 @@ impl App {
         } else {
             Vec::new()
         };
-        // The two pastes light when a paste gesture could
-        // land (clipboard arbitration, user ruling
-        // 2026-12-02 14:42 — superseding the dual-channel
-        // separation's internal-only light): a standing
-        // in-app fragment, OR host slides standing on the
-        // system clipboard per the throttled user32
-        // format/owner probe (clip_probe_external — the
-        // same evidence paste_route routes on, cached for
-        // a second, and consulted only while no fragment
-        // stands). No COM probe feeds this judgment: the
-        // retired rule COM-attached to the host every few
-        // seconds just to light two buttons, stalling the
-        // bar's render whenever the host was busy, and it
-        // stays retired — the probe is user32 reads only.
-        let has_clip = self.ppt_clip.is_some() || self.clip_probe_external();
-        let can_combine = wall_multi.len() >= 2;
-        // 解除组合 target: exactly one effective wall target
-        // (the multi set, or the anchor selection as a one-block
-        // set — the same target set copy/cut act on) whose
-        // current version runs to more than one page. A
-        // multi-selection of two or more, a single-page block,
-        // or a block with no readable version all grey it.
-        let ungroup_target: Option<String> = if matches!(self.content.stack.top(), ContentFrame::Wall(_))
-            && wall_targets.len() == 1
-        {
-            let uid = wall_targets[0].clone();
-            match self.unit_latest_page_count(&uid) {
-                Some(n) if n > 1 => Some(uid),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        // (The paste-light probe, the combine gate and the
+        // ungroup target that fed the bar's clipboard slots
+        // retired with those slots, line R4.)
         let plaza_item: Option<Value> =
             if self.page == Page::Showroom
                 && (self.showroom.zone == "org" || self.showroom.zone == "all")
@@ -265,7 +202,6 @@ impl App {
             )),
             _ => plaza_item.clone().map(|it| (it, None)),
         };
-        let copy_deck: Option<Value> = item.clone().or(plaza_item);
         // sdShare target (user ruling 2026-11-30): a page
         // with a current whole object shares the whole when
         // nothing is selected and only the selection when
@@ -1004,235 +940,16 @@ impl App {
             }
         }
         // The selection / PPT-clipboard group (2026-11-25
-        // consolidation ruling): the content wall's own
-        // selection strip is gone — this group is the only
-        // entry for clear-selection, delete, the two
-        // combines, ungroup, cut / copy and the two pastes,
-        // all calling the same clip_* methods the strip
-        // called. (The selection count itself moved to the
-        // bar's left end, beside the page-number chip —
-        // user ruling 2026-11-30; see page_footer.)
-        // Availability follows the prototype's syncBarState
-        // table, adapted to the
-        // client's clipboard: the pastes light while the
-        // in-app clipboard holds pages (see has_clip above),
-        // copy lights on any copy
-        // target (it does not follow a group grey-out), cut
-        // is wall-only (a showroom deck is not your source),
-        // the combines need a wall multi-selection of two or
-        // more, ungroup needs exactly one multi-page target.
-        // Cut and the combines clear the multi set afterwards.
-        // The bar lays out right-to-left, so the slots are
-        // added in reverse of their reading order — read
-        // visually (left to right) the group is: 清空选择 ·
-        // 删除 · 组合为模块 · 组合为索引 · 解除组合 ·
-        // 剪切 · 复制 · 整组成块 · 逐页成块.
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::PasteSplit,
-                "逐页成块：剪贴板每页各成一个模块",
-                has_clip,
-                false,
-                true,
-            )
-            .clicked()
-        {
-            // Paste log (pastefix2b): the click itself, with
-            // the surface and the light-up source. This is
-            // the line whose ABSENCE in a reproduction
-            // proves the press never reached this handler —
-            // an overlay ate it, or the press turned into a
-            // drag before release — read against clip_paste's
-            // own entry line, which follows immediately.
-            paste_log(
-                "button",
-                &format!(
-                    "PasteSplit clicked page={} frame={} has_clip={has_clip} src={}",
-                    self.page.label(),
-                    self.paste_click_frame(),
-                    if self.ppt_clip.is_some() { "in-app" } else { "host" },
-                ),
-            );
-            self.clip_paste(true);
-        }
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::PasteGroup,
-                "整组成块：剪贴板各页合为一个多页组块",
-                has_clip,
-                false,
-                true,
-            )
-            .clicked()
-        {
-            // Paste log (pastefix2b): same seat as the
-            // PasteSplit click line above.
-            paste_log(
-                "button",
-                &format!(
-                    "PasteGroup clicked page={} frame={} has_clip={has_clip} src={}",
-                    self.page.label(),
-                    self.paste_click_frame(),
-                    if self.ppt_clip.is_some() { "in-app" } else { "host" },
-                ),
-            );
-            self.clip_paste(false);
-        }
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::CopyPpt,
-                "复制到 PPT 剪贴板",
-                !wall_targets.is_empty()
-                    || copy_deck.is_some()
-                    || !entry_targets.is_empty()
-                    || !unit_page_targets.is_empty(),
-                false,
-                true,
-            )
-            .clicked()
-        {
-            if !unit_page_targets.is_empty() {
-                // #31 page copy: the shown version's picked
-                // pages land on the clipboard. Any version
-                // serves — copying OUT of a published
-                // snapshot is a read; draft governance is
-                // untouched.
-                if let Some(shown) = &unit_page_shown {
-                    let vid = s(shown, "id");
-                    let (uid, source) = match self.content.stack.top() {
-                        ContentFrame::Unit(st) => {
-                            (st.unit_id.clone(), self.unit_name(&st.unit_id))
-                        }
-                        _ => (String::new(), String::new()),
-                    };
-                    self.clip_copy_pages(&uid, &vid, &unit_page_targets, &source);
-                }
-            } else if !wall_targets.is_empty() {
-                self.clip_copy_units(&wall_targets, false);
-            } else if let Some(deck) = &copy_deck {
-                self.clip_copy_deck(deck);
-            }
-        }
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::Cut,
-                "剪切到 PPT 剪贴板",
-                !wall_targets.is_empty() || !entry_targets.is_empty() || unit_page_cut_reg_ok,
-                false,
-                true,
-            )
-            .clicked()
-        {
-            if !unit_page_targets.is_empty() {
-                // #31 page cut: REGISTERS the deferred cut
-                // and stores the fragment; the pages stay
-                // where they are (ghost-washed on both page
-                // faces) and the selection stands — the move
-                // itself lands when a paste consumes the
-                // record (phase 3). Any shown version may be
-                // the source since the internalclip fix
-                // (2026-12-02): for a published version the
-                // record names it as-is, and every landing
-                // resolves the move's source endpoint to its
-                // working draft first (move_editable_endpoint
-                // seeds it) — the sealed snapshot itself is
-                // never rewritten; its pages leave through
-                // the draft.
-                let (uid, vid) = match self.content.stack.top() {
-                    ContentFrame::Unit(st) => (
-                        st.unit_id.clone(),
-                        unit_page_shown
-                            .as_ref()
-                            .map(|v| s(v, "id"))
-                            .unwrap_or_default(),
-                    ),
-                    _ => (String::new(), String::new()),
-                };
-                self.clip_register_pending_cut(&uid, &vid, &unit_page_targets);
-            } else if self.clip_copy_units(&wall_targets, true) {
-                // Same #406 class as the delete arms: cutting
-                // the open block out from under its light flags
-                // the frame closed — take the light down first
-                // so the flag is consumed next frame.
-                if matches!(self.content.stack.top(), ContentFrame::Unit(_)) {
-                    self.overlays
-                        .retain(|o| !matches!(o, Overlay::Light(_)));
-                }
-                match self.content.stack.top_mut() {
-                    ContentFrame::Wall(w) => {
-                        w.multi.clear();
-                    }
-                    ContentFrame::Unit(st) => {
-                        st.closed = true;
-                    }
-                }
-            }
-        }
-        // 解除组合 — the inverse of 组合为模块, sitting
-        // right beside the two combine slots: the one
-        // selected multi-page block is split back into
-        // single-page blocks in its own folder and the
-        // original goes to the recycle bin (App::clip_ungroup_unit).
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::Split,
-                "解除组合：将多页模块拆为单页块",
-                ungroup_target.is_some(),
-                false,
-                true,
-            )
-            .clicked()
-        {
-            if let Some(uid) = ungroup_target.clone() {
-                if self.clip_ungroup_unit(&uid) {
-                    if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
-                        w.multi.clear();
-                        if w.selected.as_deref() == Some(uid.as_str()) {
-                            w.selected = None;
-                        }
-                    }
-                }
-            }
-        }
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::NewIndex,
-                "组合为索引：将选中的多个模块组合为一个新索引",
-                can_combine,
-                false,
-                true,
-            )
-            .clicked()
-        {
-            if self.clip_combine_index(&wall_multi) {
-                if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
-                    w.multi.clear();
-                }
-            }
-        }
-        if ChromeIcons
-            .tool(
-                ui,
-                ChromeIcon::Combine,
-                "组合为模块：将选中的多个模块组合为一个新模块",
-                can_combine,
-                false,
-                true,
-            )
-            .clicked()
-        {
-            if self.clip_combine_units(&wall_multi) {
-                if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
-                    w.multi.clear();
-                }
-            }
-        }
+        // consolidation ruling) once held the bar's entries
+        // for the two pastes, copy, cut, the two combines
+        // and ungroup — all of them clip_* methods of the
+        // legacy clipboard domain. They retired with that
+        // domain (phase 6 line R4, ruling D3; the R9
+        // BlockPublish precedent): the surfaces they acted
+        // on are canonical now, and the canonical faces run
+        // their copy / cut / paste through the unified
+        // clipboard in-face. What remains of the group is
+        // 清空选择 and 删除 below.
         // sdDel — wired on every page (user ruling 2026-11-25):
         // whatever object the current context has selected is
         // the target — a showroom entry (open deck or plaza
@@ -1261,11 +978,6 @@ impl App {
                 format!("删除选中的 {} 个条目", entry_targets.len()),
                 true,
             )
-        } else if !unit_page_targets.is_empty() {
-            (
-                format!("删除选中的 {} 页", unit_page_targets.len()),
-                true,
-            )
         } else {
             (
                 match del_targets.len() {
@@ -1286,40 +998,7 @@ impl App {
             .tool(ui, ChromeIcon::Trash, &del_tip, del_enabled, false, true)
             .clicked()
         {
-            if !unit_page_targets.is_empty() {
-                // #31 page delete: only a draft / working shown
-                // version gives its pages up here — published
-                // history is a snapshot, and its pages leave
-                // only through a draft, so with a published
-                // selection the button explains instead of
-                // falling through to the whole-block delete
-                // (the cut slot's discipline, and the very
-                // mis-touch the 2026-12-01 ruling removes). On
-                // success the selection clears: the slots
-                // behind the delete now address other pages.
-                if unit_page_cut_ok {
-                    let (uid, vid) = match self.content.stack.top() {
-                        ContentFrame::Unit(st) => (
-                            st.unit_id.clone(),
-                            unit_page_shown
-                                .as_ref()
-                                .map(|v| s(v, "id"))
-                                .unwrap_or_default(),
-                        ),
-                        _ => (String::new(), String::new()),
-                    };
-                    if self.clip_delete_working_pages(&uid, &vid, &unit_page_targets) {
-                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                            st.page_anchor = None;
-                            st.page_sel.clear();
-                        }
-                    }
-                } else {
-                    self.say("已发布版本的页面不能删除（请在草稿中操作）");
-                }
-            } else {
-                self.deckbar_delete_selection(del_targets);
-            }
+            self.deckbar_delete_selection(del_targets);
         }
         // 清空选择 — directly in front of 删除 (added after it
         // in this right-to-left layout): drops the wall's
@@ -1337,8 +1016,7 @@ impl App {
                 !wall_multi.is_empty()
                     || !entry_targets.is_empty()
                     || !ov_multi.is_empty()
-                    || !sr_multi.is_empty()
-                    || !unit_page_targets.is_empty(),
+                    || !sr_multi.is_empty(),
                 false,
                 true,
             )

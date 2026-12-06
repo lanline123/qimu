@@ -404,25 +404,8 @@ impl App {
         None
     }
 
-    /// The surface a paste-button press lands on, spelled
-    /// for the paste log (pastefix2b): the frame the bar is
-    /// serving when the press is handled, so a logged click
-    /// can be read against the landing clip_paste chose.
-    fn paste_click_frame(&self) -> String {
-        match self.page {
-            Page::Content => match self.content.stack.top() {
-                ContentFrame::Wall(_) => format!(
-                    "Content/Wall folder={:?}",
-                    self.content.folder_filter
-                ),
-                ContentFrame::Unit(_) => "Content/Unit".to_string(),
-                _ => "Content/Other".to_string(),
-            },
-            Page::Index => "Index".to_string(),
-            Page::Showroom => format!("Showroom zone={}", self.showroom.zone),
-            other => format!("Other {}", other.label()),
-        }
-    }
+    // (paste_click_frame — the paste buttons' log helper —
+    // retired with those buttons, phase 6 line R4.)
 
     pub(super) fn page_footer(&mut self, ui: &mut egui::Ui) {
         // Bar height = the tool row's 36 (user ruling
@@ -555,37 +538,10 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(text).color(palette_color(TEXT_WEAK)));
                     }
-                    // PPT clipboard chip (prototype #deckBar's
-                    // left-side tray chip): shown only while the
-                    // clipboard holds pages; the text is the
-                    // clipboard package's clip_badge().
-                    if let Some(clip) = self.clip_badge() {
-                        ui.add_space(8.0);
-                        let font = egui::FontId::proportional(11.5);
-                        let galley = ui.painter().layout_no_wrap(
-                            clip.clone(),
-                            font.clone(),
-                            palette_color(TEXT_WEAK),
-                        );
-                        let (chip, _) = ui.allocate_exact_size(
-                            egui::vec2(galley.size().x + 16.0, 26.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect(
-                            chip,
-                            6.0,
-                            palette_color(HOVER_BG),
-                            egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            chip.center(),
-                            egui::Align2::CENTER_CENTER,
-                            clip,
-                            font,
-                            palette_color(TEXT_WEAK),
-                        );
-                    }
+                    // (The PPT clipboard chip that stood here —
+                    // clip_badge over the legacy fragment store —
+                    // retired with the legacy clipboard domain,
+                    // phase 6 line R4, ruling D3.)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(22.0);
                         self.deckbar_actions(ui);

@@ -4,14 +4,17 @@ use crate::*;
 use super::*;
 
 impl App {
-    /// The #30 wall's effective block targets, resolved
-    /// exactly as deck_bar_actions resolves them for the
-    /// bar's copy / cut slots: the multi set when it is
-    /// non-empty, else the anchor selection as a one-block
-    /// set; empty on any other frame or page. The keyboard
-    /// twins of the wall copy / cut buttons (cut_key /
-    /// copy_key) read this so a chord acts on the same
-    /// selection the buttons would.
+    /// The #30 wall's effective block targets: the multi
+    /// set when it is non-empty, else the anchor selection
+    /// as a one-block set; empty on any other frame or page.
+    /// (This resolver predates the clipboard domain's
+    /// retirement — phase 6 line R4 — and survives it: the
+    /// toolbar's translate / review-mark seats, extracted to
+    /// translate_service.rs / review_mark.rs by line R0,
+    /// resolve their wall selection through it. The deck
+    /// bar's own copy / cut slots that also read it retired
+    /// in R4. unit_page_bar_ctx, the page-face sibling, had
+    /// no surviving consumer and retired in R4.)
     pub(crate) fn wall_bar_targets(&self) -> Vec<String> {
         if self.page != Page::Content {
             return Vec::new();
@@ -27,43 +30,6 @@ impl App {
                 }
             }
             _ => Vec::new(),
-        }
-    }
-
-    /// The #31 page faces' deck-bar page context (the page
-    /// wall and the version wall's working card): the shown
-    /// version's effective page targets, the shown version
-    /// itself, and whether that version may give pages up to
-    /// an in-place edit (draft / working — a published
-    /// version's pages leave only through a draft). Empty
-    /// outside an open unit detail. Shared by the bottom bar's
-    /// copy / cut / delete slots and the Delete key, so every
-    /// consumer resolves the same selection the same way.
-    pub(crate) fn unit_page_bar_ctx(&self) -> (Vec<usize>, Option<Value>, bool) {
-        if self.page != Page::Content {
-            return (Vec::new(), None, false);
-        }
-        match self.content.stack.top() {
-            ContentFrame::Unit(st) => {
-                let shown = crate::content_detail::unit_wall_shown_version(
-                    st,
-                    &self.lang_priority_codes(),
-                );
-                let pc = shown
-                    .as_ref()
-                    .map(|v| i(v, "page_count").max(0) as usize)
-                    .unwrap_or(0);
-                let targets = crate::unit_select::unit_page_targets(st, pc);
-                let editable = shown
-                    .as_ref()
-                    .map(|v| {
-                        let status = s(v, "status");
-                        status == "draft" || status == "working"
-                    })
-                    .unwrap_or(false);
-                (targets, shown, editable)
-            }
-            _ => (Vec::new(), None, false),
         }
     }
 

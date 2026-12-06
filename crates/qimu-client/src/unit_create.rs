@@ -1,7 +1,9 @@
-//! 模块新建与字节发布（中性安家，六阶段 R0）：空白新建、粘贴新建
-//! 与「字节 → 新块首版」发布咽喉。原住 content/create.rs，因
-//! host_capture（外部捕获落地）等旧墙之外的调用方共用而抽出；
-//! 方法本体与行为逐字不变，调用方仍以 App 方法形式使用。
+//! 模块新建（中性安家，六阶段 R0）：空白新建与粘贴新建。
+//! 原住 content/create.rs，因 host_capture（外部捕获落地）
+//! 等旧墙之外的调用方共用而抽出；调用方仍以 App 方法形式
+//! 使用。粘贴新建的落地在六阶段 R4 改走 canonical 内核
+//! （land_paste_fragment）；原「字节 → 旧块首版」发布咽喉
+//! （publish_bytes_as_unit）随旧剪贴板域一并退役。
 
 use super::*;
 
@@ -107,141 +109,35 @@ impl App {
             self.msg = "读取粘贴片段失败".into();
             return;
         };
-        // Duplicate guard (paste dedup, DESIGN §6 + ruling
-        // 2026-12-02 10:39): this entry is a whole-form
-        // landing — the fragment publishes filtered of its
-        // duplicate pages, and an all-duplicate fragment
-        // creates nothing at all.
-        let mut dup_note: Option<String> = None;
-        let bytes = match self.group_paste_plan(&bytes) {
-            GroupPastePlan::AsIs => bytes,
-            GroupPastePlan::Filtered {
-                bytes: kept,
-                hits,
-                total,
-            } => {
-                dup_note = Some(paste_group_dup_say(total, hits.len()));
-                kept
-            }
-            GroupPastePlan::AllDuplicate { hits, total } => {
-                self.say(paste_group_dup_say(total, hits.len()));
-                return;
-            }
+        // Line R4: the landing runs through the canonical
+        // kernel (the SR1-d / G7 funnel): the fragment's
+        // pages become shared entities + references in a
+        // fresh draft module, fingerprint-identical pages
+        // reusing the entities the library already holds.
+        // The legacy whole-form duplicate filter
+        // (group_paste_plan) and the legacy-unit publish
+        // (publish_bytes_as_unit) retired with the legacy
+        // clipboard domain (ruling D3) — under the kernel,
+        // duplicates are shared references inside the new
+        // draft, not pages dropped on the floor, and the
+        // draft this entry opens is a canonical module, not
+        // the retired face's placeholder. The landing is
+        // atomic: a fragment either lands whole or leaves
+        // nothing behind. (Its old-Undo producer —
+        // CreatedUnits over the minted legacy unit — retires
+        // with the migration; canonical creations are not
+        // old-Undo citizens, ruling D4's accounting.)
+        let Some(local) = self.local.clone() else {
+            self.msg = "粘贴失败：本地库不可用".into();
+            return;
         };
-        if let Some(uid) =
-            self.publish_bytes_as_unit(&bytes, "未命名模块", "剪贴板粘贴新建", None)
-        {
-            // Undo (Ctrl+Z): the pasted block files into the
-            // trash (see UndoAction::CreatedUnits).
-            self.push_undo(
-                "粘贴新建模块".to_string(),
-                UndoAction::CreatedUnits { ids: vec![uid.clone()] },
-            );
-            self.msg = dup_note.unwrap_or_else(|| "已粘贴新建模块".to_string());
-            // Phase-1 (design §3.1 point 8): same read-after-
-            // write shape as point 7.
-            self.changed_now(Change::Units);
-            self.open_unit_detail(&uid);
-        }
-    }
-
-    /// Create a content block from raw PPTX bytes and publish them
-    /// as its first version. Shared by 粘贴新建 and every clipboard
-    /// paste path. Returns the new unit id; failures land in
-    /// `self.msg`.
-    ///
-    /// `lang` is the source version's effective language when the
-    /// fragment came from an in-app version (paste-language fix,
-    /// user ruling 2026-12-05): the new block is then born in
-    /// that language — its `lead_lang` at creation and the
-    /// publish's rendition language both take it, so the first
-    /// version row is stamped with the language its pages
-    /// actually speak. None keeps the standing default verbatim
-    /// (no lead_lang in the create body, "zh" at publish): the
-    /// host-capture and fixture routes have no in-app source to
-    /// attribute, and their landing must not change.
-    pub(crate) fn publish_bytes_as_unit(
-        &mut self,
-        bytes: &[u8],
-        name: &str,
-        note: &str,
-        lang: Option<&str>,
-    ) -> Option<String> {
-        let folder = self
-            .content
-            .folder_filter
-            .clone()
-            .filter(|f| !f.is_empty());
-        self.publish_bytes_as_unit_to(bytes, name, note, folder, lang)
-    }
-
-    /// publish_bytes_as_unit with an explicit home folder
-    /// (None = the library root): 解除组合 lands the split
-    /// single-page blocks in the original block's own folder,
-    /// not in whatever folder the wall happens to target.
-    pub(crate) fn publish_bytes_as_unit_to(
-        &mut self,
-        bytes: &[u8],
-        name: &str,
-        note: &str,
-        folder_id: Option<String>,
-        lang: Option<&str>,
-    ) -> Option<String> {
-        let mut create_body = json!({
-            "name": name,
-            "group_id": self.content.import_group,
-            "folder_id": folder_id,
-        });
-        if let Some(l) = lang {
-            // The block's lead language is its source's: names
-            // and fallbacks keyed on the lead language then
-            // agree with the version line born below.
-            create_body["lead_lang"] = json!(l);
-        }
-        let created = self.call_work("POST", "/v1/units", Some(create_body));
-        let uid = match created {
-            Ok(v) => {
-                if !s(&v, "id").is_empty() {
-                    s(&v, "id")
-                } else {
-                    s(&v.get("unit").cloned().unwrap_or(json!({})), "id")
-                }
+        match local.land_paste_fragment("未命名模块", &bytes, None) {
+            Ok(landing) => {
+                self.msg = "已粘贴新建模块".to_string();
+                self.changed_now(Change::Units);
+                self.open_unit_detail(&landing.module_id);
             }
-            Err(e) => {
-                // Paste log + voice (pastefix2b): the
-                // publish choke point's failures were bare
-                // msg writes — on the paste routes an
-                // identical repeat would never re-display.
-                // They go through say() now; the text (and
-                // so the msg every caller reads afterwards)
-                // is unchanged.
-                paste_log("publish", &format!("create unit failed: {e}"));
-                self.say(format!("新建失败：{e}"));
-                return None;
-            }
-        };
-        if uid.is_empty() {
-            paste_log("publish", "create unit failed: no id in response");
-            self.say("新建失败：服务器未返回模块");
-            return None;
-        }
-        match self.call_work(
-            "POST",
-            &format!("/v1/units/{uid}/publish"),
-            Some(json!({
-                "data_base64": b64e(bytes),
-                "form": "标准",
-                "lang": lang.unwrap_or("zh"),
-                "bump": "minor",
-                "note": note,
-            })),
-        ) {
-            Ok(_) => Some(uid),
-            Err(e) => {
-                paste_log("publish", &format!("publish unit failed: {e}"));
-                self.say(format!("发布失败：{e}"));
-                None
-            }
+            Err(e) => self.say(format!("粘贴失败：{e}")),
         }
     }
 }

@@ -1656,10 +1656,10 @@ impl App {
     /// (the end when nothing is selected) — the same
     /// working order the drag seam rearranges, saved
     /// through the same 另存为我的演示 channel, so the
-    /// pinned deck itself is never written. Each pasted
-    /// page first becomes its own block （未分类） and
-    /// enters the order as a reference to that block's
-    /// current version.
+    /// pinned deck itself is never written. (The legacy
+    /// deck's own channel — each pasted page first becoming
+    /// its own legacy block — retired with the legacy
+    /// clipboard domain, line R4; see the body.)
     pub(super) fn paste_into_deck_wall(&mut self, bytes: &[u8]) {
         let Some((seat, item, display)) = (|| {
             let SrFrame::Deck(st) = self.showroom.stack.top() else {
@@ -1684,59 +1684,15 @@ impl App {
             self.paste_into_canon_deck_wall(bytes, seat, &item);
             return;
         }
-        // Duplicate guard (phase 2 item 3): the whole
-        // segment already sits in the working order, in
-        // order — inserting it again would double it in
-        // silence. Checked before anything is published,
-        // so a refused paste leaves no orphan blocks.
-        if let Some(frag) = fragment_page_ids(bytes) {
-            if frag.len() >= 2 {
-                let target = self.deck_pages_entity_ids(&item, &display);
-                if seq_has_run(&target, &frag) {
-                    self.msg = format!(
-                        "这 {} 页已在该演示中（同序），未重复插入",
-                        frag.len()
-                    );
-                    return;
-                }
-            }
-        }
-        let (refs, total, failed) = self.paste_pages_as_refs(bytes);
-        if refs.is_empty() {
-            if total > 0 {
-                self.say("粘贴失败：页面未能成块");
-            }
-            return;
-        }
-        let n = refs.len();
-        if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
-            let mut order = deck_display_pages(st);
-            let at = seat.min(order.len());
-            for (k, (version_id, slot)) in refs.into_iter().enumerate() {
-                order.insert(
-                    at + k,
-                    ShowroomPage {
-                        version_id,
-                        slot,
-                        note: String::new(),
-                    },
-                );
-            }
-            st.reorder = Some(order);
-            st.selected_page = Some(at + n - 1);
-            // A fresh change retires the previous save's
-            // note (deck_move_page's discipline).
-            st.saved_copy = None;
-        }
-        if failed > 0 {
-            self.say(format!(
-                "已插入 {n} 页到工作序（另有 {failed} 页失败）；点「另存为我的演示」生成新稿，原稿不变"
-            ));
-        } else {
-            self.say(format!(
-                "已插入 {n} 页到工作序；点「另存为我的演示」生成新稿，原稿不变"
-            ));
-        }
+        // Line R4: the legacy deck's channel — the per-page
+        // legacy-block publish (paste_pages_as_refs) and its
+        // entity-sequence duplicate guard — retired with the
+        // legacy clipboard domain (ruling D3): it minted
+        // legacy units, and the legacy deck face itself is
+        // line R10's retirement scope. A paste onto a legacy
+        // deck now explains instead of landing.
+        let _ = (seat, display);
+        self.say("粘贴失败：旧格式演示不支持页面粘贴");
     }
 
     /// Ctrl+V landing on a CANON-anchored deck's page wall
@@ -1785,14 +1741,12 @@ impl App {
                 }
             }
         }
-        // The fragment's one landing language, read off its
-        // provenance (the paste-language fix's whole-form
-        // decision); an unattributed fragment keeps the
-        // standing default inside the landing.
-        let language = self
-            .clip_source_page_langs(bytes)
-            .and_then(|v| paste_group_lang(&v));
-        match local.land_paste_fragment("剪贴板页面", bytes, language.as_deref()) {
+        // The landing language: the fragment store that
+        // carried copy provenance (clip_source_page_langs)
+        // retired with the legacy clipboard domain (line
+        // R4), so external fragments land unattributed and
+        // the landing keeps its standing default.
+        match local.land_paste_fragment("剪贴板页面", bytes, None) {
             Ok(landing) => {
                 let n = landing.pages.len();
                 if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
@@ -1839,52 +1793,31 @@ impl App {
     /// 本地演示 group, so the new deck is on screen when
     /// the paste lands.
     pub(super) fn paste_create_local_deck(&mut self, bytes: &[u8], from_all: bool) {
-        // Whole-sequence duplicate guard (phase 2 item 3):
-        // a fragment whose page sequence exactly matches an
-        // existing index's must not silently become a
-        // second deck of the same pages.
-        if let Some(name) = self.seq_fp_duplicate_name(bytes) {
-            self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
-            return;
-        }
         let Some(local) = self.local.clone() else {
             self.msg = "本地库不可用，无法新建本地演示".into();
             return;
         };
-        // The fragment's one landing language, read off its
-        // provenance (the paste-language fix's whole-form
-        // decision); an unattributed fragment keeps the
-        // standing default inside the landing. Computed
-        // before the canonical duplicate guard below, whose
-        // deck side is expressed in this same language.
-        let language = self
-            .clip_source_page_langs(bytes)
-            .and_then(|v| paste_group_lang(&v));
-        // The canonical half of the duplicate guard (line
-        // SR1-d): the same whole-sequence question against
-        // canonical indexes, through the import duplicate
-        // query — the legacy guard above only sees the old
-        // model's indexes.
+        // Whole-sequence duplicate guard (phase 2 item 3,
+        // canonical half — line SR1-d): a fragment whose
+        // page sequence exactly matches an existing
+        // canonical index's must not silently become a
+        // second deck of the same pages. (The legacy half of
+        // the guard — seq_fp_duplicate_name over the old
+        // model's indexes — retired with the legacy
+        // clipboard domain, line R4; the landing language
+        // that fed this query came from the same store, so
+        // the query now runs unattributed.)
         if let Some(name) =
-            local.paste_duplicate_index_name(bytes, language.as_deref())
+            local.paste_duplicate_index_name(bytes, None)
         {
             self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
             return;
         }
-        // The name takes the clipboard's source label (the
-        // #7 fragment-index naming, one object kind over):
-        // a named source reads 「{source} 剪贴板演示」, an
-        // unnamed one just 「剪贴板演示」.
-        let source = self
-            .ppt_clip
-            .as_ref()
-            .map(|m| s(m, "source"))
-            .unwrap_or_default();
-        let name = if source.is_empty() || source.contains("剪贴板") {
-            "剪贴板演示".to_string()
-        } else {
-            format!("{source} 剪贴板演示")
-        };
+        // The name once took the fragment store's source
+        // label (「{source} 剪贴板演示」); that store retired
+        // with the legacy clipboard domain (line R4), so the
+        // deck is always 「剪贴板演示」 now.
+        let name = "剪贴板演示".to_string();
         // The canonical landing (line SR1-d): the fragment's
         // pages become shared entities + references in a
         // fresh module draft — fingerprint-identical pages
@@ -1897,7 +1830,7 @@ impl App {
         // report: a fragment either becomes a deck whole or
         // leaves nothing behind.
         let landing =
-            match local.land_paste_fragment(&name, bytes, language.as_deref()) {
+            match local.land_paste_fragment(&name, bytes, None) {
                 Ok(landing) => landing,
                 Err(e) => {
                     self.say(format!("粘贴失败：{e}"));
@@ -1922,6 +1855,44 @@ impl App {
             Err(e) => self.msg = format!("新建本地演示失败：{e}"),
         }
     }
+}
+
+/// The ordered per-page fingerprints of a fragment: split
+/// into single-page packages first, then fingerprint each
+/// one. The fingerprint deliberately ignores part names
+/// (assembly renames them), so a page's fingerprint is the
+/// same read from the fragment or from a stored version.
+/// None when the fragment cannot be read at all — callers
+/// treat that as "no opinion", never as a match. (Moved
+/// here from the retired legacy clipboard domain's plan.rs,
+/// phase 6 line R4: the canonical deck-wall duplicate guard
+/// above is its one remaining consumer.)
+fn fragment_page_fps(bytes: &[u8]) -> Option<Vec<String>> {
+    let pkg = qimu_core::pptx::Package::load(bytes).ok()?;
+    let singles = qimu_core::pptx::split(&pkg).ok()?;
+    let mut fps = Vec::with_capacity(singles.len());
+    for one in &singles {
+        let slides = qimu_core::pptx::slides(one).ok()?;
+        let first = slides.first()?;
+        fps.push(qimu_core::pptx::page_fingerprint(one, &first.part));
+    }
+    Some(fps)
+}
+
+/// Whether `frag` already occurs in `target` as one
+/// contiguous run, in order (paste phase 2's duplicate
+/// guard): a whole pasted segment that is already there
+/// must not be inserted a second time in silence.
+/// Fragments of fewer than two pages never match — a
+/// single page is a reference, and one page legitimately
+/// occurs at several places of a sequence; that is the
+/// entity model's normal shape, not a duplicate segment.
+/// (Moved here with fragment_page_fps, line R4.)
+fn seq_has_run(target: &[String], frag: &[String]) -> bool {
+    if frag.len() < 2 || target.len() < frag.len() {
+        return false;
+    }
+    target.windows(frag.len()).any(|w| w == frag)
 }
 
 /// The cover a local showroom row's own payload presents:

@@ -1049,52 +1049,12 @@ impl App {
                 }
             }
         }
-        // Page drag-and-drop from the #31 page wall (user
-        // ruling 2026-12-02): while a page drag is armed, the
-        // same folder rows are its move targets — the hit test
-        // and the dashed onto frame are the card drag's own —
-        // and releasing on a row files the page out of its
-        // block into a new single-page block in that folder
-        // (App::page_folder_drop_move). The tree renders before
-        // the detail body, so consuming the drop here keeps
-        // the body from resolving the same release as a
-        // reorder. (It also retired the wall's press state on
-        // its frame until those fields retired with the #31
-        // old body, line R3.) The 全部 / 未分类 rows are not in row_rects
-        // and are not drop targets, exactly as for card drags.
-        if scope == "content" {
-            let page_drag: Option<PageFolderDrag> =
-                egui::DragAndDrop::payload::<PageFolderDrag>(ui.ctx()).map(|p| PageFolderDrag {
-                    unit_id: p.unit_id.clone(),
-                    version_id: p.version_id.clone(),
-                    page_id: p.page_id.clone(),
-                    slot: p.slot,
-                });
-            let page_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (page_drag, page_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
-                    if ui.input(|i| i.pointer.any_released()) {
-                        self.page_folder_drop_move(drag, tid);
-                    }
-                }
-            }
-        }
+        // (The page drag-and-drop onto folder rows that stood
+        // here retired with the legacy clipboard domain, phase
+        // 6 line R4, ruling D3: its payload had no setter left
+        // after the #31 old face retired in line R3, and its
+        // landing minted legacy single-page blocks.)
+
         // Inbox drag-and-drop from the share wall (user ruling
         // 2026-12-02: move-to-folder is one site-wide gesture,
         // and the inbox wall is its last surface): while an

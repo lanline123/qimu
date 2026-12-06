@@ -119,38 +119,13 @@ pub(crate) struct WallState {
     /// appear — a virtualized spacer row has no rect and cannot
     /// be a drop target.
     pub(crate) card_rects: Vec<(String, Option<String>, egui::Rect)>,
-    /// The empty folder whose placeholder carries the wall's
-    /// selection anchor (user ruling 2026-12-02): a click on a
-    /// placeholder (off its buttons) selects it the way a plain
-    /// card click selects a card — it replaces the card anchor
-    /// and the multi set, and any card selection replaces it in
-    /// turn, so the wall never holds two anchors. It is NOT a
-    /// unit selection: the deck bar's unit actions and count
-    /// read `selected` / `multi` and stay untouched; what the
-    /// anchor buys is the paste seat (wall_paste_seat lands a
-    /// pasted batch in this folder) and the placeholder's
-    /// accent frame. Retired by a blank click, by any card
-    /// selection, by a seam pin, and by the folder filling
-    /// up or vanishing (validated against each frame's
-    /// empty_rects in content_wall).
-    pub(crate) empty_selected: Option<String>,
-    /// The pinned insertion seam: a clean click in a card
-    /// gap pins the wall's one paste landing — (home folder,
-    /// seat-before unit id; a None id seats at the folder
-    /// group's end). The drag's seam and this pin are one
-    /// seat shape with two triggers — the same (folder,
-    /// before) `card_drag_move` consumes. One-shot: a paste
-    /// consumes it; Esc / a blank click / an arming drag / a
-    /// page switch clears it. The pin and the selection are
-    /// mutually exclusive (user ruling 2026-12-02,
-    /// superseding paste plan §2.2's coexistence): pinning
-    /// clears the card selection and the placeholder anchor,
-    /// and a card click or a placeholder click retires the
-    /// pin — the wall holds one activation at a time.
-    pub(crate) pinned_seam: Option<(Option<String>, Option<String>)>,
-    /// One-shot scroll target left by a button-route wall
-    /// paste: the first fresh block's unit id (see
-    /// focus_pasted_units). The wall render consumes it the
+    // (empty_selected — the empty-folder placeholder anchor —
+    // and pinned_seam — the wall's pinned paste seat — retired
+    // with the legacy clipboard domain, phase 6 line R4,
+    // ruling D3: both existed only to seat fragment pastes on
+    // this wall.)
+    /// One-shot scroll target: a unit id left by a jump
+    /// (e.g. a message locating its block). The wall render consumes it the
     /// first time the block's row is built — a real card
     /// scrolls its own rect into view (flow_unit_card), a
     /// virtualized spacer row scrolls the row's rect
@@ -166,16 +141,12 @@ impl WallState {
     /// Drop the wall's interaction state for a
     /// content-language preference rebuild (language spec
     /// 2026-12-06 §五, line L3): the card selection (anchor
-    /// + multi set + the placeholder anchor) clears and the
-    /// pinned seam is cancelled. What stays is not
-    /// interaction state: the per-frame geometry cache
-    /// (rebuilt by every render) and the one-shot scroll
-    /// intent.
+    /// + multi set) clears. What stays is not interaction
+    /// state: the per-frame geometry cache (rebuilt by
+    /// every render) and the one-shot scroll intent.
     pub(crate) fn clear_interaction_for_language_rebuild(&mut self) {
         self.selected = None;
         self.multi.clear();
-        self.empty_selected = None;
-        self.pinned_seam = None;
     }
 }
 
@@ -188,16 +159,12 @@ mod tests {
         let mut w = WallState {
             selected: Some("u1".to_string()),
             multi: vec!["u1".to_string(), "u2".to_string()],
-            empty_selected: Some("f1".to_string()),
-            pinned_seam: Some((Some("f1".to_string()), Some("u1".to_string()))),
             scroll_to_unit: Some("u1".to_string()),
             ..Default::default()
         };
         w.clear_interaction_for_language_rebuild();
         assert!(w.selected.is_none());
         assert!(w.multi.is_empty());
-        assert!(w.empty_selected.is_none());
-        assert!(w.pinned_seam.is_none());
         // Not interaction state: the one-shot scroll intent
         // survives.
         assert_eq!(w.scroll_to_unit.as_deref(), Some("u1"));

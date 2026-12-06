@@ -9,11 +9,13 @@
 //!   载荷进 S4 统一剪贴板（page_ref_state 的 Clipboard Manager，
 //!   规范 §四的唯一货币）——不再写旧片段存档；
 //! - 外部通道的诚实失败臂以统一剪贴板是否站立为准，不再读旧
-//!   片段文件；内部通道的 take（clip_take）随其所读的片段存档
-//!   留在旧域 store.rs，随域退役。
-//! 系统剪贴板的文件通道（CF_HDROP 整份文件）不在本模块：它经
-//! plan.rs 的 paste_files_landing 落 importing 的 P5 导入漏斗
-//! （P5-8 已切换），与本模块的片段通道并行。
+//!   片段文件；内部通道（旧片段存档与 clip_take）已随旧剪贴板
+//!   域在六阶段 R4（裁定 D3）整体退役——本模块自此也是外部
+//!   粘贴分发与落点表（paste_dispatch_external / paste_landing /
+//!   paste_files_landing，原旧域 plan.rs）的安家处。
+//! 系统剪贴板的文件通道（CF_HDROP 整份文件）经本模块的
+//! paste_files_landing 落 importing 的 P5 导入漏斗（P5-8 已
+//! 切换），与本模块的片段通道并行。
 
 use super::*;
 
@@ -91,7 +93,7 @@ pub(crate) fn paste_log(step: &str, msg: &str) {
 /// capture and never arm a resume.
 pub(crate) enum ClipResume {
     /// The 文件 menu's 从 PowerPoint / WPS 粘贴
-    /// (plan.rs::paste_dispatch_external).
+    /// (paste_dispatch_external, below).
     DispatchExternal,
     /// 「粘贴 PPT 页新建」 (content.rs::create_unit_from_paste).
     PasteNew,
@@ -547,29 +549,6 @@ impl App {
             }
         }
     }
-
-    /// The throttled external half of the paste buttons'
-    /// light (deck_bar.rs; clipboard arbitration
-    /// 2026-12-02): the bridge's user32 format/owner probe,
-    /// cached for one second so the render path leans on
-    /// the clipboard lock at most once per second, and
-    /// consulted only while no in-app fragment stands (the
-    /// bar checks that side itself). No COM probe feeds
-    /// this — the retired bridge_host_running stays
-    /// retired; the probe is the same evidence the
-    /// arbitration routes on, so the light and the gesture
-    /// can disagree only within the cache's second.
-    pub(crate) fn clip_probe_external(&mut self) -> bool {
-        if let Some((at, hit)) = self.clip_probe_cache {
-            if at.elapsed() < std::time::Duration::from_secs(1) {
-                return hit;
-            }
-        }
-        let probe = qimu_bridge::platform_bridge().clipboard_probe();
-        let hit = probe_has_host_slides(&probe);
-        self.clip_probe_cache = Some((std::time::Instant::now(), hit));
-        hit
-    }
 }
 
 /// The S4 payload a landed capture stands as (line G7): the
@@ -642,6 +621,187 @@ impl App {
             Err(e) => {
                 paste_log("clip_take", &format!("capture home failed: {e}"));
             }
+        }
+    }
+}
+
+/// Where a paste gesture lands, resolved from the current
+/// page (paste plan §2.4). Moved here from the retired
+/// legacy clipboard domain's plan.rs (phase 6 line R4,
+/// ruling D3): the landing table now serves only the
+/// external channel (the 文件 menu's 从 PowerPoint / WPS
+/// 粘贴 and the keyboard fall-through in deck_bar/keys.rs)
+/// — the canonical faces resolve their own landings inside
+/// the unified service and never consult this table.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum PasteLanding {
+    Wall,
+    Unit,
+    DeckWall,
+    LocalWall { from_all: bool },
+}
+
+impl App {
+    /// The landing the current page offers a paste gesture,
+    /// if any (paste plan §2.4). None = the page has no
+    /// landing: the gesture is a silent no-op and never
+    /// touches any clipboard at all.
+    pub(crate) fn paste_landing(&self) -> Option<PasteLanding> {
+        // A view slot covering the current page owns the
+        // surface (the plan's matrix: the hosted #211 / #212
+        // never take a paste) — the wall behind it is not a
+        // landing either.
+        if self.seq_thumbs_here() || self.notes_here() {
+            return None;
+        }
+        match self.page {
+            Page::Content => match self.content.stack.top() {
+                ContentFrame::Unit(st) => {
+                    // The block's own in-page deck views (its
+                    // #211 / #212 faces) take no paste — only
+                    // the detail's page wall does.
+                    if st.deck_view != crate::unit_select::UnitDeckView::Detail {
+                        return None;
+                    }
+                    Some(PasteLanding::Unit)
+                }
+                ContentFrame::Wall(_) => Some(PasteLanding::Wall),
+            },
+            Page::Index => None,
+            Page::Showroom => {
+                // The 104 slot over a deck owns the surface
+                // (its rail folds back into the deck frame
+                // on close); pasting behind it would fight
+                // that fold-back.
+                if self.normal_here() {
+                    return None;
+                }
+                match self.showroom.stack.top() {
+                    // The deck's page wall (phase 2): the
+                    // fragment joins the working order.
+                    SrFrame::Deck(_) => Some(PasteLanding::DeckWall),
+                    SrFrame::Wall => match self.showroom.zone.as_str() {
+                        // The 我的 wall: the fragment
+                        // becomes a new local deck.
+                        "library" => Some(PasteLanding::LocalWall { from_all: false }),
+                        // The org wall follows 我的 (plan
+                        // §3): same creation, the product
+                        // homed in 我的 and the completion
+                        // line names the destination. The
+                        // restored 全部 wall keeps its own
+                        // pre-convergence ruling (2026-11-30):
+                        // the same landing, from_all naming
+                        // the destination the same way.
+                        "org" | "all" => Some(PasteLanding::LocalWall { from_all: true }),
+                        // The other zones are read walls of
+                        // other people's decks: no landing.
+                        _ => None,
+                    },
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The file channel's landing table (clipboard
+    /// arbitration 2026-12-02): whole-deck files from the
+    /// clipboard land exactly as the internal entries'
+    /// Empty arms have always landed them. No arm here
+    /// consults or consumes a standing cut record: files
+    /// are never a cut's payload (and the deferred-cut
+    /// record itself retired with the legacy domain, line
+    /// R4).
+    pub(crate) fn paste_files_landing(
+        &mut self,
+        landing: PasteLanding,
+        files: Vec<std::path::PathBuf>,
+    ) {
+        match landing {
+            PasteLanding::Wall => {
+                // The page wall's file paste runs the
+                // per-page plan (user ruling 2026-12-02):
+                // pasted decks land page by page, never
+                // folded or adopted into earlier blocks.
+                let folder = self.content.folder_filter.clone();
+                self.paste_import_files(files, folder, true);
+            }
+            PasteLanding::Unit | PasteLanding::DeckWall | PasteLanding::LocalWall { .. } => {
+                self.say("整份 PPT 请到页面或索引页粘贴");
+            }
+        }
+    }
+
+    /// 从 PowerPoint / WPS 粘贴 (the 文件 menu entry): the
+    /// EXPLICIT external channel (dual-channel separation
+    /// 2026-12-02) — the user named the host as the source
+    /// outright, so this gesture is the one that runs the
+    /// bridge capture: it resolves the same landing Ctrl+V
+    /// would, takes through clip_take_external (the capture,
+    /// the seqfix guard and the honest failure arms all live
+    /// there), and lands the captured pages where the
+    /// landing table points. Since line R4 the internal
+    /// fragment channel is gone, so there is no arbitration
+    /// left to delegate from: this entry and the keyboard
+    /// fall-through are the external channel's only doors.
+    pub(crate) fn paste_dispatch_external(&mut self) {
+        let Some(landing) = self.paste_landing() else {
+            return;
+        };
+        if !self.need_identity_local("粘贴") {
+            return;
+        }
+        paste_log(
+            "paste_dispatch",
+            &format!(
+                "external landing={}",
+                match landing {
+                    PasteLanding::Wall => "Wall",
+                    PasteLanding::Unit => "Unit",
+                    PasteLanding::DeckWall => "DeckWall",
+                    PasteLanding::LocalWall { .. } => "LocalWall",
+                },
+            ),
+        );
+        // Arm this gesture's resume, then take: if the take
+        // starts a bridge capture, the poll replays this
+        // entry when it lands and this pass ends at the
+        // Pending arm.
+        self.clip_cap_armed = Some(ClipResume::DispatchExternal);
+        let nonce_before = self.toast_nonce;
+        match self.clip_take_external() {
+            ClipTake::Bytes(bytes) => match landing {
+                PasteLanding::Wall => {
+                    // Line R4: the fragment landing on the
+                    // content wall retired with the legacy
+                    // clipboard domain (ruling D3) — it
+                    // minted legacy units the canonical wall
+                    // never shows. The capture already homed
+                    // the pages during the take
+                    // (land_captured_fragment): they stand
+                    // in the unified clipboard and in a fresh
+                    // draft module in the local library.
+                    if self.local.is_some() {
+                        self.say("已从 PowerPoint / WPS 取回页面，已存入剪贴板");
+                    } else {
+                        self.say("粘贴失败：本地库不可用");
+                    }
+                }
+                // The #31 old-face landing retired with its
+                // face (line R3): every live Unit frame is
+                // canonical, and the canonical face takes
+                // paste through its own page-ref channel
+                // (deck_bar/keys.rs) — this arm is inert.
+                PasteLanding::Unit => {}
+                PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
+                PasteLanding::LocalWall { from_all } => {
+                    self.paste_create_local_deck(&bytes, from_all)
+                }
+            },
+            ClipTake::Failed => self.say_take_failed_if_silent(nonce_before),
+            // A capture is in flight: the poll replays this
+            // entry when it lands.
+            ClipTake::Pending => {}
+            ClipTake::Empty(miss) => self.say_clip_miss(&miss),
         }
     }
 }

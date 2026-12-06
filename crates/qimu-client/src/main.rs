@@ -7,8 +7,8 @@
 
 mod account_menu;
 mod cards;
+mod cache_crypto;
 mod chrome_icons;
-mod clipboard;
 mod community;
 mod content;
 mod content_detail;
@@ -72,8 +72,11 @@ mod view_slots;
 mod widgets;
 mod workspace_controls;
 
-use clipboard::*;
+use cache_crypto::{cache_key, decrypt_bytes, encrypt_bytes};
 use content::*;
+use host_capture::{
+    paste_log, probe_has_host_slides, CaptureGate, ClipMiss, ClipResume, ClipTake,
+};
 use folders::*;
 use home::*;
 use http::*;
@@ -868,43 +871,13 @@ struct App {
     cache_entries: Vec<Value>,
     cache_auto: bool,
     my_contacts: Vec<String>,
-    /// PPT clipboard sidecar meta (see `load_clip_meta`); None while
-    /// the clipboard is empty. The fragment bytes stay on disk.
-    ppt_clip: Option<Value>,
-    /// System clipboard generation sampled the moment the
-    /// standing fragment was stored (clip_store), read back
-    /// by the unified paste arbitration (clipboard.rs,
-    /// 2026-12-02) as a DISPATCH tripwire only: it routes a
-    /// paste gesture between the internal and external
-    /// channels by "whose copy is latest". It is NOT the
-    /// retired validity stamp — the fragment's validity
-    /// never depends on it (clip_take never reads it), an
-    /// external copy cannot void the fragment, and a
-    /// mismatch merely sends the gesture to the format
-    /// inspection. Session state only: None after a restart
-    /// (a persisted fragment then arbitrates by formats
-    /// alone) and after clip_clear.
-    clip_arb_seq: Option<u32>,
-    /// The paste buttons' external co-light cache
-    /// (deck_bar.rs): (sample instant, host-slides verdict)
-    /// of the last user32 format probe. Throttled to one
-    /// probe per second so the render path never leans on
-    /// the clipboard lock; only consulted while no in-app
-    /// fragment stands (a standing fragment lights the
-    /// buttons on its own).
-    clip_probe_cache: Option<(std::time::Instant, bool)>,
-    /// Deferred cut (phase 2, clipboard.rs): the standing
-    /// pending-cut registration, if any. Session state
-    /// only — the fragment it describes is the clipboard's
-    /// own, and any fresh store retires the record.
-    pending_cut: Option<crate::clipboard::PendingCut>,
-    /// Monotone generation source for pending-cut tokens.
-    pending_cut_seq: u64,
-    /// Copy provenance for the standing in-app fragment
-    /// (clipboard.rs): the copy language split's authority.
-    /// Session state only — every clipboard store retires
-    /// it, exactly like the pending cut above.
-    clip_copy_source: Option<crate::clipboard::ClipCopySource>,
+    // (The legacy PPT fragment clipboard's App state —
+    // ppt_clip / clip_arb_seq / clip_probe_cache /
+    // pending_cut(+_seq) / clip_copy_source — retired with
+    // the legacy clipboard domain, phase 6 line R4, ruling
+    // D3. The one app clipboard is the S4 Clipboard Manager
+    // in page_ref_state; host captures home there through
+    // host_capture.)
     // Bridge capture off the UI thread (paste hardening
     // 2026-12-02, host_capture.rs): a capture runs on a worker
     // thread because a host COM call can block indefinitely,
@@ -1480,12 +1453,6 @@ impl App {
             cache_entries: load_cache_index(),
             cache_auto: load_cache_auto(),
             my_contacts: load_my_contacts(),
-            ppt_clip: load_clip_meta(),
-            clip_arb_seq: None,
-            clip_probe_cache: None,
-            pending_cut: None,
-            pending_cut_seq: 0,
-            clip_copy_source: None,
             clip_cap_rx: None,
             clip_cap_started: None,
             clip_cap_resume: None,
@@ -2755,16 +2722,18 @@ impl eframe::App for App {
         // Y), so the two handlers can run back to back.
         self.redo_key(ui.ctx());
 
-        // Keyboard Ctrl+V → the PPT paste dispatch (gates and
-        // landing live in deck_bar.rs::paste_key /
-        // clipboard.rs::paste_dispatch). Same placement as the
-        // other app-level keys, for the same reasons.
+        // Keyboard Ctrl+V → the paste dispatch (gates and
+        // landing live in deck_bar.rs::paste_key; the
+        // canonical faces divert to the unified service
+        // there, the remaining faces reach only the external
+        // / file channels since line R4). Same placement as
+        // the other app-level keys, for the same reasons.
         self.paste_key(ui.ctx());
 
-        // Keyboard Ctrl+X / Ctrl+C → the deferred-cut
-        // registration and the page copy (deck_bar.rs::
-        // cut_key / copy_key). Page selections only; the
-        // chords did not exist before phase 2.
+        // Keyboard Ctrl+X / Ctrl+C → the canonical faces'
+        // unified-clipboard registration (deck_bar.rs::
+        // cut_key / copy_key, spec §4). Page selections only;
+        // the chords did not exist before phase 2.
         self.cut_key(ui.ctx());
         self.copy_key(ui.ctx());
 
