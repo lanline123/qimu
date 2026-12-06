@@ -106,38 +106,6 @@ impl Store {
         Ok(rows)
     }
 
-    /// The export record for a manifest deck_id (editor-stripped deck
-    /// recovery). Latest export wins. Queried directly (audit L3):
-    /// routing through the 500-row list window made recovery of an
-    /// older deck silently fail once 500 newer exports existed.
-    pub fn export_by_deck_id(&self, deck_id: &str) -> SResult<Option<ExportRec>> {
-        let rec = self
-            .conn
-            .query_row(
-                "SELECT id, index_id, branch, commit_id, tag, user_id, created_ms, deck_hash, page_count, kind, deck_id, manifest_json FROM exports WHERE deck_id=?1 AND manifest_json<>'' ORDER BY created_ms DESC, rowid DESC LIMIT 1",
-                params![deck_id],
-                |r| {
-                    Ok(ExportRec {
-                        id: r.get(0)?,
-                        index_id: r.get(1)?,
-                        branch: r.get(2)?,
-                        commit_id: r.get(3)?,
-                        tag: r.get(4)?,
-                        user_id: r.get(5)?,
-                        created_ms: r.get(6)?,
-                        deck_hash: r.get(7)?,
-                        page_count: r.get(8)?,
-                        kind: r.get(9)?,
-                        deck_id: r.get(10)?,
-                        manifest_json: r.get(11)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(db_err)?;
-        Ok(rec)
-    }
-
     pub fn insert_attachment(
         &self,
         parent_type: &str,

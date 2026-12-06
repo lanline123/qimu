@@ -6,7 +6,7 @@
 
 use base64::Engine;
 use clap::{Parser, Subcommand};
-use qimu_core::manifest::{read_deck_id, read_manifest, Manifest};
+use qimu_core::manifest::{read_deck_id, read_manifest};
 use qimu_core::pptx::{self, Package};
 use serde_json::{json, Value};
 use std::process::ExitCode;
@@ -193,8 +193,6 @@ enum Command {
         #[command(subcommand)]
         cmd: ConnectCommand,
     },
-    /// Group spaces of my custom teams.
-    GroupSpace,
     /// Show or set the offline-cache policy (set: super admin).
     CachePolicy {
         #[arg(long)]
@@ -237,20 +235,6 @@ enum DeckCommand {
         path: String,
     },
     SplitVerify {
-        path: String,
-    },
-    /// Print the embedded manifest of a managed deck.
-    Manifest {
-        path: String,
-    },
-    /// Ask the server what changed for this deck (the colleague flow).
-    Check {
-        path: String,
-    },
-    /// Accept content updates IN PLACE: the same file at the same path
-    /// is updated surgically; structural changes are reported as pending
-    /// (they are release-gated, §5.7). Exit 2 if conflicts were found.
-    Apply {
         path: String,
     },
 }
@@ -939,225 +923,6 @@ fn read_deck(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("read {path}: {e}"))
 }
 
-/// Local embedded manifest first; if an editor stripped it on save, fall
-/// back to the deck-id token (core keywords) + the server's export
-/// registry.
-fn deck_manifest(ctx: &Ctx, path: &str) -> Result<Manifest, String> {
-    let bytes = read_deck(path)?;
-    if let Some(m) = read_manifest(&bytes) {
-        return Ok(m);
-    }
-    if let Some(deck_id) = read_deck_id(&bytes) {
-        let resp = ctx.call("GET", &format!("/v1/decks/{deck_id}/manifest"), None)?;
-        if let Some(mv) = resp.get("manifest") {
-            let m: Manifest = serde_json::from_value(mv.clone()).map_err(|e| e.to_string())?;
-            eprintln!("（内嵌清单已被编辑器剥离，已凭文件中的 deck 标识从服务器导出台账恢复清单）");
-            return Ok(m);
-        }
-    }
-    Err("该文件没有内嵌清单（不是受管文件，或清单已被编辑器剥离且服务器无此稿记录）".to_string())
-}
-
-// ---------------- deck apply (in-place update acceptance) ----------------
-
-/// Accept content updates in place. Returns the process exit code:
-/// 0 clean, 2 finished with conflicts / pending structural changes.
-fn deck_apply(ctx: &Ctx, path: &str) -> Result<i32, String> {
-    let bytes = read_deck(path)?;
-    let manifest = deck_manifest(ctx, path)?;
-    let _ = bytes;
-    let resp = ctx.call(
-        "POST",
-        "/v1/deck/update-package",
-        Some(json!({ "manifest": manifest })),
-    )?;
-    let diff = resp.get("diff").cloned().unwrap_or(json!({}));
-    let updates = diff
-        .get("updates")
-        .and_then(|u| u.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let recalled: Vec<&Value> = updates
-        .iter()
-        .filter(|u| u.get("type").and_then(|t| t.as_str()) == Some("recalled"))
-        .collect();
-    let structural: Vec<&Value> = updates
-        .iter()
-        .filter(|u| {
-            matches!(
-                u.get("type").and_then(|t| t.as_str()),
-                Some("added") | Some("removed")
-            )
-        })
-        .collect();
-    let pages = resp
-        .get("pages")
-        .and_then(|p| p.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let content_pages: Vec<&Value> = pages
-        .iter()
-        .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("content_update"))
-        .collect();
-
-    if content_pages.is_empty() {
-        print(&json!({
-            "applied": [],
-            "conflicts": [],
-            "recalled": recalled,
-            "structural_pending": structural,
-            "note": if updates.is_empty() { "已是最新" } else { "没有可直接接受的内容更新" },
-        }));
-        return Ok(if structural.is_empty() && recalled.is_empty() {
-            0
-        } else {
-            2
-        });
-    }
-
-    // Map new fragments by rendition.
-    let mut new_frag: std::collections::HashMap<String, (String, String, Vec<u8>)> =
-        Default::default();
-    for p in &content_pages {
-        let rid = p
-            .get("rendition_id")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let frag = b64d(
-            p.get("fragment_base64")
-                .and_then(|v| v.as_str())
-                .unwrap_or(""),
-        )?;
-        new_frag.insert(
-            rid,
-            (
-                p.get("version_id")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                p.get("semver")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                frag,
-            ),
-        );
-    }
-
-    let pkg = Package::load(&bytes)?;
-    let deck_slides = pptx::slides(&pkg)?;
-    let singles = pptx::split(&pkg)?;
-    let cur_fps: Vec<String> = deck_slides.iter().map(|s| s.fingerprint.clone()).collect();
-
-    let mut out_pkgs: Vec<Package> = Vec::new();
-    let mut new_bindings = manifest.bindings.clone();
-    let mut applied: Vec<Value> = Vec::new();
-    let mut conflicts: Vec<Value> = Vec::new();
-    let mut pos = 0usize;
-
-    for (bi, b) in manifest.bindings.iter().enumerate() {
-        // Skip unmanaged slides inserted locally before this binding:
-        // scan forward for the binding's first page fingerprint.
-        if pos < cur_fps.len() && cur_fps[pos] != b.page_fps.first().cloned().unwrap_or_default() {
-            let mut scan = pos;
-            let first = b.page_fps.first().cloned().unwrap_or_default();
-            while scan < cur_fps.len() && scan < pos + 32 && cur_fps[scan] != first {
-                scan += 1;
-            }
-            if scan < cur_fps.len() && cur_fps[scan] == first {
-                for k in pos..scan {
-                    out_pkgs.push(singles[k].clone());
-                }
-                pos = scan;
-            }
-        }
-        let n = b.page_fps.len();
-        let local_ok =
-            pos + n <= cur_fps.len() && (0..n).all(|k| cur_fps[pos + k] == b.page_fps[k]);
-        if let Some((vid, semver, frag_bytes)) = new_frag.get(&b.rendition_id) {
-            if !local_ok {
-                conflicts.push(json!({
-                    "rendition_id": b.rendition_id,
-                    "reason": "本地已修改该块页面，未覆盖（保留本地）",
-                }));
-                for k in 0..n.min(cur_fps.len().saturating_sub(pos)) {
-                    out_pkgs.push(singles[pos + k].clone());
-                }
-                pos += n;
-                continue;
-            }
-            let frag_pkg = Package::load(frag_bytes)?;
-            let frag_slides = pptx::slides(&frag_pkg)?;
-            let frag_singles = pptx::split(&frag_pkg)?;
-            // A page-count change inside one binding is a normal
-            // accept (§5.3 页数/形态变化): running apply is the user's
-            // confirmation, so the range is replaced with the new
-            // version's pages however many there are. Only index-level
-            // added/removed entries stay pending (release-gated, §5.7).
-            for s in &frag_singles {
-                out_pkgs.push(s.clone());
-            }
-            new_bindings[bi].version_id = vid.clone();
-            new_bindings[bi].version_semver = semver.clone();
-            new_bindings[bi].page_fps = frag_slides.iter().map(|s| s.fingerprint.clone()).collect();
-            applied.push(json!({
-                "rendition_id": b.rendition_id,
-                "from": b.version_semver,
-                "to": semver,
-            }));
-            pos += n;
-        } else {
-            for k in 0..n.min(cur_fps.len().saturating_sub(pos)) {
-                out_pkgs.push(singles[pos + k].clone());
-            }
-            if !local_ok {
-                conflicts.push(json!({
-                    "rendition_id": b.rendition_id,
-                    "reason": "本地已修改（无待接受更新，已保留本地）",
-                }));
-            }
-            pos += n;
-        }
-    }
-    for k in pos..singles.len() {
-        out_pkgs.push(singles[k].clone());
-    }
-
-    if applied.is_empty() {
-        print(&json!({
-            "applied": [],
-            "conflicts": conflicts,
-            "recalled": recalled,
-            "structural_pending": structural,
-        }));
-        return Ok(2);
-    }
-
-    let merged = qimu_core::assemble::assemble(&out_pkgs)?;
-    let mut new_manifest = manifest.clone();
-    new_manifest.bindings = new_bindings;
-    let out_bytes = qimu_core::manifest::embed_manifest(&merged.to_bytes()?, &new_manifest)?;
-    // Atomic in-place write: same path, crash-safe replace via craft-atomic
-    // (storytold/craft-libs, MIT OR Apache-2.0): stage beside the target,
-    // sync, rename over it — readers never see a partial file.
-    craft_atomic::atomic_write(std::path::Path::new(path), &out_bytes)
-        .map_err(|e| e.to_string())?;
-
-    print(&json!({
-        "applied": applied,
-        "conflicts": conflicts,
-        "recalled": recalled,
-        "structural_pending": structural,
-        "path": path,
-    }));
-    Ok(if conflicts.is_empty() && structural.is_empty() {
-        0
-    } else {
-        2
-    })
-}
-
 // ---------------- run ----------------
 
 fn run() -> Result<i32, String> {
@@ -1218,18 +983,6 @@ fn run() -> Result<i32, String> {
                     Err("verification failed".into())
                 }
             }
-            DeckCommand::Manifest { path } => {
-                let m = deck_manifest(&ctx, &path)?;
-                print(&serde_json::to_value(&m).unwrap());
-                Ok(0)
-            }
-            DeckCommand::Check { path } => {
-                let m = deck_manifest(&ctx, &path)?;
-                let r = ctx.call("POST", "/v1/check-updates", Some(json!({ "manifest": m })))?;
-                print(&r);
-                Ok(0)
-            }
-            DeckCommand::Apply { path } => deck_apply(&ctx, &path),
         },
         Command::ImportPropose { path, lang } => {
             let bytes = read_deck(&path)?;
@@ -2086,10 +1839,6 @@ fn run() -> Result<i32, String> {
         }
         Command::Lan { cmd } => lan_run(&cli.library, cli.json, cmd),
         Command::Connect { cmd } => connect::connect_run(cmd),
-        Command::GroupSpace => {
-            print(&ctx.call("GET", "/v1/group-space", None)?);
-            Ok(0)
-        }
         Command::Profile { set } => {
             let mut fields = serde_json::Map::new();
             for kv in &set {

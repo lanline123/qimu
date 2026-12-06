@@ -454,29 +454,6 @@ fn need_cap(
     }
 }
 
-/// Source-index visibility for the update-check doors (audit
-/// H5): a client-presented manifest only earns a diff — and the
-/// fragment bytes that follow it — when the caller can see the
-/// source index's group. A manifest whose source index is gone
-/// passes here and earns only diff_updates' empty "source_gone"
-/// answer, which carries no content.
-fn check_manifest_source_visible(
-    st: &St,
-    user: &UserRec,
-    manifest: &Manifest,
-) -> Result<(), (StatusCode, Json<Value>)> {
-    let Some(src) = &manifest.source else {
-        return Ok(());
-    };
-    let store = st.store.lock().unwrap();
-    if let Ok(index) = store.get_index(&src.index_id) {
-        if !store.can_see_group(user, &index.group_id).map_err(bad)? {
-            return Err(not_found());
-        }
-    }
-    Ok(())
-}
-
 fn b64e(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
@@ -1020,9 +997,6 @@ async fn main() {
         .route("/v1/indexes/:id/rename", post(rename_index))
         .route("/v1/indexes/:id", get(get_index))
         .route("/v1/indexes/:id/export", post(export_index))
-        .route("/v1/decks/:deck_id/manifest", get(deck_manifest_by_id))
-        .route("/v1/check-updates", post(check_updates))
-        .route("/v1/deck/update-package", post(update_package))
         .route(
             "/v1/attachments",
             get(list_attachments).post(add_attachment),

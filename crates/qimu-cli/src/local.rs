@@ -1069,7 +1069,6 @@ fn assemble_deck(
         exported_ms: qimu_core::auth::now_ms(),
         bindings,
     };
-    let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
     Ok((deck, manifest, page_count))
 }
 
