@@ -951,6 +951,8 @@ mod presentation_channel_tests {
 
     // The minimal PPTX builder (the core test suite's,
     // trimmed to text-only slides): one slide per text.
+    // Each slide's textbox carries real geometry and a
+    // per-slide fill, so the slides render differently.
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for &b in data {
@@ -1099,11 +1101,27 @@ mod presentation_channel_tests {
         ];
         for (i, text) in slides.iter().enumerate() {
             let idx = i + 1;
+            // Real geometry + a per-slide fill: the pre-XQ shape
+            // carried no <p:spPr> at all, so the renderer had
+            // nowhere to place the text and every slide rendered
+            // the same blank image (the thumb test's assert_ne
+            // could never hold). Position and fill differ per
+            // slide on top of the text, so two slides render
+            // differently even where a font lacks the glyphs.
+            let (off_y, fill) = match idx {
+                1 => (914400, "D32F2F"),
+                2 => (3657600, "1976D2"),
+                _ => (914400 + (idx as i64 - 1) * 1828800, "388E3C"),
+            };
             let slide = format!(
                 "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
                  <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
                  xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
-                 <p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>\
+                 <p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"TextBox\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr>\
+                 <p:spPr><a:xfrm><a:off x=\"914400\" y=\"{off_y}\"/><a:ext cx=\"7315200\" cy=\"1828800\"/></a:xfrm>\
+                 <a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>\
+                 <a:solidFill><a:srgbClr val=\"{fill}\"/></a:solidFill></p:spPr>\
+                 <p:txBody><a:bodyPr wrap=\"square\"/><a:lstStyle/><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>\
                  </p:spTree></p:cSld></p:sld>"
             );
             parts.push((format!("ppt/slides/slide{idx}.xml"), slide.into_bytes()));
