@@ -62,9 +62,66 @@ pub(super) fn dispatch(
                         }
                         None => Value::Null,
                     };
+                    // Display-only draft cover (line UH): when no
+                    // active formal version resolves for the
+                    // requested language, the #30 wall card would
+                    // otherwise render blank even though the
+                    // module holds pages in a draft — canonical
+                    // import lands drafts only, so every freshly
+                    // imported module hit exactly that blank
+                    // card. The newest draft (creation time,
+                    // then its creation sequence) then lends
+                    // its identity to the card's cover and
+                    // summary, resolved through the same
+                    // unified language fallback the thumbnail
+                    // channel reads, so the summary's language
+                    // and page count describe the group the
+                    // cover renders. Presentation only:
+                    // `latest_resolution` keeps its
+                    // formal-only semantics for every other
+                    // consumer (publish, resolution, seats),
+                    // and the wall card is this field's sole
+                    // reader. Null whenever a formal resolution
+                    // exists or no draft language resolves.
+                    let draft_cover = if resolution.is_null() {
+                        let newest_draft = versions
+                            .iter()
+                            .filter(|v| v.kind == VersionKind::Draft)
+                            .max_by(|a, b| {
+                                (a.created_ms, a.position, a.id.as_str()).cmp(&(
+                                    b.created_ms,
+                                    b.position,
+                                    b.id.as_str(),
+                                ))
+                            });
+                        match newest_draft {
+                            Some(draft) => match store.resolve_module_language_with_fallback(
+                                &draft.id, &requested, None,
+                            )? {
+                                Some(resolved) => {
+                                    let page_count = store
+                                        .list_module_pages(&draft.id, &resolved.language)?
+                                        .len();
+                                    let fell_back =
+                                        resolved.language != requested.trim().to_ascii_lowercase();
+                                    json!({
+                                        "version_id": draft.id.clone(),
+                                        "language": resolved.language,
+                                        "fell_back": fell_back,
+                                        "page_count": page_count
+                                    })
+                                }
+                                None => Value::Null,
+                            },
+                            None => Value::Null,
+                        }
+                    } else {
+                        Value::Null
+                    };
                     value["formal_count"] = json!(formal_count);
                     value["draft_count"] = json!(draft_count);
                     value["latest_resolution"] = resolution;
+                    value["draft_cover"] = draft_cover;
                     enriched.push(value);
                 }
                 Ok(json!({ "modules": enriched }))
@@ -2965,6 +3022,49 @@ mod tests {
             json!({"kind":"draft"}),
         );
 
+        // A draft-only module carrying pages — the shape a
+        // canonical import lands (line UH): two drafts, the
+        // older holding one Chinese page, the newer two. The
+        // wall list must lend the card the newest draft as its
+        // display cover while `latest_resolution` stays null.
+        let imported = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Imported draft","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let imported_id = imported["id"].as_str().unwrap().to_string();
+        let mut newest_imported_draft = String::new();
+        for (hash, pages) in [("import-old", 1usize), ("import-new", 2usize)] {
+            let d = call(
+                &local,
+                "POST",
+                &["v1", "modules", &imported_id, "versions"],
+                "",
+                json!({"kind":"draft"}),
+            )["version"]
+                .clone();
+            let d_id = d["id"].as_str().unwrap().to_string();
+            call(
+                &local,
+                "POST",
+                &["v1", "module-versions", &d_id, "languages"],
+                "",
+                json!({"language":"zh"}),
+            );
+            for n in 0..pages {
+                call(
+                    &local,
+                    "POST",
+                    &["v1", "module-versions", &d_id, "pages"],
+                    "",
+                    json!({
+                        "language":"zh","content_hash":format!("{hash}-{n}"),"title":"Imported page","description":""
+                    }),
+                );
+            }
+            if hash == "import-new" {
+                newest_imported_draft = d_id;
+            }
+        }
+
         // Without a language the payload stays the bare records.
         let bare = call(&local, "GET", &["v1", "modules"], "", json!({}));
         let bare_row = bare["modules"]
@@ -2977,7 +3077,7 @@ mod tests {
 
         let list = call(&local, "GET", &["v1", "modules"], "language=zh", json!({}));
         let modules = list["modules"].as_array().unwrap();
-        assert_eq!(modules.len(), 2);
+        assert_eq!(modules.len(), 3);
         let row = modules.iter().find(|m| m["id"] == module["id"]).unwrap();
         assert_eq!(row["formal_count"], 1);
         assert_eq!(row["draft_count"], 0);
@@ -2987,10 +3087,26 @@ mod tests {
         assert_eq!(res["language"], "zh");
         assert_eq!(res["fell_back"], false);
         assert_eq!(res["page_count"], 1);
+        // A module with a formal resolution never lends a
+        // draft cover (line UH).
+        assert_eq!(row["draft_cover"], Value::Null);
         let other_row = modules.iter().find(|m| m["id"] == other["id"]).unwrap();
         assert_eq!(other_row["latest_resolution"], Value::Null);
         assert_eq!(other_row["formal_count"], 0);
         assert_eq!(other_row["draft_count"], 1);
+        // A draft with no language group at all has nothing
+        // to lend: the cover stays null and the card keeps
+        // its text-only summary.
+        assert_eq!(other_row["draft_cover"], Value::Null);
+        let imported_row = modules.iter().find(|m| m["id"] == imported["id"]).unwrap();
+        assert_eq!(imported_row["latest_resolution"], Value::Null);
+        assert_eq!(imported_row["formal_count"], 0);
+        assert_eq!(imported_row["draft_count"], 2);
+        let cover = &imported_row["draft_cover"];
+        assert_eq!(cover["version_id"].as_str().unwrap(), newest_imported_draft);
+        assert_eq!(cover["language"], "zh");
+        assert_eq!(cover["fell_back"], false);
+        assert_eq!(cover["page_count"], 2);
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

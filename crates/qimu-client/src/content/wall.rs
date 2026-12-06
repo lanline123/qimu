@@ -730,6 +730,34 @@ impl App {
                                         format!("最新正式版 v{number} · {language} · {pages} 页"),
                                         fell,
                                     )
+                                } else if let Some(dc) =
+                                    module.get("draft_cover").filter(|v| v.is_object())
+                                {
+                                    // Draft-cover fallback
+                                    // (line UH): no formal
+                                    // version resolves, so the
+                                    // newest draft lends the
+                                    // card its cover and is
+                                    // named as a draft in the
+                                    // summary — imported decks
+                                    // land as drafts only and
+                                    // must not render as blank
+                                    // cards. The review chip
+                                    // below reads `cover`, so
+                                    // it borrows from this
+                                    // draft, and a language
+                                    // fallback wears the
+                                    // shared mark, the same
+                                    // posture as the formal
+                                    // branch.
+                                    let language = s(dc, "language");
+                                    let pages = dc.get("page_count").and_then(Value::as_u64).unwrap_or(0);
+                                    let fell = dc.get("fell_back").and_then(Value::as_bool).unwrap_or(false);
+                                    (
+                                        s(dc, "version_id"),
+                                        format!("草稿 · {language} · {pages} 页"),
+                                        fell,
+                                    )
                                 } else {
                                     let drafts = module.get("draft_count").and_then(Value::as_u64).unwrap_or(0);
                                     (
