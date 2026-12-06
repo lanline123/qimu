@@ -391,7 +391,6 @@ pub enum LibCommand {
     /// 导入一个 PPTX 到本地库（分块→落库→建索引）。
     /// --propose 用本地提块建议分块；--blocks 给 JSON 数组
     /// [{name, pages:[0起], form, lang}]；缺省按节/逐页口径由 core 定。
-    /// --lazy 走懒导入（先打开、CLI 内逐页排空分割）。
     Import {
         path: String,
         #[arg(long)]
@@ -402,11 +401,6 @@ pub enum LibCommand {
         blocks: Option<String>,
         #[arg(long)]
         propose: bool,
-        #[arg(long)]
-        lazy: bool,
-        /// 懒导入遇整稿重复时放行（缺省停在 dup_hold 待裁决，退出码 2）。
-        #[arg(long)]
-        dup_proceed: bool,
     },
     /// 本地提块建议（core propose，不开库、不联网）。
     ImportPropose { path: String },
@@ -430,11 +424,6 @@ pub enum LibCommand {
         group: Option<String>,
         #[arg(long)]
         blocks: Option<String>,
-    },
-    /// 待分割导入队列（懒导入的持久状态）。
-    Pending {
-        #[command(subcommand)]
-        cmd: PendingCmd,
     },
 }
 
@@ -1112,32 +1101,6 @@ pub enum MessagesCmd {
     },
 }
 
-#[derive(Subcommand)]
-pub enum PendingCmd {
-    List,
-    /// 分割一页（懒导入的单步）。
-    Split {
-        pending_id: String,
-        index: usize,
-    },
-    /// 标记待分割记录失败（带失败步的原文）。
-    Fail {
-        pending_id: String,
-        #[arg(long)]
-        error: String,
-    },
-    /// 遗忘一条待分割记录（只删记录，不动已落的页包装块）。
-    Forget {
-        pending_id: String,
-    },
-    /// 整稿重复裁决：--proceed 放行续分，其余即丢弃该稿记录。
-    DupDecision {
-        pending_id: String,
-        #[arg(long)]
-        proceed: bool,
-    },
-}
-
 // ---------------- 共享小工具 ----------------
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -1518,7 +1481,6 @@ fn dispatch(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
         LibCommand::Import { .. }
         | LibCommand::ImportOpen { .. }
         | LibCommand::ImportGroup { .. } => import_cmd(ctx, out, cmd),
-        LibCommand::Pending { cmd } => pending_cmd(ctx, out, cmd),
         LibCommand::ImportPropose { .. } => unreachable!(),
     }
 }
@@ -2756,8 +2718,6 @@ fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
             group,
             blocks,
             propose,
-            lazy,
-            dup_proceed,
         } => {
             let bytes = read_file(&path)?;
             let filename = deck_filename(&path);
@@ -2780,18 +2740,6 @@ fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
             } else {
                 parse_blocks(&blocks)?
             };
-            if lazy {
-                return import_lazy(
-                    ctx,
-                    out,
-                    &filename,
-                    &bytes,
-                    folder.as_deref(),
-                    &gid,
-                    blocks,
-                    dup_proceed,
-                );
-            }
             let outcome = store.import_blocks(
                 &filename,
                 &bytes,
@@ -2871,120 +2819,6 @@ fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
     }
 }
 
-/// 懒导入：打开后在本进程内逐页排空分割（core 的状态机不变，
-/// CLI 只做驱动）。整稿重复且未放行时停在 dup_hold，退出码 2。
-fn import_lazy(
-    ctx: &LibCtx,
-    out: &Out,
-    filename: &str,
-    bytes: &[u8],
-    folder: Option<&str>,
-    group: &str,
-    blocks: Option<Vec<ImportBlockSpec>>,
-    dup_proceed: bool,
-) -> Result<i32, String> {
-    let store = &ctx.store;
-    let opened = store.lazy_open(
-        filename,
-        bytes,
-        folder,
-        group,
-        ctx.author(),
-        blocks.as_deref(),
-        None,
-        None,
-        false,
-    )?;
-    let pid = opened.pending_id.clone();
-    if opened.duplicate.is_some() {
-        if !dup_proceed {
-            let v = json!({
-                "state": "dup_hold",
-                "pending_id": pid,
-                "duplicate": val(&opened.duplicate),
-            });
-            out.data(
-                &v,
-                "整稿与已有索引页序完全一致，已停在待裁决（dup_hold）：加 --dup-proceed 放行，或用 pending dup-decision 处理".to_string(),
-            );
-            return Ok(2);
-        }
-        store.lazy_resolve_duplicate(&pid, true)?;
-    }
-    for page in &opened.pages {
-        if page.split || page.gone {
-            continue;
-        }
-        match store.lazy_split_page(&pid, page.index) {
-            Ok(o) => {
-                if o.done {
-                    break;
-                }
-            }
-            Err(e) => {
-                let _ = store.lazy_fail(&pid, &e);
-                return Err(format!("懒导入分割失败（已标记失败状态）：{e}"));
-            }
-        }
-    }
-    // 分割全部完成时 core 会删掉待分割行（get_pending_import 返回
-    // None）——那就是完成态；行还在则报它的当前状态。
-    match store.get_pending_import(&pid)? {
-        Some(rec) => {
-            let v = json!({ "pending": val(&rec) });
-            out.data(
-                &v,
-                format!("懒导入结束：{}（状态 {}）", filename, rec.state),
-            );
-        }
-        None => {
-            out.emit(
-                &json!({ "state": "done", "pending_id": pid }),
-                format!("懒导入完成：{filename}"),
-            );
-        }
-    }
-    Ok(0)
-}
-
-fn pending_cmd(ctx: &LibCtx, out: &Out, cmd: PendingCmd) -> Result<i32, String> {
-    let store = &ctx.store;
-    match cmd {
-        PendingCmd::List => {
-            let rows = store.list_pending_imports()?;
-            let v = json!({ "pending": val(&rows) });
-            let mut human = String::new();
-            for r in &rows {
-                human.push_str(&format!(
-                    "{} · {} · {} 页 · {}\n",
-                    r.id, r.filename, r.slide_count, r.state
-                ));
-            }
-            out.data(&v, human.trim_end().to_string());
-        }
-        PendingCmd::Split { pending_id, index } => {
-            let o = store.lazy_split_page(&pending_id, index)?;
-            out.data(&val(&o), format!("已分割（累计 {} 页）", o.split_count));
-        }
-        PendingCmd::Fail { pending_id, error } => {
-            let st = store.lazy_fail(&pending_id, &error)?;
-            out.data(&val(&st), "已标记失败".to_string());
-        }
-        PendingCmd::Forget { pending_id } => {
-            store.delete_pending_import(&pending_id)?;
-            out.ok("记录已遗忘");
-        }
-        PendingCmd::DupDecision {
-            pending_id,
-            proceed,
-        } => {
-            let st = store.lazy_resolve_duplicate(&pending_id, proceed)?;
-            out.data(&val(&st), format!("裁决完成，状态 {}", st.state));
-        }
-    }
-    Ok(0)
-}
-
 /// 链接领取的本地落点（`qimu link claim --import` 调用）：
 /// 领取到的分享包按普通导入进本机库，分块走 core 缺省口径。
 pub fn import_package(
@@ -3035,6 +2869,10 @@ fn render_page_thumb(ctx: &LibCtx, page_id: &str, out: Option<&str>) -> Result<P
         None => None,
     };
     match pkg {
+        // No entity package: the page never landed as an entity
+        // (the legacy lazy import's deck-backing fallback retired
+        // with its chain, phase 6 batch 1).
+        None => Err("页无实体包".to_string()),
         Some(bytes) => {
             qimu_render::render_frag_thumbs(&bytes, &cache_dir)?;
             if qimu_render::read_cached_png(&cached).is_some() {
@@ -3042,19 +2880,6 @@ fn render_page_thumb(ctx: &LibCtx, page_id: &str, out: Option<&str>) -> Result<P
             } else {
                 Err("渲染未产出缩略图".to_string())
             }
-        }
-        None => {
-            let (deck_hash, index) = store
-                .lazy_backing_for_page(page_id)?
-                .ok_or_else(|| "页无实体包也无懒导入底稿".to_string())?;
-            let deck = store.file_get(&deck_hash)?;
-            let png = qimu_render::render_deck_page(&deck, index)
-                .ok_or_else(|| "懒导入底稿渲染失败".to_string())?;
-            let dest = out.ok_or_else(|| {
-                "该页尚未分割完成（只有懒导入底稿）：加 --out 把单页 PNG 写到指定文件，或先完成分割再渲染".to_string()
-            })?;
-            std::fs::write(dest, &png).map_err(|e| e.to_string())?;
-            Ok(PathBuf::from(dest))
         }
     }
 }
@@ -3083,7 +2908,7 @@ fn render_cmd(ctx: &LibCtx, out: &Out, cmd: RenderCmd) -> Result<i32, String> {
                 } else {
                     match render_page_thumb(ctx, &info.id, None) {
                         Ok(p) => rendered.push(p.to_string_lossy().into_owned()),
-                        Err(e) if e.contains("只有懒导入底稿") => skipped_lazy += 1,
+                        Err(e) if e.contains("页无实体包") => skipped_lazy += 1,
                         Err(e) => return Err(e),
                     }
                 }

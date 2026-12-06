@@ -120,7 +120,6 @@ impl App {
                         Vec::new()
                     };
                     ids.into_iter()
-                        .filter(|id| !self.lazy_unit_page.contains_key(id))
                         .map(|id| {
                             let label = self
                                 .units

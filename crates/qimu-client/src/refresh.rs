@@ -1892,18 +1892,13 @@ impl App {
             }
         } else {
             if local_bits != 0 {
-                // Lazy-split throttle (design §3.1 point 1):
-                // while a split is running, grouped beats arrive
-                // every frame; without this the local group would
-                // be re-read per frame instead of at most once
-                // per 500ms. Forced consumption (completion
-                // beats, read-after-write points) never throttles.
-                let throttled = !forced
-                    && !self.lazy_pendings.is_empty()
-                    && self
-                        .last_local_reread
-                        .map(|t| t.elapsed() < std::time::Duration::from_millis(500))
-                        .unwrap_or(false);
+                // The lazy-split throttle (design §3.1 point 1)
+                // that used to space grouped-beat re-reads while
+                // a split was running retired with the legacy
+                // lazy import chain (phase 6 batch 1): nothing
+                // produces per-frame grouped beats any more, so
+                // consumption is never throttled.
+                let throttled = false;
                 if !throttled {
                     let t = std::time::Instant::now();
                     let touched_wall = local_bits & (D_UNITS | D_INDEXES) != 0;

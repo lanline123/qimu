@@ -233,37 +233,6 @@ fn page_living_only_in_a_historical_version_pins_that_version() {
     );
 }
 
-#[test]
-fn lazy_import_pins_home_too() {
-    let (_root, store) = temp_store("lazy");
-    let home = import_folded(&store, "b.pptx", &[EN_TEXT, ZH_TEXT]);
-    // The lazy funnel (button / paste / drop) resolves
-    // the home at open and carries it on the pending
-    // record to the completion that builds the index.
-    let opened = store
-        .lazy_open("c.pptx", &deck_bytes(&[EN_TEXT]), None, "g1", "tester", None, None, None, true)
-        .unwrap();
-    let alive = store
-        .lazy_states()
-        .unwrap()
-        .iter()
-        .any(|s| s.pending_id == opened.pending_id);
-    if alive {
-        for i in 0..opened.slide_count {
-            store.lazy_split_page(&opened.pending_id, i).unwrap();
-        }
-    }
-    let idx = store
-        .list_indexes(None)
-        .unwrap()
-        .into_iter()
-        .find(|i| i.name == "c")
-        .expect("the lazy import must build its index");
-    let entries = head_entries(&store, &idx.id);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(locked_version(&entries[0]), home.version_id);
-}
-
 // ---------------------------------------------------------------------
 // Minimal synthetic deck builder (stored-zip, the
 // file-layer tests' pattern), parameterized by slide

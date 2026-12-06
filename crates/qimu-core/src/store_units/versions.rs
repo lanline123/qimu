@@ -235,10 +235,9 @@ impl Store {
     /// one assembly of the member singles) — the byte-exact chains
     /// downstream (submission staging verifies SHA-256 against
     /// `fragment_hash`) require it to exist, so a caller must
-    /// supply it: `None` is refused at birth (audit N8, below).
-    /// The one legitimate byte-less birth — a lazy-import wrapper
-    /// whose page has not been split yet — goes through
-    /// `insert_pending_version_from_pages`, never through here.
+    /// supply it: `None` is refused at birth (audit N8, below),
+    /// with no byte-less exception left — the lazy import's
+    /// wrapper birth was retired with its chain (phase 6).
     #[allow(clippy::too_many_arguments)]
     pub fn insert_version_from_pages(
         &self,
@@ -320,57 +319,8 @@ impl Store {
         )
     }
 
-    /// Insert a NOT-YET-MATERIALIZED version from a page-reference
-    /// sequence: the lazy import's wrapper birth. The page has
-    /// not been split at open time — splitting it eagerly would
-    /// defeat the lazy open — so the version is born with an
-    /// empty `fragment_hash` and is owed exactly one future
-    /// write: when the page's split lands, `lazy_split_page`
-    /// registers the page entity and points this version at the
-    /// entity's stored package via `set_version_fragment_hash`,
-    /// after which the wrapper is indistinguishable from a
-    /// staged import's stage-1 version.
-    ///
-    /// This does NOT reopen the hole audit N8 closed. The N8
-    /// guard on `insert_version_from_pages` stands untouched for
-    /// every byte-facing caller; this entry is reachable only
-    /// from `lazy_open`, and the version it creates lives inside
-    /// a durable `pending_imports` record that tracks the debt
-    /// until the split pays it. The byte chains are guarded at
-    /// their own doors in the meantime: `version_fragment_bytes`
-    /// and `version_page_packages_legacy` refuse an empty-hash
-    /// version with the cause named, at the point of use, instead
-    /// of failing far away on a missing content-addressed file.
-    #[allow(clippy::too_many_arguments)]
-    pub fn insert_pending_version_from_pages(
-        &self,
-        rendition_id: &str,
-        semver: SemVer,
-        basis_revision: i64,
-        author: &str,
-        note: &str,
-        status: &str,
-        pages: &[PageInfo],
-        texts: &[String],
-        scripts: &[String],
-    ) -> SResult<VersionRec> {
-        self.insert_version_from_pages_hashed(
-            rendition_id,
-            Some(semver),
-            basis_revision,
-            author,
-            note,
-            status,
-            pages,
-            texts,
-            scripts,
-            String::new(),
-        )
-    }
-
-    /// The shared insert body behind `insert_version_from_pages`,
-    /// `insert_pending_version_from_pages` and
-    /// `insert_draft_from_pages`: the reference sequence checks
+    /// The shared insert body behind `insert_version_from_pages`
+    /// and `insert_draft_from_pages`: the reference sequence checks
     /// and the row write, with the fragment hash already decided
     /// by the entry point. A `None` number writes the
     /// empty-number encoding and skips the uniqueness check —

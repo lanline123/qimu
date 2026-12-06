@@ -575,7 +575,7 @@ impl App {
     pub(super) fn insert_pick_for_item(&self, item: &Value) -> Option<InsertPick> {
         let unit = item.get("unit").cloned().unwrap_or(json!({}));
         let unit_id = s(&unit, "id");
-        if unit_id.is_empty() || self.lazy_unit_page.contains_key(&unit_id) {
+        if unit_id.is_empty() {
             return None;
         }
         let rendition = item
@@ -1272,9 +1272,7 @@ impl App {
     /// pick's own anchor / multi set, keyed by unit id — the
     /// Bind pick's keying. A block that cannot form an entry
     /// (no rendition with a latest version) refuses with the
-    /// Insert pick's message; unsplit lazy wrappers never
-    /// reach this fn (their click boosts the split, in the
-    /// card's own dispatch). The Shift order is the wall's
+    /// Insert pick's message. The Shift order is the wall's
     /// display order with un-pickable blocks removed, so a
     /// range can never sweep one into the selection.
     pub(crate) fn feed_create_index_pick(&mut self, item: &Value, mods: egui::Modifiers) {

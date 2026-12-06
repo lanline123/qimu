@@ -45,12 +45,6 @@ impl App {
         let cover_ver = cover_pick.map(|(_, v)| v).unwrap_or(Value::Null);
         let title = self.obj_name(&unit, "name", None);
         let cover = s(&cover_ver, "id");
-        // Lazy import: a wrapper whose page has not split yet is
-        // display-only — it renders (its cover comes from the
-        // backing deck) but is not usable: no selection ring, no
-        // open, no insert; clicking it boosts its split.
-        let lazy_page = self.lazy_unit_page.get(&uid).cloned();
-        let unsplit = lazy_page.is_some();
         let outer = self.std_card(
             ui,
             StdCard {
@@ -59,8 +53,7 @@ impl App {
                 title: &title,
                 cover: &cover,
                 cover_page: 0,
-                selected: !unsplit
-                    && if matches!(self.pick, Some(PickState::Insert { .. })) {
+                selected: if matches!(self.pick, Some(PickState::Insert { .. })) {
                         self.insert_pick_selected(&uid)
                     } else if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
                         self.create_index_pick_selected(&uid)
@@ -98,14 +91,6 @@ impl App {
             },
             |app, ui| {
                 ui.horizontal(|ui| {
-                    if unsplit {
-                        chip(
-                            ui,
-                            tr("待拆分"),
-                            palette_color(CHIP_ORANGE_FG),
-                            CHIP_ORANGE_BG,
-                        );
-                    }
                     if cover_ver.is_object() {
                         chip(
                             ui,
@@ -214,8 +199,7 @@ impl App {
                         );
                     }
                 });
-                if !unsplit
-                    && matches!(
+                if matches!(
                         app.pick,
                         Some(PickState::Insert { .. }) | Some(PickState::CreateIndex { .. })
                     )
@@ -237,7 +221,7 @@ impl App {
                         );
                     }
                 }
-                if !unsplit && matches!(app.pick, Some(PickState::Insert { .. })) {
+                if matches!(app.pick, Some(PickState::Insert { .. })) {
                     ui.add_space(8.0);
                     if let Some(PickState::Insert { selected, .. }) = &app.pick {
                         if let Some(order) = selected
@@ -308,14 +292,6 @@ impl App {
         // (James 2026-11-15). Single click selects, double
         // click opens the maintenance drill-down — the same
         // contract as the web prototype.
-        if unsplit {
-            // Viewport priority feed: this card was just
-            // rendered, i.e. it sits in (or near) the visible
-            // band — its page is queued ahead of the background
-            // order at the next drain, and its thumbnail was
-            // already requested by the cover draw above.
-            self.lazy_visible_boost.insert(uid.clone());
-        }
         let click = ui.interact(
             outer.response.rect,
             egui::Id::unique(("unit_card", &uid)),
@@ -333,7 +309,6 @@ impl App {
         // text selection), never the drag's.
         if self.card_press.is_none()
             && self.pick.is_none()
-            && !unsplit
             && !import_locked
             && ui.input(|i| {
                 i.pointer.primary_pressed()
@@ -369,7 +344,6 @@ impl App {
             } else {
                 vec![uid.clone()]
             };
-            ids.retain(|id| !self.lazy_unit_page.contains_key(id));
             if !ids.is_empty() {
                 let now = ui.input(|i| i.time);
                 self.card_press = Some(CardPress {
@@ -397,14 +371,6 @@ impl App {
             // An armed drag owns this gesture: no select, no
             // open — content_wall resolves the drop after the
             // render.
-        } else if let Some((pid, idx)) = &lazy_page {
-            // Unsplit page: any click only moves the page to the
-            // front of the split queue (the user's one explicit
-            // priority entry) and says so. No selection, no open.
-            if click.clicked() || click.double_clicked() {
-                let (pid, idx) = (pid.clone(), *idx);
-                self.lazy_boost(&pid, idx);
-            }
         } else if import_locked && (click.clicked() || click.double_clicked()) {
             self.say("该页正在导入成块，完成后再操作");
         } else if matches!(self.pick, Some(PickState::SwapModule { .. }))
@@ -573,7 +539,7 @@ impl App {
         // before the menu reads it; on a card inside the
         // selection the multi-selection stands, and the
         // marking lands on every selected block.
-        if !unsplit && !import_locked && self.pick.is_none() {
+        if !import_locked && self.pick.is_none() {
             if click.secondary_clicked() {
                 let in_selection = if !w.multi.is_empty() {
                     w.multi.iter().any(|id| id == &uid)
@@ -1042,7 +1008,6 @@ impl App {
         let (lo, hi) = if a <= t { (a, t) } else { (t, a) };
         let range: Vec<String> = order[lo..=hi]
             .iter()
-            .filter(|id| !self.lazy_unit_page.contains_key(*id))
             .cloned()
             .collect();
         if append {

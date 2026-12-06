@@ -1,14 +1,5 @@
 use super::*;
 
-/// How long a lazy-split lease may go without a claim or a
-/// heartbeat before another client instance may take the
-/// deck over (multi-open line 2/3). Conservative on purpose:
-/// a split step is one page (seconds at worst), and the
-/// holder heartbeats through every list read and every
-/// split step, so two minutes of silence means the holder
-/// is gone or wedged — never merely slow.
-pub(crate) const LAZY_LEASE_TTL_MS: i64 = 120_000;
-
 /// How long a page edit lock (phase 1, design
 /// ~/workspace/qimu-pagelock/DESIGN.md §5.3) may go without
 /// a claim or a heartbeat before another client instance
@@ -20,13 +11,14 @@ pub(crate) const LAZY_LEASE_TTL_MS: i64 = 120_000;
 /// path, without waiting the TTL out.
 pub(crate) const EDIT_LOCK_TTL_MS: i64 = 120_000;
 
-/// This client process's split-lease identity: its pid and
-/// a per-process boot token (the pid plus the process's
-/// start time in ms). The pid alone cannot name an instance
-/// across restarts (pids are recycled); the pair can — a
-/// restarted process always mints a fresh token, so a dead
-/// instance's lease is never mistaken for its successor's.
-/// Generated once per process; the worker, the dispatcher
+/// This client process's instance identity (named for the
+/// split lease it originally served; the edit locks use it
+/// now): its pid and a per-process boot token (the pid plus
+/// the process's start time in ms). The pid alone cannot
+/// name an instance across restarts (pids are recycled); the
+/// pair can — a restarted process always mints a fresh token,
+/// so a dead instance's lease is never mistaken for its
+/// successor's. Generated once per process; the dispatcher
 /// and the UI all read the same value.
 pub(crate) fn lazy_lease_id() -> (i64, String) {
     static ID: std::sync::OnceLock<(i64, String)> = std::sync::OnceLock::new();
@@ -125,13 +117,6 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
         ("POST", ["v1", "import", "propose"])
             | ("POST", ["v1", "import", "open"])
             | ("POST", ["v1", "import", "group"])
-            | ("POST", ["v1", "import", "lazy-open"])
-            | ("POST", ["v1", "import", "lazy-list"])
-            | ("POST", ["v1", "import", "lazy-split"])
-            | ("POST", ["v1", "import", "lazy-fail"])
-            | ("POST", ["v1", "import", "lazy-forget"])
-            | ("POST", ["v1", "import", "lazy-dup-decision"])
-            | ("POST", ["v1", "import", "lazy-claim"])
             | ("POST", ["v1", "import"])
             | ("POST", ["v1", "modules"])
             | ("PUT", ["v1", "modules", _])

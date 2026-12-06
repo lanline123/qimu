@@ -19,14 +19,6 @@ impl App {
         // session that is not this opening (the dive sets
         // its target only after its own open returns).
         self.pick_version_for = None;
-        // Lazy import: an unsplit page is unusable — every entry
-        // that would open it (wall, home, search, history…) lands
-        // here, so the guard lives here: the click just boosts
-        // the page's split instead.
-        if let Some((pid, idx)) = self.lazy_unit_page.get(unit_id).cloned() {
-            self.lazy_boost(&pid, idx);
-            return;
-        }
         // A staged import's one-page wrappers are about to be
         // absorbed by grouping (audit N1): opening one now would
         // leave the detail frame pointing at a permanently

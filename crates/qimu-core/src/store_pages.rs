@@ -1,7 +1,7 @@
 //! Page-side storage, split out of `store.rs` along its section
 //! banners (structure audit 2026-12-01): the content-hash file
-//! store, page entities, fingerprint page merges and pending
-//! (lazy) imports. Every item is an `impl Store` block; the move
+//! store, page entities and fingerprint page merges. Every
+//! item is an `impl Store` block; the move
 //! is byte-equivalent and no call site changes.
 
 use crate::auth::{new_id, now_ms};
@@ -278,11 +278,12 @@ impl Store {
     }
 
     fn version_page_packages_legacy(&self, version: &VersionRec) -> SResult<Vec<Package>> {
-        // A lazy-import wrapper whose page has not been split
-        // yet carries no fragment (see
-        // `insert_pending_version_from_pages`): name that cause
-        // here instead of surfacing a missing-file error for the
-        // empty hash (audit N8's intent, enforced at the door).
+        // A wrapper version born by the retired lazy import
+        // carries no fragment until its page's split lands (and
+        // stock libraries may still hold such rows): name that
+        // cause here instead of surfacing a missing-file error
+        // for the empty hash (audit N8's intent, enforced at the
+        // door).
         if version.fragment_hash.is_empty() {
             return Err("版本尚无片段字节（页面未拆分完成），无法组包".into());
         }
@@ -306,23 +307,6 @@ impl Store {
             return Err("版本尚无片段字节（页面未拆分完成），无法组包".into());
         }
         self.file_get(&version.fragment_hash)
-    }
-
-    /// Point a version at a stored fragment after the fact. The
-    /// lazy import inserts a wrapper version with no fragment at
-    /// open time (the page is not split yet); when the page's
-    /// split lands, its version adopts the page entity's package
-    /// — the same content-addressed file `register_page` stored —
-    /// and from then on the wrapper is indistinguishable from a
-    /// staged import's stage-1 version.
-    pub fn set_version_fragment_hash(&self, version_id: &str, hash: &str) -> SResult<()> {
-        self.conn
-            .execute(
-                "UPDATE versions SET fragment_hash=?2 WHERE id=?1",
-                params![version_id, hash],
-            )
-            .map_err(db_err)?;
-        Ok(())
     }
 
     // ---------- page entity merge (fingerprint phase 2) ----------
@@ -1175,257 +1159,6 @@ impl Store {
             }
         }
         Ok(out)
-    }
-
-    // ---------- pending imports (lazy import) ----------
-
-    fn row_to_pending_import(r: &rusqlite::Row) -> rusqlite::Result<PendingImportRec> {
-        let sections_json: String = r.get(8)?;
-        let pages_json: String = r.get(9)?;
-        let blocks_json: String = r.get(10)?;
-        let grouped_json: String = r.get(11)?;
-        let verified: Option<i64> = r.get(12)?;
-        Ok(PendingImportRec {
-            id: r.get(0)?,
-            filename: r.get(1)?,
-            stem: r.get(2)?,
-            deck_hash: r.get(3)?,
-            folder_id: r.get(4)?,
-            group_id: r.get(5)?,
-            author: r.get(6)?,
-            slide_count: r.get::<_, i64>(7)? as usize,
-            sections: serde_json::from_str(&sections_json).unwrap_or_default(),
-            pages: serde_json::from_str(&pages_json).unwrap_or_default(),
-            blocks: if blocks_json.is_empty() {
-                None
-            } else {
-                serde_json::from_str(&blocks_json).unwrap_or_default()
-            },
-            lang: None,
-            grouped: serde_json::from_str(&grouped_json).unwrap_or_default(),
-            verified: verified.map(|v| v != 0),
-            state: r.get(13)?,
-            error: r.get(14)?,
-            created_ms: r.get(15)?,
-            index_id: r.get(16)?,
-            lease_pid: r.get(17)?,
-            lease_boot: r.get(18)?,
-            lease_ms: r.get(19)?,
-            index_folder_id: r.get(20)?,
-            per_page: r.get::<_, i64>(21)? != 0,
-        })
-    }
-
-    const PENDING_IMPORT_COLS: &'static str = "id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms, index_folder_id, per_page";
-
-    pub fn insert_pending_import(&self, rec: &PendingImportRec) -> SResult<()> {
-        self.conn
-            .execute(
-                "INSERT INTO pending_imports(id, filename, stem, deck_hash, folder_id, group_id, author, slide_count, sections_json, pages_json, blocks_json, grouped_json, verified, state, error, created_ms, index_id, lease_pid, lease_boot, lease_ms, index_folder_id, per_page) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
-                params![
-                    rec.id,
-                    rec.filename,
-                    rec.stem,
-                    rec.deck_hash,
-                    rec.folder_id,
-                    rec.group_id,
-                    rec.author,
-                    rec.slide_count as i64,
-                    serde_json::to_string(&rec.sections).unwrap_or_default(),
-                    serde_json::to_string(&rec.pages).unwrap_or_default(),
-                    rec.blocks
-                        .as_ref()
-                        .map(|b| serde_json::to_string(b).unwrap_or_default())
-                        .unwrap_or_default(),
-                    serde_json::to_string(&rec.grouped).unwrap_or_default(),
-                    rec.verified.map(|v| v as i64),
-                    rec.state,
-                    rec.error,
-                    rec.created_ms,
-                    rec.index_id,
-                    rec.lease_pid,
-                    rec.lease_boot,
-                    rec.lease_ms,
-                    rec.index_folder_id,
-                    rec.per_page as i64,
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(())
-    }
-
-    pub fn get_pending_import(&self, id: &str) -> SResult<Option<PendingImportRec>> {
-        self.conn
-            .query_row(
-                &format!(
-                    "SELECT {} FROM pending_imports WHERE id=?1",
-                    Self::PENDING_IMPORT_COLS
-                ),
-                params![id],
-                Self::row_to_pending_import,
-            )
-            .optional()
-            .map_err(db_err)
-    }
-
-    /// Every import still splitting (or failed mid-split),
-    /// oldest first — the resume list a starting client works
-    /// from.
-    pub fn list_pending_imports(&self) -> SResult<Vec<PendingImportRec>> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!(
-                "SELECT {} FROM pending_imports ORDER BY created_ms, id",
-                Self::PENDING_IMPORT_COLS
-            ))
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], Self::row_to_pending_import)
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
-
-    /// Rewrite a pending import's mutable state (per-page split
-    /// flags, folded blocks, the deck-level verdict, lifecycle).
-    pub fn update_pending_import(&self, rec: &PendingImportRec) -> SResult<()> {
-        self.conn
-            .execute(
-                "UPDATE pending_imports SET pages_json=?2, grouped_json=?3, verified=?4, state=?5, error=?6 WHERE id=?1",
-                params![
-                    rec.id,
-                    serde_json::to_string(&rec.pages).unwrap_or_default(),
-                    serde_json::to_string(&rec.grouped).unwrap_or_default(),
-                    rec.verified.map(|v| v as i64),
-                    rec.state,
-                    rec.error,
-                ],
-            )
-            .map_err(db_err)?;
-        Ok(())
-    }
-
-    /// Record the index a completed import built for its
-    /// deck (fingerprint dedup phase 1). Written the moment
-    /// the index exists — before the pending row's own
-    /// completion handling deletes or rewrites the row — so a
-    /// crash in between cannot build a second index on
-    /// resume: the surviving row already names the first.
-    pub fn set_pending_import_index_id(&self, id: &str, index_id: &str) -> SResult<()> {
-        self.conn
-            .execute(
-                "UPDATE pending_imports SET index_id=?2 WHERE id=?1",
-                params![id, index_id],
-            )
-            .map_err(db_err)?;
-        Ok(())
-    }
-
-    pub fn delete_pending_import(&self, id: &str) -> SResult<()> {
-        self.conn
-            .execute("DELETE FROM pending_imports WHERE id=?1", params![id])
-            .map_err(db_err)?;
-        Ok(())
-    }
-
-    /// Claim (or refresh) the split lease on one pending
-    /// import for one client instance (multi-open line 2/3).
-    /// The claim is ONE conditional UPDATE: it lands only
-    /// when the row is unleased or its lease has gone stale
-    /// (`lease_ms <= stale_before_ms`), or when the caller
-    /// already holds it — in which case the same statement is
-    /// the heartbeat, restamping `lease_ms` to `now_ms`.
-    /// A single statement is its own transaction and SQLite
-    /// serializes writers (WAL + busy_timeout), so the
-    /// condition is evaluated against the row as the write
-    /// lock is taken: two instances racing one deck cannot
-    /// both observe it free — exactly one sees `true`.
-    /// Returns whether the caller holds the lease afterwards.
-    pub fn claim_pending_import(
-        &self,
-        id: &str,
-        pid: i64,
-        boot: &str,
-        now_ms: i64,
-        stale_before_ms: i64,
-    ) -> SResult<bool> {
-        let n = self
-            .conn
-            .execute(
-                "UPDATE pending_imports SET lease_pid=?2, lease_boot=?3, lease_ms=?4 \
-                 WHERE id=?1 AND (lease_ms<=?5 OR (lease_pid=?2 AND lease_boot=?3))",
-                params![id, pid, boot, now_ms, stale_before_ms],
-            )
-            .map_err(db_err)?;
-        Ok(n == 1)
-    }
-
-    /// Heartbeat every split lease this instance already
-    /// holds (decks still splitting or held for the duplicate
-    /// decision): restamp `lease_ms` so a live holder's decks
-    /// never look expired merely because its worker went
-    /// idle. Never takes a deck — rows leased to another
-    /// instance or to nobody are untouched. Returns how many
-    /// leases were refreshed.
-    pub fn heartbeat_pending_imports(
-        &self,
-        pid: i64,
-        boot: &str,
-        now_ms: i64,
-    ) -> SResult<usize> {
-        let n = self
-            .conn
-            .execute(
-                "UPDATE pending_imports SET lease_ms=?3 \
-                 WHERE lease_pid=?1 AND lease_boot=?2 AND state IN ('splitting', 'dup_hold')",
-                params![pid, boot, now_ms],
-            )
-            .map_err(db_err)?;
-        Ok(n)
-    }
-
-    /// The whole-deck backing of a not-yet-split wrapper version:
-    /// (deck file hash, slide index, page entity id). The client
-    /// renders such a page's thumbnail straight from the deck —
-    /// rendering is not "using" the page — while every other
-    /// consumer only ever meets the page after its split.
-    pub fn lazy_backing_for_version(
-        &self,
-        version_id: &str,
-    ) -> SResult<Option<(String, usize, String)>> {
-        for rec in self.list_pending_imports()? {
-            for p in &rec.pages {
-                if p.version_id == version_id && !p.split && !p.gone {
-                    return Ok(Some((
-                        rec.deck_hash.clone(),
-                        p.index,
-                        crate::store::page_id_for_fp(&p.fp),
-                    )));
-                }
-            }
-        }
-        Ok(None)
-    }
-
-    /// The same backing, addressed by page entity id (the
-    /// thumbnail resolver's key): (deck file hash, slide index)
-    /// for a page that is still waiting for its split.
-    pub fn lazy_backing_for_page(
-        &self,
-        page_id: &str,
-    ) -> SResult<Option<(String, usize)>> {
-        for rec in self.list_pending_imports()? {
-            for p in &rec.pages {
-                if !p.split
-                    && !p.gone
-                    && crate::store::page_id_for_fp(&p.fp) == page_id
-                {
-                    return Ok(Some((rec.deck_hash.clone(), p.index)));
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// Page entity-ization migration (Store::open): versions

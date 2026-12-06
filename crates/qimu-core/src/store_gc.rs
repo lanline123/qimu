@@ -15,7 +15,7 @@
 //!   that registers a standalone file at birth:
 //!   `pages.hash`, `page_variants.hash`,
 //!   `versions.fragment_hash`, `exports.deck_hash`,
-//!   `pending_imports.deck_hash`, `attachments.hash`,
+//!   `attachments.hash`,
 //!   `link_shares.file_hash`,
 //!   `media_derivatives.derived_hash` and the canonical
 //!   model's `module_pages.content_hash` and
@@ -146,7 +146,6 @@ impl Store {
             ("page_variants", "hash"),
             ("versions", "fragment_hash"),
             ("exports", "deck_hash"),
-            ("pending_imports", "deck_hash"),
             ("attachments", "hash"),
             ("link_shares", "file_hash"),
             ("media_derivatives", "derived_hash"),

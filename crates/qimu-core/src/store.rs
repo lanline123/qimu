@@ -676,146 +676,6 @@ pub struct LangSwitchOutcome {
 }
 
 /// One page of a deck whose import is still splitting (lazy
-/// import, user ruling 2026-11-25): the wrapper unit presenting
-/// the page from the moment the deck was opened, and whether the
-/// background split has turned the page into a registered entity
-/// yet (`split`) or the wrapper vanished mid-split (`gone` — the
-/// page is then skipped by grouping and counts as resolved for
-/// progress).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingPage {
-    pub index: usize,
-    pub fp: String,
-    pub title: String,
-    /// The page's one-line summary (PageInfo::desc), extracted
-    /// in the open pass; serde-defaulted so pending rows written
-    /// before this field existed still parse (desc stays empty).
-    #[serde(default)]
-    pub desc: String,
-    pub text: String,
-    pub script: String,
-    pub unit_id: String,
-    pub rendition_id: String,
-    pub version_id: String,
-    pub semver: String,
-    pub split: bool,
-    pub gone: bool,
-    /// The page entity was NEWLY registered by this record's
-    /// open (import language auto-detection, user ruling
-    /// 2026-12-02). Serde-defaulted so pending rows written
-    /// before this field existed still parse (fresh reads
-    /// false: no detection, the standing behavior).
-    #[serde(default)]
-    pub fresh: bool,
-    /// The language mark THIS record's open applied to the
-    /// page, when it applied one (import language
-    /// auto-detection, user rulings 2026-12-02 + 2026-12-03):
-    /// a fresh page's detection verdict, or a known page's
-    /// re-check upgrade — the page still stood at the
-    /// default language and detection confidently named a
-    /// configured foreign one. Stored on the record rather
-    /// than re-derived at fold time: an upgrade is not
-    /// re-derivable after the fact, because landing it
-    /// restamps the very wrapper whose standing the
-    /// re-check gate read. Serde-defaulted: rows written
-    /// before this field existed read None, and the fold
-    /// falls back to the fresh-page re-derivation.
-    #[serde(default)]
-    pub detected_lang: Option<String>,
-    /// The page's standing home, resolved at open when the
-    /// library already held the page (see `PageHome`): the
-    /// auto-built index pins it for this page, and a
-    /// re-check upgrade restamps it alongside the wrapper.
-    /// Serde-defaulted: rows written before this field
-    /// existed read None and pin the wrapper, the standing
-    /// behavior before this ruling.
-    #[serde(default)]
-    pub home: Option<PageHome>,
-}
-
-/// A deck that has been opened but not fully split (lazy import):
-/// the whole deck file sits in the file store under `deck_hash`
-/// as the pages' backing, and this row is the split's durable
-/// state — it survives restarts, so an interrupted split resumes
-/// where it stopped. The row is deleted when the split completes
-/// (`state` only ever reads "splitting" or "failed" on disk).
-/// `verified` records the deck-level half of the §3.1 gate (the
-/// split–reassemble equivalence over all pages), run when the
-/// last page splits; the per-page half runs inside each page's
-/// split. `grouped` holds the positions (in the effective block
-/// spec list) whose blocks have already been folded.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingImportRec {
-    pub id: String,
-    pub filename: String,
-    pub stem: String,
-    pub deck_hash: String,
-    pub folder_id: Option<String>,
-    /// The INDEX folder the completed import's auto-built
-    /// index lands in (drag-and-drop import, user ruling
-    /// 2026-12-02): recorded at lazy_open from the drop's
-    /// index-side landing, so the split's completion files
-    /// the index there instead of 未分类. The content side
-    /// keeps using `folder_id` above — the two scopes never
-    /// share a folder. Backed by its own pending_imports
-    /// column (the row mapping in store_pages.rs); NULL on
-    /// every record written before the column existed, and
-    /// on every non-drop import.
-    #[serde(default)]
-    pub index_folder_id: Option<String>,
-    /// The per-page plan (paste / drop gesture on the page
-    /// wall, user ruling 2026-12-02): every page of this
-    /// import becomes its own one-page block — no section
-    /// folding at grouping, and no same-home wrapper
-    /// adoption at open. Recorded at lazy_open from the
-    /// gesture's entry point; the import button never sets
-    /// it, so its decks keep the standing section / adoption
-    /// behavior. Backed by its own pending_imports column
-    /// (the row mapping in store_pages.rs); false on every
-    /// record written before the column existed.
-    #[serde(default)]
-    pub per_page: bool,
-    pub group_id: String,
-    pub author: String,
-    pub slide_count: usize,
-    pub sections: Option<Vec<crate::pptx::SectionSpan>>,
-    pub pages: Vec<PendingPage>,
-    pub blocks: Option<Vec<crate::import::ImportBlockSpec>>,
-    /// The deck-level import language (user ruling 2026-12-01:
-    /// the import button's right-click「导入为{语言}」), recorded
-    /// at lazy_open so the split's folds land on the same
-    /// language the wrappers were opened with. Absent on every
-    /// record written before the field existed, and on every
-    /// default (single-click) import.
-    #[serde(default)]
-    pub lang: Option<String>,
-    pub grouped: Vec<usize>,
-    pub verified: Option<bool>,
-    pub state: String,
-    pub error: String,
-    pub created_ms: i64,
-    /// The index the completed import built for its deck
-    /// (fingerprint dedup phase 1): written the moment the
-    /// index exists, so a repeated open / resumed split never
-    /// builds a second one.
-    pub index_id: Option<String>,
-    /// The split lease (multi-open line 2/3): which client
-    /// instance is working this record — its process id and
-    /// per-process boot token — and when it last claimed or
-    /// heartbeated, in ms. Zero / empty = unleased (every row
-    /// written before the lease existed). Written ONLY by the
-    /// lease statements in store_pages.rs; the ordinary state
-    /// rewrite (`update_pending_import`) never touches them,
-    /// so a worker's read–modify–write of the split state
-    /// cannot clobber a fresher lease.
-    #[serde(default)]
-    pub lease_pid: i64,
-    #[serde(default)]
-    pub lease_boot: String,
-    #[serde(default)]
-    pub lease_ms: i64,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionRec {
     pub id: String,
@@ -2537,7 +2397,6 @@ CREATE TABLE IF NOT EXISTS library_entries(id TEXT PRIMARY KEY, user_id TEXT NOT
 CREATE TABLE IF NOT EXISTS profile_fields(user_id TEXT NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(user_id, field));
 CREATE TABLE IF NOT EXISTS company_profile(field TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS pending_imports(id TEXT PRIMARY KEY, filename TEXT NOT NULL, stem TEXT NOT NULL DEFAULT '', deck_hash TEXT NOT NULL, folder_id TEXT, group_id TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '', slide_count INTEGER NOT NULL DEFAULT 0, sections_json TEXT NOT NULL DEFAULT '', pages_json TEXT NOT NULL DEFAULT '[]', blocks_json TEXT NOT NULL DEFAULT '', grouped_json TEXT NOT NULL DEFAULT '[]', verified INTEGER, state TEXT NOT NULL DEFAULT 'splitting', error TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL DEFAULT 0, index_id TEXT, lease_pid INTEGER NOT NULL DEFAULT 0, lease_boot TEXT NOT NULL DEFAULT '', lease_ms INTEGER NOT NULL DEFAULT 0, index_folder_id TEXT, per_page INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS edit_locks(lock_key TEXT PRIMARY KEY, version_id TEXT NOT NULL, unit_id TEXT NOT NULL, rendition_id TEXT NOT NULL, entry_slot INTEGER NOT NULL DEFAULT -1, entry_page_id TEXT NOT NULL DEFAULT '', holder_pid INTEGER NOT NULL, holder_boot TEXT NOT NULL, started_ms INTEGER NOT NULL, beat_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', ref_kind TEXT NOT NULL DEFAULT '', ref_id TEXT NOT NULL DEFAULT '', created_ms INTEGER NOT NULL, read INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL DEFAULT 'server');
 CREATE TABLE IF NOT EXISTS notification_tombstones(server_id TEXT PRIMARY KEY, deleted_ms INTEGER NOT NULL DEFAULT 0);
@@ -2776,12 +2635,6 @@ impl Store {
             ("submissions", "folder_id", "TEXT"),
             ("submissions", "folder_name", "TEXT NOT NULL DEFAULT ''"),
             ("submissions", "scope", "TEXT NOT NULL DEFAULT 'org_public'"),
-            ("pending_imports", "index_id", "TEXT"),
-            ("pending_imports", "lease_pid", "INTEGER NOT NULL DEFAULT 0"),
-            ("pending_imports", "lease_boot", "TEXT NOT NULL DEFAULT ''"),
-            ("pending_imports", "lease_ms", "INTEGER NOT NULL DEFAULT 0"),
-            ("pending_imports", "index_folder_id", "TEXT"),
-            ("pending_imports", "per_page", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let has: bool = conn
                 .prepare(&format!("PRAGMA table_info({table})"))

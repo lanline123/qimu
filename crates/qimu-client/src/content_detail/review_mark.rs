@@ -180,12 +180,6 @@ impl App {
                 ContentFrame::Wall(_) => {
                     let prio = self.lang_priority_codes();
                     for uid in self.wall_bar_targets() {
-                        // Unsplit lazy wrappers take no
-                        // selection (the deck bar's own
-                        // filter, mirrored).
-                        if self.lazy_unit_page.contains_key(&uid) {
-                            continue;
-                        }
                         let Some(item) = self.units.iter().find(|it| {
                             it.get("unit")
                                 .map(|u| s(u, "id") == uid)

@@ -578,10 +578,6 @@ struct App {
     deck_title_edit: Option<DeckTitleEdit>,
     deck_title_edit_focus: bool,
     folder_delete_confirm: Option<(String, String)>,
-    /// Whole-deck duplicate prompt (fingerprint dedup phase
-    /// 1): set when a lazy import is held because an existing
-    /// index already carries its exact page sequence.
-    import_dup_prompt: Option<ImportDupPrompt>,
     /// Canonical import plan awaiting confirmation (line
     /// P5-3); `importing` stays set while it is up.
     module_import_plan_prompt: Option<ModuleImportPlanPrompt>,
@@ -1151,27 +1147,6 @@ struct App {
     drop_import_queue: Vec<drop_import::DropImportJob>,
     os_drop_claimed: bool,
     os_drop_hint: Option<String>,
-    /// Lazy import (2026-11-25): decks still splitting, by
-    /// pending id; wrapper unit id -> (pending id, page index)
-    /// for every page not yet split (the map IS the "unusable"
-    /// set: cards in it render but cannot open, select or
-    /// insert, and clicking one boosts its split); the split
-    /// worker's command channel (None until the first pending
-    /// deck appears); the turbo flag shared with the worker;
-    /// the unsplit unit ids the wall rendered last frame
-    /// (viewport priority feed) and the set last sent.
-    lazy_pendings: std::collections::HashMap<String, LazyPendingUi>,
-    lazy_unit_page: std::collections::HashMap<String, (String, usize)>,
-    lazy_cmd_tx: Option<std::sync::mpsc::Sender<LazyCmd>>,
-    lazy_turbo: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    lazy_visible_boost: std::collections::HashSet<String>,
-    lazy_visible_sent: std::collections::HashSet<String>,
-    /// Frame-wake context the lazy threads clone: every lazy
-    /// background event is paired with a repaint request on it.
-    /// (Kept apart from `egui_ctx` below — the freeze line's
-    /// per-frame handle — so each pipeline wakes through its
-    /// own field.)
-    lazy_wake_ctx: Option<egui::Context>,
     /// egui context handle, refreshed every frame in `ui`, so a
     /// worker thread can wake the frame loop when it posts an
     /// event: the reactive loop otherwise sleeps until the next
@@ -1192,9 +1167,11 @@ struct App {
     /// generation bumps, so a previous context's marks can never
     /// be consumed against a new context's data face.
     dirty: DirtySet,
-    /// When `apply_dirty` last actually re-read a local slice —
-    /// the lazy-split throttle (design §3.1 point 1) spaces
-    /// grouped-beat re-reads from here.
+    /// When `apply_dirty` last actually re-read a local slice
+    /// (the lazy-split throttle that spaced grouped-beat
+    /// re-reads from here retired with the legacy lazy import
+    /// chain, phase 6 batch 1; the stamp remains as the frame
+    /// consumer's bookkeeping).
     last_local_reread: Option<std::time::Instant>,
     /// Cross-process visibility (multi-open line 3): the
     /// library-file stamp this process has already taken in —
@@ -1494,7 +1471,6 @@ impl App {
             deck_title_edit: None,
             deck_title_edit_focus: false,
             folder_delete_confirm: None,
-            import_dup_prompt: None,
             module_import_plan_prompt: None,
             module_dup_prompt: None,
             import_index_failures: None,
@@ -1667,13 +1643,6 @@ impl App {
             drop_import_queue: Vec::new(),
             os_drop_claimed: false,
             os_drop_hint: None,
-            lazy_pendings: std::collections::HashMap::new(),
-            lazy_unit_page: std::collections::HashMap::new(),
-            lazy_cmd_tx: None,
-            lazy_turbo: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            lazy_visible_boost: std::collections::HashSet::new(),
-            lazy_visible_sent: std::collections::HashSet::new(),
-            lazy_wake_ctx: Some(cc.egui_ctx.clone()),
             egui_ctx: None,
             open_refresh_pending: false,
             dirty: DirtySet::default(),
@@ -1844,12 +1813,6 @@ impl App {
                 action: ConfirmAction::Acknowledge,
             }));
         }
-        // Lazy import resume (2026-11-25): decks that were still
-        // splitting when the client last closed pick up where
-        // they stopped — their pending records are durable in
-        // the local library, so this launch re-adopts them and
-        // restarts the split worker.
-        app.lazy_resume();
         // Canonical lazy import resume (line P5-4): the same
         // discipline for the canonical model's pending
         // records — a deck left mid-split by the last session
@@ -2788,39 +2751,6 @@ impl eframe::App for App {
                         self.module_dup_prompt = Some(*dup);
                     }
                 }
-                ImportEvent::LazyOpened(pending_id, dup) => {
-                    // The deck is open: its pages are on the wall
-                    // (refresh), the split state is adopted, and
-                    // the split worker takes it from here. The
-                    // "importing" latch only covered the open.
-                    let opened_name = self.importing.take().unwrap_or_default();
-                    if let Some(d) = dup {
-                        // Whole-deck duplicate (fingerprint
-                        // dedup phase 1): the deck is HELD in
-                        // the store (state "dup_hold") — adopt
-                        // nothing into the split pipeline and do
-                        // not kick the worker; the three-way
-                        // prompt decides first.
-                        self.import_dup_prompt = Some(ImportDupPrompt::from_match(
-                            &pending_id,
-                            &opened_name,
-                            &d,
-                        ));
-                        self.changed_now(Change::LocalWork);
-                    } else {
-                        self.lazy_sync_pending(&pending_id);
-                        self.lazy_ensure_worker();
-                        self.lazy_send(LazyCmd::Kick);
-                        // Phase-1 (design §3.1 point 5): the opened
-                        // beat formally homes in the event set as
-                        // LocalWork consumed at once — the snapshot
-                        // path, with the F3 non-blocking semantics.
-                        self.changed_now(Change::LocalWork);
-                    }
-                }
-                ImportEvent::LazyProgress(info) => {
-                    self.lazy_on_progress(info);
-                }
                 ImportEvent::ModuleLazyResumed => {
                     // A canonical lazy import resumed at
                     // startup finished landing (line P5-4):
@@ -2904,33 +2834,6 @@ impl eframe::App for App {
             // completion is collected by poll_editor_open at the
             // next frame, so keep frames coming while it loads.
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
-        }
-        // Lazy import viewport feed: the unsplit pages the wall
-        // rendered LAST frame are queued ahead of the background
-        // order (they also render first — a visible card asks
-        // for its thumbnail as it is drawn). One frame of lag is
-        // inherent and harmless.
-        if !self.lazy_visible_boost.is_empty()
-            && self.lazy_visible_boost != self.lazy_visible_sent
-        {
-            let pages: Vec<(String, usize)> = self
-                .lazy_visible_boost
-                .iter()
-                .filter_map(|uid| self.lazy_unit_page.get(uid).cloned())
-                .collect();
-            if !pages.is_empty() {
-                self.lazy_ensure_worker();
-                self.lazy_send(LazyCmd::Visible(pages));
-            }
-            self.lazy_visible_sent = self.lazy_visible_boost.clone();
-        }
-        self.lazy_visible_boost.clear();
-        if !self.lazy_pendings.is_empty() {
-            // Keep frames coming while a split runs so progress
-            // (and cards flipping usable) lands promptly even
-            // with no user input; the worker also wakes frames
-            // itself after every page.
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         // Collect a finished LAN discovery scan, if one is running.
         if self.disc_rx.is_some() {
@@ -3046,7 +2949,6 @@ impl eframe::App for App {
         self.about_window(ui);
         self.folder_sync_window(ui);
         self.msg_clear_window(ui);
-        self.import_dup_window(ui);
         self.module_import_plan_window(ui);
         self.module_import_dup_window(ui);
         self.page_merge_window(ui);

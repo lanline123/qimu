@@ -1811,7 +1811,6 @@ impl App {
             let merge_ok = press.ids.len() == 1
                 && press.ids[0] != hid
                 && self.unit_page_count(&press.ids[0]).is_some_and(|n| n >= 1)
-                && !self.lazy_unit_page.contains_key(&hid)
                 && self.unit_page_count(&hid).is_some_and(|n| n >= 1);
             let centre = egui::Rect::from_center_size(hrect.center(), hrect.size() * 0.5);
             if merge_ok && centre.contains(pos) {

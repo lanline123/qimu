@@ -461,8 +461,6 @@ impl App {
             id.dialog("431", "清除消息");
         } else if self.folder_sync_open {
             id.dialog("432", "同步服务器目录");
-        } else if self.import_dup_prompt.is_some() {
-            id.dialog("433", "重复导入提示");
         } else if self.folder_delete_confirm.is_some() {
             id.dialog("434", "删除文件夹");
         } else if self.page_merge.is_some() {

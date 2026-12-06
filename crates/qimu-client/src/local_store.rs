@@ -241,8 +241,8 @@ impl LocalStore {
         // layer was always built for it, see Store::open's
         // concurrency posture). What remains is a registry of
         // who has the library open, kept for diagnosis and for
-        // the coordination built on top of it (the lazy-split
-        // lease); it never refuses an open.
+        // the coordination built on top of it (the edit-lock
+        // leases); it never refuses an open.
         let registry_path = register_instance(root);
         let opened = (|| -> Result<LocalStore, String> {
             let store = Store::open(root)?;
@@ -2569,16 +2569,8 @@ impl LocalStore {
         store.file_get(&rec.hash).ok()
     }
 
-    /// The whole-deck backing of a page whose lazy-import split
-    /// has not landed yet: (deck file hash, slide index). None
-    /// once the page is an entity (or was never lazily imported).
-    pub fn lazy_backing_for_page(&self, page_id: &str) -> Option<(String, usize)> {
-        let store = self.store.lock().unwrap();
-        store.lazy_backing_for_page(page_id).ok().flatten()
-    }
-
-    /// Raw file-store bytes by content hash (the lazy backing's
-    /// deck file, among other callers).
+    /// Raw file-store bytes by content hash (deck files among
+    /// the callers).
     pub fn file_bytes(&self, hash: &str) -> Option<Vec<u8>> {
         let store = self.store.lock().unwrap();
         store.file_get(hash).ok()

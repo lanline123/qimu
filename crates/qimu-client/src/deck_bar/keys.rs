@@ -709,10 +709,7 @@ impl App {
             paste_log("paste_key", "pressed; guard delete-dialog open -> swallowed");
             return;
         }
-        if self.import_dup_prompt.is_some()
-            || self.page_merge.is_some()
-            || self.suspected_prompt.is_some()
-        {
+        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             paste_log("paste_key", "pressed; guard follow-up prompt open -> swallowed");
             return;
         }
@@ -795,10 +792,7 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
-        if self.import_dup_prompt.is_some()
-            || self.page_merge.is_some()
-            || self.suspected_prompt.is_some()
-        {
+        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
         if self.pick.is_some() {
@@ -897,10 +891,7 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
-        if self.import_dup_prompt.is_some()
-            || self.page_merge.is_some()
-            || self.suspected_prompt.is_some()
-        {
+        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
         if self.pick.is_some() {
