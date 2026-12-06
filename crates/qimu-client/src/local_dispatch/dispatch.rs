@@ -6,7 +6,7 @@ use super::deck::{
 };
 use super::lease::{edit_lock_gate, edit_lock_row_live};
 use super::payload::{
-    b64_field, bool_field, import_block_specs, index_entry_from_json, merge_queue_field,
+    b64_field, bool_field, index_entry_from_json, merge_queue_field,
     opt_str_field, slide_ops_from_json, str_field, NOT_FOUND,
 };
 
@@ -29,9 +29,7 @@ fn heavy_arm(method: &str, path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);
     matches!(
         (method, p),
-        ("POST", "/v1/import/open")
-            | ("POST", "/v1/attachments")
-            | ("GET", "/v1/trash")
+            ("POST", "/v1/attachments") | ("GET", "/v1/trash")
     ) || (method == "POST"
         && p.starts_with("/v1/versions/")
         && (p.ends_with("/edit-pages")
@@ -259,33 +257,6 @@ impl LocalStore {
         // of letting it masquerade as a network failure.
         let r = (|| -> Result<Value, String> {
             match (method, seg.as_slice()) {
-                // ---- import ----
-                // Staged import, stage 1 (line ⑤): open the deck —
-                // pages land as one-page units and the wall can
-                // refresh before grouping runs. This arm's one
-                // remaining caller is the legacy index face's
-                // whole-deck seam backend
-                // (import_deck_pinned_entries), which resolves
-                // the opened wrappers itself and never runs a
-                // grouping stage — the propose / group / one-shot
-                // arms were retired with their last caller, the
-                // LAN share save (line I-1b).
-                ("POST", ["v1", "import", "open"]) => {
-                    let bytes = b64_field(&body, "data_base64")?;
-                    let blocks = import_block_specs(&body);
-                    let store = self.lock_timed("POST /v1/import/open");
-                    let opened = store.import_open(
-                        &str_field(&body, "filename").unwrap_or_default(),
-                        &bytes,
-                        opt_str_field(&body, "folder_id"),
-                        &str_field(&body, "group_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                        blocks.as_deref(),
-                        opt_str_field(&body, "lang"),
-                        bool_field(&body, "per_page"),
-                    )?;
-                    Ok(serde_json::to_value(&opened).unwrap_or_default())
-                }
                 // ---- units ----
                 ("POST", ["v1", "units"]) => {
                     let store = self.store.lock().unwrap();

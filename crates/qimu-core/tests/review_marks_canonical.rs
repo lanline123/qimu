@@ -1,23 +1,32 @@
-//! Rollback coverage for the merge / language-move
-//! transaction guards (data-consistency audit F1/F5):
-//! the mutation segments of `merge_unit_page_into`,
-//! `merge_unit_into_new_draft`, `merge_unit_into_target`
-//! and `move_pages_to_language` run under one
-//! transaction, so a failure injected at the LAST step
-//! (a trigger that aborts the source dissolve, resp.
-//! the landing insert) must leave the world exactly as
-//! it was before the call — source intact, no half-born
-//! drafts, no seeded working draft, no pages lost —
-//! and the same call must succeed once the fault is
-//! removed.
+//! Canonical counterpart of the legacy `review_marks.rs`
+//! coverage (line R12): the review mark lives in the ONE
+//! `version_review_marks` table keyed by version id alone,
+//! and a canonical module version carries its mark through
+//! the same set / get / toggle / clear store API the
+//! legacy versions use (line SR2-b: the existence check
+//! accepts either version model). These tests pin the
+//! scenarios of the legacy suite that survive the model
+//! switch, seeded through the canonical content channel:
 //!
-//! Fixtures follow the merge tests' pattern: a
-//! minimal synthetic deck imported with `import_blocks`,
-//! so every page is a genuine entity. The fault is
-//! injected through a second rusqlite connection to the
-//! same database file (triggers persist in the schema).
+//! - the toolbar seat's toggle discipline on a module
+//!   version (unmarked -> manual mark -> cleared), on a
+//!   formal version and on a draft alike;
+//! - the `machine` birth mark reading back, a manual set
+//!   overwriting it, and an idempotent clear;
+//! - rejection of an unknown source wording and of a
+//!   version id that exists in neither model.
+//!
+//! The legacy suite's fourth scenario — the mark dying
+//! with `delete_version` — has NO canonical equivalent:
+//! the cascade is a step of the legacy lifecycle
+//! (`store_units/lifecycle.rs`), and module-version
+//! deletion / trash does not touch the mark table. That
+//! asymmetry is recorded here rather than papered over;
+//! the mark table's own fate belongs to the phase-6
+//! table disposition (batch 7).
 
-use qimu_core::import::ImportBlockSpec;
+use qimu_core::module_model::VersionKind;
+use qimu_core::semver::Increment;
 use qimu_core::store::Store;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +37,7 @@ fn temp_store(tag: &str) -> (PathBuf, Store) {
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!(
-        "qimu-mergeinto-{tag}-{}-{stamp}",
+        "qimu-rmcanon-{tag}-{}-{stamp}",
         std::process::id()
     ));
     std::fs::create_dir_all(&root).unwrap();
@@ -234,221 +243,83 @@ fn deck_bytes(texts: &[&str]) -> Vec<u8> {
     build_zip(&parts)
 }
 
-/// Import one deck as ONE unit holding all its slides
-/// (one caller-supplied block), returning the created
-/// unit's (unit_id, rendition_id, version_id).
-fn import_one_unit(
-    store: &Store,
-    group_id: &str,
-    filename: &str,
-    texts: &[&str],
-) -> (String, String, String) {
-    let bytes = deck_bytes(texts);
-    let outcome = store
-        .import_blocks(
-            filename,
-            &bytes,
-            None,
-            group_id,
-            "tester",
-            Some(vec![ImportBlockSpec {
-                name: "全稿".into(),
-                pages: (0..texts.len()).collect(),
-                form: None,
-                lang: None,
-            }]),
-            Some("zh"),
-            None,
-            false,
+/// One module with a one-page draft, formalized.
+/// Returns (draft_version_id, formal_version_id).
+fn seed_canonical_versions(store: &mut Store) -> (String, String) {
+    let module = store.create_module_record("模块甲", "").unwrap();
+    let draft = store
+        .create_module_version(&module.id, VersionKind::Draft, None)
+        .unwrap();
+    let bytes = deck_bytes(&["第一页"]);
+    store
+        .append_module_page_content_with_notes(
+            &draft.id, "zh", &bytes, "fp-rmcanon-1", "第一页", "", "",
         )
         .unwrap();
-    assert_eq!(outcome.units.len(), 1, "one block must birth one unit");
-    let u = &outcome.units[0];
-    (
-        u.unit_id.clone(),
-        u.rendition_id.clone(),
-        u.version_id.clone(),
-    )
-}
-
-// ---------------------------------------------------------------------
-// Fault injection + state probes
-// ---------------------------------------------------------------------
-
-fn inject_trigger(root: &PathBuf, sql: &str) {
-    let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
-    conn.execute_batch(sql).unwrap();
-}
-
-fn arm_dissolve_fault(root: &PathBuf) {
-    inject_trigger(
-        root,
-        "CREATE TRIGGER qimu_fail_dissolve BEFORE DELETE ON units \
-         BEGIN SELECT RAISE(ABORT, 'injected dissolve failure'); END;",
-    );
-}
-
-fn arm_version_insert_fault(root: &PathBuf) {
-    inject_trigger(
-        root,
-        "CREATE TRIGGER qimu_fail_version_insert BEFORE INSERT ON versions \
-         BEGIN SELECT RAISE(ABORT, 'injected landing failure'); END;",
-    );
-}
-
-fn disarm(root: &PathBuf, name: &str) {
-    let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
-    conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {name};"))
+    let formal = store
+        .formalize_module_version(&draft.id, Increment::Patch)
         .unwrap();
+    (draft.id, formal.id)
 }
 
-fn unit_version_count(store: &Store, unit_id: &str) -> usize {
-    store
-        .list_renditions(unit_id)
+#[test]
+fn toggle_flips_on_canonical_module_versions() {
+    let (_root, mut store) = temp_store("toggle");
+    let (draft_id, formal_id) = seed_canonical_versions(&mut store);
+
+    // Born unmarked, formal and draft alike.
+    assert!(store.get_review_mark(&formal_id).unwrap().is_none());
+    assert!(store.get_review_mark(&draft_id).unwrap().is_none());
+
+    // First flip: gains the manual mark.
+    let mark = store
+        .toggle_review_mark(&formal_id)
         .unwrap()
-        .iter()
-        .map(|r| store.list_versions(&r.id).unwrap().len())
-        .sum()
-}
-
-// ---------------------------------------------------------------------
-// F1: the three merges roll back whole
-// ---------------------------------------------------------------------
-
-#[test]
-fn page_into_rolls_back_when_the_dissolve_fails() {
-    let (root, store) = temp_store("pageinto");
-    let group = store.create_group("G").unwrap();
-    let (src_id, _sr, _sv) =
-        import_one_unit(&store, &group.id, "src.pptx", &["源唯一页"]);
-    let (tgt_id, tgt_rend_id, _tv) =
-        import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页", "目标第二页"]);
-    let tgt_versions_before = unit_version_count(&store, &tgt_id);
-
-    arm_dissolve_fault(&root);
-    let res = store.merge_unit_page_into(&tgt_id, &src_id, "tester");
-    assert!(res.is_err(), "the injected dissolve failure must surface");
-    disarm(&root, "qimu_fail_dissolve");
-
-    // Nothing happened: the source stands, the target
-    // holds exactly what it held — in particular the
-    // working draft the landing would have seeded was
-    // rolled back with everything else.
-    assert!(store.get_unit(&src_id).is_ok(), "source must survive");
-    assert_eq!(unit_version_count(&store, &tgt_id), tgt_versions_before);
-    assert!(
-        store.working_version(&tgt_rend_id).unwrap().is_none(),
-        "no seeded working draft may remain"
-    );
-
-    // And the merge itself is unharmed by the episode.
-    let (draft, _rebinds) = store
-        .merge_unit_page_into(&tgt_id, &src_id, "tester")
-        .unwrap();
-    assert_eq!(draft.pages.len(), 3);
-    assert!(store.get_unit(&src_id).is_err(), "source dissolves on success");
-}
-
-#[test]
-fn into_new_draft_rolls_back_when_the_dissolve_fails() {
-    let (root, store) = temp_store("newdraft");
-    let group = store.create_group("G").unwrap();
-    let (src_id, _sr, _sv) =
-        import_one_unit(&store, &group.id, "src.pptx", &["源第一页", "源第二页"]);
-    let (tgt_id, _tr, _tv) =
-        import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页"]);
-    let tgt_versions_before = unit_version_count(&store, &tgt_id);
-
-    arm_dissolve_fault(&root);
-    let res = store.merge_unit_into_new_draft(&tgt_id, &src_id, "tester");
-    assert!(res.is_err());
-    disarm(&root, "qimu_fail_dissolve");
-
-    assert!(store.get_unit(&src_id).is_ok(), "source must survive");
+        .expect("an unmarked version gains a mark");
+    assert_eq!(mark.source, "manual");
+    assert!(mark.marked_ms > 0);
     assert_eq!(
-        unit_version_count(&store, &tgt_id),
-        tgt_versions_before,
-        "the drafts born before the failure must be rolled back"
+        store.get_review_mark(&formal_id).unwrap().unwrap().source,
+        "manual"
     );
 
-    let (created, _rebinds) = store
-        .merge_unit_into_new_draft(&tgt_id, &src_id, "tester")
-        .unwrap();
-    assert_eq!(created.len(), 1);
-    assert!(store.get_unit(&src_id).is_err());
+    // Second flip: clears.
+    assert!(store.toggle_review_mark(&formal_id).unwrap().is_none());
+    assert!(store.get_review_mark(&formal_id).unwrap().is_none());
+
+    // The flip works on a draft version too (the mark's
+    // existence check spans both version kinds).
+    let mark = store
+        .toggle_review_mark(&draft_id)
+        .unwrap()
+        .expect("a draft version gains a mark");
+    assert_eq!(mark.source, "manual");
+    assert!(store.toggle_review_mark(&draft_id).unwrap().is_none());
 }
 
 #[test]
-fn merge_into_target_rolls_back_when_the_dissolve_fails() {
-    let (root, store) = temp_store("mergeinto");
-    let group = store.create_group("G").unwrap();
-    let (src_id, _sr, _sv) =
-        import_one_unit(&store, &group.id, "src.pptx", &["源第一页", "源第二页"]);
-    let (tgt_id, _tr, _tv) =
-        import_one_unit(&store, &group.id, "tgt.pptx", &["目标第一页"]);
-    let tgt_versions_before = unit_version_count(&store, &tgt_id);
+fn machine_mark_and_rejections_on_canonical_versions() {
+    let (_root, mut store) = temp_store("machine");
+    let (_draft_id, formal_id) = seed_canonical_versions(&mut store);
 
-    arm_dissolve_fault(&root);
-    let res = store.merge_unit_into_target(&tgt_id, &src_id, "tester");
-    assert!(res.is_err());
-    disarm(&root, "qimu_fail_dissolve");
-
-    assert!(store.get_unit(&src_id).is_ok(), "source must survive");
-    assert_eq!(unit_version_count(&store, &tgt_id), tgt_versions_before);
-
-    let (created, _rends, _rebinds) = store
-        .merge_unit_into_target(&tgt_id, &src_id, "tester")
-        .unwrap();
-    assert_eq!(created.len(), 1);
-    assert!(store.get_unit(&src_id).is_err());
-}
-
-// ---------------------------------------------------------------------
-// F5: the language move rolls the removal back with the landing
-// ---------------------------------------------------------------------
-
-#[test]
-fn move_pages_to_language_rolls_back_when_the_landing_fails() {
-    let (root, store) = temp_store("langmove");
-    let group = store.create_group("G").unwrap();
-    let (unit_id, rend_id, _v) = import_one_unit(
-        &store,
-        &group.id,
-        "deck.pptx",
-        &["第一页", "第二页", "第三页"],
+    // The translation landing's birth mark reads back.
+    let mark = store.set_review_mark(&formal_id, "machine").unwrap();
+    assert_eq!(mark.source, "machine");
+    assert_eq!(
+        store.get_review_mark(&formal_id).unwrap().unwrap().source,
+        "machine"
     );
-    // A working draft is a move source (its pages are
-    // given up, not copied).
-    let working = store.seed_working_draft(&rend_id, "tester").unwrap();
-    assert_eq!(working.pages.len(), 3);
-    let moved_page = working.pages[1].id.clone();
-    let rends_before = store.list_renditions(&unit_id).unwrap().len();
 
-    arm_version_insert_fault(&root);
-    let res = store.move_pages_to_language(
-        &unit_id,
-        &working.id,
-        &[moved_page.clone()],
-        "en",
-        "tester",
-    );
-    assert!(res.is_err(), "the injected landing failure must surface");
-    disarm(&root, "qimu_fail_version_insert");
+    // A human review clears even a machine mark (the
+    // seat's flip does not distinguish wordings).
+    assert!(store.toggle_review_mark(&formal_id).unwrap().is_none());
+    assert!(store.get_review_mark(&formal_id).unwrap().is_none());
 
-    // The removal was rolled back with the landing: the
-    // draft keeps all three pages and no English line
-    // was born.
-    let after = store.get_version(&working.id).unwrap();
-    assert_eq!(after.pages.len(), 3, "no page may be lost to the fault");
-    assert!(after.pages.iter().any(|p| p.id == moved_page));
-    assert_eq!(store.list_renditions(&unit_id).unwrap().len(), rends_before);
-
-    // The same move succeeds once the fault is gone.
-    let outcome = store
-        .move_pages_to_language(&unit_id, &working.id, &[moved_page], "en", "tester")
-        .unwrap();
-    assert_eq!(outcome.moved, 1);
-    assert!(!outcome.copied, "a draft source moves, not copies");
-    let after = store.get_version(&working.id).unwrap();
-    assert_eq!(after.pages.len(), 2);
+    // Unknown wordings and ids that exist in neither
+    // version model are refused; clearing an unmarked
+    // version is NOT an error.
+    assert!(store.set_review_mark(&formal_id, "bogus").is_err());
+    assert!(store.set_review_mark("no-such-version", "manual").is_err());
+    assert!(store.toggle_review_mark("no-such-version").is_err());
+    store.clear_review_mark(&formal_id).unwrap();
 }

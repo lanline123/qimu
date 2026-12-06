@@ -256,30 +256,6 @@ pub(super) fn merge_queue_field(body: &Value) -> Vec<String> {
 
 /// Decode a base64 body field, with the server handler's error
 /// wording.
-/// The `blocks` array of an import request body, in core's
-/// `ImportBlockSpec` shape (shared by the one-shot import arm
-/// and the staged open arm's plan hint).
-pub(super) fn import_block_specs(body: &Value) -> Option<Vec<qimu_core::import::ImportBlockSpec>> {
-    body.get("blocks").and_then(|b| b.as_array()).map(|arr| {
-        arr.iter()
-            .map(|b| qimu_core::import::ImportBlockSpec {
-                name: str_field(b, "name").unwrap_or_default(),
-                pages: b
-                    .get("pages")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_u64().map(|n| n as usize))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                form: str_field(b, "form"),
-                lang: str_field(b, "lang"),
-            })
-            .collect()
-    })
-}
-
 pub(super) fn b64_field(body: &Value, key: &str) -> Result<Vec<u8>, String> {
     let s = str_field(body, key).unwrap_or_default();
     crate::b64d(&s).map_err(|e| format!("base64 解码失败: {e}"))
