@@ -1003,8 +1003,6 @@ async fn main() {
         .route("/v1/units", get(list_units))
         .route("/v1/units/:id", get(get_unit).patch(patch_unit))
         .route("/v1/units/:id/publish", post(publish))
-        .route("/v1/pages/merge-preview", post(page_merge_preview))
-        .route("/v1/pages/merge", post(page_merge))
         .route("/v1/pages/unmerge", post(page_unmerge))
         .route("/v1/pages/suspected-pairs", get(page_suspected_pairs))
         .route("/v1/pages/:id/variants", get(page_variants))

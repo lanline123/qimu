@@ -5268,55 +5268,43 @@ pub fn update_page(conn: &Connection, page_id: &str, content_hash: &str, title: 
     Ok(())
 }
 
+/// Version+language addressed reorder: an adapter over the
+/// page-reference operation service (line WT, converging WP
+/// audit item O1). The S2 service
+/// (`crate::page_ref_ops::reorder_refs`) is the one
+/// implementation of group reorder -- complete-permutation
+/// validation, position rewrite and the history-facing
+/// outcome all live there; this entry only resolves the
+/// caller's (version, language) address to its page group.
+/// A version/language pair with no page group fails with
+/// QueryReturnedNoRows, exactly as the former inline group
+/// lookup did.
 pub fn reorder_pages(conn: &mut Connection, version_id: &str, language: &str, ordered_reference_ids: &[String]) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    let normalized = language.trim().to_ascii_lowercase();
-    let group_id: String = tx.query_row(
-        "SELECT g.id FROM module_page_groups g JOIN module_language_contents l ON l.id=g.language_content_id
-         WHERE l.version_id=?1 AND l.language=?2", params![version_id, normalized], |r| r.get(0)
-    )?;
-    let current = {
-        let mut stmt = tx.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position")?;
-        { let rows = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?; rows.collect::<Result<Vec<_>, _>>()? }
-    };
-    let mut requested = ordered_reference_ids.to_vec(); requested.sort();
-    let mut expected = current.clone(); expected.sort();
-    if requested != expected {return Err(rusqlite::Error::InvalidParameterName("reference order must be a complete permutation of this language group".into())); }
-    let offset = current.len() as i64 + 1;
-    tx.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1", params![group_id, offset])?;
-    for (position, id) in ordered_reference_ids.iter().enumerate() {
-        tx.execute("UPDATE module_page_references SET position=?2 WHERE id=?1 AND group_id=?3", params![id, position as i64, group_id])?;
-    }
-    tx.commit()
-}
-
-fn compact_group_positions(conn: &Connection, group_id: &str) -> rusqlite::Result<()> {
-    let ids = {
-        let mut stmt = conn.prepare("SELECT id FROM module_page_references WHERE group_id=?1 ORDER BY position,id")?;
-        { let rows = stmt.query_map(params![group_id], |r| r.get::<_, String>(0))?; rows.collect::<Result<Vec<_>, _>>()? }
-    };
-    let offset = ids.len() as i64 + 1;
-    conn.execute("UPDATE module_page_references SET position=position+?2 WHERE group_id=?1", params![group_id, offset])?;
-    for (position, id) in ids.iter().enumerate() {conn.execute("UPDATE module_page_references SET position=?2 WHERE id=?1", params![id, position as i64])?; }
+    let group_id = crate::page_ref_ops::page_group_id(conn, version_id, language)?
+        .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows)?;
+    crate::page_ref_ops::reorder_refs(conn, &group_id, ordered_reference_ids)?;
     Ok(())
 }
 
-/// Remove one local reference. Only the reference is removed: the
-/// global page entity is never collected here, not even when this was
-/// its last reference anywhere. An unreferenced entity stays as
-/// orphaned data whose lifecycle belongs to the storage layer (page
-/// reference spec §2.6, 2026-12-06, superseding handover §7.2's
-/// synchronous collection); `collect_orphaned_pages` is the explicit
-/// reclamation entry. Other module/version positions remain
-/// independent.
+/// Remove one local reference: a single-item adapter over
+/// the page-reference operation service (line WT, converging
+/// WP audit item O2). `crate::page_ref_ops::delete_refs` is
+/// the one implementation of reference deletion; its
+/// compaction (the group's surviving references rewritten
+/// to 0..n-1 in `position, id` order) is the discipline the
+/// former inline body applied, and its outcome is what the
+/// history layer rolls back with. Only the reference is
+/// removed: the global page entity is never collected here,
+/// not even when this was its last reference anywhere. An
+/// unreferenced entity stays as orphaned data whose
+/// lifecycle belongs to the storage layer (page reference
+/// spec §2.6, 2026-12-06, superseding handover §7.2's
+/// synchronous collection); `collect_orphaned_pages` is the
+/// explicit reclamation entry. Other module/version
+/// positions remain independent.
 pub fn delete_page(conn: &mut Connection, reference_id: &str) -> rusqlite::Result<()> {
-    let tx = conn.transaction()?;
-    let group_id: String = tx.query_row(
-        "SELECT group_id FROM module_page_references WHERE id=?1", params![reference_id], |r| r.get(0)
-    )?;
-    tx.execute("DELETE FROM module_page_references WHERE id=?1", params![reference_id])?;
-    compact_group_positions(&tx, &group_id)?;
-    tx.commit()
+    crate::page_ref_ops::delete_refs(conn, &[reference_id.to_string()])?;
+    Ok(())
 }
 
 /// Point-in-time capture of one page reference plus the page-entity

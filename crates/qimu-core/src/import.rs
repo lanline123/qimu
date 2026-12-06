@@ -423,12 +423,55 @@ fn formalize_import_version_tx(
     .map_err(|e| e.to_string())
 }
 
+/// Create a fresh module and its fresh draft version
+/// inside the caller's transaction: the shared
+/// host-construction segment of the new-module landing
+/// chains (the planned import commit's new-modules
+/// carrier and the clipboard fragment landing, line WT).
+/// What happens to the draft afterwards is the carrier's
+/// own decision and stays outside this helper: the import
+/// commit formalizes it in the same transaction (line
+/// UJ); the fragment landing leaves it a draft (line
+/// SR1-d).
+fn create_module_and_draft_tx(
+    conn: &Connection,
+    name: &str,
+    group_id: &str,
+    folder_id: &str,
+) -> Result<
+    (
+        crate::module_model::Module,
+        crate::module_model::ModuleVersion,
+    ),
+    String,
+> {
+    let module = if group_id.trim().is_empty() {
+        crate::module_model::create_module(conn, name, "")
+    } else {
+        crate::module_model::create_module_in_group(conn, name, "", group_id, folder_id)
+    }
+    .map_err(|e| e.to_string())?;
+    let version = crate::module_model::create_version(
+        conn,
+        &module.id,
+        crate::module_model::VersionKind::Draft,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((module, version))
+}
+
 /// Land one block's pages into a fresh version inside the
 /// commit transaction (design §1.3's per-page step, shared
-/// by every planned-commit carrier): each page goes through
-/// [`land_one_page_tx`] in block order. The version is a
-/// draft at this step only; the carrier formalizes it
-/// before the transaction commits (line UJ).
+/// by every planned-commit carrier -- and by the clipboard
+/// fragment landing, which rides this same segment with
+/// its channel-named language as the block override and a
+/// `manual` provenance override, line WT): each page goes
+/// through [`land_one_page_tx`] in block order. The
+/// version is a draft at this step only; the import
+/// carriers formalize it before the transaction commits
+/// (line UJ) -- the fragment carrier deliberately does
+/// not (line SR1-d).
 fn land_pages_tx(
     conn: &Connection,
     version_id: &str,
@@ -436,6 +479,7 @@ fn land_pages_tx(
     indices: &[usize],
     fragments: &[(String, String, String)],
     lang_override: Option<&str>,
+    provenance_override: Option<&str>,
 ) -> Result<(usize, Option<String>), String> {
     let mut landed = 0usize;
     // The language the block's FIRST page actually lands in
@@ -453,7 +497,7 @@ fn land_pages_tx(
             lang_override,
             None,
             false,
-            None,
+            provenance_override,
         )?;
         if first_language.is_none() {
             first_language = Some(landing);
@@ -1245,32 +1289,31 @@ impl Store {
             plan: Vec::new(),
         };
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
-        let module = if group_id.trim().is_empty() {
-            crate::module_model::create_module(&tx, name, "")
-        } else {
-            crate::module_model::create_module_in_group(&tx, name, "", group_id, "")
-        }
-        .map_err(|e| e.to_string())?;
-        let version = crate::module_model::create_version(
+        // Host construction and the per-page landing are
+        // the import chain's own shared segments (line WT,
+        // converging WP audit item O4): the fragment host
+        // is built by the same helper the new-modules
+        // commit uses, and its pages land through
+        // `land_pages_tx` with the fragment's two carrier
+        // facts -- the channel-named language as the block
+        // override and the `manual` provenance stamp of a
+        // gesture-decided placement. What is NOT shared is
+        // the ending: the import carriers formalize the
+        // draft before commit (line UJ); this landing
+        // deliberately leaves the version a draft (line
+        // SR1-d's standing semantics, unchanged by the
+        // code sharing).
+        let (module, version) = create_module_and_draft_tx(&tx, name, group_id, "")?;
+        let all_pages: Vec<usize> = (0..opened.pages.len()).collect();
+        land_pages_tx(
             &tx,
-            &module.id,
-            crate::module_model::VersionKind::Draft,
-            None,
-        )
-        .map_err(|e| e.to_string())?;
-        for index in 0..opened.pages.len() {
-            land_one_page_tx(
-                &tx,
-                &version.id,
-                &opened,
-                index,
-                &fragments[index],
-                Some(&language),
-                None,
-                false,
-                Some("manual"),
-            )?;
-        }
+            &version.id,
+            &opened,
+            &all_pages,
+            &fragments,
+            Some(&language),
+            Some("manual"),
+        )?;
         // Read the group back inside the transaction: the
         // landing's pages in their group order, each with the
         // reference identity and position the deck working
@@ -1361,6 +1404,7 @@ impl Store {
                 &block.pages,
                 &fragments,
                 block.lang.as_deref(),
+                None,
             )?;
             let version = formalize_import_version_tx(&tx, &draft.id)?;
             landed.push((version, count));
@@ -1417,19 +1461,7 @@ impl Store {
             if name.is_empty() {
                 return Err("模块名不能为空，导入未执行".to_string());
             }
-            let module = if group_id.trim().is_empty() {
-                crate::module_model::create_module(&tx, name, "")
-            } else {
-                crate::module_model::create_module_in_group(&tx, name, "", group_id, folder_id)
-            }
-            .map_err(|e| e.to_string())?;
-            let draft = crate::module_model::create_version(
-                &tx,
-                &module.id,
-                crate::module_model::VersionKind::Draft,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
+            let (module, draft) = create_module_and_draft_tx(&tx, name, group_id, folder_id)?;
             let (count, first_language) = land_pages_tx(
                 &tx,
                 &draft.id,
@@ -1437,6 +1469,7 @@ impl Store {
                 &block.pages,
                 &fragments,
                 block.lang.as_deref(),
+                None,
             )?;
             let version = formalize_import_version_tx(&tx, &draft.id)?;
             // A validated plan block is never empty, so a

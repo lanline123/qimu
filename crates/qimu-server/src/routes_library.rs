@@ -322,18 +322,6 @@ pub(crate) struct MergePageReq {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct PageMergePreviewReq {
-    a_id: String,
-    b_id: String,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct PageMergeReq {
-    winner_id: String,
-    loser_id: String,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct PageThumbPhashReq {
     page_id: String,
     phash: String,
@@ -342,58 +330,6 @@ pub(crate) struct PageThumbPhashReq {
 #[derive(Deserialize)]
 pub(crate) struct PageUnmergeReq {
     loser_id: String,
-}
-
-/// POST /v1/pages/merge-preview — the page-entity merge
-/// confirmation's data (fingerprint dedup phase 2, design
-/// §5.5): both sides, the recommended winner and the
-/// live-pin guard's verdict. Read-only.
-pub(crate) async fn page_merge_preview(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Json(req): Json<PageMergePreviewReq>,
-) -> Api<Value> {
-    let _user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let preview = store
-        .page_merge_preview(&req.a_id, &req.b_id)
-        .map_err(bad)?;
-    Ok(Json(serde_json::to_value(&preview).unwrap_or(Value::Null)))
-}
-
-/// POST /v1/pages/merge — merge two page entities into one
-/// (design §5): the winner stays canonical, the loser
-/// becomes its historical variant behind an alias, and all
-/// stored references resolve to the winner without any
-/// version row being rewritten. Capability posture mirrors
-/// merge-page: "publish" on the group of every unit
-/// containing either page. The store runs the remaining
-/// guards (same page, live showroom pin) before any write.
-pub(crate) async fn page_merge(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Json(req): Json<PageMergeReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    {
-        let store = st.store.lock().unwrap();
-        let mut groups: Vec<String> = Vec::new();
-        for pid in [&req.winner_id, &req.loser_id] {
-            for g in store.page_container_groups(pid).map_err(bad)? {
-                if !groups.contains(&g) {
-                    groups.push(g);
-                }
-            }
-        }
-        for g in &groups {
-            need_cap(&st, &user, g, "publish")?;
-        }
-    }
-    let store = st.store.lock().unwrap();
-    let rec = store
-        .merge_pages(&req.winner_id, &req.loser_id, &user.display_name)
-        .map_err(bad)?;
-    Ok(Json(json!({ "page": rec })))
 }
 
 /// POST /v1/pages/unmerge — restore a merged-away page as

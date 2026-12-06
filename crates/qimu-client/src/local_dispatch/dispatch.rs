@@ -338,32 +338,6 @@ impl LocalStore {
                         "record": serde_json::to_value(&record).unwrap_or(Value::Null)
                     }))
                 }
-                ("POST", ["v1", "pages", "merge-preview"]) => {
-                    // Page-entity merge confirmation data
-                    // (fingerprint phase 2, design §5.5): both
-                    // sides' labels, reference counts and
-                    // thumbnail sources, the recommended
-                    // winner and the live-pin guard's verdict.
-                    let store = self.store.lock().unwrap();
-                    let preview = store.page_merge_preview(
-                        &str_field(&body, "a_id").unwrap_or_default(),
-                        &str_field(&body, "b_id").unwrap_or_default(),
-                    )?;
-                    Ok(serde_json::to_value(&preview).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "pages", "merge"]) => {
-                    // Page-entity merge (design §5): alias +
-                    // variant in the store; the store runs
-                    // every guard (same page, live pin) before
-                    // any write.
-                    let store = self.store.lock().unwrap();
-                    let rec = store.merge_pages(
-                        &str_field(&body, "winner_id").unwrap_or_default(),
-                        &str_field(&body, "loser_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({ "page": serde_json::to_value(&rec).unwrap_or(Value::Null) }))
-                }
                 ("POST", ["v1", "pages", "unmerge"]) => {
                     // Restore a merged-away page as an
                     // independent entity (design §5.6 — the
