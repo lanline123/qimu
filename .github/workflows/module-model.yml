@@ -29,7 +29,9 @@
 # 不互抢配额；cache-all-crates 开（client 的 DeckCraft 路径依赖栈
 # 不在工作区内，不开则每轮白重编）。client job 的 apt 步同
 # check-rust 法套 deb 下载缓存（独立前缀 qimu-apt-test-v1-）。
-# 首轮建缓存不省时，第二轮起命中。
+# 首轮建缓存不省时，第二轮起命中。cache-on-failure 开：并行线
+# 常有红在自有 crate 测试编译的轮次，依赖产物与绿轮无异，红轮
+# 也存缓存，下轮照样命中（自有 crate 本就不入缓存、每轮重编）。
 #
 # 落仓须知：本文件经 PAT Contents API 写入（GitHub App 无 workflows
 # 写权限）。check-rust 工作流与本文件无关，不受此次改造影响。
@@ -61,6 +63,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           shared-key: qimu-test-core
           cache-all-crates: true
       - name: Test qimu-core
@@ -81,6 +84,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           shared-key: qimu-test-server
           cache-all-crates: true
       - name: Test qimu-server
@@ -127,6 +131,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           shared-key: qimu-test-client
           cache-all-crates: true
       - name: Test qimu-client
@@ -147,6 +152,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
           shared-key: qimu-test-cli
           cache-all-crates: true
       - name: Test qimu-cli
