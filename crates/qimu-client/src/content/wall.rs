@@ -659,6 +659,18 @@ impl App {
                     self.content.module_pending_create = Some(folder);
                 }
                 ModuleWallAct::EmptyImport(folder) => {
+                    // The root bucket's key is a section pseudo
+                    // key, not a folder id: map it back to the
+                    // no-folder sentinel here, exactly as the
+                    // EmptyNew create dialog below maps it, so
+                    // the import funnel (which normalizes only
+                    // the "" sentinel, 2026-12-02 caliber) never
+                    // receives "__root__" as a pseudo folder id.
+                    let folder = if folder == "__root__" {
+                        String::new()
+                    } else {
+                        folder
+                    };
                     self.act_import_ppt_into(Some(folder));
                 }
             }
@@ -946,8 +958,9 @@ impl App {
                             // Shown on the standing grouped list and
                             // under a filter anchor alike (absorbed
                             // from PR #14, user ruling 2026-12-06
-                            // 18:32); only the pseudo sections never
-                            // show it (note None marks them).
+                            // 18:32); the root bucket shows it as
+                            // well — the other pseudo sections never
+                            // do (note None marks them).
                             if (sec.note.is_some() || sec.key == "__root__") && sec.rows.is_empty()
                             {
                                 // Match the shared StdCard geometry (#20 / #30):
