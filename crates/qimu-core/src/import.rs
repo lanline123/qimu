@@ -17,7 +17,10 @@
 use crate::auth::{new_id, now_ms};
 use crate::model::{EntryPolicy, Id, IndexEntry};
 use crate::pptx::{self, Package};
-use crate::store::{IndexRec, PendingImportRec, PendingPage, Store, UserRec};
+use crate::store::{
+    IndexRec, PendingImportRec, PendingPage, Store, UserRec, VersionRec,
+};
+use sha2::{Digest, Sha256};
 use crate::SemVer;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -1218,6 +1221,258 @@ impl Store {
             landed += 1;
         }
         Ok(landed)
+    }
+
+
+    /// Land ONE page of a submission package (format 2, line
+    /// SR3-a manifest refactor) into an existing canonical
+    /// version's language group: the per-page counterpart of
+    /// [`Store::land_fragment_pages_into_version`]. The bytes
+    /// are the page's single-page package exactly as the
+    /// package's `files` map shipped them (their SHA-256 was
+    /// verified against the manifest's declared content hash
+    /// at staging time). The package is parsed and
+    /// integrity-verified with the import open's own machinery,
+    /// and its slide's fingerprint must equal the manifest's
+    /// declared fingerprint — landing trusts the manifest's
+    /// resolution, never a re-read of the bytes (the standing
+    /// "landing lands only what review saw" rule). The page
+    /// then lands through [`land_one_page_tx`], the import
+    /// commit's own per-page step, so a page the library
+    /// already holds is reused by fingerprint and only a
+    /// genuinely new page is created, with its canonical
+    /// content record. The manifest's notes text is the
+    /// reviewed speaker notes and is taken verbatim (the
+    /// packaging already applied the scripts-win rule). The
+    /// landing language is named by the manifest, so the new
+    /// reference is stamped `explicit` provenance, exactly like
+    /// a block-language import landing. Runs on the caller's
+    /// connection inside the caller's transaction. Returns the
+    /// landed page entity's id.
+    pub fn land_page_package_into_version(
+        &self,
+        version_id: &str,
+        language: &str,
+        bytes: &[u8],
+        fingerprint: &str,
+        notes_text: &str,
+    ) -> Result<String, String> {
+        let package = Package::load(bytes)?;
+        let slide_refs = pptx::slides(&package)?;
+        if slide_refs.len() != 1 {
+            return Err("提交包页面包不是单页包".into());
+        }
+        let slide = &slide_refs[0];
+        if slide.fingerprint != fingerprint {
+            return Err("提交包页面指纹与清单不一致".into());
+        }
+        let singles = pptx::split(&package)?;
+        if singles.len() != 1 {
+            return Err("拆分页数与幻灯片数不符".into());
+        }
+        let report = pptx::verify_from_singles(&package, &singles)?;
+        if !report.ok {
+            return Err(format!(
+                "提交包页面完整性校验失败：{}",
+                report.structural_errors.join("; ")
+            ));
+        }
+        let single = singles[0].to_bytes()?;
+        let hash = self.file_put(&single)?;
+        let text_fp = crate::store::page_text_fp(&single);
+        let loose_fp = crate::store::page_loose_fp(&single);
+        let xml = package.get_text(&slide.part)?;
+        let plan = ModuleImportPagePlan {
+            index: 0,
+            fingerprint: fingerprint.to_string(),
+            title: crate::text::slide_title(&xml),
+            description: crate::text::slide_desc(&xml),
+            language: language.to_string(),
+            language_explicit: true,
+            notes_text: notes_text.to_string(),
+            known_page_id: None,
+        };
+        let opened = ModuleImportOpened {
+            pages: vec![plan],
+            deck_hash: String::new(),
+            known_pages: 0,
+            sections: None,
+            plan: Vec::new(),
+        };
+        let (_, page_id, _) = land_one_page_tx(
+            &self.conn,
+            version_id,
+            &opened,
+            0,
+            &(hash, text_fp, loose_fp),
+            Some(language),
+            None,
+            false,
+            None,
+        )?;
+        Ok(page_id)
+    }
+
+    /// Assemble a format-2 submission package (line SR3-a
+    /// manifest refactor): the ONE packaging sequence every
+    /// submitting surface runs — the desktop client's
+    /// `build_submission_package` and the CLI's namesake both
+    /// resolve their entries their own way (preview pins on
+    /// the client, build-time resolution in the CLI) and hand
+    /// the resolutions here, as (entry, resolved version)
+    /// pairs in commit order. Callers have already checked
+    /// each version against its entry (rendition match,
+    /// status normal — only a formally published version may
+    /// travel).
+    ///
+    /// The translation into canonical vocabulary happens
+    /// here, once: a unit becomes a module; legacy versions
+    /// sharing (unit, number) bundle into ONE canonical
+    /// version — the multi-language bundle the legacy model
+    /// spread over one rendition per language — whose id is
+    /// its first member's (in resolution order); each member
+    /// contributes its pages, split out of its fragment with
+    /// the import machinery, to its language's group (the
+    /// version's own language stamp when it carries one, else
+    /// its rendition's — the standing stamp rule), pages of a
+    /// later member in the same language appending after the
+    /// earlier member's, exactly as the pre-refactor landing
+    /// landed them in sequence. Each page is declared by
+    /// fingerprint + content hash with its effective notes
+    /// (the version's script wins over the package-embedded
+    /// notes), and its single-page package bytes ride in the
+    /// returned file list, keyed by content hash. Entries keep
+    /// commit order and carry the canonical policy shape.
+    pub fn build_canon_submission_package(
+        &self,
+        index_name: &str,
+        message: &str,
+        resolutions: &[(IndexEntry, VersionRec)],
+    ) -> Result<
+        (
+            crate::store::CanonSubmissionManifest,
+            Vec<(String, Vec<u8>)>,
+        ),
+        String,
+    > {
+        let mut modules: Vec<crate::store::CanonSubmissionModule> = Vec::new();
+        let mut versions: Vec<crate::store::CanonSubmissionVersion> = Vec::new();
+        let mut entries: Vec<crate::store::CanonSubmissionEntry> = Vec::new();
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut file_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut bundle_pos: std::collections::HashMap<(String, String), usize> =
+            std::collections::HashMap::new();
+        let mut contributed: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (entry, version) in resolutions {
+            let rendition = self.get_rendition(&version.rendition_id)?;
+            let unit_id = entry.unit_id.0.clone();
+            if !modules.iter().any(|m| m.id == unit_id) {
+                let u = self.get_unit(&unit_id)?;
+                modules.push(crate::store::CanonSubmissionModule {
+                    id: u.id.clone(),
+                    name: u.name.clone(),
+                    description: u.description.clone(),
+                });
+            }
+            let language = if !version.lang.is_empty() {
+                version.lang.clone()
+            } else {
+                rendition.lang.clone()
+            }
+            .trim()
+            .to_ascii_lowercase();
+            let key = (unit_id.clone(), version.semver.clone());
+            let pos = match bundle_pos.get(&key) {
+                Some(&p) => p,
+                None => {
+                    versions.push(crate::store::CanonSubmissionVersion {
+                        id: version.id.clone(),
+                        module_id: unit_id.clone(),
+                        number: version.semver.clone(),
+                        created_ms: version.created_ms,
+                        groups: Vec::new(),
+                    });
+                    let p = versions.len() - 1;
+                    bundle_pos.insert(key, p);
+                    p
+                }
+            };
+            if contributed.insert(version.id.clone()) {
+                let bytes = self.version_fragment_bytes(version)?;
+                let package = Package::load(&bytes)?;
+                let slide_refs = pptx::slides(&package)?;
+                if slide_refs.is_empty() {
+                    return Err("投稿包版本片段没有任何页面".into());
+                }
+                let singles = pptx::split(&package)?;
+                if singles.len() != slide_refs.len() {
+                    return Err("拆分页数与幻灯片数不符".into());
+                }
+                let report = pptx::verify_from_singles(&package, &singles)?;
+                if !report.ok {
+                    return Err(format!(
+                        "投稿包版本片段完整性校验失败：{}",
+                        report.structural_errors.join("; ")
+                    ));
+                }
+                let bundle = &mut versions[pos];
+                bundle.created_ms = bundle.created_ms.min(version.created_ms);
+                let gpos = match bundle.groups.iter().position(|g| g.language == language) {
+                    Some(p) => p,
+                    None => {
+                        bundle.groups.push(crate::store::CanonSubmissionGroup {
+                            language: language.clone(),
+                            pages: Vec::new(),
+                        });
+                        bundle.groups.len() - 1
+                    }
+                };
+                for (i, slide) in slide_refs.iter().enumerate() {
+                    let single = singles[i].to_bytes()?;
+                    let mut h = Sha256::new();
+                    h.update(&single);
+                    let content_hash = format!("{:x}", h.finalize());
+                    let notes_text = match version.scripts.get(i) {
+                        Some(script) => script.clone(),
+                        None => crate::text::notes_text(&package, &slide.part),
+                    };
+                    if file_seen.insert(content_hash.clone()) {
+                        files.push((content_hash.clone(), single));
+                    }
+                    bundle.groups[gpos].pages.push(crate::store::CanonSubmissionPage {
+                        fingerprint: slide.fingerprint.clone(),
+                        content_hash,
+                        notes_text,
+                    });
+                }
+            }
+            let policy_json = match &entry.policy {
+                EntryPolicy::FollowLatest => "{\"mode\":\"latest\"}".to_string(),
+                EntryPolicy::Locked { .. } => "{\"mode\":\"locked\"}".to_string(),
+            };
+            entries.push(crate::store::CanonSubmissionEntry {
+                entry: crate::module_model::ModuleIndexEntry {
+                    version_id: versions[pos].id.clone(),
+                    language: language.clone(),
+                    policy_json,
+                    entry_json: "{}".to_string(),
+                },
+            });
+        }
+        let manifest = crate::store::CanonSubmissionManifest {
+            format: 2,
+            index_name: index_name.to_string(),
+            commit: crate::store::CanonSubmissionCommit {
+                branch: "main".to_string(),
+                message: message.to_string(),
+                entries,
+            },
+            modules,
+            versions,
+        };
+        Ok((manifest, files))
     }
 
     /// Land a clipboard fragment's pages as canonical content

@@ -563,12 +563,13 @@ impl Store {
 
     /// The landing transaction (design §6.3): rebuild a pending
     /// submission's package as organization content and stamp
-    /// the submission landed. Since line SR3-a the rebuild is
-    /// canonical: one module per manifest unit, one formal
-    /// module version per (unit, semver) bundle of manifest
-    /// versions (each rendition's version contributing its
-    /// language group, its pages landed through the import
-    /// kernel's fingerprint reuse), a canonical index whose
+    /// the submission landed. The package is a format-2
+    /// canonical manifest (line SR3-a manifest refactor) and
+    /// the rebuild consumes it natively: one module per
+    /// manifest module, one formal module version per manifest
+    /// version (its language groups' pages landed one by one
+    /// through the import kernel's fingerprint reuse), a
+    /// canonical index whose
     /// entries go through the standing commit path, the index's
     /// pin board frozen as the publish pins, and a live showroom
     /// entry anchored on that index (line SR1-a). No legacy
@@ -600,7 +601,7 @@ impl Store {
     pub fn land_submission(
         &self,
         id: &str,
-        manifest: &SubmissionManifest,
+        manifest: &CanonSubmissionManifest,
         reviewer: &str,
     ) -> SResult<(String, String)> {
         let sub = self
@@ -627,124 +628,90 @@ impl Store {
             return Err("该提交尚未通过部门审核，不能落地".into());
         }
         // Manifest consistency, checked before the transaction so
-        // a malformed package fails fast and stays pending.
-        if manifest.format != 1 {
+        // a malformed package fails fast and stays pending. The
+        // manifest is format 2, canonical-native (line SR3-a
+        // manifest refactor): a format-1 package still sitting in
+        // staging is refused by name — staged legacy packages are
+        // not migrated and not read compatibly (see the manifest
+        // type's format-history note); the submitter re-submits
+        // from a current client. The refusal is explicit and the
+        // submission stays pending with the reason recorded by
+        // the caller, never a silent drop.
+        if manifest.format == 1 {
+            return Err(
+                "提交包为旧格式（format 1），当前版本已不受理，请提交人用当前客户端重新提交"
+                    .into(),
+            );
+        }
+        if manifest.format != 2 {
             return Err("提交包格式版本不受支持".into());
         }
         if manifest.commit.entries.is_empty() {
             return Err("提交包没有任何条目".into());
         }
-        let unit_ids: HashSet<&str> = manifest.units.iter().map(|u| u.id.as_str()).collect();
-        let rendition_ids: HashSet<&str> =
-            manifest.renditions.iter().map(|r| r.id.as_str()).collect();
-        // No duplicate ids inside the manifest itself (audit
-        // N7): the landing maps below key on id, so a repeated
-        // unit id would mint a second block the map overwrites
-        // — an empty orphan in the landing group — and a
-        // repeated version id would land the same number twice
-        // on one rendition.
-        if unit_ids.len() != manifest.units.len() {
-            return Err("提交包清单不一致：内容块 id 重复".into());
-        }
-        if rendition_ids.len() != manifest.renditions.len() {
-            return Err("提交包清单不一致：rendition id 重复".into());
+        // No duplicate ids inside the manifest itself: the
+        // landing maps below key on id, so a repeated module or
+        // version id would mint a second object the map
+        // overwrites — an empty orphan in the landing group, or
+        // the same version landed twice.
+        let module_ids: HashSet<&str> =
+            manifest.modules.iter().map(|m| m.id.as_str()).collect();
+        if module_ids.len() != manifest.modules.len() {
+            return Err("提交包清单不一致：模块 id 重复".into());
         }
         let version_ids: HashSet<&str> =
             manifest.versions.iter().map(|v| v.id.as_str()).collect();
         if version_ids.len() != manifest.versions.len() {
             return Err("提交包清单不一致：版本 id 重复".into());
         }
-        for r in &manifest.renditions {
-            if !unit_ids.contains(r.unit_id.as_str()) {
-                return Err(format!(
-                    "提交包清单不一致：rendition {} 引用了未声明的内容块",
-                    r.id
-                ));
-            }
-        }
         for v in &manifest.versions {
-            if !rendition_ids.contains(v.rendition_id.as_str()) {
+            if !module_ids.contains(v.module_id.as_str()) {
                 return Err(format!(
-                    "提交包清单不一致：版本 {} 引用了未声明的 rendition",
+                    "提交包清单不一致：版本 {} 引用了未声明的模块",
                     v.id
                 ));
             }
-        }
-
-        // Only a formally published version may land. The
-        // version status set is normal | recalled | draft
-        // (model::VersionStatus): a recalled version can never
-        // be a resolution result, a draft is not yet published
-        // (and resolves like any surviving version once landed,
-        // so it must never enter as one), and an unrecognized
-        // status fails closed. The submitting client refuses
-        // all three when building the package; landing re-checks
-        // because the manifest is client-supplied. Every version
-        // in the package is an entry's resolution result, so
-        // gating the whole set gates exactly what review saw.
-        for v in &manifest.versions {
-            match v.status.as_str() {
-                "normal" => {}
-                "recalled" => {
+            // A canonical version is a multi-language bundle
+            // with exactly one page group per language; a
+            // package version with no group, a repeated
+            // language, or an empty group can never be what
+            // review saw.
+            if v.groups.is_empty() {
+                return Err(format!(
+                    "提交包清单不一致：版本 {} 没有任何语言组",
+                    v.id
+                ));
+            }
+            let mut group_langs: HashSet<String> = HashSet::new();
+            for g in &v.groups {
+                let lang = g.language.trim().to_ascii_lowercase();
+                if lang.is_empty() || !group_langs.insert(lang) {
                     return Err(format!(
-                        "提交包清单不一致：版本 {} 已被召回，不能作为条目解析结果",
+                        "提交包清单不一致：版本 {} 的语言组重复或为空",
                         v.id
                     ));
                 }
-                "draft" => {
+                if g.pages.is_empty() {
                     return Err(format!(
-                        "提交包清单不一致：版本 {} 仍是草稿，未正式发布，不能落地",
-                        v.id
+                        "提交包清单不一致：版本 {} 的语言组 {} 没有任何页面",
+                        v.id, g.language
                     ));
                 }
-                other => {
-                    return Err(format!(
-                        "提交包清单不一致：版本 {} 的状态无法识别（{other}）",
-                        v.id
-                    ));
+                for pg in &g.pages {
+                    if pg.fingerprint.is_empty() || pg.content_hash.is_empty() {
+                        return Err(format!(
+                            "提交包清单不一致：版本 {} 的语言组 {} 有页面缺少指纹或内容哈希",
+                            v.id, g.language
+                        ));
+                    }
                 }
             }
         }
         for e in &manifest.commit.entries {
-            if !unit_ids.contains(e.entry.unit_id.0.as_str())
-                || !rendition_ids.contains(e.entry.rendition_id.0.as_str())
-            {
+            if !version_ids.contains(e.entry.version_id.as_str()) {
                 return Err(
-                    "提交包清单不一致：索引条目引用了未声明的内容块或 rendition".into(),
+                    "提交包清单不一致：索引条目引用了未声明的版本".into(),
                 );
-            }
-            // Ownership, not just existence: the entry's
-            // rendition must belong to the entry's unit, and the
-            // version the entry resolved to (the exact version
-            // review saw) must belong to the entry's rendition.
-            // The submitting client checks both, but the
-            // manifest is client-supplied input — landing
-            // re-checks rather than trusting it, or a package
-            // could pair an entry with another rendition's
-            // version and land content review never saw for
-            // this entry.
-            let r = manifest
-                .renditions
-                .iter()
-                .find(|r| r.id == e.entry.rendition_id.0)
-                .ok_or_else(|| {
-                    "提交包清单不一致：索引条目引用了未声明的内容块或 rendition".to_string()
-                })?;
-            if r.unit_id != e.entry.unit_id.0 {
-                return Err(
-                    "提交包清单不一致：索引条目的 rendition 不属于其内容块".into(),
-                );
-            }
-            let v = manifest
-                .versions
-                .iter()
-                .find(|v| v.id == e.version_id)
-                .ok_or_else(|| "提交包清单不一致：索引条目引用了未声明的版本".to_string())?;
-            if v.rendition_id != e.entry.rendition_id.0 {
-                return Err(format!(
-                    "提交包清单不一致：条目解析的版本 {} 不属于其 rendition",
-                    v.id
-                ));
             }
         }
 
@@ -801,67 +768,31 @@ impl Store {
                     g.id
                 }
             };
-            // ---- canonical build (line SR3-a) ----
-            // One module per manifest unit, created in the
-            // landing group. (Repeat landings mint fresh
-            // modules, exactly as the legacy build minted fresh
-            // units; only the index and the showroom entry are
-            // lineage-reused, below.)
-            let mut unit_map: std::collections::HashMap<String, String> =
+            // ---- canonical build (line SR3-a manifest refactor) ----
+            // The manifest is already canonical, so the build
+            // consumes it natively: one module per manifest
+            // module, one formal version per manifest version
+            // (each language group's pages land one by one
+            // through the import kernel's per-page step), and
+            // the entries committed exactly as carried. No
+            // legacy translation remains in this path.
+            let mut module_map: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
-            for u in &manifest.units {
+            for m in &manifest.modules {
                 let module = crate::module_model::create_module_in_group(
                     &self.conn,
-                    &u.name,
-                    &u.description,
+                    &m.name,
+                    &m.description,
                     &group_id,
                     "",
                 )
                 .map_err(db_err)?;
-                unit_map.insert(u.id.clone(), module.id);
+                module_map.insert(m.id.clone(), module.id);
             }
-            let rendition_by_id: std::collections::HashMap<
-                &str,
-                &SubmissionRendition,
-            > = manifest
-                .renditions
-                .iter()
-                .map(|r| (r.id.as_str(), r))
-                .collect();
-            // Manifest versions bundle by (unit, semver): the
-            // canonical version is the multi-language bundle the
-            // legacy model spread over one rendition per
-            // language, so every rendition version carrying the
-            // same number for the same unit contributes its
-            // language group to ONE canonical version, which
-            // then formalizes under the exact number review saw
-            // (formalize_version_with_number -- the standing
-            // increment path cannot reproduce an arbitrary
-            // reviewed number).
-            let mut bundle_order: Vec<(String, String)> = Vec::new();
-            let mut bundle_members: std::collections::HashMap<
-                (String, String),
-                Vec<&SubmissionVersion>,
-            > = std::collections::HashMap::new();
-            for v in &manifest.versions {
-                let r = rendition_by_id[v.rendition_id.as_str()];
-                let key = (r.unit_id.clone(), v.semver.clone());
-                if !bundle_members.contains_key(&key) {
-                    bundle_order.push(key.clone());
-                }
-                bundle_members.entry(key).or_default().push(v);
-            }
-            // The landed identity of every manifest version:
-            // its bundle's canonical version id, and the
-            // language its pages land under -- the version's own
-            // stamp when it carries one, else its rendition's
-            // language (the legacy landing's stamp rule),
-            // normalized the way page groups store it.
-            let mut version_map: std::collections::HashMap<String, (String, String)> =
+            let mut version_map: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
-            for key in &bundle_order {
-                let members = &bundle_members[key];
-                let module_id = unit_map[key.0.as_str()].clone();
+            for v in &manifest.versions {
+                let module_id = module_map[v.module_id.as_str()].clone();
                 let draft = crate::module_model::create_version(
                     &self.conn,
                     &module_id,
@@ -869,107 +800,79 @@ impl Store {
                     None,
                 )
                 .map_err(db_err)?;
-                let mut birth_ms = i64::MAX;
-                for v in members {
-                    let r = rendition_by_id[v.rendition_id.as_str()];
-                    let language = if !v.lang.is_empty() {
-                        v.lang.clone()
-                    } else {
-                        r.lang.clone()
+                for g in &v.groups {
+                    let language = g.language.trim().to_ascii_lowercase();
+                    for pg in &g.pages {
+                        let bytes = self.staged_file_get(id, &pg.content_hash)?;
+                        self.land_page_package_into_version(
+                            &draft.id,
+                            &language,
+                            &bytes,
+                            &pg.fingerprint,
+                            &pg.notes_text,
+                        )?;
                     }
-                    .trim()
-                    .to_ascii_lowercase();
-                    let bytes = self.staged_file_get(id, &v.fragment_hash)?;
-                    let landed_pages = self.land_fragment_pages_into_version(
-                        &draft.id,
-                        &language,
-                        &bytes,
-                        &v.scripts,
-                    )?;
-                    if v.page_count > 0 && landed_pages as i64 != v.page_count {
-                        return Err(format!(
-                            "提交包清单不一致：版本 {} 的页数与片段不符",
-                            v.id
-                        ));
-                    }
-                    birth_ms = birth_ms.min(v.created_ms);
-                    version_map.insert(v.id.clone(), (draft.id.clone(), language));
                 }
                 crate::module_model::formalize_version_with_number(
                     &self.conn,
                     &draft.id,
-                    &key.1,
+                    &v.number,
                 )
                 .map_err(db_err)?;
-                // The bundle's birth stamp is its earliest
-                // member's (the legacy landing restored each
-                // version's own created_ms; the bundle has one
-                // row, so the earliest is the faithful stamp).
-                if birth_ms != i64::MAX {
-                    self.conn
-                        .execute(
-                            "UPDATE module_versions SET created_ms=?2 WHERE id=?1",
-                            params![draft.id, birth_ms],
-                        )
-                        .map_err(db_err)?;
-                }
-            }
-            // Entries, translated in manifest order. A legacy
-            // entry names one language line of one unit; a
-            // canonical entry names the module, so legacy
-            // entries that differ only in their language line
-            // collapse onto the same version slot -- the first
-            // occurrence stands (the canonical entry presents
-            // every language group of its version; per-language
-            // entries are exactly what the canonical model
-            // abolished). Follow-latest keeps its policy --
-            // following is a post-landing behavior -- and locked
-            // re-locks onto the landed bundle.
-            let base_order = self.base_lang_order();
-            let mut entries: Vec<crate::module_model::ModuleIndexEntry> = Vec::new();
-            let mut seen_slots: HashSet<(String, String)> = HashSet::new();
-            for e in &manifest.commit.entries {
-                let (landed_version_id, language) =
-                    version_map[e.version_id.as_str()].clone();
-                let module_id = unit_map[e.entry.unit_id.0.as_str()].clone();
-                let (policy_json, slot) = match &e.entry.policy {
-                    crate::model::EntryPolicy::FollowLatest => {
-                        ("{\"mode\":\"latest\"}".to_string(), "latest".to_string())
-                    }
-                    crate::model::EntryPolicy::Locked { .. } => (
-                        "{\"mode\":\"locked\"}".to_string(),
-                        format!("fixed:{landed_version_id}"),
-                    ),
-                };
-                if !seen_slots.insert((module_id.clone(), slot)) {
-                    continue;
-                }
-                // The landing itself must present exactly what
-                // review approved: a follow-latest entry whose
-                // per-language latest resolution would land on
-                // anything but the reviewed version's landed
-                // counterpart (an extra version of the module
-                // riding along in the package) fails the whole
-                // landing and stays pending -- the legacy
-                // landing's drift check, restated on the
-                // canonical resolution rule (greatest number
-                // among the language's carriers, baseline walk).
-                // Locked entries need no such check: they pin
-                // the reviewed version by construction.
-                if matches!(e.entry.policy, crate::model::EntryPolicy::FollowLatest) {
-                    let resolved = crate::module_model::latest_active_formal_version_for_language(
-                        &self.conn,
-                        &module_id,
-                        &language,
-                        &base_order,
+                // The version's birth stamp is the one the
+                // package carried (for a bundled version, its
+                // earliest member's — the packaging's rule).
+                self.conn
+                    .execute(
+                        "UPDATE module_versions SET created_ms=?2 WHERE id=?1",
+                        params![draft.id, v.created_ms],
                     )
                     .map_err(db_err)?;
+                version_map.insert(v.id.clone(), draft.id);
+            }
+            // Entries, in manifest order, committed as carried
+            // (their policy and payload are already the
+            // canonical entry's own). A follow-latest entry
+            // must present, in its own language, exactly the
+            // version review approved: resolved against the
+            // just-landed module under the canonical rule
+            // (greatest number among the language's carriers,
+            // baseline walk), anything else fails the whole
+            // landing and stays pending — the drift check. A
+            // locked entry pins its reviewed version by
+            // construction and needs no check. Slot collisions
+            // between entries are the commit path's own
+            // validation, applied below exactly as it applies
+            // to an editor's commit.
+            let base_order = self.base_lang_order();
+            let mut entries: Vec<crate::module_model::ModuleIndexEntry> =
+                Vec::new();
+            for e in &manifest.commit.entries {
+                let landed_version_id =
+                    version_map[e.entry.version_id.as_str()].clone();
+                let language = e.entry.language.trim().to_ascii_lowercase();
+                if crate::module_model::entry_policy_is_latest(&e.entry.policy_json)
+                {
+                    let landed_version = crate::module_model::get_version(
+                        &self.conn,
+                        &landed_version_id,
+                    )
+                    .map_err(db_err)?
+                    .ok_or_else(|| "提交包落地版本不存在".to_string())?;
+                    let resolved =
+                        crate::module_model::latest_active_formal_version_for_language(
+                            &self.conn,
+                            &landed_version.module_id,
+                            &language,
+                            &base_order,
+                        )
+                        .map_err(db_err)?;
                     match resolved {
                         Some(res) if res.version.id == landed_version_id => {}
                         _ => {
                             return Err(format!(
                                 "提交包清单不一致：跟随最新条目落地后将展示与审核不一致的版本（条目解析版本 {}）",
-                                e.version_id
+                                e.entry.version_id
                             ));
                         }
                     }
@@ -977,8 +880,8 @@ impl Store {
                 entries.push(crate::module_model::ModuleIndexEntry {
                     version_id: landed_version_id,
                     language,
-                    policy_json,
-                    entry_json: "{}".to_string(),
+                    policy_json: e.entry.policy_json.clone(),
+                    entry_json: e.entry.entry_json.clone(),
                 });
             }
             // Relay-model filing (user ruling 2026-12-04):

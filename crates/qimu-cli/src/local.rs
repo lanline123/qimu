@@ -3174,7 +3174,9 @@ pub fn land_product_snapshot(
 /// main 分支的发布标签（--tag 给标签名；缺省取最高语义版本
 /// 的 main 标签）→ 提交 → 每条目按当前解析钉版（钉版在构建
 /// 时点解析，一次构建一次提交，无预览漂移窗口；版本须与
-/// 条目形态一致且 status 为 normal）。返回 (manifest, files)。
+/// 条目形态一致且 status 为 normal）→ 解析结果交
+/// `Store::build_canon_submission_package` 组 format 2
+/// canonical 清单（line SR3-a 清单重构）。返回 (manifest, files)。
 pub fn build_submission_package(
     library: &Option<String>,
     index_id: &str,
@@ -3206,11 +3208,10 @@ pub fn build_submission_package(
         }
     };
     let commit = store.get_commit(&tag.commit_id)?;
-    let mut units: Vec<qimu_core::store::SubmissionUnit> = Vec::new();
-    let mut renditions: Vec<qimu_core::store::SubmissionRendition> = Vec::new();
-    let mut versions: Vec<qimu_core::store::SubmissionVersion> = Vec::new();
-    let mut entries: Vec<qimu_core::store::SubmissionEntry> = Vec::new();
-    let mut files = serde_json::Map::new();
+    let mut resolutions: Vec<(
+        qimu_core::model::IndexEntry,
+        qimu_core::store::VersionRec,
+    )> = Vec::new();
     for e in &commit.entries {
         let version = store
             .resolve_entry_version(e)?
@@ -3221,65 +3222,21 @@ pub fn build_submission_package(
         if version.status != "normal" {
             return Err("投稿摘要中的内容块版本已失效，请重新发布后再提交".into());
         }
-        if !units.iter().any(|u| u.id == e.unit_id.0) {
-            let u = store.get_unit(&e.unit_id.0)?;
-            units.push(qimu_core::store::SubmissionUnit {
-                id: u.id.clone(),
-                name: u.name.clone(),
-                lead_lang: u.lead_lang.clone(),
-                description: u.description.clone(),
-                current_revision: u.current_revision,
-                maintainer: u.maintainer.clone(),
-            });
-        }
-        if !renditions.iter().any(|r| r.id == e.rendition_id.0) {
-            let r = store.get_rendition(&e.rendition_id.0)?;
-            renditions.push(qimu_core::store::SubmissionRendition {
-                id: r.id.clone(),
-                unit_id: r.unit_id.clone(),
-                form: r.form.clone(),
-                lang: r.lang.clone(),
-            });
-        }
-        if !versions.iter().any(|v| v.id == version.id) {
-            let bytes = store.version_fragment_bytes(&version)?;
-            files.insert(
-                version.fragment_hash.clone(),
-                Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes)),
-            );
-            versions.push(qimu_core::store::SubmissionVersion {
-                id: version.id.clone(),
-                rendition_id: version.rendition_id.clone(),
-                semver: version.semver.clone(),
-                basis_revision: version.basis_revision,
-                author: version.author.clone(),
-                note: version.note.clone(),
-                status: version.status.clone(),
-                created_ms: version.created_ms,
-                fragment_hash: version.fragment_hash.clone(),
-                page_count: version.page_count,
-                scripts: version.scripts.clone(),
-                lang: version.lang.clone(),
-            });
-        }
-        entries.push(qimu_core::store::SubmissionEntry {
-            entry: e.clone(),
-            version_id: version.id.clone(),
-        });
+        resolutions.push((e.clone(), version));
     }
-    let manifest = qimu_core::store::SubmissionManifest {
-        format: 1,
-        index_name: index.name.clone(),
-        index_scope: index.scope.clone(),
-        commit: qimu_core::store::SubmissionCommit {
-            branch: "main".to_string(),
-            message: commit.message.clone(),
-            entries,
-        },
-        units,
-        renditions,
-        versions,
-    };
+    let (manifest, files) =
+        store.build_canon_submission_package(&index.name, &commit.message, &resolutions)?;
+    let files = files
+        .into_iter()
+        .map(|(hash, bytes)| {
+            (
+                hash,
+                Value::String(
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                ),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
     Ok((
         serde_json::to_value(&manifest).unwrap_or_default(),
         Value::Object(files),

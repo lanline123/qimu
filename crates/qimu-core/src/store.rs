@@ -2311,84 +2311,111 @@ pub struct ProductMaterialRec {
     pub created_ms: i64,
 }
 
-/// The content manifest of a submission package (design §6.3):
-/// one local index pinned at one commit, with every referenced
-/// unit / rendition / version's metadata. Fragment bytes travel
-/// separately, keyed by SHA-256 hash (the `files` map of the
+/// The content manifest of a submission package, format 2
+/// (line SR3-a manifest refactor): the canonical-native form.
+/// One local canonical index at one commit, expressed entirely
+/// in the canonical vocabulary — modules, formal module
+/// versions with per-language page groups, pages named by
+/// fingerprint + content hash, and entries in the canonical
+/// `ModuleIndexEntry` shape. Page bytes travel separately,
+/// keyed by SHA-256 content hash (the `files` map of the
 /// upload), so the manifest itself stays small and reviewable.
 /// All ids are the *submitter's local* ids; landing re-mints
 /// server ids and records the mapping on the submission row
 /// (design §9 R4).
+///
+/// Format history: format 1 spoke the legacy unit / rendition
+/// / version vocabulary and the landing translated it into
+/// canonical objects. Format 2 is assembled in canonical
+/// vocabulary at packaging time and consumed natively.
+/// Staged format-1 packages are NOT migrated and NOT read
+/// compatibly: the review/landing endpoints refuse them with
+/// an explicit re-submit error (test-environment ruling — no
+/// production staging exists, and keeping the legacy
+/// translation alive in the landing path would defeat the
+/// refactor; the refusal is loud, never a silent drop).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubmissionManifest {
+pub struct CanonSubmissionManifest {
     pub format: u32,
     pub index_name: String,
-    pub index_scope: String,
-    pub commit: SubmissionCommit,
-    pub units: Vec<SubmissionUnit>,
-    pub renditions: Vec<SubmissionRendition>,
-    pub versions: Vec<SubmissionVersion>,
+    pub commit: CanonSubmissionCommit,
+    pub modules: Vec<CanonSubmissionModule>,
+    pub versions: Vec<CanonSubmissionVersion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubmissionCommit {
+pub struct CanonSubmissionCommit {
     pub branch: String,
     pub message: String,
-    pub entries: Vec<SubmissionEntry>,
+    pub entries: Vec<CanonSubmissionEntry>,
 }
 
-/// One commit entry plus the version it resolved to in the
-/// submitter's library — the exact version whose fragment the
-/// package ships for this entry (the same resolution the export
-/// path performs).
+/// One commit entry in canonical shape: the entry the
+/// submitter's index resolved, with `version_id` naming a
+/// manifest version in the submitter's local id space (landing
+/// re-mints it), `language` the language the entry's
+/// resolution presented in, and the entry's stored policy /
+/// payload carried verbatim (`policy_json` / `entry_json` are
+/// the canonical entry's own fields, so a landing commits them
+/// unchanged).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubmissionEntry {
-    pub entry: IndexEntry,
-    pub version_id: String,
+pub struct CanonSubmissionEntry {
+    #[serde(flatten)]
+    pub entry: crate::module_model::ModuleIndexEntry,
 }
 
+/// A module the package carries: the landing mints one
+/// canonical module per manifest module, in the landing group.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubmissionUnit {
+pub struct CanonSubmissionModule {
     pub id: String,
     pub name: String,
-    pub lead_lang: String,
     pub description: String,
-    pub current_revision: i64,
-    pub maintainer: String,
 }
 
+/// One formal module version of the package: a multi-language
+/// bundle under one formal number — the canonical counterpart
+/// of what the legacy model spread over one rendition per
+/// language. Only formal versions travel in a package: an
+/// entry's resolution result is formal by construction, and
+/// packaging refuses anything else, so no status field exists
+/// here; landing re-checks the number's validity when it
+/// formalizes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubmissionRendition {
+pub struct CanonSubmissionVersion {
     pub id: String,
-    pub unit_id: String,
-    pub form: String,
-    pub lang: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SubmissionVersion {
-    pub id: String,
-    pub rendition_id: String,
-    pub semver: String,
-    pub basis_revision: i64,
-    pub author: String,
-    pub note: String,
-    pub status: String,
+    pub module_id: String,
+    /// The formal number exactly as reviewed (the canonical
+    /// formalization path pads a two-component business
+    /// number, "1.0" → "1.0.0", as before).
+    pub number: String,
     pub created_ms: i64,
-    pub fragment_hash: String,
-    pub page_count: i64,
-    /// Per-page speaker scripts, aligned with the fragment's pages.
-    pub scripts: Vec<String>,
-    /// The version's OWN language stamp (per-version language
-    /// model), carried so a landing can restore it: a version
-    /// whose stamp differs from its rendition's birth language
-    /// (a relabeled version) must not silently revert to the
-    /// rendition's language on the far side. Empty when the
-    /// staging side had no stamp of its own (or the manifest
-    /// predates this field) — the landed version then keeps
-    /// its birth stamp, exactly as before.
+    pub groups: Vec<CanonSubmissionGroup>,
+}
+
+/// One language group of a manifest version: the version's
+/// pages in that language, in presentation order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonSubmissionGroup {
+    pub language: String,
+    pub pages: Vec<CanonSubmissionPage>,
+}
+
+/// One page of a manifest group. Identity is the exact
+/// content fingerprint (the import kernel's reuse key);
+/// `content_hash` is the SHA-256 of the page's single-page
+/// package bytes and the key under which those bytes travel
+/// in the package's `files` map (hash-verified at staging).
+/// `notes_text` is the page's effective speaker notes as
+/// reviewed — the packaging applied the standing rule (the
+/// version's script wins over the notes embedded in the page
+/// package), so landing takes this text verbatim.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonSubmissionPage {
+    pub fingerprint: String,
+    pub content_hash: String,
     #[serde(default)]
-    pub lang: String,
+    pub notes_text: String,
 }
 
 /// The content group submission landings rebuild into. Created on

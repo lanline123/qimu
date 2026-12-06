@@ -1,7 +1,9 @@
-//! Canonical relay landing coverage (line SR3-a): a full
-//! submission chain — stage, insert, department gate, land —
-//! must leave ONLY canonical objects in the database (modules /
-//! module versions / page entities / a canonical index with a
+//! Canonical relay landing coverage (line SR3-a; package
+//! shape refactored to the format-2 canonical manifest by
+//! the SR3-a manifest line): a full submission chain —
+//! stage, insert, department gate, land — must leave ONLY
+//! canonical objects in the database (modules / module
+//! versions / page entities / a canonical index with a
 //! frozen pin board / a canon-anchored showroom item), with
 //! zero new rows in the legacy object tables (units /
 //! renditions / versions / indexes_tbl / showroom_pins). A
@@ -10,13 +12,18 @@
 //! board), and the state machine's refusals (rejected /
 //! expired / gate skip / in-transaction drift) leave the
 //! submission pending and the store untouched. The package's
-//! numbers use the legacy two-component form ("1.0"); landing
-//! normalizes them to canonical SemVer ("1.0.0").
+//! numbers use the two-component business form ("1.0");
+//! landing normalizes them to canonical SemVer ("1.0.0").
+//! The landed shape is asserted field by field against the
+//! same expectations the pre-refactor (format-1) chain was
+//! held to — modules, versions, entries and pin board
+//! identical in form.
 
-use qimu_core::model::{EntryPolicy, Id, IndexEntry};
+use qimu_core::module_model::ModuleIndexEntry;
 use qimu_core::store::{
-    Store, SubmissionCommit, SubmissionEntry, SubmissionManifest, SubmissionRec,
-    SubmissionRendition, SubmissionUnit, SubmissionVersion,
+    CanonSubmissionCommit, CanonSubmissionEntry, CanonSubmissionGroup,
+    CanonSubmissionManifest, CanonSubmissionModule, CanonSubmissionPage,
+    CanonSubmissionVersion, Store, SubmissionRec,
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -76,136 +83,101 @@ fn submission(id: &str, state: &str, scope: &str, source: Option<&str>) -> Submi
     }
 }
 
-/// One manifest version of the scenario package: a rendition
-/// line, a number, its fragment deck (one text per slide) and
-/// its per-page scripts.
+/// One canonical version of the scenario package: a module,
+/// a formal number (legacy two-component form — landing
+/// pads it to SemVer), its language groups as
+/// (language, slide texts, per-page notes) and its birth
+/// stamp.
 struct VSpec {
     id: &'static str,
-    rendition: &'static str,
-    semver: &'static str,
-    slides: Vec<&'static str>,
-    scripts: Vec<&'static str>,
+    module: &'static str,
+    number: &'static str,
+    groups: Vec<(&'static str, Vec<&'static str>, Vec<&'static str>)>,
     created_ms: i64,
 }
 
-fn rendition_unit(rendition: &str) -> &'static str {
-    match rendition {
-        "r-zh" | "r-en" => "u-a",
-        _ => "u-b",
-    }
-}
-
 /// Build the scenario manifest plus the staged files it
-/// references: unit 甲 with a zh line (r-zh) and an en line
-/// (r-en), unit 乙 with one zh line (r-b). Entries are
-/// (rendition, follow-latest?, resolved version id).
+/// references: module 甲 with one bilingual version (1.0)
+/// and a zh-only successor (1.1), module 乙 with one zh
+/// version (2.0). Every page ships as its own single-page
+/// package, declared by fingerprint + content hash — the
+/// format-2 shape the packaging assembles. Entries are
+/// (version id, follow-latest?, presentation language).
 fn build_package(
     versions: Vec<VSpec>,
     entries: Vec<(&'static str, bool, &'static str)>,
-) -> (SubmissionManifest, Vec<(String, Vec<u8>)>) {
-    let mut files = Vec::new();
+) -> (CanonSubmissionManifest, Vec<(String, Vec<u8>)>) {
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut mversions = Vec::new();
     for v in &versions {
-        let deck = deck_bytes(
-            &v.slides.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            None,
-        );
-        let hash = sha256_hex(&deck);
-        files.push((hash.clone(), deck));
-        mversions.push(SubmissionVersion {
+        let mut groups = Vec::new();
+        for (lang, slides, scripts) in &v.groups {
+            let mut pages = Vec::new();
+            for (i, text) in slides.iter().enumerate() {
+                let single = deck_bytes(&[text.to_string()], None);
+                let content_hash = sha256_hex(&single);
+                let package =
+                    qimu_core::pptx::Package::load(&single).unwrap();
+                let slide_refs = qimu_core::pptx::slides(&package).unwrap();
+                assert_eq!(slide_refs.len(), 1);
+                if !files.iter().any(|(h, _)| h == &content_hash) {
+                    files.push((content_hash.clone(), single));
+                }
+                pages.push(CanonSubmissionPage {
+                    fingerprint: slide_refs[0].fingerprint.clone(),
+                    content_hash,
+                    notes_text: scripts
+                        .get(i)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                });
+            }
+            groups.push(CanonSubmissionGroup {
+                language: lang.to_string(),
+                pages,
+            });
+        }
+        mversions.push(CanonSubmissionVersion {
             id: v.id.to_string(),
-            rendition_id: v.rendition.to_string(),
-            semver: v.semver.to_string(),
-            basis_revision: 1,
-            author: "成员丙".to_string(),
-            note: String::new(),
-            status: "normal".to_string(),
+            module_id: v.module.to_string(),
+            number: v.number.to_string(),
             created_ms: v.created_ms,
-            fragment_hash: hash,
-            page_count: v.slides.len() as i64,
-            scripts: v.scripts.iter().map(|s| s.to_string()).collect(),
-            lang: String::new(),
+            groups,
         });
     }
     let mentries = entries
         .iter()
-        .map(|(rendition, follow, version_id)| {
-            let semver = versions
-                .iter()
-                .find(|v| v.id == *version_id)
-                .map(|v| v.semver);
-            SubmissionEntry {
-                entry: IndexEntry {
-                    unit_id: Id(rendition_unit(rendition).to_string()),
-                    rendition_id: Id(rendition.to_string()),
-                    lang: match *rendition {
-                        "r-en" => "en".to_string(),
-                        _ => "zh".to_string(),
-                    },
-                    policy: if *follow {
-                        EntryPolicy::FollowLatest
-                    } else {
-                        EntryPolicy::Locked {
-                            version_id: Id(version_id.to_string()),
-                        }
-                    },
-                    locked_semver: if *follow {
-                        None
-                    } else {
-                        semver.map(|s| s.to_string())
-                    },
-                    excerpt_slots: None,
-                    provisional: None,
-                },
+        .map(|(version_id, follow, lang)| CanonSubmissionEntry {
+            entry: ModuleIndexEntry {
                 version_id: version_id.to_string(),
-            }
+                language: lang.to_string(),
+                policy_json: if *follow {
+                    "{\"mode\":\"latest\"}".to_string()
+                } else {
+                    "{\"mode\":\"locked\"}".to_string()
+                },
+                entry_json: "{}".to_string(),
+            },
         })
         .collect();
-    let manifest = SubmissionManifest {
-        format: 1,
+    let manifest = CanonSubmissionManifest {
+        format: 2,
         index_name: "落地索引".to_string(),
-        index_scope: "company".to_string(),
-        commit: SubmissionCommit {
+        commit: CanonSubmissionCommit {
             branch: "main".to_string(),
             message: String::new(),
             entries: mentries,
         },
-        units: vec![
-            SubmissionUnit {
-                id: "u-a".to_string(),
+        modules: vec![
+            CanonSubmissionModule {
+                id: "m-a".to_string(),
                 name: "模块甲".to_string(),
-                lead_lang: "zh".to_string(),
                 description: String::new(),
-                current_revision: 1,
-                maintainer: String::new(),
             },
-            SubmissionUnit {
-                id: "u-b".to_string(),
+            CanonSubmissionModule {
+                id: "m-b".to_string(),
                 name: "模块乙".to_string(),
-                lead_lang: "zh".to_string(),
                 description: String::new(),
-                current_revision: 1,
-                maintainer: String::new(),
-            },
-        ],
-        renditions: vec![
-            SubmissionRendition {
-                id: "r-zh".to_string(),
-                unit_id: "u-a".to_string(),
-                form: "deck".to_string(),
-                lang: "zh".to_string(),
-            },
-            SubmissionRendition {
-                id: "r-en".to_string(),
-                unit_id: "u-a".to_string(),
-                form: "deck".to_string(),
-                lang: "en".to_string(),
-            },
-            SubmissionRendition {
-                id: "r-b".to_string(),
-                unit_id: "u-b".to_string(),
-                form: "deck".to_string(),
-                lang: "zh".to_string(),
             },
         ],
         versions: mversions,
@@ -216,7 +188,7 @@ fn build_package(
 fn stage_and_insert(
     store: &Store,
     rec: &SubmissionRec,
-    manifest: &SubmissionManifest,
+    manifest: &CanonSubmissionManifest,
     files: &[(String, Vec<u8>)],
 ) {
     for (hash, bytes) in files {
@@ -227,35 +199,29 @@ fn stage_and_insert(
         .unwrap();
 }
 
-fn zh10() -> VSpec {
+fn a10() -> VSpec {
     VSpec {
-        id: "v-zh10",
-        rendition: "r-zh",
-        semver: "1.0",
-        slides: vec!["甲一", "甲二"],
-        scripts: vec!["讲稿一", "讲稿二"],
-        created_ms: 100,
-    }
-}
-
-fn en10() -> VSpec {
-    VSpec {
-        id: "v-en10",
-        rendition: "r-en",
-        semver: "1.0",
-        slides: vec!["Alpha 1", "Alpha 2"],
-        scripts: vec![],
+        id: "v-a10",
+        module: "m-a",
+        number: "1.0",
+        groups: vec![
+            (
+                "zh",
+                vec!["甲一", "甲二"],
+                vec!["讲稿一", "讲稿二"],
+            ),
+            ("en", vec!["Alpha 1", "Alpha 2"], vec![]),
+        ],
         created_ms: 90,
     }
 }
 
-fn zh11() -> VSpec {
+fn a11() -> VSpec {
     VSpec {
-        id: "v-zh11",
-        rendition: "r-zh",
-        semver: "1.1",
-        slides: vec!["甲一·改", "甲二"],
-        scripts: vec![],
+        id: "v-a11",
+        module: "m-a",
+        number: "1.1",
+        groups: vec![("zh", vec!["甲一·改", "甲二"], vec![])],
         created_ms: 110,
     }
 }
@@ -263,10 +229,9 @@ fn zh11() -> VSpec {
 fn b20() -> VSpec {
     VSpec {
         id: "v-b20",
-        rendition: "r-b",
-        semver: "2.0",
-        slides: vec!["乙一"],
-        scripts: vec![],
+        module: "m-b",
+        number: "2.0",
+        groups: vec![("zh", vec!["乙一"], vec![])],
         created_ms: 100,
     }
 }
@@ -275,15 +240,15 @@ fn b20() -> VSpec {
 fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     let root = temp_root("chain");
     let store = Store::open(&root).unwrap();
-    // Package 1: 甲 zh 1.0 + en 1.0 (one canonical bundle),
-    // 甲 zh 1.1, 乙 zh 2.0. Entries: follow-latest on 甲
+    // Package 1: 甲 1.0 (zh + en groups in one bundle),
+    // 甲 1.1 (zh), 乙 2.0 (zh). Entries: follow-latest on 甲
     // (reviewed at 1.1), locked 甲 at 1.0, locked 乙 at 2.0.
     let (manifest, files) = build_package(
-        vec![zh10(), en10(), zh11(), b20()],
+        vec![a10(), a11(), b20()],
         vec![
-            ("r-zh", true, "v-zh11"),
-            ("r-zh", false, "v-zh10"),
-            ("r-b", false, "v-b20"),
+            ("v-a11", true, "zh"),
+            ("v-a10", false, "zh"),
+            ("v-b20", false, "zh"),
         ],
     );
     let rec = submission("sub1", "pending_dept", "dept", Some("src-idx-1"));
@@ -412,20 +377,19 @@ fn full_chain_lands_only_canonical_objects_and_repeat_landing_reuses_them() {
     // index and the one showroom entry (new commit, re-frozen
     // board) while minting fresh modules, as the legacy build
     // minted fresh units.
-    let zh12 = VSpec {
-        id: "v-zh12",
-        rendition: "r-zh",
-        semver: "1.2",
-        slides: vec!["甲一·再改", "甲二"],
-        scripts: vec![],
+    let a12 = VSpec {
+        id: "v-a12",
+        module: "m-a",
+        number: "1.2",
+        groups: vec![("zh", vec!["甲一·再改", "甲二"], vec![])],
         created_ms: 120,
     };
     let (manifest2, files2) = build_package(
-        vec![zh10(), en10(), zh12, b20()],
+        vec![a10(), a12, b20()],
         vec![
-            ("r-zh", true, "v-zh12"),
-            ("r-zh", false, "v-zh10"),
-            ("r-b", false, "v-b20"),
+            ("v-a12", true, "zh"),
+            ("v-a10", false, "zh"),
+            ("v-b20", false, "zh"),
         ],
     );
     let rec2 = submission("sub2", "pending_dept", "dept", Some("src-idx-1"));
@@ -463,11 +427,11 @@ fn landing_refusals_and_drift_rollback_leave_no_trace() {
     let root = temp_root("refuse");
     let store = Store::open(&root).unwrap();
     let (manifest, files) = build_package(
-        vec![zh10(), en10(), zh11(), b20()],
+        vec![a10(), a11(), b20()],
         vec![
-            ("r-zh", true, "v-zh11"),
-            ("r-zh", false, "v-zh10"),
-            ("r-b", false, "v-b20"),
+            ("v-a11", true, "zh"),
+            ("v-a10", false, "zh"),
+            ("v-b20", false, "zh"),
         ],
     );
     // Rejected and expired submissions never land.
@@ -503,8 +467,8 @@ fn landing_refusals_and_drift_rollback_leave_no_trace() {
     // transaction rolls back: no canonical rows, the
     // submission stays pending.
     let (drift_manifest, drift_files) = build_package(
-        vec![zh10(), zh11()],
-        vec![("r-zh", true, "v-zh10")],
+        vec![a10(), a11()],
+        vec![("v-a10", true, "zh")],
     );
     let rec = submission("sub-drift", "pending_admin", "dept", Some("src-drift"));
     stage_and_insert(&store, &rec, &drift_manifest, &drift_files);
@@ -533,22 +497,57 @@ fn landing_refusals_and_drift_rollback_leave_no_trace() {
 }
 
 #[test]
-fn draft_version_in_package_is_refused_before_any_write() {
-    let root = temp_root("draft");
+fn version_with_malformed_number_is_refused_and_rolls_back() {
+    // Format 2 carries no per-version status: a package
+    // version is formal by construction (an entry's
+    // resolution result is never a draft — packaging refuses
+    // those), and the landing's fail-closed counterpart is
+    // the formalization itself: a number that is not a valid
+    // formal number refuses the whole landing inside the
+    // transaction, which rolls back to zero rows.
+    let root = temp_root("badnum");
     let store = Store::open(&root).unwrap();
-    let (mut manifest, files) = build_package(
-        vec![zh10()],
-        vec![("r-zh", false, "v-zh10")],
-    );
-    manifest.versions[0].status = "draft".to_string();
-    let rec = submission("sub-draft", "pending_admin", "dept", None);
+    let mut bad = a10();
+    bad.number = "not-a-version";
+    let (manifest, files) =
+        build_package(vec![bad], vec![("v-a10", false, "zh")]);
+    let rec = submission("sub-badnum", "pending_admin", "dept", None);
     stage_and_insert(&store, &rec, &manifest, &files);
     let err = store
-        .land_submission("sub-draft", &manifest, "admin-1")
+        .land_submission("sub-badnum", &manifest, "admin-1")
         .unwrap_err();
-    assert!(err.contains("仍是草稿"), "unexpected error: {err}");
+    assert!(!err.is_empty());
     assert_eq!(
-        store.get_submission("sub-draft").unwrap().unwrap().state,
+        store.get_submission("sub-badnum").unwrap().unwrap().state,
+        "pending_admin"
+    );
+    assert_eq!(table_count(&root, "modules"), 0);
+    assert_eq!(table_count(&root, "module_versions"), 0);
+    assert_eq!(table_count(&root, "module_indexes"), 0);
+    drop(store);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn format_one_package_is_refused_by_name() {
+    // Staged-stock disposition (line SR3-a manifest
+    // refactor): a format-1 package is NOT migrated and NOT
+    // read compatibly — the landing refuses it by name and
+    // the submission stays pending for a re-submission from
+    // a current client. Never a silent drop.
+    let root = temp_root("fmt1");
+    let store = Store::open(&root).unwrap();
+    let (mut manifest, files) =
+        build_package(vec![a10()], vec![("v-a10", false, "zh")]);
+    manifest.format = 1;
+    let rec = submission("sub-fmt1", "pending_admin", "dept", None);
+    stage_and_insert(&store, &rec, &manifest, &files);
+    let err = store
+        .land_submission("sub-fmt1", &manifest, "admin-1")
+        .unwrap_err();
+    assert!(err.contains("旧格式"), "unexpected error: {err}");
+    assert_eq!(
+        store.get_submission("sub-fmt1").unwrap().unwrap().state,
         "pending_admin"
     );
     assert_eq!(table_count(&root, "modules"), 0);

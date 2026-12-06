@@ -2363,6 +2363,13 @@ impl LocalStore {
     /// a newer version between preview and submission. `None` means
     /// the index is organization-side and uses the legacy reference
     /// submission path.
+    ///
+    /// The package itself is format 2 (line SR3-a manifest
+    /// refactor): this seat resolves and checks the entries
+    /// against the preview pins, and the shared core sequence
+    /// (`Store::build_canon_submission_package` — the same one
+    /// the CLI runs) assembles the canonical manifest and the
+    /// per-page file set.
     pub fn build_submission_package(
         &self,
         index_id: &str,
@@ -2385,11 +2392,10 @@ impl LocalStore {
             }
             let commit = store.get_commit(&tag.commit_id)?;
             let mut remaining = pinned_versions.to_vec();
-            let mut units: Vec<qimu_core::store::SubmissionUnit> = Vec::new();
-            let mut renditions: Vec<qimu_core::store::SubmissionRendition> = Vec::new();
-            let mut versions: Vec<qimu_core::store::SubmissionVersion> = Vec::new();
-            let mut entries: Vec<qimu_core::store::SubmissionEntry> = Vec::new();
-            let mut files = serde_json::Map::new();
+            let mut resolutions: Vec<(
+                qimu_core::model::IndexEntry,
+                qimu_core::store::VersionRec,
+            )> = Vec::new();
             for e in &commit.entries {
                 let position = remaining
                     .iter()
@@ -2403,68 +2409,20 @@ impl LocalStore {
                 if version.status != "normal" {
                     return Err("推送摘要中的模块版本已失效，请重新发布后再提交".into());
                 }
-                if !units.iter().any(|u| u.id == e.unit_id.0) {
-                    let u = store.get_unit(&e.unit_id.0)?;
-                    units.push(qimu_core::store::SubmissionUnit {
-                        id: u.id.clone(),
-                        name: u.name.clone(),
-                        lead_lang: u.lead_lang.clone(),
-                        description: u.description.clone(),
-                        current_revision: u.current_revision,
-                        maintainer: u.maintainer.clone(),
-                    });
-                }
-                if !renditions.iter().any(|r| r.id == e.rendition_id.0) {
-                    let r = store.get_rendition(&e.rendition_id.0)?;
-                    renditions.push(qimu_core::store::SubmissionRendition {
-                        id: r.id.clone(),
-                        unit_id: r.unit_id.clone(),
-                        form: r.form.clone(),
-                        lang: r.lang.clone(),
-                    });
-                }
-                if !versions.iter().any(|v| v.id == version.id) {
-                    let bytes = store.version_fragment_bytes(&version)?;
-                    files.insert(
-                        version.fragment_hash.clone(),
-                        Value::String(crate::b64e(&bytes)),
-                    );
-                    versions.push(qimu_core::store::SubmissionVersion {
-                        id: version.id.clone(),
-                        rendition_id: version.rendition_id.clone(),
-                        semver: version.semver.clone(),
-                        basis_revision: version.basis_revision,
-                        author: version.author.clone(),
-                        note: version.note.clone(),
-                        status: version.status.clone(),
-                        created_ms: version.created_ms,
-                        fragment_hash: version.fragment_hash.clone(),
-                        page_count: version.page_count,
-                        scripts: version.scripts.clone(),
-                        lang: version.lang.clone(),
-                    });
-                }
-                entries.push(qimu_core::store::SubmissionEntry {
-                    entry: e.clone(),
-                    version_id: version.id.clone(),
-                });
+                resolutions.push((e.clone(), version));
             }
             if !remaining.is_empty() {
                 return Err("推送摘要与发布版本不匹配，请重新读取后再提交".into());
             }
-            let manifest = qimu_core::store::SubmissionManifest {
-                format: 1,
-                index_name: index.name.clone(),
-                index_scope: index.scope.clone(),
-                commit: qimu_core::store::SubmissionCommit {
-                    branch: "main".to_string(),
-                    message: commit.message.clone(),
-                    entries,
-                },
-                units,
-                renditions,
-                versions,
-            };
+            let (manifest, files) = store.build_canon_submission_package(
+                &index.name,
+                &commit.message,
+                &resolutions,
+            )?;
+            let files = files
+                .into_iter()
+                .map(|(hash, bytes)| (hash, Value::String(crate::b64e(&bytes))))
+                .collect::<serde_json::Map<_, _>>();
             Ok(json!({
                 "manifest": serde_json::to_value(&manifest).unwrap_or_default(),
                 "files": Value::Object(files),
@@ -3032,9 +2990,26 @@ mod tests {
             .build_submission_package(&index_id, &tag.id, &pins)
             .unwrap()
             .unwrap();
+        // Format 2 (line SR3-a manifest refactor): the
+        // canonical manifest names the bundle by its first
+        // member's id and formal number, and the file set
+        // carries the page's single-page package under its
+        // content hash — whose bytes parse back to exactly
+        // the declared fingerprint.
+        assert_eq!(package["manifest"]["format"], 2);
         assert_eq!(package["manifest"]["versions"][0]["id"], first.id);
-        assert_eq!(package["manifest"]["versions"][0]["semver"], "1.0.0");
-        assert_eq!(package["files"][first.fragment_hash.as_str()], crate::b64e(&fragment));
+        assert_eq!(package["manifest"]["versions"][0]["number"], "1.0.0");
+        let group = &package["manifest"]["versions"][0]["groups"][0];
+        assert_eq!(group["language"], "zh");
+        assert_eq!(group["pages"].as_array().unwrap().len(), 1);
+        let page = &group["pages"][0];
+        let content_hash = page["content_hash"].as_str().unwrap();
+        let shipped = crate::b64d(package["files"][content_hash].as_str().unwrap())
+            .unwrap();
+        let pkg = Package::load(&shipped).unwrap();
+        let slides = pptx::slides(&pkg).unwrap();
+        assert_eq!(slides.len(), 1);
+        assert_eq!(slides[0].fingerprint, page["fingerprint"].as_str().unwrap());
         assert!(local
             .build_submission_package(&index_id, &tag.id, &[])
             .unwrap()

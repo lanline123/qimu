@@ -1909,7 +1909,7 @@ fn entry_slot_key(is_latest: bool, version_id: &str) -> String {
     if is_latest { "latest".to_string() } else { format!("fixed:{version_id}") }
 }
 
-fn entry_policy_is_latest(policy_json: &str) -> bool {
+pub fn entry_policy_is_latest(policy_json: &str) -> bool {
     if policy_json.trim() == "latest" { return true; }
     serde_json::from_str::<serde_json::Value>(policy_json)
         .ok()

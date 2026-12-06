@@ -36,9 +36,9 @@ pub(crate) struct SubmissionReq {
     folder_name: Option<String>,
     /// Publication scope (§7.8), carried to the landing item.
     scope: Option<String>,
-    manifest: SubmissionManifest,
-    /// Fragment bytes by SHA-256 hash, base64 — the manifest's
-    /// versions name the hashes they need.
+    manifest: CanonSubmissionManifest,
+    /// Page package bytes by SHA-256 content hash, base64 —
+    /// the manifest's pages name the hashes they need.
     files: HashMap<String, String>,
 }
 
@@ -67,6 +67,32 @@ pub(crate) fn b64_decoded_len(s: &str) -> u64 {
     (n / 4 * 3).saturating_sub(pad)
 }
 
+/// Parse a stored submission manifest (format 2, canonical).
+/// A format-1 package still sitting in staging is refused by
+/// name — staged legacy packages are not migrated and not
+/// read compatibly (line SR3-a manifest refactor; see the
+/// manifest type's format-history note): the caller surfaces
+/// the explicit re-submit reason, never a bare parse error
+/// or a silent skip.
+fn parse_stored_manifest(
+    manifest_json: &str,
+) -> Result<CanonSubmissionManifest, (StatusCode, Json<Value>)> {
+    let format = serde_json::from_str::<Value>(manifest_json)
+        .ok()
+        .and_then(|v| {
+            v.get("format")
+                .and_then(|f| f.as_u64())
+        });
+    match format {
+        Some(1) => Err(bad(
+            "提交包为旧格式（format 1），当前版本已不受理，请提交人用当前客户端重新提交",
+        )),
+        Some(2) => serde_json::from_str(manifest_json)
+            .map_err(|e| bad(format!("提交包清单无法解析：{e}"))),
+        _ => Err(bad("提交包格式版本不受支持")),
+    }
+}
+
 pub(crate) async fn create_submission(
     State(st): State<St>,
     headers: HeaderMap,
@@ -74,17 +100,27 @@ pub(crate) async fn create_submission(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let manifest = &req.manifest;
-    if manifest.format != 1 {
+    if manifest.format == 1 {
+        return Err(bad(
+            "提交包为旧格式（format 1），当前版本已不受理，请用当前客户端重新提交",
+        ));
+    }
+    if manifest.format != 2 {
         return Err(bad("提交包格式版本不受支持"));
     }
     if manifest.commit.entries.is_empty() {
         return Err(bad("提交包没有任何条目"));
     }
-    // The file set must cover exactly the fragments the manifest's
-    // versions name — no missing pages, no undeclared bytes.
+    // The file set must cover exactly the page packages the
+    // manifest's versions name — no missing pages, no
+    // undeclared bytes.
     let mut want: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for v in &manifest.versions {
-        want.insert(v.fragment_hash.as_str());
+        for g in &v.groups {
+            for pg in &g.pages {
+                want.insert(pg.content_hash.as_str());
+            }
+        }
     }
     for h in req.files.keys() {
         if !want.contains(h.as_str()) {
@@ -169,7 +205,16 @@ pub(crate) async fn create_submission(
         )));
     }
     let id = qimu_core::auth::new_id("sub");
-    let page_count: i64 = manifest.versions.iter().map(|v| v.page_count).sum();
+    let page_count: i64 = manifest
+        .versions
+        .iter()
+        .map(|v| {
+            v.groups
+                .iter()
+                .map(|g| g.pages.len() as i64)
+                .sum::<i64>()
+        })
+        .sum();
     // The publish dialog's two choices travel with the package: the
     // approved landing then files the item where the submitter aimed
     // and publishes it to the audience they picked, instead of
@@ -457,13 +502,12 @@ pub(crate) async fn review_submission(
     // trail (DESIGN §2.4): the manifest's version set —
     // exactly what the reviewer saw.
     let manifest_json = store.submission_manifest(&id).map_err(bad)?;
-    let manifest: SubmissionManifest = serde_json::from_str(&manifest_json)
-        .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;
+    let manifest = parse_stored_manifest(&manifest_json)?;
     let versions_json = serde_json::to_string(
         &manifest
             .versions
             .iter()
-            .map(|v| json!({ "id": v.id, "semver": v.semver }))
+            .map(|v| json!({ "id": v.id, "number": v.number }))
             .collect::<Vec<_>>(),
     )
     .unwrap_or_else(|_| "[]".to_string());
@@ -659,9 +703,12 @@ pub(crate) async fn submission_staged_file(
         return Err(forbidden());
     }
     let manifest_json = store.submission_manifest(&id).map_err(bad)?;
-    let manifest: SubmissionManifest = serde_json::from_str(&manifest_json)
-        .map_err(|e| bad(format!("提交包清单无法解析：{e}")))?;
-    if !manifest.versions.iter().any(|v| v.fragment_hash == hash) {
+    let manifest = parse_stored_manifest(&manifest_json)?;
+    if !manifest.versions.iter().any(|v| {
+        v.groups
+            .iter()
+            .any(|g| g.pages.iter().any(|pg| pg.content_hash == hash))
+    }) {
         return Err(not_found());
     }
     let bytes = store.staged_file_get(&id, &hash).map_err(bad)?;
