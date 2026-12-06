@@ -1445,20 +1445,6 @@ async fn acquire_subject_unchecked(
                     continue;
                 }
                 let bytes = match s(m, "ref_kind").as_str() {
-                    "deck" => {
-                        share_item_bytes(client, snap, &s(m, "ref_id"), knocked)
-                            .await?
-                    }
-                    "index" => {
-                        share_index_bytes_w(
-                            client,
-                            snap,
-                            &s(m, "ref_id"),
-                            "main",
-                            knocked,
-                        )
-                        .await?
-                    }
                     // Canonical materials (line SR2-b):
                     // their pages enter the product deck
                     // from the canonical export snapshot —

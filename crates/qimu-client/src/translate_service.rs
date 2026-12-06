@@ -843,14 +843,15 @@ fn push_cand_refs(
 
 /// Resolve an ask into its candidate versions — one per
 /// version id, however many containers named it — against
-/// the local library (index details and product materials
-/// through the library's own assemblies; a product's deck
-/// materials through the local showroom list — a deck this
-/// library does not hold resolves to nothing and counts as
-/// refused). The prep worker and the toolbar menu's
-/// source-language filter share this one resolution, so the
-/// two can never disagree about what the selection would
-/// translate. Returns the candidates and the refusal count.
+/// the local library (index details through the library's
+/// own assemblies; products contribute no candidates —
+/// their materials' translation targets are retired,
+/// line R7b — but a product this library does not hold
+/// counts as refused). The prep worker and the toolbar
+/// menu's source-language filter share this one
+/// resolution, so the two can never disagree about what
+/// the selection would translate. Returns the candidates
+/// and the refusal count.
 fn collect_translate_candidates(
     local: &crate::local_store::LocalStore,
     ask: TranslateAsk,
@@ -869,39 +870,20 @@ fn collect_translate_candidates(
             None => refused += 1,
         }
     }
-    if !ask.products.is_empty() {
-        let local_decks = local.list_local_showroom(None);
-        for pid in &ask.products {
-            let mats = {
-                let store = local.store.lock().unwrap();
-                if store.get_product(pid).is_err() {
-                    None
-                } else {
-                    Some(store.list_product_materials(pid).unwrap_or_default())
-                }
-            };
-            let Some(mats) = mats else {
-                refused += 1;
-                continue;
-            };
-            for m in &mats {
-                if m.kind != "ppt" {
-                    continue;
-                }
-                match m.ref_kind.as_str() {
-                    "deck" => {
-                        match local_decks.iter().find(|it| s(it, "id") == m.ref_id) {
-                            Some(item) => push_cand_refs(&mut cands, item),
-                            None => refused += 1,
-                        }
-                    }
-                    "index" => match local.index_detail(&m.ref_id, "main") {
-                        Some(detail) => push_cand_refs(&mut cands, &detail),
-                        None => refused += 1,
-                    },
-                    _ => {}
-                }
-            }
+    // Products contribute no candidates: their legacy
+    // deck / index materials' translation targets are
+    // retired (line R7b), and canonical materials are
+    // translated from their own faces (the module /
+    // index selections above), never through the
+    // product container. A product this library does
+    // not hold still counts as refused.
+    for pid in &ask.products {
+        let held = {
+            let store = local.store.lock().unwrap();
+            store.get_product(pid).is_ok()
+        };
+        if !held {
+            refused += 1;
         }
     }
     // One job per version, however many containers named it.

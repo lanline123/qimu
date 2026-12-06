@@ -1042,36 +1042,15 @@ impl App {
     }
 
     /// Open one material along its kind's existing path: a
-    /// deck material opens the deck, an index material the
-    /// index detail, a PDF the system default application, a
-    /// link the browser.
+    /// canonical index material opens the canonical index
+    /// face, a canonical version material the canonical
+    /// module face, a PDF the system default application,
+    /// a link the browser. The legacy deck / index targets
+    /// are retired (line R7b, ruling D5): their rows no
+    /// longer open anywhere.
     fn pd_open_material(&mut self, m: &Value) {
         match s(m, "kind").as_str() {
             "ppt" => match s(m, "ref_kind").as_str() {
-                "deck" => {
-                    let ref_id = s(m, "ref_id");
-                    let item = self
-                        .showroom_live
-                        .iter()
-                        .chain(self.local_showroom.iter())
-                        .find(|it| s(it, "id") == ref_id)
-                        .cloned();
-                    match item {
-                        Some(it) => self.open_showroom_deck(&it),
-                        None => self.open_deck_for_ref("showroom", &ref_id, &s(m, "title")),
-                    }
-                }
-                "index" => {
-                    let ref_id = s(m, "ref_id");
-                    self.open_index_face();
-                }
-                // Canonical targets (line SR2-a): a
-                // module_index material opens the canonical
-                // index face on that index, a module_version
-                // material the canonical module face on the
-                // version's module with that version
-                // selected. The legacy deck / index arms
-                // above keep their standing paths verbatim.
                 "module_index" => {
                     let ref_id = s(m, "ref_id");
                     self.pd_open_canonical_index(&ref_id);
@@ -1098,21 +1077,6 @@ impl App {
             }
             _ => {}
         }
-    }
-
-    /// The first-page version id a deck item's cover would
-    /// paint (its resolved first page), when resolvable from
-    /// the item payloads the client already holds.
-    fn pd_deck_cover_version(&self, item_id: &str) -> Option<String> {
-        let item = self
-            .showroom_live
-            .iter()
-            .chain(self.local_showroom.iter())
-            .find(|it| s(it, "id") == item_id)?;
-        showroom_pages(item)
-            .first()
-            .map(|pg| pg.version_id.clone())
-            .filter(|v| !v.is_empty())
     }
 
     /// The canonical index list for the add-material
@@ -1312,21 +1276,17 @@ impl App {
     }
 
     /// Probe the top product detail's switchable
-    /// languages (the deck face's probe, material by
-    /// material): build every ppt material's resolve
-    /// inputs — a deck material from its item payload
-    /// by the deck face's own assembly, an index
-    /// material from the local index detail by the
-    /// index face's — then ONE harvest lang-resolve
-    /// over the union (no target language), whose
-    /// available-languages answer lands in
-    /// `on_products_lang_landed`. Any ppt material
-    /// that cannot be addressed exactly leaves the
-    /// whole face unswitchable (lang_src stays None),
-    /// and a harvest the local route does not answer
-    /// leaves lang_avail None: the toolbar renders the
-    /// two states as their own disabled wordings, the
-    /// deck face's caliber.
+    /// languages: a canonical material's standing
+    /// presentation is read (its cover version seeds
+    /// stand_cover; its presentable languages become the
+    /// face's available set), and every other material -
+    /// PDF / link rows and the retired legacy deck /
+    /// index rows (line R7b) alike - is language-neutral
+    /// and presents verbatim in every language. No
+    /// lang-resolve harvest is flown anymore: since
+    /// SR2-b the canonical switch resolves through the
+    /// unified chain, and the legacy targets' switch
+    /// retired with their read arms.
     pub(super) fn probe_product_lang(&mut self) {
         let (pid, materials) = match self.products.stack.top() {
             ProductsFrame::Detail(d) => (
@@ -1339,9 +1299,7 @@ impl App {
             d.lang_probe_started = true;
         }
         let mut srcs: Vec<PdMatSrc> = Vec::new();
-        let mut all_items: Vec<Value> = Vec::new();
         let mut canon_langs: Vec<String> = Vec::new();
-        let mut addressable = true;
         for m in &materials {
             let mid = s(m, "id");
             if s(m, "kind") != "ppt" {
@@ -1351,92 +1309,15 @@ impl App {
                 // language.
                 srcs.push(PdMatSrc {
                     mat_id: mid,
-                    items: Vec::new(),
-                    published: false,
                     stand_cover: String::new(),
                     canon: None,
                 });
                 continue;
             }
             match s(m, "ref_kind").as_str() {
-                "deck" => {
-                    let ref_id = s(m, "ref_id");
-                    let item = self
-                        .showroom_live
-                        .iter()
-                        .chain(self.local_showroom.iter())
-                        .find(|it| s(it, "id") == ref_id)
-                        .cloned();
-                    let Some(item) = item else {
-                        addressable = false;
-                        break;
-                    };
-                    let pages = showroom_pages(&item);
-                    let Some((items, _spans)) = deck_lang_src(&item, &pages) else {
-                        addressable = false;
-                        break;
-                    };
-                    all_items.extend(items.iter().cloned());
-                    srcs.push(PdMatSrc {
-                        mat_id: mid,
-                        items,
-                        // A live deck is a published
-                        // face: its switch rides the
-                        // published resolution, the deck
-                        // face's own rule.
-                        published: s(&item, "state") == "live",
-                        stand_cover: self.pd_deck_cover_version(&ref_id).unwrap_or_default(),
-                        canon: None,
-                    });
-                }
-                "index" => {
-                    let ref_id = s(m, "ref_id");
-                    let detail = self
-                        .local
-                        .as_ref()
-                        .and_then(|l| l.index_detail(&ref_id, "main"));
-                    let Some(detail) = detail else {
-                        addressable = false;
-                        break;
-                    };
-                    // The index face's own item assembly
-                    // (its lang_switch_items): the
-                    // pinned version, plus its excerpt
-                    // page ids when the entry carries
-                    // any.
-                    let items: Vec<Value> = detail["resolved_entries"]
-                        .as_array()
-                        .map(|rows| {
-                            rows.iter()
-                                .map(|row| {
-                                    let ver =
-                                        row.get("resolved").cloned().unwrap_or(Value::Null);
-                                    let mut item = json!({ "version_id": s(&ver, "id") });
-                                    if let Some(slots) = row
-                                        .get("entry")
-                                        .and_then(|e| e.get("excerpt_slots"))
-                                        .and_then(|x| x.as_array())
-                                        .filter(|a| !a.is_empty())
-                                    {
-                                        item["pages"] = Value::Array(slots.clone());
-                                    }
-                                    item
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    all_items.extend(items.iter().cloned());
-                    srcs.push(PdMatSrc {
-                        mat_id: mid,
-                        items,
-                        published: false,
-                        stand_cover: self.cover_vid(&ref_id),
-                        canon: None,
-                    });
-                }
                 "module_index" | "module_version" => {
                     // Canonical materials (SR2-a) never
-                    // ride the legacy counterpart switch —
+                    // ride the legacy counterpart switch -
                     // no /v1/lang-resolve items, ever. Since
                     // SR2-b their switch is resolved through
                     // the unified chain instead: the probe
@@ -1445,7 +1326,7 @@ impl App {
                     // stand_cover; its presentable languages
                     // join the face's available set), and
                     // the apply re-reads the presentation at
-                    // the target language, synchronously —
+                    // the target language, synchronously -
                     // the canonical faces are synchronous
                     // local dispatch, so no flight is flown
                     // for them.
@@ -1477,8 +1358,6 @@ impl App {
                     }
                     srcs.push(PdMatSrc {
                         mat_id: mid,
-                        items: Vec::new(),
-                        published: false,
                         stand_cover,
                         canon: Some((s(m, "ref_kind"), s(m, "ref_id"))),
                     });
@@ -1486,73 +1365,33 @@ impl App {
                 _ => {
                     srcs.push(PdMatSrc {
                         mat_id: mid,
-                        items: Vec::new(),
-                        published: false,
                         stand_cover: String::new(),
                         canon: None,
                     });
                 }
             }
         }
-        if !addressable {
-            return;
-        }
         if let ProductsFrame::Detail(d) = self.products.stack.top_mut() {
             if d.product_id == pid {
                 d.lang_src = Some(srcs);
                 d.lang_canon_langs = canon_langs.clone();
-            }
-        }
-        if all_items.is_empty() {
-            if let ProductsFrame::Detail(d) = self.products.stack.top_mut() {
-                if d.product_id == pid {
-                    d.lang_avail = Some(canon_langs);
-                }
-            }
-            return;
-        }
-        let ctx = PdLangCtx {
-            product_id: pid.clone(),
-            mat_id: String::new(),
-            seq: 0,
-            target: String::new(),
-        };
-        match self.remote_submit_work_query(
-            RemoteKind::ProductLangProbe,
-            &pid,
-            "/v1/lang-resolve".to_string(),
-            json!({ "items": all_items }),
-        ) {
-            SubmitResult::Flight(tok) => {
-                self.pd_lang_ctx.insert(tok, ctx);
-            }
-            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
-                self.on_products_lang_landed(
-                    RemoteEvent {
-                        token: 0,
-                        kind: RemoteKind::ProductLangProbe,
-                        res_key: pid,
-                        session_gen: self.session_gen,
-                        knocked: false,
-                        outcome: Err(fail),
-                    },
-                    Some(ctx),
-                );
+                d.lang_avail = Some(canon_langs);
             }
         }
     }
 
     /// Apply (or, with None, clear) the top product
-    /// detail's language switch: every ppt material
-    /// re-resolves against the target language through
-    /// the standing lang-resolve route — a published
-    /// material (a live deck) through the published
-    /// resolution, the rest through the working one —
-    /// and the rows re-present when every material has
-    /// landed. Nothing is written: the product, its
-    /// materials and the store are untouched, and
-    /// clearing restores the standing presentation
-    /// exactly.
+    /// detail's language switch: every canonical ppt
+    /// material re-resolves against the target language
+    /// through the unified chain's presentation read
+    /// (line SR2-b, synchronously - no flight is flown),
+    /// and every other material stands as it is. Nothing
+    /// is written: the product, its materials and the
+    /// store are untouched, and clearing restores the
+    /// standing presentation exactly. (The legacy deck /
+    /// index materials once rode the lang-resolve
+    /// flights here; line R7b retired that road with
+    /// their read arms.)
     pub(super) fn pd_lang_switch(&mut self, target: Option<String>) {
         let pid = match self.products.stack.top() {
             ProductsFrame::Detail(d) => d.product_id.clone(),
@@ -1577,7 +1416,7 @@ impl App {
         };
         let Some(srcs) = srcs else { return };
         let stand_now = self.pref_lang();
-        let seq = match self.products.stack.top_mut() {
+        match self.products.stack.top_mut() {
             ProductsFrame::Detail(d) if d.product_id == pid => {
                 d.lang_apply_seq += 1;
                 // The standing language is captured at
@@ -1588,337 +1427,49 @@ impl App {
                 if d.view_lang.is_none() {
                     d.lang_stand = stand_now;
                 }
-                d.lang_apply_seq
             }
             _ => return,
-        };
-        let priority_lang = self
-            .lang_priority_codes()
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        }
         let mut results: Vec<Option<PdMatPresent>> = vec![None; srcs.len()];
-        let mut pending = 0usize;
-        let mut failed: Option<String> = None;
         for (idx, src) in srcs.iter().enumerate() {
             if src.canon.is_some() {
                 // Canonical materials (line SR2-b)
                 // resolve at the target through the
-                // unified chain's presentation read —
+                // unified chain's presentation read -
                 // synchronously, in this loop, never
-                // through the lang-resolve flights below.
+                // through the lang-resolve flights.
                 results[idx] = Some(self.pd_canon_switch_present(&pid, src, &target));
                 continue;
             }
-            if src.items.is_empty() {
-                results[idx] = Some(PdMatPresent {
-                    cover_vid: src.stand_cover.clone(),
-                    mark: Some(LangSwitchMark::Kept),
-                    review: None,
-                });
-                continue;
-            }
-            let mut body = json!({ "lang": target, "items": src.items });
-            if src.published {
-                body["mode"] = json!("published");
-                body["priority_lang"] = json!(priority_lang);
-            }
-            match self.remote_submit_work_query(
-                RemoteKind::ProductLangApply,
-                &format!("{pid}:{}", src.mat_id),
-                "/v1/lang-resolve".to_string(),
-                body,
-            ) {
-                SubmitResult::Flight(tok) => {
-                    self.pd_lang_ctx.insert(
-                        tok,
-                        PdLangCtx {
-                            product_id: pid.clone(),
-                            mat_id: src.mat_id.clone(),
-                            seq,
-                            target: target.clone(),
-                        },
-                    );
-                    pending += 1;
-                }
-                SubmitResult::Gated(f) | SubmitResult::Refused(f) => {
-                    failed = Some(f.into_string());
-                    break;
-                }
-            }
+            results[idx] = Some(PdMatPresent {
+                cover_vid: src.stand_cover.clone(),
+                mark: Some(LangSwitchMark::Kept),
+                review: None,
+            });
         }
-        if let Some(e) = failed {
-            // Void the flights already submitted (the
-            // sequence bump strands their landings) and
-            // report in the index/deck failure shape.
-            if let ProductsFrame::Detail(d) = self.products.stack.top_mut() {
-                if d.product_id == pid {
-                    d.lang_apply_seq += 1;
-                    d.lang_pending = 0;
-                    d.lang_results = Vec::new();
-                }
-            }
-            self.msg = format!("语言切换失败：{}", e);
-            return;
-        }
-        let done = pending == 0;
         if let ProductsFrame::Detail(d) = self.products.stack.top_mut() {
             if d.product_id == pid {
                 d.lang_results = results;
-                d.lang_pending = pending;
-                if done {
-                    d.lang_present = Some(
-                        d.lang_results
-                            .iter()
-                            .map(|r| {
-                                r.clone().unwrap_or(PdMatPresent {
-                                    cover_vid: String::new(),
-                                    mark: None,
-                                    review: None,
-                                })
+                d.lang_pending = 0;
+                d.lang_present = Some(
+                    d.lang_results
+                        .iter()
+                        .map(|r| {
+                            r.clone().unwrap_or(PdMatPresent {
+                                cover_vid: String::new(),
+                                mark: None,
+                                review: None,
                             })
-                            .collect(),
-                    );
-                    d.view_lang = Some(target.clone());
-                }
-            }
-        }
-        if done {
-            self.say(format!(
-                "已切换为{}视图（只读）",
-                self.lang_list_name(&target)
-            ));
-        }
-    }
-
-    /// The product language probe / apply landings
-    /// (async P1-B fill-ins): the probe's harvest answer
-    /// fills the frame's available languages; each
-    /// apply landing fills its material's slot, and
-    /// the last one stands the switched view up whole.
-    pub(super) fn on_products_lang_landed(
-        &mut self,
-        ev: RemoteEvent,
-        ctx: Option<PdLangCtx>,
-    ) {
-        let Some(ctx) = ctx else { return };
-        match ev.kind {
-            RemoteKind::ProductLangProbe => {
-                let avail = ev.outcome.ok().map(|out| {
-                    let mut codes: Vec<String> = Vec::new();
-                    for c in out["available_langs"].as_array().into_iter().flatten() {
-                        let code = lang_code_of(c.as_str().unwrap_or_default());
-                        if !code.is_empty() && !codes.contains(&code) {
-                            codes.push(code);
-                        }
-                    }
-                    codes
-                });
-                if let Some(avail) = avail {
-                    for frame in self.products.stack.iter_mut() {
-                        if let ProductsFrame::Detail(d) = frame {
-                            if d.product_id == ctx.product_id {
-                                // The canonical materials'
-                                // presentable languages
-                                // (line SR2-b) union into
-                                // the harvest's answer: the
-                                // face is switchable for
-                                // every language any of its
-                                // materials can present.
-                                let mut merged = avail.clone();
-                                for code in &d.lang_canon_langs {
-                                    if !merged.contains(code) {
-                                        merged.push(code.clone());
-                                    }
-                                }
-                                d.lang_avail = Some(merged);
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            RemoteKind::ProductLangApply => {
-                let mut finished: Option<String> = None;
-                let mut failed: Option<String> = None;
-                for frame in self.products.stack.iter_mut() {
-                    let ProductsFrame::Detail(d) = frame else {
-                        continue;
-                    };
-                    if d.product_id != ctx.product_id {
-                        continue;
-                    }
-                    if d.lang_apply_seq != ctx.seq || d.lang_pending == 0 {
-                        return;
-                    }
-                    match ev.outcome {
-                        Ok(outcome) => {
-                            let src = d
-                                .lang_src
-                                .as_ref()
-                                .and_then(|srcs| {
-                                    srcs.iter().find(|x| x.mat_id == ctx.mat_id).cloned()
-                                });
-                            let Some(src) = src else { return };
-                            let pos = d
-                                .lang_src
-                                .as_ref()
-                                .and_then(|srcs| {
-                                    srcs.iter().position(|x| x.mat_id == ctx.mat_id)
-                                })
-                                .unwrap_or(usize::MAX);
-                            let present =
-                                Self::pd_present_from_outcome(&outcome, &src, &ctx.target);
-                            if let Some(slot) = d.lang_results.get_mut(pos) {
-                                *slot = Some(present);
-                            }
-                            d.lang_pending -= 1;
-                            if d.lang_pending == 0 {
-                                d.lang_present = Some(
-                                    d.lang_results
-                                        .iter()
-                                        .map(|r| {
-                                            r.clone().unwrap_or(PdMatPresent {
-                                                cover_vid: String::new(),
-                                                mark: None,
-                                                review: None,
-                                            })
-                                        })
-                                        .collect(),
-                                );
-                                d.view_lang = Some(ctx.target.clone());
-                                finished = Some(ctx.target.clone());
-                            }
-                        }
-                        Err(e) => {
-                            d.lang_pending = 0;
-                            d.lang_results = Vec::new();
-                            failed = Some(e.into_string());
-                        }
-                    }
-                    break;
-                }
-                if let Some(e) = failed {
-                    self.msg = format!("语言切换失败：{}", e);
-                } else if let Some(target) = finished {
-                    self.say(format!(
-                        "已切换为{}视图（只读）",
-                        self.lang_list_name(&target)
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Roll one material's resolve outcome up to its
-    /// row presentation: the index face's per-entry
-    /// dispositions, aggregated over the material's
-    /// entries. The presented cover follows the first
-    /// entry — bound lands on its counterpart's home
-    /// version, everything else stands on the anchor
-    /// version. A published material's bound entry
-    /// whose landed version wears a language other
-    /// than the target is the published face's
-    /// substitute presentation (user ruling
-    /// 2026-12-04 01:09): it counts as missing, the
-    /// deck landing's own rule.
-    fn pd_present_from_outcome(
-        outcome: &Value,
-        src: &PdMatSrc,
-        target: &str,
-    ) -> PdMatPresent {
-        let anchor = src
-            .items
-            .first()
-            .map(|it| s(it, "version_id"))
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| src.stand_cover.clone());
-        let entries = outcome["entries"].as_array().cloned().unwrap_or_default();
-        if entries.is_empty() {
-            return PdMatPresent {
-                cover_vid: anchor,
-                mark: Some(LangSwitchMark::Kept),
-                review: None,
-            };
-        }
-        let first = &entries[0];
-        let cover_vid = if first["state"].as_str() == Some("bound") {
-            let hv = s(&first["home"], "version_id");
-            if hv.is_empty() {
-                anchor.clone()
-            } else {
-                hv
-            }
-        } else {
-            anchor.clone()
-        };
-        let target_code = lang_code_of(target);
-        let mut any_bound = false;
-        let mut any_missing = false;
-        let mut any_kept = false;
-        let mut any_unavail = false;
-        let mut backtracked = false;
-        let mut marked = false;
-        let mut missing_scattered = true;
-        let mut substitute = false;
-        for e in &entries {
-            match e["state"].as_str().unwrap_or_default() {
-                "bound" => {
-                    any_bound = true;
-                    if e["pairs"]
-                        .as_array()
-                        .is_some_and(|ps| {
-                            ps.iter()
-                                .any(|p| p["backtracked"].as_bool() == Some(true))
                         })
-                    {
-                        backtracked = true;
-                    }
-                    if src.published
-                        && lang_code_of(&s(&e["entry"], "lang")) != target_code
-                    {
-                        substitute = true;
-                    }
-                }
-                "missing" => {
-                    any_missing = true;
-                    if e["scattered"].as_bool() != Some(true) {
-                        missing_scattered = false;
-                    }
-                    if e["pairs"]
-                        .as_array()
-                        .is_some_and(|ps| {
-                            ps.iter()
-                                .any(|p| p["marked_missing"].as_bool() == Some(true))
-                        })
-                    {
-                        marked = true;
-                    }
-                }
-                "kept" => any_kept = true,
-                _ => any_unavail = true,
+                        .collect(),
+                );
+                d.view_lang = Some(target.clone());
             }
         }
-        let mark = if any_missing || substitute {
-            LangSwitchMark::Missing {
-                scattered: any_missing && missing_scattered && !substitute,
-                marked,
-            }
-        } else if any_bound {
-            LangSwitchMark::Bound { backtracked }
-        } else if any_kept {
-            LangSwitchMark::Kept
-        } else if any_unavail {
-            LangSwitchMark::Unavailable
-        } else {
-            LangSwitchMark::Kept
-        };
-        PdMatPresent {
-            cover_vid,
-            mark: Some(mark),
-            review: None,
-        }
+        self.say(format!(
+            "已切换为{}视图（只读）",
+            self.lang_list_name(&target)
+        ));
     }
 
     /// The wall card's cover under the current
@@ -2215,41 +1766,12 @@ impl App {
         // resolved in the view language
         // (names-by-language — the view language's slot,
         // the preference's behind it, the standing name
-        // last), the deck/index faces' own title rule.
-        // PDF / link rows are language-neutral and
-        // present verbatim.
+        // last). PDF / link rows are language-neutral and
+        // present verbatim; legacy deck / index rows
+        // (retired, line R7b) present their ref id.
         let (icon, standing, caption) = match kind.as_str() {
             "ppt" => {
                 let (standing, presented) = match s(m, "ref_kind").as_str() {
-                    "deck" => self
-                        .showroom_live
-                        .iter()
-                        .chain(self.local_showroom.iter())
-                        .find(|it| s(it, "id") == s(m, "ref_id"))
-                        .map(|it| {
-                            let standing = s(it, "title");
-                            let presented = if present.is_some() {
-                                self.obj_name(it, "title", view_lang.as_deref())
-                            } else {
-                                standing.clone()
-                            };
-                            (standing, presented)
-                        })
-                        .unwrap_or_else(|| (s(m, "ref_id"), s(m, "ref_id"))),
-                    "index" => self
-                        .indexes
-                        .iter()
-                        .find(|ix| s(ix, "id") == s(m, "ref_id"))
-                        .map(|ix| {
-                            let standing = s(ix, "name");
-                            let presented = if present.is_some() {
-                                self.obj_name(ix, "name", view_lang.as_deref())
-                            } else {
-                                standing.clone()
-                            };
-                            (standing, presented)
-                        })
-                        .unwrap_or_else(|| (s(m, "ref_id"), s(m, "ref_id"))),
                     // Canonical targets (line SR2-a): the
                     // referenced index's own name, read from
                     // the session's canonical index list.
@@ -2302,11 +1824,10 @@ impl App {
         let mid = s(m, "id");
         // Review mark (user ruling 2026-12-04 22:38): a
         // ppt material presents its target's cover version
-        // in this row — a deck's first-page version, an
-        // index's cover version, a canonical material's
-        // resolved first page's version (line SR2-b) —
-        // and the row wears that version's reminder chip
-        // when it carries one. Under a switched view the
+        // in this row — a canonical material's resolved
+        // first page's version (line SR2-b) — and the row
+        // wears that version's reminder chip when it
+        // carries one. Under a switched view the
         // presented version is the switch's counterpart,
         // and the chip follows it (the mark-display
         // propagation rule: the chip follows the version
@@ -2323,8 +1844,7 @@ impl App {
                 // switch's presentation at the target;
                 // standing, the standing read). The mark
                 // lives on the version alone; the row only
-                // borrows its display, exactly as the deck
-                // / index rows borrow theirs.
+                // borrows its display.
                 "module_index" | "module_version" => {
                     if let Some(p) = &present {
                         p.review.clone()
@@ -2340,21 +1860,7 @@ impl App {
                     let vid = present
                         .as_ref()
                         .map(|p| p.cover_vid.clone())
-                        .filter(|v| !v.is_empty())
-                        .or_else(|| match s(m, "ref_kind").as_str() {
-                            "deck" => {
-                                self.pd_deck_cover_version(&s(m, "ref_id"))
-                            }
-                            "index" => {
-                                let v = self.cover_vid(&s(m, "ref_id"));
-                                if v.is_empty() {
-                                    None
-                                } else {
-                                    Some(v)
-                                }
-                            }
-                            _ => None,
-                        });
+                        .filter(|v| !v.is_empty());
                     vid.and_then(|v| self.review_mark_source(&v))
                 }
             }
@@ -2465,22 +1971,6 @@ impl App {
                                 }
                             } else if btn_default(ui, tr("删除")).clicked() {
                                 st.confirm_delete_material = Some(mid.clone());
-                            }
-                        }
-                        if kind == "ppt" && s(m, "ref_kind") == "deck" && editable {
-                            let cover_now = s(&st.detail["product"], "cover_ref");
-                            let cover_v = self.pd_deck_cover_version(&s(m, "ref_id"));
-                            if let Some(v) = cover_v {
-                                if v != cover_now && btn_default(ui, tr("设为封面")).clicked() {
-                                    match self.call_work(
-                                        "PATCH",
-                                        &format!("/v1/products/{pid}"),
-                                        Some(json!({ "cover_ref": v })),
-                                    ) {
-                                        Ok(_) => self.pd_reload_detail(st),
-                                        Err(e) => self.msg = format!("设置封面失败：{e}"),
-                                    }
-                                }
                             }
                         }
                         if btn_primary(ui, tr("打开")).clicked() {
@@ -2813,9 +2303,9 @@ pub(super) struct ProductDetailState {
     pub(super) canon_present:
         Option<(String, std::collections::HashMap<String, Value>)>,
     /// The presentable languages the canonical materials
-    /// contributed at probe time (line SR2-b), unioned
-    /// into the face's available languages when the
-    /// legacy harvest lands.
+    /// contributed at probe time (line SR2-b) — since
+    /// line R7b they ARE the face's available languages
+    /// (the legacy harvest is retired).
     pub(super) lang_canon_langs: Vec<String>,
     /// Language switch (product face of the 三面统一
     /// caliber, user rulings 2026-12-04 01:09 + 22:58):
@@ -2833,27 +2323,22 @@ pub(super) struct ProductDetailState {
     /// preference; a switch-to-switch keeps the
     /// original standing language.
     pub(super) lang_stand: String,
-    /// Per-material resolve inputs, built by the probe
-    /// from the detail payload (deck materials from
-    /// their item payloads, index materials from the
-    /// local index detail), aligned with the detail's
-    /// materials order. None while unprobed, or when
-    /// any ppt material cannot be addressed exactly —
-    /// the face is then unswitchable (the deck face's
-    /// own caliber for unaddressable pages).
+    /// Per-material switch inputs, built by the probe
+    /// from the detail payload, aligned with the
+    /// detail's materials order. None while unprobed.
     pub(super) lang_src: Option<Vec<PdMatSrc>>,
-    /// Languages the probe found counterparts in;
-    /// None while the probe is unanswered (or the
-    /// local route did not answer at all — the
-    /// materials are not in this library).
+    /// Languages the probe found presentable;
+    /// None while the probe has not run.
     pub(super) lang_avail: Option<Vec<String>>,
     /// Per-material switched presentation, aligned
     /// with the materials order; Some only while a
     /// switched view stands complete.
     pub(super) lang_present: Option<Vec<PdMatPresent>>,
-    /// In-flight apply: per-material result slots
+    /// Apply bookkeeping: per-material result slots
     /// aligned with lang_src, plus the count of
-    /// resolve calls still outstanding.
+    /// resolve calls still outstanding (always zero
+    /// since the canonical apply went synchronous,
+    /// line R7b; kept for the clear/reload discipline).
     pub(super) lang_results: Vec<Option<PdMatPresent>>,
     pub(super) lang_pending: usize,
     /// Bumped on every apply / clear / reload; a
@@ -2868,20 +2353,17 @@ pub(super) struct ProductDetailState {
 }
 
 /// One product material's language-switch inputs: the
-/// lang-resolve items its referenced content resolves
-/// by (a deck material: its entries, by the deck
-/// face's own assembly; an index material: its
-/// entries, by the index face's), whether the material
-/// presents a published face (a live deck — the
-/// published resolution then applies, the deck face's
-/// rule), and the cover version the standing row
-/// presents (the landing pad for materials with no
-/// resolvable entries).
+/// cover version the standing row presents (the
+/// landing pad for materials with no resolvable
+/// entries) and, for a canonical material, its target.
+/// Legacy deck / index materials carried lang-resolve
+/// items and a published flag here until line R7b
+/// retired them; they now ride the neutral leg (no
+/// canon, no cover) and present verbatim in every
+/// language.
 #[derive(Clone)]
 pub(super) struct PdMatSrc {
     pub(super) mat_id: String,
-    pub(super) items: Vec<Value>,
-    pub(super) published: bool,
     pub(super) stand_cover: String,
     /// The canonical target of a canonical material
     /// (line SR2-b): (ref_kind, ref_id) for module_index
@@ -2901,24 +2383,12 @@ pub(super) struct PdMatSrc {
 /// the source wording standing on its presented cover
 /// version, read with the presentation itself (a
 /// canonical version's mark has no legacy payload to
-/// ride); the legacy kinds leave it None and the row
-/// reads their marks from the units payloads as before.
+/// ride); other kinds leave it None.
 #[derive(Clone)]
 pub(super) struct PdMatPresent {
     pub(super) cover_vid: String,
     pub(super) mark: Option<crate::index::LangSwitchMark>,
     pub(super) review: Option<String>,
-}
-
-/// Async P3: the product language probe / apply
-/// continuation, keyed by flight token in App — which
-/// product and material a landing belongs to, the
-/// apply sequence it rode, and its target language.
-pub(super) struct PdLangCtx {
-    pub(super) product_id: String,
-    pub(super) mat_id: String,
-    pub(super) seq: u64,
-    pub(super) target: String,
 }
 
 /// Async P3: the product-cache chain's continuation — the

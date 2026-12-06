@@ -1988,9 +1988,8 @@ Err(error) => {
     /// The bytes behind the link form (and the
     /// external-open doors) for a product subject: every PPT
     /// material of the product, in material order, acquired
-    /// the way its own kind's link form acquires it (deck ->
-    /// share_link_bytes, index -> share_index_bytes,
-    /// canonical -> share_canonical_material_bytes), split
+    /// through its canonical leg
+    /// (share_canonical_material_bytes), split
     /// into single pages and assembled into one deck — the
     /// share_pages_bytes craft applied across materials. PDF
     /// and link materials do not enter the artifact (the link
@@ -2006,8 +2005,6 @@ Err(error) => {
                 continue;
             }
             let bytes = match s(m, "ref_kind").as_str() {
-                "deck" => self.share_link_bytes(&s(m, "ref_id"))?,
-                "index" => self.share_index_bytes(&s(m, "ref_id"), "main")?,
                 // Canonical materials (line SR2-b): their
                 // pages enter the product deck from the
                 // canonical export snapshot — before this

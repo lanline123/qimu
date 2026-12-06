@@ -170,7 +170,7 @@ use widgets::*;
 use workspace_controls::{
     palette_color, query_component, WorkspaceControls, ENGLISH_UI, LIGHT_THEME,
 };
-use products_ui::{PdCacheCtx, PdLangCtx, ProductDetailState, ProductsFrame, ProductsState};
+use products_ui::{PdCacheCtx, ProductDetailState, ProductsFrame, ProductsState};
 use media_ui::MediaState;
 use settings_ui::SettingsState;
 
@@ -745,10 +745,6 @@ struct App {
     /// Async P3: product-cache two-leg continuations, keyed
     /// by flight token (products_ui.rs).
     pd_cache_ctx: std::collections::HashMap<u64, PdCacheCtx>,
-    /// Async P3: product language probe / apply
-    /// continuations, keyed by flight token
-    /// (products_ui.rs).
-    pd_lang_ctx: std::collections::HashMap<u64, PdLangCtx>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -1461,7 +1457,6 @@ impl App {
             dialog_ctx: std::collections::HashMap::new(),
             ctor_ctx: std::collections::HashMap::new(),
             pd_cache_ctx: std::collections::HashMap::new(),
-            pd_lang_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),
