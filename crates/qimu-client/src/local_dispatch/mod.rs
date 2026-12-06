@@ -30,7 +30,7 @@ pub(super) use lease::{claimed_write, lazy_lease_id, EDIT_LOCK_TTL_MS};
 pub(crate) use deck::{
     build_deck_local, build_deck_local_asof, entries_deck_spec, entry_set_entries,
     entry_set_pages_of, payload_with_names, resolved_entries, resolved_entries_at,
-    resolved_entries_at_lang, resolved_entries_pinned, resolved_entries_pinned_present,
+    resolved_entries_at_lang,
     spec_pages_for, unit_json, unit_pages_entries, unit_pages_specs_of, EntrySetPage,
     UnitPagesSpec,
 };

@@ -1,7 +1,7 @@
 use super::*;
 use super::module_model;
 use super::deck::{
-    payload_with_names, query_param, resolved_entries, resolved_entries_pinned, trash_cover,
+    payload_with_names, query_param, resolved_entries, trash_cover,
     trash_origin, unit_detail_extras,
 };
 use super::lease::{edit_lock_gate, edit_lock_row_live};
@@ -3286,15 +3286,11 @@ fn review_mark_toggle(
                                         })
                                         .and_then(|head| store.get_commit(&head).ok()),
                                 };
-                                commit.map(|c| {
-                                    let pins =
-                                        store.showroom_pins(&item.id).unwrap_or_default();
-                                    (c, pins)
-                                })
+                                commit
                             });
                         match commit {
-                            Some((commit, pins)) => push_resolved(
-                                &resolved_entries_pinned(store, &commit, &pins),
+                            Some(commit) => push_resolved(
+                                &resolved_entries(store, &commit),
                                 &mut candidates,
                             ),
                             None => refused += 1,

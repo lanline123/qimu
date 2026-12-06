@@ -167,7 +167,7 @@ pub(crate) fn resolved_entries(st: &St, commit: &CommitRec) -> Vec<Value> {
 }
 
 pub(crate) fn resolved_entries_for(st: &St, entries: &[IndexEntry]) -> Vec<Value> {
-    resolved_entries_impl(st, entries, None)
+    resolved_entries_impl(st, entries)
 }
 
 /// One commit's entries resolved as of the commit's own
@@ -306,186 +306,14 @@ pub(crate) fn resolved_entries_impl_at(
         .collect()
 }
 
-/// The showroom face of a commit's entries: the item's publish
-/// pins win over follow-latest, so what displays is the formal
-/// version the push confirmed — never a later drift of the
-/// source index's blocks. The index-layer faces keep using
-/// `resolved_entries` / `resolved_entries_for` and follow as
-/// before.
-pub(crate) fn resolved_entries_showroom(st: &St, item: &ShowroomRec, commit: &CommitRec) -> Vec<Value> {
-    let pins = {
-        let store = st.store.lock().unwrap();
-        store.showroom_pins(&item.id).unwrap_or_default()
-    };
-    resolved_entries_impl(st, &commit.entries, Some(&pins))
-}
-
-/// The showroom LIST face's language presentation (wall
-/// language-follow fix point 3; user ruling 2026-12-04
-/// 09:10): `resolved_entries_showroom` with a presentation
-/// language laid over the pinned rows, so wall covers
-/// follow the global content-language preference instead
-/// of standing frozen on each entry's own language line.
-/// The model split mirrors the deck detail face exactly —
-/// a live item's rows resolve through the published model
-/// (core `lang_switch_resolve_published`: same number,
-/// else nearest, else the priority-first language), a
-/// not-yet-live item's rows through the working-face
-/// resolver (`lang_switch_resolve`). Presentation only,
-/// derived at assembly time like the detail faces': the
-/// publish pins and the stored entries are never
-/// rewritten, and every other caller keeps the unpresented
-/// assembly above — the index/guest faces' behavior is
-/// unchanged. A row the presentation moved onto another
-/// version carries that version as `resolved` (with its
-/// rendition's form/lang and the unit name in the
-/// presented language, and `substituted` cleared — the
-/// presented version is no deletion stand-in); a row whose
-/// block holds nothing in the target language keeps its
-/// pinned version and gains `lang_fell_back: true`, and a
-/// bound row that landed on the priority-first language
-/// instead of the target carries the same flag — the wall
-/// face marks both with the standing missing-translation
-/// mark (user rulings 2026-12-04 01:09 and 09:10: wall
-/// fallbacks carry the mark, unified with the detail
-/// faces). The flag is sparse: absent means no fallback.
-pub(crate) fn resolved_entries_showroom_present(
-    st: &St,
-    item: &ShowroomRec,
-    commit: &CommitRec,
-    present: (&str, &str),
-) -> Vec<Value> {
-    let pins = {
-        let store = st.store.lock().unwrap();
-        store.showroom_pins(&item.id).unwrap_or_default()
-    };
-    let mut rows = resolved_entries_impl(st, &commit.entries, Some(&pins));
-    present_showroom_rows(st, &commit.entries, &mut rows, present, item.state == "live");
-    rows
-}
-
-/// The presentation rewrite behind
-/// `resolved_entries_showroom_present`: one batch
-/// resolution over the commit's entries (the resolvers
-/// are batch-shaped, exactly as the detail faces call
-/// them), then each outcome rewrites its row in place.
-/// Entries whose pinned resolution produced no anchor
-/// version, and excerpts that resolve to no page of their
-/// anchor, keep their rows untouched — there is nothing
-/// to present from.
-fn present_showroom_rows(
-    st: &St,
-    entries: &[IndexEntry],
-    rows: &mut [Value],
-    present: (&str, &str),
-    published: bool,
-) {
-    let (target, top) = present;
-    if target.is_empty() {
-        return;
-    }
-    let store = st.store.lock().unwrap();
-    let mut items: Vec<LangSwitchItem> = Vec::new();
-    let mut item_rows: Vec<usize> = Vec::new();
-    for (pos, e) in entries.iter().enumerate() {
-        let Some(anchor_id) = rows
-            .get(pos)
-            .and_then(|r| r.get("resolved"))
-            .and_then(|v| v.get("id"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let Ok(anchor) = store.get_version(anchor_id) else {
-            continue;
-        };
-        // The switch item names the entry's pages the same
-        // way the detail face's switch source does: an
-        // excerpt entry switches by its excerpted pages
-        // (tokens resolved against the anchor), a plain
-        // entry by the version's full page list.
-        let pages = match &e.excerpt_slots {
-            Some(tokens) if !tokens.is_empty() => {
-                let ids: Vec<String> = excerpt_positions(&anchor, tokens)
-                    .iter()
-                    .map(|&i| anchor.pages[i].id.clone())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if ids.is_empty() {
-                    continue;
-                }
-                Some(ids)
-            }
-            _ => None,
-        };
-        items.push(LangSwitchItem {
-            version_id: anchor_id.to_string(),
-            pages,
-            follow_latest: matches!(e.policy, EntryPolicy::FollowLatest),
-        });
-        item_rows.push(pos);
-    }
-    if items.is_empty() {
-        return;
-    }
-    let outcome = if published {
-        store.lang_switch_resolve_published(&items, target, top)
-    } else {
-        store.lang_switch_resolve(&items, target)
-    };
-    for (k, res) in outcome.entries.iter().enumerate() {
-        let row = &mut rows[item_rows[k]];
-        match res.state.as_str() {
-            "bound" => {
-                let Some(home) = &res.home else { continue };
-                let Ok(v) = store.get_version(&home.version_id) else {
-                    continue;
-                };
-                let rend = store.get_rendition(&v.rendition_id).ok();
-                let unit = store.get_unit(&home.unit_id).ok();
-                let lang = rend.as_ref().map(|r| r.lang.clone());
-                row["unit_name"] = json!(presented_unit_name(&store, &unit, lang.as_deref()));
-                row["form"] = json!(rend.as_ref().map(|r| r.form.clone()));
-                row["lang"] = json!(lang);
-                row["resolved"] = json!(v);
-                row["substituted"] = Value::Bool(false);
-                // A bound row wearing a language other
-                // than the target is the published
-                // model's substitute pick — the
-                // priority-first language stood in (the
-                // detail face marks exactly this case,
-                // user ruling 2026-12-04 01:09).
-                let landed = res.entry.as_ref().map(|e| e.lang.as_str()).unwrap_or("");
-                if !landed.is_empty() && landed != target {
-                    row["lang_fell_back"] = Value::Bool(true);
-                }
-            }
-            "missing" => {
-                // Nothing in the target language anywhere:
-                // the pinned version stands in, marked.
-                row["lang_fell_back"] = Value::Bool(true);
-            }
-            _ => {}
-        }
-    }
-}
-
-pub(crate) fn resolved_entries_impl(st: &St, entries: &[IndexEntry], pins: Option<&[String]>) -> Vec<Value> {
+pub(crate) fn resolved_entries_impl(st: &St, entries: &[IndexEntry]) -> Vec<Value> {
     let store = st.store.lock().unwrap();
     entries
         .iter()
-        .enumerate()
-        .map(|(pos, e)| {
+        .map(|e| {
             let unit = store.get_unit(&e.unit_id.0).ok();
             let rend = store.get_rendition(&e.rendition_id.0).ok();
-            let resolved = match pins {
-                Some(p) => store
-                    .resolve_showroom_entry(e, p.get(pos).map(|s| s.as_str()))
-                    .ok()
-                    .flatten(),
-                None => store.resolve_entry_version(e).ok().flatten(),
-            };
+            let resolved = store.resolve_entry_version(e).ok().flatten();
             let locked_id = match &e.policy {
                 EntryPolicy::Locked { version_id } => Some(version_id.0.clone()),
                 _ => None,
@@ -495,9 +323,7 @@ pub(crate) fn resolved_entries_impl(st: &St, entries: &[IndexEntry], pins: Optio
                 _ => false,
             };
             // unit_name presentation language: the entry's
-            // rendition language (`rend.lang`) — the showroom
-            // pins above change the resolved version only,
-            // never the rendition or its language line.
+            // rendition language (`rend.lang`).
             let unit_name =
                 presented_unit_name(&store, &unit, rend.as_ref().map(|r| r.lang.as_str()));
             json!({
@@ -549,7 +375,7 @@ pub(crate) async fn get_index(
     Query(q): Query<BranchQuery>,
 ) -> Api<Value> {
     let branch = q.branch.unwrap_or_else(|| "main".to_string());
-    let (index, branches, tags, head, guest_item) = match auth(&st, &headers) {
+    let (index, branches, tags, head, _guest_item) = match auth(&st, &headers) {
         Ok(user) => {
             let store = st.store.lock().unwrap();
             let index = store.get_index(&id).map_err(|_| not_found())?;
@@ -585,12 +411,13 @@ pub(crate) async fn get_index(
         }
     };
     // A guest resolves the index only as a showroom item's
-    // source chain, so the guest face resolves with the item's
-    // publish pins; named sessions keep the index-layer face.
-    let entries = match (&head, &guest_item) {
-        (Some(c), Some(item)) => Some(resolved_entries_showroom(&st, item, c)),
-        (Some(c), None) => Some(resolved_entries(&st, c)),
-        _ => None,
+    // source chain, at the item's frozen commit; named
+    // sessions keep the index-layer face. Both resolve the
+    // entries by their own policy (the publish-pin layer was
+    // retired with the legacy showroom anchor, line R6).
+    let entries = match &head {
+        Some(c) => Some(resolved_entries(&st, c)),
+        None => None,
     };
     let index_value = {
         let store = st.store.lock().unwrap();
@@ -637,9 +464,7 @@ pub(crate) async fn index_push_preview(
         .unwrap_or_default();
     let previous_entries = previous
         .as_ref()
-        .and_then(|item| {
-            showroom_commit(&st, item).map(|commit| resolved_entries_showroom(&st, item, &commit))
-        })
+        .and_then(|item| showroom_commit(&st, item).map(|commit| resolved_entries(&st, &commit)))
         .unwrap_or_default();
     Ok(Json(json!({
         "published_version": published.as_ref().map(|tag| tag.name.clone()),

@@ -212,12 +212,13 @@ pub(crate) async fn submit_showroom(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     // Canonical anchor (line SR1-a): resolve and validate the
-    // module index + the commit to freeze BEFORE the legacy
-    // path runs; a request carrying one publishes through the
-    // canonical pin board and never touches the legacy pins.
-    // The capability check runs outside the store lock, like
-    // the legacy source-group check below (need_cap locks the
-    // store itself).
+    // module index + the commit to freeze; a request carrying
+    // one publishes through the canonical pin board. Since
+    // line R6 this is the ONLY submission shape — the legacy
+    // source-index path was retired with its pin stack
+    // (ruling D6), and a request without a canonical anchor
+    // is refused below. The capability check runs outside
+    // the store lock (need_cap locks the store itself).
     let canon_anchor: Option<(String, String)> = match req
         .canon_index_id
         .as_deref()
@@ -255,100 +256,15 @@ pub(crate) async fn submit_showroom(
         }
         None => None,
     };
-    let legacy_source = if canon_anchor.is_some() {
-        None
-    } else {
-        req.source_index_id.as_deref()
+    // The legacy anchor path is retired (line R6, ruling
+    // D6): a submission must carry a canonical anchor — the
+    // old source-index + publish-pin shape no longer lands.
+    let Some((canon_index_id, canon_commit_id)) = canon_anchor else {
+        return Err(bad(
+            "演示推送仅支持新版索引：旧版索引的演示锚已退役".to_string(),
+        ));
     };
-    let source_group = match legacy_source {
-        Some(id) => {
-            let store = st.store.lock().unwrap();
-            Some(store.get_index(id).map_err(|_| not_found())?.group_id)
-        }
-        None => None,
-    };
-    if let Some(group_id) = &source_group {
-        need_cap(&st, &user, group_id, "publish")?;
-    }
     let mut store = st.store.lock().unwrap();
-    let commit_id = match legacy_source {
-        Some(iid) => {
-            showroom_source_commit(&store, iid, req.published_tag_id.as_deref()).map_err(bad)?
-        }
-        None => String::new(),
-    };
-    // Publish pins for the new item (unified content model F):
-    // the confirmed version set of the push summary. Supplied
-    // pins are validated against the tag commit exactly the way
-    // the submission-package builder validates them — count,
-    // rendition ownership, formally published status — plus
-    // equality with the resolution the summary displayed (pin
-    // audit N2: the shape checks alone cannot catch a same-shape
-    // swap), and a mismatch rejects the push as a stale summary
-    // rather than pinning something the submitter never saw.
-    // Absent pins (older clients) are captured at submit time
-    // under the same published-status caliber: a resolution
-    // landing on a draft is never pinned.
-    let pins: Vec<String> = if commit_id.is_empty() {
-        Vec::new()
-    } else {
-        let commit = store.get_commit(&commit_id).map_err(bad)?;
-        match &req.pinned_versions {
-            Some(supplied) => {
-                if supplied.len() != commit.entries.len() {
-                    return Err(bad("推送摘要已过期，请重新读取后再提交"));
-                }
-                for (e, vid) in commit.entries.iter().zip(supplied.iter()) {
-                    let v = store.get_version(vid).map_err(bad)?;
-                    if v.rendition_id != e.rendition_id.0 {
-                        return Err(bad("推送摘要与发布版本不匹配，请重新读取后再提交"));
-                    }
-                    if v.status != "normal" {
-                        return Err(bad("推送摘要中的内容块版本已失效，请重新发布后再提交"));
-                    }
-                    // Equality with the resolution the summary
-                    // displayed: a locked entry pins its locked
-                    // version, a follow-latest entry pins the
-                    // version it resolves to at this moment — the
-                    // mirror of the landing transaction's
-                    // follow-latest equality check. Anything else
-                    // is a summary the submitter never confirmed.
-                    let expected = match &e.policy {
-                        EntryPolicy::Locked { version_id } => Some(version_id.0.clone()),
-                        EntryPolicy::FollowLatest => store
-                            .resolve_entry_version(e)
-                            .map_err(bad)?
-                            .map(|rv| rv.id),
-                    };
-                    if expected.as_deref() != Some(vid.as_str()) {
-                        return Err(bad("推送摘要已过期，请重新读取后再提交"));
-                    }
-                }
-                supplied.clone()
-            }
-            None => commit
-                .entries
-                .iter()
-                .map(|e| {
-                    // Same caliber as the supplied path: the
-                    // submit-time capture pins only formally
-                    // published (normal) versions. The bare
-                    // resolution can land on a draft (a
-                    // follow-latest entry whose newest version is
-                    // still a draft); pinning it would make an
-                    // unreviewed draft the item's formal version.
-                    let v = store
-                        .resolve_entry_version(e)
-                        .map_err(bad)?
-                        .ok_or_else(|| bad("内容块尚无已发布版本，请先发布后再推送"))?;
-                    if v.status != "normal" {
-                        return Err(bad("内容块的最新版本仍是草稿，请先发布后再推送"));
-                    }
-                    Ok(v.id)
-                })
-                .collect::<Result<Vec<String>, _>>()?,
-        }
-    };
     // Target folder and publication scope are the publish dialog's two
     // choices; both are validated here rather than trusted, because
     // either one silently mis-set publishes to the wrong place or the
@@ -386,49 +302,26 @@ pub(crate) async fn submit_showroom(
     let initial_state = store
         .review_initial_state(&scope, &user)
         .map_err(bad)?;
-    let rec = match &canon_anchor {
-        Some((index_id, canon_commit_id)) => {
-            let rec = store
-                .insert_showroom_canonical(
-                    &req.title,
-                    req.intro.as_deref().unwrap_or(""),
-                    index_id,
-                    canon_commit_id,
-                    &user.id,
-                    &initial_state,
-                    folder_id,
-                    &scope,
-                )
-                .map_err(bad)?;
-            // The canonical publish freeze: the index's pin
-            // board now holds this commit's resolved versions
-            // (the same board the #20.1.3 published face
-            // reads). No legacy showroom_pins are written for
-            // a canon-anchored item — the board IS its pins.
-            store
-                .set_module_index_pins(index_id, canon_commit_id)
-                .map_err(bad)?;
-            rec
-        }
-        None => {
-            let rec = store
-                .insert_showroom(
-                    &req.title,
-                    req.intro.as_deref().unwrap_or(""),
-                    req.source_index_id.as_deref(),
-                    (!commit_id.is_empty()).then_some(commit_id.as_str()),
-                    &user.id,
-                    &initial_state,
-                    folder_id,
-                    &scope,
-                )
-                .map_err(bad)?;
-            if !pins.is_empty() {
-                store.set_showroom_pins(&rec.id, &commit_id, &pins).map_err(bad)?;
-            }
-            rec
-        }
-    };
+    let rec = store
+        .insert_showroom_canonical(
+            &req.title,
+            req.intro.as_deref().unwrap_or(""),
+            &canon_index_id,
+            &canon_commit_id,
+            &user.id,
+            &initial_state,
+            folder_id,
+            &scope,
+        )
+        .map_err(bad)?;
+    // The canonical publish freeze: the index's pin
+    // board now holds this commit's resolved versions
+    // (the same board the #20.1.3 published face
+    // reads). No legacy showroom_pins are written for
+    // a canon-anchored item — the board IS its pins.
+    store
+        .set_module_index_pins(&canon_index_id, &canon_commit_id)
+        .map_err(bad)?;
     // Message center: a reference-style submission also
     // enters the approval queue — notify the gate's
     // reviewer set. Best-effort.
@@ -562,10 +455,10 @@ pub(crate) async fn list_showroom(
     drop(store);
     // The list face's language presentation (wall
     // language-follow fix point 3): `lang` names the caller's
-    // global content-language preference head and `top` its
-    // fallback pick — the same parameter pair the snapshot
-    // door takes. A caller naming neither (an older client)
-    // gets the raw pinned rows, byte-identical to before.
+    // global content-language preference head — it steers
+    // the canonical entries' presentation below (the legacy
+    // pinned-rows presentation it once drove was retired
+    // with the pin stack, line R6).
     let present = q
         .get("lang")
         .map(|s| s.as_str())
@@ -582,14 +475,12 @@ pub(crate) async fn list_showroom(
     let items = items
         .into_iter()
         .map(|item| {
-            let entries = showroom_commit(&st, &item)
-                .map(|commit| match present {
-                    Some((lang, top)) => {
-                        resolved_entries_showroom_present(&st, &item, &commit, (lang, top))
-                    }
-                    None => resolved_entries_showroom(&st, &item, &commit),
-                })
-                .unwrap_or_default();
+            // Legacy-anchored items no longer resolve entries
+            // here (line R6): the legacy resolution chain was
+            // retired with the pin stack, so a legacy row
+            // presents an empty entry list; canonical items
+            // present through `canon_entries` below.
+            let entries: Vec<Value> = Vec::new();
             let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
             {
                 let store = st.store.lock().unwrap();
@@ -667,9 +558,10 @@ pub(crate) async fn review_showroom(
         .map_err(bad)?
         .ok_or_else(not_found)?;
     // The decision-moment version snapshot for the review
-    // trail: the item's pinned version set, exactly what
-    // the reviewer saw. A canon-anchored item's pin set is
-    // the index's canonical pin board (line SR1-a).
+    // trail: the item's pin set, exactly what the reviewer
+    // saw. A canon-anchored item's pin set is the index's
+    // canonical pin board (line SR1-a); a legacy item has
+    // no pin set anymore (line R6) and records an empty one.
     let versions_json = match &prior.canon_index_id {
         Some(index_id) => serde_json::to_string(
             &store
@@ -684,8 +576,7 @@ pub(crate) async fn review_showroom(
                 .unwrap_or_default(),
         )
         .unwrap_or_else(|_| "[]".to_string()),
-        None => serde_json::to_string(&store.showroom_pins(&id).map_err(bad)?)
-            .unwrap_or_else(|_| "[]".to_string()),
+        None => "[]".to_string(),
     };
     let make_event = |gate: &str, decision: &str, note: &str| ReviewEvent {
         id: qimu_core::auth::new_id("rev"),

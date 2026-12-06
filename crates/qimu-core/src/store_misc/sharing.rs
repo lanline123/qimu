@@ -588,24 +588,13 @@ impl Store {
             let Some(commit) = self.guest_item_commit(&item)? else {
                 continue;
             };
-            // The published version set of an item is its pinned
-            // resolution: a newer block version the item does not
-            // publish is not guest-reachable through it.
-            let pin_rows = self.showroom_pin_rows(&item.id)?;
-            // Pins bound to a different commit than the item's
-            // current one are a write-side desync: the item
-            // publishes nothing through them — never guess a
-            // version set at the guest boundary.
-            if pin_rows
-                .iter()
-                .any(|(_, c)| !c.is_empty() && c != &commit.id)
-            {
-                continue;
-            }
-            let pins: Vec<String> = pin_rows.into_iter().map(|(vid, _)| vid).collect();
-            for (pos, e) in commit.entries.iter().enumerate() {
-                let pin = pins.get(pos).map(|s| s.as_str());
-                if let Some(v) = self.resolve_showroom_entry(e, pin)? {
+            // The published version set of an item is its
+            // entries' own resolution (the publish-pin layer
+            // was retired with the legacy showroom anchor,
+            // line R6): a version the item's entries do not
+            // resolve to is not guest-reachable through it.
+            for e in commit.entries.iter() {
+                if let Some(v) = self.resolve_entry_version(e)? {
                     // Published means formally published: a
                     // resolution landing on a draft (a legacy
                     // unpinned entry following latest onto an

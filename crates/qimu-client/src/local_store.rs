@@ -42,7 +42,7 @@ pub use crate::library_discovery::{
 };
 use crate::local_dispatch::{
     build_deck_local, entries_deck_spec, entry_set_entries, payload_with_names, resolved_entries,
-    resolved_entries_pinned, resolved_entries_pinned_present, spec_pages_for, unit_json,
+    spec_pages_for, unit_json,
     unit_pages_entries, EntrySetPage, UnitPagesSpec,
 };
 use crate::tr;
@@ -305,25 +305,23 @@ impl LocalStore {
     /// server data root), invisible to every client list until
     /// now — `refresh_local` never read the table and the local
     /// dispatch owned no showroom route. The server handler's
-    /// shaping is mirrored field for field: bare record,
-    /// `submitted_by_id` alongside the display name, and
-    /// `resolved_entries` resolved through the item's publish
-    /// pins, so the deck face consumes these items exactly like
-    /// organization items. All states are returned (this is the
+    /// shaping is mirrored field for field: bare record and
+    /// `submitted_by_id` alongside the display name, so the
+    /// deck face consumes these items exactly like
+    /// organization items. (Legacy rows' `resolved_entries`
+    /// stood resolved through the item's publish pins until
+    /// line R6 retired that chain; they now carry an empty
+    /// list, and canon-anchored rows present through
+    /// `canon_entries`.) All states are returned (this is the
     /// owner's own library; the state field drives the card's
     /// status label, and the trash overlay in `list_showroom`
     /// already hides trashed rows).
     ///
     /// `present` names the caller's global content-language
     /// preference head (wall language-follow fix point 3):
-    /// when it names a language, each item's rows are
-    /// assembled through the language presentation layer
-    /// (`resolved_entries_pinned_present`, the mirror of
-    /// the server list handler's `lang`/`top` parameters —
-    /// on the wall the head is both the presentation
-    /// language and its own fallback pick, the same list
-    /// the detail face reads its priority from). `None`
-    /// keeps the raw pinned rows, byte-identical to before.
+    /// it steers the canonical entries' presentation below,
+    /// the same read the server list handler's `lang`
+    /// parameter drives.
     pub fn list_local_showroom(&self, present: Option<&str>) -> Vec<Value> {
         let store = self.store.lock().unwrap();
         let items = store.list_showroom(None).unwrap_or_default();
@@ -334,30 +332,13 @@ impl LocalStore {
         items
             .into_iter()
             .map(|item| {
-                let commit = match &item.commit_id {
-                    Some(cid) => store.get_commit(cid).ok(),
-                    None => item
-                        .source_index_id
-                        .as_ref()
-                        .and_then(|id| store.branch_head(id, "main").ok().flatten())
-                        .and_then(|head| store.get_commit(&head).ok()),
-                };
-                let entries = match &commit {
-                    Some(c) => {
-                        let pins = store.showroom_pins(&item.id).unwrap_or_default();
-                        match present {
-                            Some(lang) => resolved_entries_pinned_present(
-                                &store,
-                                c,
-                                &pins,
-                                (lang, lang),
-                                item.state == "live",
-                            ),
-                            None => resolved_entries_pinned(&store, c, &pins),
-                        }
-                    }
-                    None => Vec::new(),
-                };
+                // Legacy-anchored rows no longer resolve
+                // entries (line R6): the pinned resolution
+                // chain was retired with the pin stack, so a
+                // legacy row presents an empty entry list;
+                // canon-anchored rows present through
+                // `canon_entries` below.
+                let entries: Vec<Value> = Vec::new();
                 let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
                 value = payload_with_names(&store, "showroom", &item.id, value);
                 value["submitted_by_id"] = json!(item.submitted_by.clone());
@@ -633,56 +614,13 @@ impl LocalStore {
         }
     }
 
-    /// N4 personal reorder copy (user ruling 2026-11-25):
-    /// save a reordered page sequence of an open deck as a NEW
-    /// item of THIS library — the composition lives in core
-    /// (`create_reordered_showroom_copy`: personal index +
-    /// locked entries + pins + showroom row, one transaction);
-    /// this wrapper supplies the library's owner/group and
-    /// returns the created row in exactly the shape
-    /// `list_local_showroom` feeds the wall, so the caller can
-    /// offer a jump straight into the copy. A deck whose
-    /// versions this library does not hold (an organization
-    /// deck whose content lives only on its server) fails in
-    /// core's read phase with the reason — the copy is a
-    /// local-library object by design, and nothing is written.
-    pub fn save_reordered_showroom_copy(
-        &self,
-        title: &str,
-        intro: &str,
-        pages: &[(String, usize)],
-    ) -> Result<Value, String> {
-        let item_id = {
-            let store = self.store.lock().unwrap();
-            store
-                .create_reordered_showroom_copy(
-                    title,
-                    intro,
-                    &self.owner.id,
-                    &self.default_group_id,
-                    &self.owner.display_name,
-                    pages,
-                )?
-                .id
-        };
-        // The created row is read back unpresented: this
-        // wrapper has no view state, and the wall's own
-        // list (assembled with the standing preference)
-        // carries the presented form.
-        self.list_local_showroom(None)
-            .into_iter()
-            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(item_id.as_str()))
-            .ok_or_else(|| "副本已保存，但在本地演示列表中未找到".to_string())
-    }
-
     /// The canonical-born local copy (line SR3-a): a showroom
     /// item anchored on a canonical module index in THIS
     /// library — the org-copy materialization's auto-index —
     /// with the index's pin board frozen over its head commit
     /// (the SR1-a anchor shape, minted locally; no legacy
     /// index or pins are written). Returns the created row in
-    /// exactly the shape `list_local_showroom` feeds the wall,
-    /// like `save_reordered_showroom_copy` does.
+    /// exactly the shape `list_local_showroom` feeds the wall.
     pub fn save_canonical_showroom_copy(
         &self,
         title: &str,
@@ -947,69 +885,6 @@ impl LocalStore {
         self.save_canonical_showroom_copy(title, intro, &index_id)
     }
 
-    /// 提交到演示 (user ruling 2026-11-27): the LOCAL submit —
-    /// pin an index's current resolution into THIS library's
-    /// own showroom list （本地演示）. Purely local: no network,
-    /// no login, no server. The pin set is the main branch
-    /// head commit's entries resolved now (follow-latest
-    /// resolves to the current latest, locked entries to their
-    /// locked version), written through set_showroom_pins —
-    /// the same pinning the organization landing uses.
-    /// Re-submitting the same index UPDATES the standing row
-    /// (re-pointed at the new head, pins rewritten, title
-    /// follows the index) instead of adding a duplicate —
-    /// the registered repeat-submission rule for this line.
-    /// Returns the showroom row id.
-    pub fn submit_index_to_local_showroom(&self, index_id: &str) -> Result<String, String> {
-        let store = self.store.lock().unwrap();
-        let index = store.get_index(index_id)?;
-        let head = store
-            .branch_head(index_id, "main")?
-            .ok_or_else(|| "索引尚无提交，无法提交到演示".to_string())?;
-        let commit = store.get_commit(&head)?;
-        if commit.entries.is_empty() {
-            return Err("索引没有条目，无法提交到演示".into());
-        }
-        let rows = resolved_entries_pinned(&store, &commit, &[]);
-        let mut pins: Vec<String> = Vec::new();
-        for row in &rows {
-            let vid = row
-                .get("resolved")
-                .and_then(|r| r.get("id"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            if vid.is_empty() {
-                return Err("有条目暂无可用版本，无法提交到演示".into());
-            }
-            pins.push(vid.to_string());
-        }
-        let existing = store
-            .list_showroom(None)?
-            .into_iter()
-            .find(|it| it.source_index_id.as_deref() == Some(index_id));
-        match existing {
-            Some(rec) => {
-                store.update_showroom_commit(&rec.id, &index.name, &head)?;
-                store.set_showroom_pins(&rec.id, &head, &pins)?;
-                Ok(rec.id)
-            }
-            None => {
-                let rec = store.insert_showroom(
-                    &index.name,
-                    "",
-                    Some(index_id),
-                    Some(&head),
-                    &self.owner.display_name,
-                    "live",
-                    None,
-                    qimu_core::store::SCOPE_ORG_PUBLIC,
-                )?;
-                store.set_showroom_pins(&rec.id, &head, &pins)?;
-                Ok(rec.id)
-            }
-        }
-    }
-
     /// 提交到演示，canonical 版 (line SR1-b): the LOCAL submit
     /// of a canonical module index through SR1-a's canonical
     /// entry — the standing row anchors on (module index,
@@ -1022,9 +897,8 @@ impl LocalStore {
     /// (re-anchored at the new commit, title follows the
     /// index, board re-frozen) instead of adding a duplicate
     /// — the same registered repeat-submission rule the
-    /// legacy local submit above follows, through
-    /// `update_showroom_canon_anchor` rather than the
-    /// legacy-anchor-only `update_showroom_commit`. The pin
+    /// retired legacy local submit followed, through
+    /// `update_showroom_canon_anchor`. The pin
     /// freeze runs before the row write, so a freeze failure
     /// leaves no row behind (the server handler inserts
     /// first; the local face keeps its own order — the final
@@ -1690,10 +1564,10 @@ impl LocalStore {
                         store.get_commit(&head)?
                     }
                 };
-                // Publish pins applied, mirroring the server's
-                // export funnel: the item assembles its confirmed
-                // formal version, not today's follow-latest drift.
-                let entries = store.pinned_commit_entries(&item, &commit)?;
+                // The item's entries resolve by their own
+                // policy (the publish-pin layer was retired
+                // with the legacy showroom anchor, line R6).
+                let entries = commit.entries.clone();
                 for e in &entries {
                     let version = store
                         .resolve_entry_version(e)?
@@ -2161,8 +2035,8 @@ impl LocalStore {
     // either road.
     // -------------------------------------------------------------
 
-    /// The showroom item's deck as a direct spec: publish
-    /// pins, excerpt positions and the personal binding,
+    /// The showroom item's deck as a direct spec: excerpt
+    /// positions and the personal binding,
     /// exactly as `assemble_showroom_deck` resolves them,
     /// minus the assembly, the notes writes and the manifest
     /// (a show is not an export). Per-page scripts ride only
@@ -2193,7 +2067,7 @@ impl LocalStore {
                     store.get_commit(&head)?
                 }
             };
-            let entries = store.pinned_commit_entries(&item, &commit)?;
+            let entries = commit.entries.clone();
             let mut spec = entries_deck_spec(&store, &self.owner, &entries)?;
             if !include_notes {
                 if let Some(spec) = &mut spec {

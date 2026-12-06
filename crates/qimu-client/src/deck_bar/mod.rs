@@ -9,21 +9,18 @@
 //! 子模块划分（2026-12-03 拆分，纯搬移、零行为改动）：
 //! - `export` — 导出组装：墙 / 索引 / 单元三路导出的字节生成与批量导出步进。
 //! - `actions` — 底栏常驻动作组（`deckbar_actions`）、占位钮与保存块。
-//! - `publish` — 发布 / 提交：发布块、提交索引到本地演示厅、申请公开。
 //! - `keys` — 键盘镜像：返回 / 删除 / 撤销 / 重做 / 粘贴 / 剪切 / 复制 / Esc。
 //! - `delete` — 删除结算：底栏删除目标的计算与执行。
-//! 新功能落点规矩：新底栏按钮的动作进 actions、其键盘镜像进 keys；新导出路先进 export；发布 / 提交进 publish；不回填 mod.rs。
+//! 新功能落点规矩：新底栏按钮的动作进 actions、其键盘镜像进 keys；新导出路先进 export；不回填 mod.rs。
 
 use super::*;
 
 mod export;
 mod actions;
-mod publish;
 mod keys;
 mod delete;
 pub(crate) use export::*;
 pub(crate) use actions::*;
-pub(crate) use publish::*;
 pub(crate) use keys::*;
 pub(crate) use delete::*;
 

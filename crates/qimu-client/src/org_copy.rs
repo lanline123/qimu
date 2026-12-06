@@ -725,10 +725,6 @@ pub(super) enum MatCont {
         name: String,
         lang: Option<String>,
     },
-    /// showroom.rs 另存为我的演示 (reorder copy): on success the
-    /// deck frame's finish runs (it re-maps through
-    /// `org_local_version`, which the landed copy now feeds).
-    ReorderCopy { item_id: String },
     /// A resolve drive (localize / header save / notes
     /// version stage) that parked on this deck.
     Resolve(Box<ResolveJob>),
@@ -1137,10 +1133,6 @@ impl App {
             MatCont::DeckRename { item_id, name, lang } => {
                 self.finish_deck_rename(&item_id, &name, lang, result);
             }
-            MatCont::ReorderCopy { item_id } => match result {
-                Ok(_) => self.finish_reordered_copy_for(&item_id),
-                Err(e) => self.msg = format!("另存失败：{e}"),
-            },
             MatCont::Resolve(job) => {
                 self.drive_resolve(*job, Some(result.map(|_| ())));
             }

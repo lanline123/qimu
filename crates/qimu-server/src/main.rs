@@ -1449,7 +1449,7 @@ mod derived_funnel_tests {
             .create_index("源索引", None, &group.id, &alice.id, "company", vec![entry])
             .unwrap();
         let head = store.branch_head(&idx.id, "main").unwrap().unwrap();
-        let item = store
+        let _item = store
             .insert_showroom(
                 "演示",
                 "",
@@ -1460,9 +1460,6 @@ mod derived_funnel_tests {
                 None,
                 "org_public",
             )
-            .unwrap();
-        store
-            .set_showroom_pins(&item.id, &head, &[v1.id.clone()])
             .unwrap();
         let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
         let st: St = Arc::new(AppState {

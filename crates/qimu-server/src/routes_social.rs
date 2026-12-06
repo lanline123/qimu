@@ -2156,62 +2156,37 @@ pub(crate) async fn remove_library_entry(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// The export entries behind one showroom item, in the shape
-/// its carrier dictates (lines SR1-a/SR1-c), with the source
-/// reference naming the anchor the deck is assembled from. A
-/// canon-anchored item exports the presentation its canonical
-/// pin board resolves through the unified chain — literally
-/// the read the published face serves, at the chain's default
-/// landing (no requested language: the base-language order
-/// steers, exactly as the publish freeze read it) — while a
-/// legacy item exports its commit's entries with the item's
-/// publish pins applied, as it always has.
-pub(crate) enum ShowroomExportEntries {
-    Legacy(Vec<IndexEntry>),
-    Canon(Vec<qimu_core::module_model::ModuleIndexEntry>),
-}
+/// The export entries behind one showroom item, with the
+/// source reference naming the anchor the deck is assembled
+/// from (lines SR1-a/SR1-c). A canon-anchored item exports
+/// the presentation its canonical pin board resolves through
+/// the unified chain — literally the read the published face
+/// serves, at the chain's default landing (no requested
+/// language: the base-language order steers, exactly as the
+/// publish freeze read it). Legacy-anchored items no longer
+/// export: their arm was retired with the pin stack (line
+/// R6, ruling D6).
 
 pub(crate) fn showroom_export_entries(
     store: &Store,
     item: &ShowroomRec,
-) -> Result<(ShowroomExportEntries, SourceRef), (StatusCode, Json<Value>)> {
-    if let Some(canon_index_id) = &item.canon_index_id {
-        let entries = store
-            .read_showroom_canon_entries(canon_index_id, item.canon_commit_id.as_deref(), None)
-            .map_err(bad)?;
-        let source = SourceRef {
-            index_id: canon_index_id.clone(),
-            branch: "main".to_string(),
-            commit_id: item.canon_commit_id.clone().unwrap_or_default(),
-            tag: None,
-        };
-        return Ok((ShowroomExportEntries::Canon(entries), source));
-    }
-    let idx_id = item
-        .source_index_id
-        .clone()
-        .ok_or_else(|| bad("该条目没有来源索引"))?;
-    let commit = match &item.commit_id {
-        Some(cid) => store.get_commit(cid).map_err(bad)?,
-        None => {
-            let head = store
-                .branch_head(&idx_id, "main")
-                .map_err(bad)?
-                .ok_or_else(|| bad("来源索引尚无提交"))?;
-            store.get_commit(&head).map_err(bad)?
-        }
+) -> Result<
+    (Vec<qimu_core::module_model::ModuleIndexEntry>, SourceRef),
+    (StatusCode, Json<Value>),
+> {
+    let Some(canon_index_id) = &item.canon_index_id else {
+        return Err(bad("该演示为旧版条目，已随旧锚退役，无法导出"));
     };
-    // Publish pins applied: the export assembles the
-    // formal version the push confirmed, not whatever the
-    // entries would resolve to today.
-    let entries = store.pinned_commit_entries(item, &commit).map_err(bad)?;
+    let entries = store
+        .read_showroom_canon_entries(canon_index_id, item.canon_commit_id.as_deref(), None)
+        .map_err(bad)?;
     let source = SourceRef {
-        index_id: idx_id,
+        index_id: canon_index_id.clone(),
         branch: "main".to_string(),
-        commit_id: commit.id.clone(),
+        commit_id: item.canon_commit_id.clone().unwrap_or_default(),
         tag: None,
     };
-    Ok((ShowroomExportEntries::Legacy(entries), source))
+    Ok((entries, source))
 }
 
 /// Export a showroom item's deck at item level: live item + (source
@@ -2256,24 +2231,14 @@ pub(crate) async fn export_showroom(
         };
         (entries, source, exporter, kind)
     };
-    let (deck, manifest, page_count) = match &entries {
-        ShowroomExportEntries::Legacy(entries) => build_export(
-            &st,
-            exporter.as_ref(),
-            entries,
-            Some(source),
-            kind,
-            req.include_notes.unwrap_or(false),
-        )?,
-        ShowroomExportEntries::Canon(entries) => build_export_canon(
-            &st,
-            exporter.as_ref(),
-            entries,
-            Some(source),
-            kind,
-            req.include_notes.unwrap_or(false),
-        )?,
-    };
+    let (deck, manifest, page_count) = build_export_canon(
+        &st,
+        exporter.as_ref(),
+        &entries,
+        Some(source),
+        kind,
+        req.include_notes.unwrap_or(false),
+    )?;
     Ok(Json(json!({
         "page_count": page_count,
         "manifest": manifest,
@@ -2371,24 +2336,14 @@ pub(crate) async fn export_showroom_pdf(
     // The notes form is pointless without the speaker scripts written
     // back into the deck's notes pages, so it implies include_notes.
     let include_notes = req.include_notes.unwrap_or(form == "notes");
-    let (deck, _manifest, page_count) = match &entries {
-        ShowroomExportEntries::Legacy(entries) => build_export(
-            &st,
-            exporter.as_ref(),
-            entries,
-            Some(source),
-            kind,
-            include_notes,
-        )?,
-        ShowroomExportEntries::Canon(entries) => build_export_canon(
-            &st,
-            exporter.as_ref(),
-            entries,
-            Some(source),
-            kind,
-            include_notes,
-        )?,
-    };
+    let (deck, _manifest, page_count) = build_export_canon(
+        &st,
+        exporter.as_ref(),
+        &entries,
+        Some(source),
+        kind,
+        include_notes,
+    )?;
     if let Some(p) = req.page {
         if (p as i64) >= page_count {
             return Err(bad("页码超出演示稿页数"));

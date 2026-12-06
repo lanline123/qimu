@@ -4657,12 +4657,10 @@ impl App {
     /// local library （本地演示） — "调整只动自己": the source
     /// item is never written, and the moment the working order
     /// clears, this frame's wall is back on the item's pinned
-    /// order. The composition (personal index + locked entries
-    /// + pins + showroom row, one transaction) lives in the
-    /// local store; a deck whose content the local library does
-    /// not hold (an organization deck whose versions live only
-    /// on its server) fails there with the reason, and the
-    /// working order survives the failure — the arrangement is
+    /// order. Canon-anchored decks compose canonically (line
+    /// SR1-d); the legacy composition was retired with the old
+    /// anchor (line R6), so a legacy deck's save-as is refused
+    /// and the working order survives — the arrangement is
     /// not lost with the error message.
     pub(super) fn save_reordered_copy(&mut self, st: &mut DeckState) {
         let Some(order) = st.reorder.clone() else {
@@ -4681,85 +4679,17 @@ impl App {
         // Canon-anchored deck (line SR1-d): the working
         // order is already in canonical addresses (canonical
         // version, group slot) — it materializes through the
-        // canonical composition, never through the legacy
-        // version map or the materialization gate below (the
-        // gate's business is legacy byte materialization;
-        // the canonical composition reads this library's own
-        // entities and fails honestly when it does not hold
-        // the deck's content).
+        // canonical composition, which reads this library's
+        // own entities and fails honestly when it does not
+        // hold the deck's content.
         if showroom_is_canon(&st.item) {
             self.finish_canonical_reordered_copy(st, &local, &title, &order);
             return;
         }
-        // Async P3: the materialization drives through the
-        // TM pipeline; parked, the working order survives in
-        // the frame (untouched) and the landing finishes
-        // through `finish_reordered_copy_for`.
-        let item_id = s(&st.item, "id");
-        match self.org_mat_gate(&item_id) {
-            MatGate::Ready(_) => {}
-            MatGate::Failed(e) => {
-                self.msg = format!("另存失败：{e}");
-                return;
-            }
-            MatGate::Needed(it) => {
-                match self.org_mat_submit(
-                    &it,
-                    MatCont::ReorderCopy { item_id: it.clone() },
-                ) {
-                    Ok(()) => return,
-                    Err((_, e)) => {
-                        self.msg = format!("另存失败：{e}");
-                        return;
-                    }
-                }
-            }
-        }
-        self.finish_reordered_copy(st, &local, &title, &order);
-    }
-
-    /// The reorder copy's finish (the sync seat's post-gate
-    /// body, verbatim): the working order resolves through
-    /// the version map onto the copy's versions and the
-    /// generator builds the new local deck.
-    fn finish_reordered_copy(
-        &mut self,
-        st: &mut DeckState,
-        local: &std::sync::Arc<crate::local_store::LocalStore>,
-        title: &str,
-        order: &[ShowroomPage],
-    ) {
-        let pages: Vec<(String, usize)> = order
-            .iter()
-            .map(|p| {
-                (
-                    self.org_local_version(&p.version_id)
-                        .unwrap_or_else(|| p.version_id.clone()),
-                    p.slot,
-                )
-            })
-            .collect();
-        match local.save_reordered_showroom_copy(
-            &format!("{title}（调序副本）"),
-            &s(&st.item, "intro"),
-            &pages,
-        ) {
-            Ok(copy) => {
-                st.reorder = None;
-                st.selected_page = None;
-                st.page_press = None;
-                st.page_drag = None;
-                st.saved_copy = Some(copy);
-                // The copy's faces — the 本地演示 rows and the
-                // new index's cover/tags — are fed by
-                // refresh_local, the only reader of
-                // local_showroom; organization faces are not
-                // touched (no refresh_all).
-                self.refresh_local();
-                self.msg = "已另存为我的演示，在演示厅「我的」· 本地演示".into();
-            }
-            Err(e) => self.msg = format!("另存失败：{e}"),
-        }
+        // Legacy-anchored deck: the reorder copy's legacy
+        // composition was retired with the old anchor (line
+        // R6, ruling D6) — there is no legacy copy to save.
+        self.msg = "另存失败：旧版演示已退役，无法另存调序副本".into();
     }
 
     /// The canonical reorder copy's finish (line SR1-d):
@@ -4809,66 +4739,6 @@ impl App {
                 st.page_press = None;
                 st.page_drag = None;
                 st.saved_copy = Some(copy);
-                self.refresh_local();
-                self.msg = "已另存为我的演示，在演示厅「我的」· 本地演示".into();
-            }
-            Err(e) => self.msg = format!("另存失败：{e}"),
-        }
-    }
-
-    /// A parked reorder copy's landing (async P3): finish
-    /// against the deck frame that still holds the working
-    /// order (re-found by item id). A frame that closed or
-    /// discarded its order meanwhile supersedes the save.
-    pub(super) fn finish_reordered_copy_for(&mut self, item_id: &str) {
-        let Some(local) = self.local.clone() else {
-            return;
-        };
-        // Extract first, mutate last: the finish needs
-        // &mut self throughout, so the frame is re-found for
-        // its success mutations after the save (the same
-        // body finish_reordered_copy runs for a held frame).
-        let found = self.showroom.stack.iter_mut().rev().find_map(|f| match f {
-            SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
-                d.reorder.clone().map(|order| (d.item.clone(), order))
-            }
-            _ => None,
-        });
-        let Some((item, order)) = found else { return };
-        let title = s(&item, "title");
-        let title = if title.is_empty() {
-            "演示稿".to_string()
-        } else {
-            title
-        };
-        let pages: Vec<(String, usize)> = order
-            .iter()
-            .map(|p| {
-                (
-                    self.org_local_version(&p.version_id)
-                        .unwrap_or_else(|| p.version_id.clone()),
-                    p.slot,
-                )
-            })
-            .collect();
-        match local.save_reordered_showroom_copy(
-            &format!("{title}（调序副本）"),
-            &s(&item, "intro"),
-            &pages,
-        ) {
-            Ok(copy) => {
-                if let Some(st) =
-                    self.showroom.stack.iter_mut().rev().find_map(|f| match f {
-                        SrFrame::Deck(d) if s(&d.item, "id") == item_id => Some(d),
-                        _ => None,
-                    })
-                {
-                    st.reorder = None;
-                    st.selected_page = None;
-                    st.page_press = None;
-                    st.page_drag = None;
-                    st.saved_copy = Some(copy);
-                }
                 self.refresh_local();
                 self.msg = "已另存为我的演示，在演示厅「我的」· 本地演示".into();
             }
