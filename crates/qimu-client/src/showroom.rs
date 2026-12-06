@@ -2631,9 +2631,10 @@ impl App {
         // Page margins follow the deck detail page (the
         // standing body frame: top 20 / sides 22 / bottom
         // 14, user ruling 2026-12-01) — showroom_normal's
-        // title already assumes the shared body top
-        // margin; this mount used to ride the raw panel
-        // with none of it, flush on all four sides.
+        // content starts at that shared top margin (the
+        // view carries no title row of its own, ruling
+        // 2026-12-07); this mount used to ride the raw
+        // panel with none of it, flush on all four sides.
         body_frame().show(ui, |ui| self.showroom_normal(ui, &mut st));
         let switch = st.switch_to.take();
         if st.closed || switch.is_some() {
@@ -3556,11 +3557,13 @@ impl App {
     /// working order (folded into the deck on close); the
     /// notes box is the #406 form — no title, double-click
     /// to edit, focus loss saves in place — and its top edge
-    /// is a drag divider setting its height. The header is
-    /// the title alone: the page count and the in-page view
-    /// segctl that used to ride its right end duplicated the
-    /// bottom bar's five views and were removed (user ruling
-    /// 2026-11-30); view switches ride the bottom bar.
+    /// is a drag divider setting its height. The page has
+    /// no header: the title row that headed it (the last
+    /// remnant of the header whose page count and in-page
+    /// view segctl were removed 2026-11-30 as duplicates
+    /// of the bottom bar's five views) is itself removed
+    /// (user ruling 2026-12-07) — the content starts at
+    /// the top.
     pub(super) fn showroom_normal(&mut self, ui: &mut egui::Ui, st: &mut SrNormalState) {
         if st.pages.is_empty() {
             ui.label(
@@ -3589,67 +3592,17 @@ impl App {
                 st.selected_page = (st.selected_page + 1).min(st.pages.len() - 1);
             }
         }
-        // Title row only (user ruling 2026-11-30: the page
-        // count and the three view-switch segments that rode
-        // its right end are removed — view switching is the
-        // bottom bar's five views, this set was a duplicate
-        // entry). No extra top space of this page's own: the
-        // title sits at the shared body top margin like every
-        // other page (user ruling 2026-11-30). The row is the
-        // std_title (cards.rs, user ruling 2026-12-01); this
-        // page has no right-side element of its own.
-        if st.home == Page::Showroom {
-            // The host deck frame's switched language is
-            // this view's name context (names-by-language):
-            // the frame under this slot whose item this is.
-            let deck_lang = match self.showroom.stack.top() {
-                SrFrame::Deck(d) if s(&d.item, "id") == s(&st.item, "id") => {
-                    d.view_lang.clone()
-                }
-                _ => None,
-            };
-            self.std_title(ui, &mut st.item, deck_lang, |_app, _ui| {});
-        } else if st.home == Page::Index && !s(&st.item, "id").is_empty() {
-            // Index host (user ruling 2026-12-01 08:46):
-            // the same std_title row, its double-click
-            // editor riding the index rename channel — the
-            // name is the index's, committed through
-            // POST /v1/indexes/{id}/rename (the #7c backbar
-            // editor's endpoint), never the deck's. The
-            // host reads off the constructors' item shapes:
-            // build_index_normal stamps the index's id
-            // into the item; build_pages_normal stamps an
-            // empty id (the sequence case below).
-            // The index host's name context: the index
-            // detail frame's switched language when the
-            // frame on top is this index's own, else none.
-            let idx_lang: Option<String> = None;
-            self.std_title_chan(
-                ui,
-                &mut st.item,
-                StdTitleRename::Index,
-                idx_lang,
-                |_app, _ui| {},
-            );
-        } else {
-            // Temporary sequence host (a multi-select Pages
-            // opening): the same std_title row in its
-            // display form — a sequence has no single
-            // renamable object behind its title, so the
-            // editor never opens and a double-click is
-            // inert (the conservative line).
-            self.std_title_chan(
-                ui,
-                &mut st.item,
-                StdTitleRename::None,
-                None,
-                |_app, _ui| {},
-            );
-        }
-        // B segment (title row -> body row) = 20, composed
-        // the #211 way (user ruling 2026-11-30): item_spacing
-        // 5 + this add_space(15), trailing item_spacing zeroed.
-        ui.add_space(15.0);
+        // No title row on this page (user ruling
+        // 2026-12-07): the std_title row that headed the
+        // content frame for every host form of this view
+        // (deck / index / sequence) is removed — the body
+        // starts at the shared body top margin directly,
+        // no band left behind, and the double-click rename
+        // that rode the row goes with it (renaming lives
+        // on the host faces' own title rows and menus).
+        // The body's trailing item_spacing stays zeroed,
+        // the discipline the removed B segment composed
+        // under.
         ui.spacing_mut().item_spacing.y = 0.0;
         let sel = st.selected_page;
         let body_h = ui.available_height();
