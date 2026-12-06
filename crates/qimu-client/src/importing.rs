@@ -2262,13 +2262,13 @@ mod lan_save_import_tests {
         );
 
         // Canonical final state: one module per section,
-        // one draft apiece, three shared page entities
+        // one formal apiece, three shared page entities
         // under three references, one auto-index.
         assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 2);
         assert_eq!(
             db_count(
                 &root,
-                "SELECT COUNT(*) FROM module_versions WHERE kind='draft'"
+                "SELECT COUNT(*) FROM module_versions WHERE kind='formal'"
             ),
             2
         );

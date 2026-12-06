@@ -3116,7 +3116,7 @@ mod tests {
     }
 
     #[test]
-    fn local_wall_drop_in_creates_a_fresh_module_and_draft_every_time() {
+    fn local_wall_drop_in_creates_a_fresh_module_and_formal_every_time() {
         let root = root();
         let local = LocalStore::open(&root).unwrap();
         // The #30 wall's drop-in path (line Q): one new module per
@@ -3124,8 +3124,8 @@ mod tests {
         // Neither step deduplicates — the same module name and the
         // same deck bytes land twice as two independent modules,
         // and a second import into one module is a second
-        // independent draft (handover section 10, T24/T25 shape at
-        // the route the drop handler drives).
+        // independent formal version (handover section 10, T24/T25
+        // shape at the route the drop handler drives).
         let deck = deck_bytes_multi(&["第一页", "第二页"]);
         let encoded = b64_encode(&deck);
         let mut module_ids = Vec::new();
@@ -3147,7 +3147,7 @@ mod tests {
                 }),
             );
             assert_eq!(imported["page_count"], 2);
-            assert_eq!(imported["version"]["kind"], "draft");
+            assert_eq!(imported["version"]["kind"], "formal");
         }
         let first = module_ids[0].as_str();
         let again = call(
@@ -3159,15 +3159,15 @@ mod tests {
                 "filename":"季度汇报.pptx","data_base64":encoded
             }),
         );
-        assert_eq!(again["version"]["kind"], "draft");
+        assert_eq!(again["version"]["kind"], "formal");
         let detail = call(&local, "GET", &["v1", "modules", first], "", json!({}));
-        let drafts = detail["versions"]
+        let formals = detail["versions"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|v| v["kind"] == "draft")
+            .filter(|v| v["kind"] == "formal")
             .count();
-        assert_eq!(drafts, 2);
+        assert_eq!(formals, 2);
         let second = module_ids[1].as_str();
         let detail_b = call(&local, "GET", &["v1", "modules", second], "", json!({}));
         assert_eq!(detail_b["versions"].as_array().unwrap().len(), 1);
