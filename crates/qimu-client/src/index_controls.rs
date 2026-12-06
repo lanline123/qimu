@@ -183,8 +183,24 @@ impl App {
         } else {
             (false, "")
         };
-        let (tag_ready, tag_reason) = if on_index {
-            (false, "先打开一个索引")
+        // Submission seat (line XM1; the Publish seat's
+        // successor — publish retired wholesale, user ruling
+        // 2026-12-07 03:29): the object is this face's open
+        // index, else its wall selection — the open-first-
+        // else-selection read the face's own seats use. Off
+        // the index page there is no object and the seat
+        // stands down, as the retired seat did on every
+        // non-detail page.
+        let submit_target = if on_index {
+            self.index
+                .canonical_selected_id
+                .clone()
+                .or_else(|| self.index.canonical_wall_selected_id.clone())
+        } else {
+            None
+        };
+        let (submit_ready, submit_reason) = if on_index {
+            (submit_target.is_some(), "先打开一个索引")
         } else {
             (false, "")
         };
@@ -229,49 +245,36 @@ impl App {
                 )
             }
             .clicked();
-            let publish = if switch_switched {
+            // The submission seat (line XM1): the retired
+            // Publish seat's place and icon, renamed and wired
+            // — the click is collected here and spent with the
+            // other seats' picks below. The Push seat that
+            // stood beside it (「提交到演示」, a standing grey
+            // seat with no consumer) is deleted: one seat, one
+            // action — submit the current index to the
+            // organization for review.
+            let submit = if switch_switched {
                 icons.tool_with_tip(
                     ui,
                     ChromeIcon::Publish,
-                    "打 tag 发布新版本",
+                    "投稿",
                     "语言切换查看中，请先切回原文",
                     false,
                     false,
                     true,
                 )
-            } else if tag_ready || !on_index {
-                icons.tool(
-                    ui,
-                    ChromeIcon::Publish,
-                    "打 tag 发布新版本",
-                    tag_ready,
-                    false,
-                    true,
-                )
+            } else if submit_ready || !on_index {
+                icons.tool(ui, ChromeIcon::Publish, "投稿", submit_ready, false, true)
             } else {
                 icons.tool_with_tip(
                     ui,
                     ChromeIcon::Publish,
-                    "打 tag 发布新版本",
-                    tag_reason,
+                    "投稿",
+                    submit_reason,
                     false,
                     false,
                     true,
                 )
-            }
-            .clicked();
-            let push = if switch_switched {
-                icons.tool_with_tip(
-                    ui,
-                    ChromeIcon::Push,
-                    "提交到演示",
-                    "语言切换查看中，请先切回原文",
-                    false,
-                    false,
-                    true,
-                )
-            } else {
-                icons.tool(ui, ChromeIcon::Push, "提交到演示", false, false, true)
             }
             .clicked();
             // Language switch (langswitch line B): the
@@ -472,6 +475,20 @@ impl App {
                 if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                     st.selected_rendition = None;
                     st.wall_lang_pin = None;
+                }
+            }
+            if submit {
+                // The gates stand at the seat, in review.rs's
+                // posture: they speak through msg, and only a
+                // gated-through click arms the dialog. The
+                // dialog itself is the canonical face's state;
+                // arming it here opens it over the wall or the
+                // workspace alike, with core's standing freeze
+                // choice (pin board first, else the head).
+                if self.require_org_online("投稿") && self.need_identity("投稿") {
+                    if let Some(index_id) = &submit_target {
+                        self.canonical_open_submission(index_id, None);
+                    }
                 }
             }
             // AI translation seat (user ruling 2026-12-04):

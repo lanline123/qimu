@@ -698,6 +698,30 @@ impl LocalStore {
         )
     }
 
+    /// The submission package of a module index THIS library
+    /// holds (line XM1, core builder line XM0): the format-2
+    /// manifest + page bytes — every language group of every
+    /// resolved version — assembled from the index and its
+    /// frozen commit (the pin board first, else the caller's
+    /// commit, else the main-branch head: core's standing
+    /// freeze choice). The client sends the package to the
+    /// server's submission door; building it writes nothing,
+    /// here or anywhere.
+    pub fn build_module_index_submission_package(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+    ) -> Result<
+        (
+            qimu_core::store::CanonSubmissionManifest,
+            Vec<(String, Vec<u8>)>,
+        ),
+        String,
+    > {
+        let store = self.store.lock().unwrap();
+        store.build_module_index_submission_package(index_id, commit_id)
+    }
+
     /// Land a fetched presentation bundle into THIS
     /// library (line VP): the relay model's landing for
     /// received presentations — core mints fresh local

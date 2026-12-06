@@ -221,37 +221,39 @@ pub(super) struct CanonicalIndexManage {
     pub(super) note: String,
 }
 
-/// The canonical surface's publish-to-showroom panel state
-/// (line SR3-c; user ruling 2026-12-06 11:03): pushing an
-/// index to the showroom is a PUBLICATION, and the two
-/// choices the legacy push dialog froze into the submission
-/// — where it files and how wide the audience is — are made
-/// here, at publish time, never at index-creation time (the
-/// index itself is a local object with no scope field at
-/// all). `commit_id` is the frozen commit the push names
-/// (None = the entry's own default, the main-branch head at
-/// submit time — the SR1-b payload's standing shape);
-/// `folder_id` is a showroom-tree folder ("" = unfiled);
-/// `public` is the dialog's 「同时公开到组织」 switch — off
-/// publishes at the `private` tier (source group + explicit
-/// shares only, the pre-scope behavior); `scope` carries
+/// The canonical surface's submission dialog state (line
+/// XM1; publish retired wholesale, user ruling 2026-12-07
+/// 03:29 — the only road into the organization is a
+/// submission: package → review → landing). The dialog
+/// freezes the choices the server's SubmissionReq consumes
+/// natively: where the landed item files and how wide its
+/// audience is — made here, at submission time, never at
+/// index-creation time (the index itself is a local object
+/// with no scope field at all). `commit_id` is the frozen
+/// commit the package builds from (None = core's standing
+/// freeze choice in the package builder: the pin board
+/// first, else the main-branch head); `folder_id` is a
+/// showroom-tree folder ("" = unfiled); `scope` carries
 /// the §7.8 tier (`org_public` | `parent_org` | `dept_sub`
-/// | `dept` | `group:<id>`) the switch's choice names;
-/// `intro` is the publish note riding as the item's intro.
-/// The confirm POSTs exactly these choices, so the review
-/// chain that follows (department gate, then the admin
-/// publish gate for the org tiers) approves the audience
-/// the submitter actually picked — approval cannot silently
-/// re-file or re-scope the item.
+/// | `dept` | `group:<id>`); `intro` rides as the landed
+/// item's intro and `note` is the submitter's note to the
+/// reviewers. There is no public/private switch: an index
+/// that is not submitted is not public at all, and the
+/// scope's lowest tier is the department. The confirm
+/// builds the package and POSTs exactly these choices, so
+/// the review chain that follows (department gate, then
+/// the admin gate) approves the audience the submitter
+/// actually picked — approval cannot silently re-file or
+/// re-scope the item.
 #[derive(Clone, PartialEq, Eq)]
-pub(super) struct CanonicalPublish {
+pub(super) struct CanonicalSubmission {
     pub(super) index_id: String,
     pub(super) title: String,
     pub(super) commit_id: Option<String>,
     pub(super) folder_id: String,
-    pub(super) public: bool,
     pub(super) scope: String,
     pub(super) intro: String,
+    pub(super) note: String,
 }
 
 /// One #20 wall card's derived facts (line UC): the cover
@@ -361,11 +363,11 @@ pub(super) struct IndexState {
     /// move folder / delete) open on the canonical surface,
     /// if any (line DF4, gap G4).
     pub(super) canonical_index_manage: Option<CanonicalIndexManage>,
-    /// The publish-to-showroom panel open on the canonical
-    /// surface, if any (line SR3-c): the folder + audience
-    /// choices ride with the push, frozen at publish time
-    /// (user ruling 2026-12-06 11:03).
-    pub(super) canonical_publish: Option<CanonicalPublish>,
+    /// The submission dialog open on the canonical
+    /// surface, if any (line XM1): the folder + audience
+    /// choices ride with the package, frozen at submission
+    /// time (publish retired, user ruling 2026-12-07).
+    pub(super) canonical_submission: Option<CanonicalSubmission>,
     /// Wall card facts by index id (line UC), memoized
     /// across frames and re-derived only when an index's
     /// branch head moves (see CanonicalWallFact). The map
@@ -432,7 +434,7 @@ impl Default for IndexState {
             canonical_index_folders: std::collections::HashMap::new(),
             canonical_name_focus: false,
             canonical_index_manage: None,
-            canonical_publish: None,
+            canonical_submission: None,
             canonical_wall_facts: std::collections::HashMap::new(),
             canonical_wall_facts_key: (String::new(), String::new()),
             canonical_wall_press: None,
@@ -468,7 +470,7 @@ impl IndexState {
         self.canonical_replace_for = None;
         self.canonical_version_for = None;
         self.canonical_index_manage = None;
-        self.canonical_publish = None;
+        self.canonical_submission = None;
         self.canonical_create_open = false;
         self.canonical_create_folder.clear();
         // The drags (line WJ) are interaction state over
@@ -502,14 +504,14 @@ mod canonical_pick_session_tests {
                 folder_id: String::new(),
                 note: String::new(),
             }),
-            canonical_publish: Some(CanonicalPublish {
+            canonical_submission: Some(CanonicalSubmission {
                 index_id: "idx-1".to_string(),
                 title: "索引".to_string(),
                 commit_id: None,
                 folder_id: String::new(),
-                public: true,
                 scope: "dept".to_string(),
-                intro: "发布说明草稿".to_string(),
+                intro: "投稿说明草稿".to_string(),
+                note: String::new(),
             }),
             canonical_create_open: true,
             canonical_create_folder: "folder-1".to_string(),
@@ -523,10 +525,10 @@ mod canonical_pick_session_tests {
         // The management dialog's unsaved drafts die with the
         // rebuild like every other piece of interaction state.
         assert!(st.canonical_index_manage.is_none());
-        // The publish panel's unsaved choices die with it too
-        // (line SR3-c): folder, scope and intro are drafts over
-        // the old display set, not identity state.
-        assert!(st.canonical_publish.is_none());
+        // The submission dialog's unsaved choices die with it
+        // too (line XM1): folder, scope and intro are drafts
+        // over the old display set, not identity state.
+        assert!(st.canonical_submission.is_none());
         // The create dialog (line G3) is a pick session over
         // the same display set: it retires too, landing and
         // all.

@@ -178,40 +178,58 @@ pub(super) fn canonical_index_update_body(name: &str, folder_id: &str, note: &st
     json!({ "name": name, "folder_id": folder_id, "note": note })
 }
 
-/// The POST /v1/showroom body a publish-panel confirm sends
-/// (line SR3-c): SR1-a's canonical anchor pair plus the
-/// panel's two frozen choices — the showroom folder it
-/// files under and the publication scope picked at publish
-/// time (user ruling 2026-12-06 11:03). The scope is the
-/// §7.8 tier the panel names, or `private` when the
-/// 「同时公开到组织」 switch stands off — the legacy push
-/// dialog's exact mapping, so both publish doors freeze the
-/// same audience for the same choices. Absent optionals
-/// stay absent: no commit rides the entry's own head
-/// default, an empty folder leaves the item unfiled, an
-/// empty intro sends nothing.
-pub(super) fn canonical_publish_body(publish: &CanonicalPublish) -> Value {
-    let scope = if publish.public {
-        publish.scope.clone()
-    } else {
-        "private".to_string()
-    };
+/// The POST /v1/submissions body a submission-dialog
+/// confirm sends (line XM1): the dialog's frozen choices —
+/// the title, the showroom folder the landed item files
+/// under and the publication scope — ride beside the
+/// package core built from the local library (the manifest
+/// plus the page bytes in wire shape, see
+/// `canonical_submission_files`). The server's
+/// SubmissionReq consumes folder and scope natively: the
+/// scope is chosen at SUBMISSION time — the publish-time
+/// choice's successor, publish itself having been retired
+/// (user ruling 2026-12-07 03:29). Absent optionals stay
+/// absent: an empty folder leaves the landing unfiled, an
+/// empty intro or note sends nothing. There is no private
+/// tier to freeze: an index that is not submitted is not
+/// public at all.
+pub(super) fn canonical_submission_body(
+    submission: &CanonicalSubmission,
+    manifest: &Value,
+    files: &Value,
+) -> Value {
     let mut body = json!({
-        "title": publish.title,
-        "canon_index_id": publish.index_id,
-        "scope": scope,
+        "title": submission.title,
+        "source_index_id": submission.index_id,
+        "scope": submission.scope,
+        "manifest": manifest,
+        "files": files,
     });
-    if let Some(cid) = &publish.commit_id {
-        body["canon_commit_id"] = json!(cid);
+    if !submission.folder_id.is_empty() {
+        body["folder_id"] = json!(submission.folder_id);
     }
-    if !publish.folder_id.is_empty() {
-        body["folder_id"] = json!(publish.folder_id);
-    }
-    let intro = publish.intro.trim();
+    let intro = submission.intro.trim();
     if !intro.is_empty() {
         body["intro"] = json!(intro);
     }
+    let note = submission.note.trim();
+    if !note.is_empty() {
+        body["note"] = json!(note);
+    }
     body
+}
+
+/// The wire shape of a submission package's file set:
+/// content hash → base64 of the page package bytes — the
+/// map `create_submission`'s exact-coverage check reads
+/// (every manifest-named hash present, nothing undeclared
+/// riding along).
+pub(super) fn canonical_submission_files(files: &[(String, Vec<u8>)]) -> Value {
+    let mut map = serde_json::Map::new();
+    for (hash, bytes) in files {
+        map.insert(hash.clone(), Value::String(crate::b64e(bytes)));
+    }
+    Value::Object(map)
 }
 
 /// The POST body for creating a canonical index (line G3):
@@ -222,9 +240,9 @@ pub(super) fn canonical_publish_body(publish: &CanonicalPublish) -> Value {
 /// library only, and the local route files it under the
 /// library's own default group; no visibility is derived
 /// from anything the create carries. Sharing is a later,
-/// explicit act — push the index to the showroom and
-/// publish; the scope is chosen at publish time (ruling
-/// 2026-12-06 11:03).
+/// explicit act — submit the index to the organization;
+/// the scope is chosen at submission time (publish
+/// retired, user ruling 2026-12-07 03:29).
 pub(super) fn canonical_create_index_body(name: &str, folder_id: &str) -> Value {
     let mut body = json!({ "name": name });
     if !folder_id.is_empty() {
@@ -993,25 +1011,22 @@ enum CanonicalAction {
     OpenHistory(String),
     PublishPins(String),
     ClearPins,
-    /// Push the index to the showroom through SR1-a's
-    /// canonical entry (line SR1-b): the showroom item
-    /// anchors on (module index, frozen commit) and the
-    /// freeze lands on the pin board — no legacy anchor, no
-    /// legacy pins. The payload names the commit to freeze;
-    /// None rides the entry's own default (the main-branch
-    /// head at submit time). Re-pushing is the re-anchor
-    /// path: the standing item's client submit goes through
-    /// this same entry, never the legacy re-submit.
-    /// Line SR3-c: the click no longer fires the push — it
-    /// opens the publish panel (folder + publication scope,
-    /// chosen at publish time per the user ruling of
-    /// 2026-12-06 11:03), and ConfirmPublish sends it.
-    PushShowroom(Option<String>),
-    /// Confirm the open publish panel: one POST /v1/showroom
-    /// carrying the panel's frozen folder + scope choices.
-    ConfirmPublish,
-    /// Close the publish panel without pushing.
-    CancelPublish,
+    /// Open the submission dialog for the open index (line
+    /// XM1; publish retired, user ruling 2026-12-07 03:29):
+    /// the payload names the commit the package will freeze;
+    /// None rides core's standing freeze choice (the pin
+    /// board first, else the main-branch head). The click
+    /// only opens the dialog — the folder + publication
+    /// scope are the submitter's choices, made at submission
+    /// time, and ConfirmSubmission builds the package and
+    /// sends it.
+    OpenSubmission(Option<String>),
+    /// Confirm the open submission dialog: build the
+    /// format-2 package from the local library and POST it
+    /// to the server's submission door.
+    ConfirmSubmission,
+    /// Close the submission dialog without submitting.
+    CancelSubmission,
     /// Open one index-level management dialog (rename /
     /// note / move folder / delete, line DF4 gap G4) for the
     /// named index, snapshotting its stored fields.
@@ -1410,13 +1425,13 @@ impl App {
         if self.index.canonical_index_manage.is_some() {
             self.canonical_index_manage_panel(ui, &mut actions);
         }
-        // The publish-to-showroom panel (line SR3-c) stands
-        // beside it on the same ground: face-level state,
-        // reachable from the pin face and the history face
-        // alike, holding the folder + audience choices the
-        // push will freeze.
-        if self.index.canonical_publish.is_some() {
-            self.canonical_publish_panel(ui, &mut actions);
+        // The submission dialog (line XM1) stands beside it
+        // on the same ground: face-level state, reachable
+        // from the pin face and the history face alike,
+        // holding the folder + audience choices the package
+        // will carry.
+        if self.index.canonical_submission.is_some() {
+            self.canonical_submission_panel(ui, &mut actions);
         }
         // The one-step create dialog (line G3) stands at the
         // same face level: its own name field, the folder
@@ -1931,7 +1946,7 @@ impl App {
             // down while any face dialog is up — those
             // clicks belong to the dialog, not the wall.
             if self.index.canonical_index_manage.is_none()
-                && self.index.canonical_publish.is_none()
+                && self.index.canonical_submission.is_none()
                 && !self.index.canonical_create_open
                 && !self.index.canonical_pick_open
                 && blank_click_clear(ui, &wall_content_rects)
@@ -1952,7 +1967,7 @@ impl App {
             // UR), so there is no multi-card batch to carry.
             if self.index.canonical_wall_press.is_none()
                 && self.index.canonical_index_manage.is_none()
-                && self.index.canonical_publish.is_none()
+                && self.index.canonical_submission.is_none()
                 && !self.index.canonical_create_open
                 && !self.index.canonical_pick_open
                 && ui.input(|i| i.pointer.primary_pressed())
@@ -2279,7 +2294,7 @@ impl App {
                 }
             });
             ui.label(
-                "索引建在本机库中；需要共享时，把建好的索引推送为演示，再在发布时选择公开范围。",
+                "索引建在本机库中；需要共享时，把建好的索引投稿给组织，公开范围在投稿时选择，审批通过后落地。",
             );
             ui.label("建在文件夹：");
             let priority = self.lang_priority_codes();
@@ -2434,45 +2449,50 @@ impl App {
         ui.add_space(6.0);
     }
 
-    /// The publish-to-showroom panel (line SR3-c): the two
-    /// decisions the legacy push dialog froze into a
-    /// submission — which showroom folder the item files
-    /// under, and how wide the audience is when it publishes
-    /// — made HERE, at publish time (user ruling 2026-12-06
-    /// 11:03: the scope is chosen when the demo is published,
-    /// approved by the corresponding admin, and only then
-    /// visible inside the chosen range). The tier wording
-    /// mirrors the legacy dialog's verbatim, so both publish
-    /// doors word the same tier the same way; the confirm
-    /// POSTs the choices through SR1-a's canonical entry and
-    /// the item enters the standing two-gate review chain at
-    /// the gate its scope names. The panel is a draft like
-    /// the management dialog: a failed push restores it with
-    /// the choices intact, and a language rebuild retires it
-    /// with the face's other interaction state.
-    fn canonical_publish_panel(
+    /// The submission dialog (line XM1; the publish panel's
+    /// in-place successor — publish retired wholesale, user
+    /// ruling 2026-12-07 03:29): the two decisions the legacy
+    /// push dialog froze into a submission — which showroom
+    /// folder the landed item files under, and how wide its
+    /// audience is — made HERE, at submission time (the
+    /// scope is chosen when the package is submitted,
+    /// approved by the corresponding admin, and only after
+    /// landing visible inside the chosen range). The tier
+    /// wording mirrors the retired panel's verbatim, so the
+    /// tier reads the same way it always did; there is no
+    /// 「同时公开」 switch and no private tier — an index
+    /// that is not submitted is not public at all. The
+    /// confirm builds the format-2 package from the local
+    /// library and POSTs it to the server's submission
+    /// door, and the package enters the standing two-gate
+    /// review chain at the gate its scope names. The dialog
+    /// is a draft like the management dialog: a failed
+    /// submission restores it with the choices intact, and
+    /// a language rebuild retires it with the face's other
+    /// interaction state.
+    fn canonical_submission_panel(
         &mut self,
         ui: &mut egui::Ui,
         actions: &mut Vec<CanonicalAction>,
     ) {
-        let Some(mut publish) = self.index.canonical_publish.take() else {
+        let Some(mut submission) = self.index.canonical_submission.take() else {
             return;
         };
         let mut keep = true;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(panel_title_text(format!(
-                "发布到演示厅 · {}",
-                publish.title
+                "投稿 · {}",
+                submission.title
             )));
             ui.add_space(4.0);
             // ── Where it lands ──
-            ui.label("发布到文件夹");
+            ui.label("落地到文件夹");
             let priority = self.lang_priority_codes();
             if ui
-                .selectable_label(publish.folder_id.is_empty(), "未分类（演示厅根）")
+                .selectable_label(submission.folder_id.is_empty(), "未分类（演示厅根）")
                 .clicked()
             {
-                publish.folder_id = String::new();
+                submission.folder_id = String::new();
             }
             for folder in &self.folders {
                 if s(folder, "scope") != "showroom" {
@@ -2484,82 +2504,83 @@ impl App {
                 }
                 let path = index_controls::resolve_folder_path(&self.folders, &fid, &priority);
                 let label = if path.is_empty() { fid.clone() } else { path };
-                if ui.selectable_label(publish.folder_id == fid, label).clicked() {
-                    publish.folder_id = fid;
+                if ui.selectable_label(submission.folder_id == fid, label).clicked() {
+                    submission.folder_id = fid;
                 }
             }
             ui.add_space(6.0);
             // ── How wide ──
-            ui.label("同时公开到组织");
-            ui.checkbox(
-                &mut publish.public,
-                "发布后立即向组织公开（否则仅来源分组与收到分享的人可见）",
-            );
-            if publish.public {
-                for (value, title, hint) in [
-                    ("org_public", "全公司", "公司全体成员可见，游客亦可浏览"),
-                    ("parent_org", "上级组织", "本人所在部门的上级节点及其子部门"),
-                    ("dept_sub", "本部门及子部门", "本人所在部门与下级部门"),
-                    ("dept", "仅本部门", "只给本人所在部门的直属成员"),
-                ] {
+            ui.label("公开范围");
+            ui.label("审批通过并落地后，条目按此范围公开。");
+            for (value, title, hint) in [
+                ("org_public", "全公司", "公司全体成员可见，游客亦可浏览"),
+                ("parent_org", "上级组织", "本人所在部门的上级节点及其子部门"),
+                ("dept_sub", "本部门及子部门", "本人所在部门与下级部门"),
+                ("dept", "仅本部门", "只给本人所在部门的直属成员"),
+            ] {
+                if ui
+                    .selectable_label(
+                        submission.scope == value,
+                        format!("{title} · {hint}"),
+                    )
+                    .clicked()
+                {
+                    submission.scope = value.to_string();
+                }
+            }
+            let groups: Vec<(String, String)> = self
+                .my_teams
+                .iter()
+                .map(|g| (s(g, "id"), s(g, "name")))
+                .filter(|(id, _)| !id.is_empty())
+                .collect();
+            if !groups.is_empty() {
+                ui.add_space(4.0);
+                ui.label("或指定群组");
+                for (gid, name) in &groups {
+                    let value = format!(
+                        "{}{}",
+                        qimu_core::store::SCOPE_GROUP_PREFIX,
+                        gid
+                    );
                     if ui
-                        .selectable_label(
-                            publish.scope == value,
-                            format!("{title} · {hint}"),
-                        )
+                        .selectable_label(submission.scope == value, name.as_str())
                         .clicked()
                     {
-                        publish.scope = value.to_string();
+                        submission.scope = value;
                     }
                 }
-                let groups: Vec<(String, String)> = self
-                    .my_teams
-                    .iter()
-                    .map(|g| (s(g, "id"), s(g, "name")))
-                    .filter(|(id, _)| !id.is_empty())
-                    .collect();
-                if !groups.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label("或指定群组");
-                    for (gid, name) in &groups {
-                        let value = format!(
-                            "{}{}",
-                            qimu_core::store::SCOPE_GROUP_PREFIX,
-                            gid
-                        );
-                        if ui
-                            .selectable_label(publish.scope == value, name.as_str())
-                            .clicked()
-                        {
-                            publish.scope = value;
-                        }
-                    }
-                }
-            } else {
-                ui.label("不公开：条目仍在演示厅，但只有来源内容分组内的成员与收到你分享的人看得到。");
             }
             ui.add_space(6.0);
-            // ── The note ──
-            ui.label("发布说明");
+            // ── The words ──
+            ui.label("投稿说明");
             ui.add(
-                egui::TextEdit::multiline(&mut publish.intro)
-                    .hint_text("本次发布说明")
+                egui::TextEdit::multiline(&mut submission.intro)
+                    .hint_text("落地条目的简介")
+                    .desired_width(320.0)
+                    .desired_rows(2),
+            );
+            ui.add_space(4.0);
+            ui.label("审核备注");
+            ui.add(
+                egui::TextEdit::multiline(&mut submission.note)
+                    .hint_text("给审核人的话（可选）")
                     .desired_width(320.0)
                     .desired_rows(2),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button("确认发布").clicked() {
-                    actions.push(CanonicalAction::ConfirmPublish);
+                if ui.button("确认投稿").clicked() {
+                    actions.push(CanonicalAction::ConfirmSubmission);
                 }
                 if ui.button("取消").clicked() {
-                    actions.push(CanonicalAction::CancelPublish);
+                    actions.push(CanonicalAction::CancelSubmission);
                     keep = false;
                 }
             });
         });
         if keep {
-            self.index.canonical_publish = Some(publish);
+            self.index.canonical_submission = Some(submission);
         }
         ui.add_space(6.0);
     }
@@ -3461,7 +3482,7 @@ impl App {
                 actions.push(CanonicalAction::PublishPins(open.clone()));
             }
             if btn_default(ui, "推送此提交到演示厅").clicked() {
-                actions.push(CanonicalAction::PushShowroom(Some(open.clone())));
+                actions.push(CanonicalAction::OpenSubmission(Some(open.clone())));
             }
         });
         ui.add_space(10.0);
@@ -3540,7 +3561,7 @@ impl App {
                 actions.push(CanonicalAction::PublishPins(head_commit_id.clone()));
             }
             if !head_commit_id.is_empty() && btn_default(ui, "推送到演示厅").clicked() {
-                actions.push(CanonicalAction::PushShowroom(None));
+                actions.push(CanonicalAction::OpenSubmission(None));
             }
             return;
         }
@@ -3554,7 +3575,7 @@ impl App {
                 actions.push(CanonicalAction::ClearPins);
             }
             if btn_default(ui, "推送到演示厅").clicked() {
-                actions.push(CanonicalAction::PushShowroom(Some(commit_id.clone())));
+                actions.push(CanonicalAction::OpenSubmission(Some(commit_id.clone())));
             }
         });
         ui.add_space(10.0);
@@ -3748,6 +3769,40 @@ impl App {
                 self.say(tr("本地库未打开，无法演示"));
             }
         }
+    }
+
+    /// Open the submission dialog for one index (line XM1):
+    /// the toolbar 投稿 seat's landing — the dialog is
+    /// face-level state on this face, so arming it here
+    /// opens it over the wall or the workspace alike. The
+    /// record read is the same list read the face's own
+    /// arming spends; the commit choice is the caller's
+    /// (the toolbar rides core's standing freeze choice:
+    /// pin board first, else the head).
+    pub(crate) fn canonical_open_submission(
+        &mut self,
+        index_id: &str,
+        commit_id: Option<String>,
+    ) {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let title = indexes
+            .iter()
+            .find(|ix| s(ix, "id") == index_id)
+            .map(|x| s(x, "name"))
+            .unwrap_or_default();
+        self.index.canonical_submission = Some(CanonicalSubmission {
+            index_id: index_id.to_string(),
+            title,
+            commit_id,
+            folder_id: String::new(),
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            intro: String::new(),
+            note: String::new(),
+        });
     }
 
     /// Arm the face's own index-management dialog on its
@@ -4419,65 +4474,113 @@ impl App {
                         Err(e) => self.msg = format!("清除钉板失败：{e}"),
                     }
                 }
-                CanonicalAction::PushShowroom(commit_id) => {
+                CanonicalAction::OpenSubmission(commit_id) => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
                     let title = indexes
                         .iter()
                         .find(|x| s(x, "id") == index_id)
                         .map(|x| s(x, "name"))
                         .unwrap_or_default();
-                    // Line SR3-c: the click opens the publish
-                    // panel instead of firing — where the item
-                    // files and how wide it publishes are the
-                    // publisher's choices, made at publish
-                    // time (ruling 2026-12-06 11:03). The
-                    // defaults mirror the legacy push dialog's
-                    // opening state (unfiled, public switch on,
-                    // widest tier), so a publisher who changes
-                    // nothing gets the historical push.
-                    self.index.canonical_publish = Some(CanonicalPublish {
+                    // Line XM1: the click opens the submission
+                    // dialog instead of firing — where the
+                    // landed item files and how wide it
+                    // publishes are the submitter's choices,
+                    // made at submission time. The defaults
+                    // mirror the retired publish panel's
+                    // opening state (unfiled, widest tier), so
+                    // a submitter who changes nothing gets the
+                    // historical audience.
+                    self.index.canonical_submission = Some(CanonicalSubmission {
                         index_id,
                         title,
                         commit_id,
                         folder_id: String::new(),
-                        public: true,
                         scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
                         intro: String::new(),
+                        note: String::new(),
                     });
                 }
-                CanonicalAction::ConfirmPublish => {
-                    let Some(publish) = self.index.canonical_publish.take() else { continue };
-                    let body = canonical_publish_body(&publish);
-                    match self.call_work("POST", "/v1/showroom", Some(body)) {
+                CanonicalAction::ConfirmSubmission => {
+                    let Some(submission) = self.index.canonical_submission.take() else { continue };
+                    // The review gates stand at the send, in
+                    // review.rs's posture: they speak through
+                    // msg and the dialog reopens with the
+                    // choices intact — nothing is half-sent.
+                    if !self.require_org_online("投稿") || !self.need_identity("投稿") {
+                        self.index.canonical_submission = Some(submission);
+                        continue;
+                    }
+                    // Build the package from the local library
+                    // (line XM0's core builder through the
+                    // LocalStore seat): every language group
+                    // of every resolved version, frozen at
+                    // the dialog's commit choice.
+                    let package = self.local.as_ref().map(|l| {
+                        l.build_module_index_submission_package(
+                            &submission.index_id,
+                            submission.commit_id.as_deref(),
+                        )
+                    });
+                    let (manifest, files) = match package {
+                        Some(Ok(p)) => p,
+                        Some(Err(e)) => {
+                            self.msg = format!("投稿组包失败：{e}");
+                            self.index.canonical_submission = Some(submission);
+                            continue;
+                        }
+                        None => {
+                            self.msg = "投稿失败：本地库未打开".to_string();
+                            self.index.canonical_submission = Some(submission);
+                            continue;
+                        }
+                    };
+                    let manifest = match serde_json::to_value(&manifest) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            self.msg = format!("投稿组包失败：{e}");
+                            self.index.canonical_submission = Some(submission);
+                            continue;
+                        }
+                    };
+                    let files = canonical_submission_files(&files);
+                    let body = canonical_submission_body(&submission, &manifest, &files);
+                    // The send is a remote call, deliberately
+                    // NOT call_work: local_dispatch holds no
+                    // submissions arm (verified at build time
+                    // — the path names no local route and is
+                    // no claimed write), so the package goes
+                    // straight to the server's submission door.
+                    match self.call("POST", "/v1/submissions", Some(body)) {
                         Ok(v) => {
                             // The answer's state names the gate
-                            // the item entered: a local submit
-                            // lands live in the library's own
-                            // showroom; an organization submit
-                            // waits at its scope's gate, and the
-                            // message says which — the publisher
-                            // must never read a queued item as
-                            // published.
+                            // the package entered: it waits at
+                            // its scope's gate, and the message
+                            // says which — the submitter must
+                            // never read a queued package as
+                            // landed.
                             self.msg = match s(&v, "state").as_str() {
-                                "pending_dept" => "已提交发布，等待部门审核".to_string(),
+                                "pending_dept" => "已投稿，等待部门审核".to_string(),
                                 "pending_admin" => {
-                                    "已提交发布，等待管理员发布".to_string()
+                                    "已投稿，等待管理员审核".to_string()
                                 }
-                                _ => "已推送到演示厅".to_string(),
+                                _ => "已投稿".to_string(),
                             };
                         }
                         Err(e) => {
-                            // The panel reopens with the choices
+                            // The dialog reopens with the choices
                             // intact (the management dialog's
                             // failure discipline): the failure
-                            // speaks, nothing is half-pushed.
-                            self.msg = format!("推送到演示厅失败：{e}");
-                            self.index.canonical_publish = Some(publish);
+                            // speaks, nothing is half-submitted.
+                            // A standing pending package for the
+                            // same index is the server's own
+                            // refusal and surfaces verbatim.
+                            self.msg = format!("投稿失败：{e}");
+                            self.index.canonical_submission = Some(submission);
                         }
                     }
                 }
-                CanonicalAction::CancelPublish => {
-                    self.index.canonical_publish = None;
+                CanonicalAction::CancelSubmission => {
+                    self.index.canonical_submission = None;
                 }
                 CanonicalAction::Paste => {
                     self.canonical_service_paste();
@@ -5141,60 +5244,86 @@ mod tests {
         assert_eq!(note["note"], "改后的备注");
     }
 
-    fn publish_fixture() -> CanonicalPublish {
-        CanonicalPublish {
+    fn submission_fixture() -> CanonicalSubmission {
+        CanonicalSubmission {
             index_id: "midx-1".to_string(),
             title: "演示索引".to_string(),
             commit_id: None,
             folder_id: String::new(),
-            public: true,
             scope: "org_public".to_string(),
             intro: String::new(),
+            note: String::new(),
         }
     }
 
     #[test]
-    fn publish_body_freezes_the_panels_choices() {
-        // Line SR3-c (ruling 2026-12-06 11:03): the scope is
-        // chosen at publish time and rides the push — the
-        // panel's tier passes through verbatim, the named
-        // commit and folder ride when set, and absent
-        // optionals stay absent (the entry's own defaults:
-        // head commit, unfiled, no intro).
-        let mut publish = publish_fixture();
-        publish.scope = "dept".to_string();
-        publish.commit_id = Some("mc-1".to_string());
-        publish.folder_id = "sf-1".to_string();
-        publish.intro = "  本次发布说明  ".to_string();
-        let body = canonical_publish_body(&publish);
+    fn submission_body_carries_the_dialogs_choices() {
+        // Line XM1 (publish retired, ruling 2026-12-07
+        // 03:29): the scope is chosen at submission time and
+        // rides the package — the dialog's tier passes
+        // through verbatim, the folder, intro and note ride
+        // when set, the manifest and files ride untouched,
+        // and absent optionals stay absent (the landing's
+        // own defaults: unfiled, no intro, no note).
+        let manifest = json!({ "format": 2 });
+        let files = json!({ "h-1": "AQID" });
+        let mut submission = submission_fixture();
+        submission.scope = "dept".to_string();
+        submission.folder_id = "sf-1".to_string();
+        submission.intro = "  落地条目简介  ".to_string();
+        submission.note = "  请审核  ".to_string();
+        let body = canonical_submission_body(&submission, &manifest, &files);
         assert_eq!(body["title"], "演示索引");
-        assert_eq!(body["canon_index_id"], "midx-1");
-        assert_eq!(body["canon_commit_id"], "mc-1");
+        assert_eq!(body["source_index_id"], "midx-1");
         assert_eq!(body["folder_id"], "sf-1");
         assert_eq!(body["scope"], "dept");
-        assert_eq!(body["intro"], "本次发布说明");
+        assert_eq!(body["intro"], "落地条目简介");
+        assert_eq!(body["note"], "请审核");
+        assert_eq!(body["manifest"], manifest);
+        assert_eq!(body["files"], files);
 
-        let bare = canonical_publish_body(&publish_fixture());
+        let bare = canonical_submission_body(&submission_fixture(), &manifest, &files);
         assert_eq!(bare["scope"], "org_public");
-        assert!(bare.get("canon_commit_id").is_none());
         assert!(bare.get("folder_id").is_none());
         assert!(bare.get("intro").is_none());
+        assert!(bare.get("note").is_none());
     }
 
     #[test]
-    fn publish_body_switch_off_is_the_private_tier() {
-        // The legacy push dialog's exact mapping: the
-        // 「同时公开到组织」 switch off publishes at `private`
-        // whatever tier stands picked behind it — the tier
-        // choice is inert until the switch is on.
-        let mut publish = publish_fixture();
-        publish.public = false;
-        publish.scope = "dept_sub".to_string();
-        assert_eq!(canonical_publish_body(&publish)["scope"], "private");
-        // A group tier passes through untouched when public.
-        publish.public = true;
-        publish.scope = "group:g-7".to_string();
-        assert_eq!(canonical_publish_body(&publish)["scope"], "group:g-7");
+    fn submission_body_never_rewrites_the_scope() {
+        // The retired publish mapping froze the tier to
+        // `private` while its switch stood off; the
+        // submission dialog has no switch and no private
+        // tier — every tier the dialog can name, group tiers
+        // included, reaches the server exactly as picked.
+        let manifest = json!({ "format": 2 });
+        let files = json!({});
+        let mut submission = submission_fixture();
+        submission.scope = "dept_sub".to_string();
+        assert_eq!(
+            canonical_submission_body(&submission, &manifest, &files)["scope"],
+            "dept_sub"
+        );
+        submission.scope = "group:g-7".to_string();
+        assert_eq!(
+            canonical_submission_body(&submission, &manifest, &files)["scope"],
+            "group:g-7"
+        );
+    }
+
+    #[test]
+    fn submission_files_are_hash_to_base64() {
+        // create_submission's exact-coverage check reads the
+        // file set as a hash → base64 map: the keys are the
+        // package's content hashes and the values the page
+        // bytes, base64-encoded ([1,2,3] → "AQID").
+        let files = canonical_submission_files(&[
+            ("h-1".to_string(), vec![1, 2, 3]),
+            ("h-2".to_string(), Vec::new()),
+        ]);
+        assert_eq!(files["h-1"], "AQID");
+        assert_eq!(files["h-2"], "");
+        assert_eq!(files.as_object().map(|m| m.len()), Some(2));
     }
 
     #[test]
