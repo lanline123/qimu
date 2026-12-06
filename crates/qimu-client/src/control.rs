@@ -404,6 +404,7 @@ impl App {
             Page::Settings => "settings",
             Page::Messages => "messages",
             Page::Media => "media",
+            Page::Search => "search",
         };
         let detail = match self.page {
             Page::Index => self

@@ -291,6 +291,11 @@ enum Page {
     /// 媒体压缩（#107）：由设置 92.10 的入口按钮跳入的独立
     /// 工具页，不进工具栏模块列（同 Messages 的挂法）。
     Media,
+    /// 搜索结果（用户裁定 2026-12-07，线 WF）：工具栏搜索
+    /// 的结果页，与其他内容页同级——不进工具栏模块列
+    /// （同 Messages/Media 的挂法），从来处页进入，底栏
+    /// 返回回到来处。
+    Search,
 }
 
 /// === Drill-down navigation stack (PageHost, prototype A9) =======
@@ -2111,6 +2116,7 @@ impl App {
             Page::Settings => ("92", "page"),
             Page::Messages => ("93", "page"),
             Page::Media => ("107", "page"),
+            Page::Search => ("94", "page"),
         }
     }
 }

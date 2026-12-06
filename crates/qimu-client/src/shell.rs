@@ -24,6 +24,7 @@ impl Page {
             Self::Settings => "设置",
             Self::Messages => "消息中心",
             Self::Media => "媒体压缩",
+            Self::Search => "搜索结果",
         }
     }
 
@@ -38,6 +39,7 @@ impl Page {
             Self::Settings => ChromeIcon::Settings,
             Self::Messages => ChromeIcon::Bell,
             Self::Media => ChromeIcon::Thumbs,
+            Self::Search => ChromeIcon::Eye,
         }
     }
 }
@@ -167,6 +169,7 @@ impl App {
                         Page::Settings => self.st_main_body(ui),
                         Page::Messages => self.page_messages(ui),
                         Page::Media => self.media_body(ui),
+                        Page::Search => self.search_body(ui),
                     }
                 });
                 // Toolbar divider, central segment (plan B,
@@ -428,11 +431,6 @@ impl App {
             id.dialog("428", "登录");
         } else if self.about_open {
             id.dialog("429", "关于启幕");
-        } else if self.workspace_controls.search_open {
-            // The search-results window floats above the page;
-            // a client-only window with its own number, and
-            // the path stays the page's own.
-            id.dialog("430", "搜索结果");
         } else if self.msg_clear_open {
             id.dialog("431", "清除消息");
         } else if self.folder_sync_open {
@@ -838,6 +836,13 @@ impl App {
                     "媒体压缩".into(),
                     vec!["设置".into(), "媒体压缩".into()],
                 )
+            }
+            Page::Search => {
+                // 搜索结果 94 (user ruling 2026-12-07, line
+                // WF): the toolbar search's results page takes
+                // the next free slot in the 90 segment, after
+                // 消息中心 93.
+                PageIdentity::new(Some("94"), "搜索结果".into(), vec!["搜索结果".into()])
             }
         }
     }

@@ -87,7 +87,7 @@ pub(super) fn query_component(input: &str) -> String {
 /// item 23): the search's hits are the canonical model's
 /// own objects — a module, an index, or a page entity.
 /// The legacy hit kinds (old index / unit / deck) retired
-/// from this window with the old-format retirement: the
+/// from this search with the old-format retirement: the
 /// old store's objects no longer surface here.
 #[derive(Clone)]
 enum SearchTarget {
@@ -115,7 +115,7 @@ impl SearchTarget {
 }
 
 /// One canonical search hit, in the shape the results
-/// window's standard cards consume: the card's title, its
+/// page's standard cards consume: the card's title, its
 /// secondary line, the version whose first page paints
 /// its cover (empty = the placeholder ground), and the
 /// language it presents in.
@@ -137,7 +137,13 @@ struct WorkspaceMessage {
 pub(super) struct WorkspaceControls {
     search_text: String,
     focus_search: bool,
-    pub(super) search_open: bool,
+    /// The page the current search was run from (line WF):
+    /// the results are a content page of their own, and the
+    /// deck bar's back returns to this page. Recorded on
+    /// every search run that starts off the results page; a
+    /// re-run from the results page itself keeps the first
+    /// origin.
+    pub(super) search_from: Option<Page>,
     search_hits: Vec<SearchHit>,
     search_selected: Option<usize>,
     search_error: Option<String>,
@@ -669,22 +675,21 @@ impl App {
     fn run_workspace_search(&mut self) {
         let query = self.workspace_controls.search_text.trim();
         if query.is_empty() {
-            self.workspace_controls.search_open = false;
             return;
         }
         // The canonical search (line VL, VG item 23): this
-        // window reads the local canonical library only —
+        // search reads the local canonical library only —
         // modules, indexes and page entities as first-class
         // hits, computed by the local face's
         // /v1/module-search arm (core `search_module_model`).
-        // The legacy funnel is retired from this window:
+        // The legacy funnel is retired from this search:
         // the in-memory scans of the old index / showroom /
         // unit lists and both /v1/search calls (the local
         // old-store full-text and the F7 organization merge)
         // are gone, so old Deck/Unit hits no longer surface.
         // Canonical content is local by ruling (G3), so
         // with no local library open there is nothing to
-        // search and the window simply reports no matches;
+        // search and the results page simply reports no matches;
         // the server carries no canonical search branch yet
         // (a named gap — line VL report). The presentation
         // language rides along only to resolve module
@@ -727,7 +732,19 @@ impl App {
         }
         self.workspace_controls.search_hits = hits;
         self.workspace_controls.search_selected = None;
-        self.workspace_controls.search_open = true;
+        // The results land on a content page of their own
+        // (user ruling 2026-12-07, line WF): the central
+        // panel switches to the results page, at the same
+        // level as every other content page — the floating
+        // results window is retired. The origin page is
+        // recorded for the deck bar's back; the assignment
+        // is direct, the deep-jump form, so the origin
+        // page's own state is never touched and returning
+        // restores it exactly as left.
+        if self.page != Page::Search {
+            self.workspace_controls.search_from = Some(self.page);
+        }
+        self.page = Page::Search;
     }
 
     pub(super) fn workspace_control_windows(&mut self, ctx: &egui::Context) {
@@ -845,135 +862,186 @@ impl App {
                 }
             }
         }
-        if self.workspace_controls.search_open {
-            // The results are standard cards (line VL): the
-            // card component's one gesture reading applies —
-            // a single click selects, a double click drills
-            // (user ruling 2026-12-06 21:42). The hits are
-            // cloned out of the controls state so the cards
-            // can render through App (cover textures) while
-            // the window's state is written back afterwards.
-            let hits = self.workspace_controls.search_hits.clone();
-            let error = self.workspace_controls.search_error.clone();
-            let mut open = true;
-            let mut selected = self.workspace_controls.search_selected;
-            let mut drill: Option<SearchTarget> = None;
-            egui::Window::new(tr("搜索结果"))
-                .id(egui::Id::unique("workspace-search-results"))
-                .open(&mut open)
-                .default_pos(egui::pos2(210.0, 102.0))
-                .default_width(430.0)
-                .show(ctx, |ui| {
-                    if let Some(error) = &error {
-                        ui.label(format!("{} · {error}", tr("搜索失败")));
-                    }
-                    if hits.is_empty() {
-                        ui.label(tr("没有匹配结果"));
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(392.0)
-                        // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            let card_w = ui.available_width();
-                            for (position, hit) in hits.iter().enumerate() {
-                                let resp = self.std_card(
-                                    ui,
-                                    StdCard {
-                                        width: card_w,
-                                        min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
-                                        title: &hit.title,
-                                        cover: &hit.cover_version_id,
-                                        cover_page: 0,
-                                        selected: selected == Some(position),
-                                        scope: None,
-                                        variant: CardVariant::Normal,
-                                    },
-                                    |_app, ui| {
-                                        if !hit.detail.is_empty() {
-                                            ui.label(
-                                                egui::RichText::new(&hit.detail)
-                                                    .size(11.5)
-                                                    .color(palette_color(TEXT_WEAK)),
-                                            );
-                                        }
-                                        let tags = CardTags {
-                                            language: hit.language.clone(),
-                                            ..Default::default()
-                                        };
-                                        card_tag_row(ui, &tags, |ui| {
-                                            chip(
-                                                ui,
-                                                tr(hit.target.caption()),
-                                                ACCENT,
-                                                CHIP_BLUE_BG,
-                                            );
-                                        });
-                                    },
-                                );
-                                let signals = std_card_signals(
-                                    ui,
-                                    resp.response.rect,
-                                    ui.scope_id().with(("search-hit", position)),
-                                    egui::Sense::click(),
-                                );
-                                if signals.open {
-                                    drill = Some(hit.target.clone());
-                                } else if signals.select {
-                                    selected = Some(position);
-                                }
-                                ui.add_space(10.0);
-                            }
-                        });
-                });
-            self.workspace_controls.search_open = open;
-            self.workspace_controls.search_selected = selected;
-            if let Some(target) = drill {
-                self.workspace_controls.search_open = false;
-                self.workspace_controls.search_selected = None;
-                match target {
-                    SearchTarget::Module(id) => {
-                        self.navigate_to(Page::Content);
-                        self.close_unit_detail();
-                        self.open_unit_detail(&id);
-                    }
-                    SearchTarget::Index(id) => {
-                        // Land on the canonical index face with
-                        // the hit open (the importing jump's
-                        // reset set, applied inline: this is a
-                        // jump, not a pick from the wall).
-                        self.page = Page::Index;
-                        self.index.canonical_selected_id = Some(id);
-                        self.index.canonical_history = None;
-                        self.index.canonical_pins_open = false;
-                        self.index.canonical_pick_open = false;
-                        self.index.canonical_replace_for = None;
-                        self.index.canonical_version_for = None;
-                        self.page_ref.target.leave_workspace();
-                    }
-                    SearchTarget::Page {
-                        module_id,
-                        version_id,
-                    } => {
-                        self.navigate_to(Page::Content);
-                        self.close_unit_detail();
-                        self.open_unit_detail(&module_id);
-                        // Land the fresh frame on the hit's
-                        // version: seed the selection on the
-                        // opened snapshot, then reload through
-                        // the standing keep path, whose session
-                        // carry-over keeps the selection and
-                        // loads that version's pages.
-                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                            if st.unit_id == module_id {
-                                if let Some(cu) = &mut st.canonical {
-                                    cu.selected_version = Some(version_id);
-                                }
-                            }
+    }
+
+    /// The search results page (user ruling 2026-12-07,
+    /// line WF): the toolbar search's hits as a content
+    /// page in the standard page form — the #30/#20 walls'
+    /// own frame (20px on every side), one group header
+    /// per hit kind, and the standard-card grid
+    /// (showroom_columns at the 280 minimum, the walls'
+    /// 12px spacing). The cards and their gesture reading
+    /// are line VL's, unchanged: a single click selects, a
+    /// double click drills. A failed search and an empty
+    /// result read on the page itself, in the walls' empty
+    /// form. The page carries no back link of its own —
+    /// the deck bar's back returns to the page the search
+    /// was run from (the back convergence, user ruling
+    /// 2026-12-06 17:50).
+    pub(super) fn search_body(&mut self, ui: &mut egui::Ui) {
+        // The hits are cloned out of the controls state so
+        // the cards can render through App (cover textures)
+        // while the page's selection is written back
+        // afterwards — the retired window's pattern, kept.
+        let hits = self.workspace_controls.search_hits.clone();
+        let error = self.workspace_controls.search_error.clone();
+        let mut selected = self.workspace_controls.search_selected;
+        let mut drill: Option<SearchTarget> = None;
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("workspace-search-results")
+                    // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if let Some(error) = &error {
+                            ui.label(format!("{} · {error}", tr("搜索失败")));
                         }
-                        self.reload_canonical_frame(&module_id);
+                        if hits.is_empty() {
+                            ui.label(
+                                egui::RichText::new(tr("没有匹配结果"))
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                        // One section per hit kind, in the
+                        // module / index / page order, under
+                        // the shared group header; a kind with
+                        // no hits shows no section.
+                        let groups: [(&str, fn(&SearchTarget) -> bool); 3] = [
+                            ("模块", |t| matches!(t, SearchTarget::Module(_))),
+                            ("索引", |t| matches!(t, SearchTarget::Index(_))),
+                            ("页面", |t| matches!(t, SearchTarget::Page { .. })),
+                        ];
+                        let mut first_section = true;
+                        for (name, is_kind) in groups {
+                            let positions: Vec<usize> = hits
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, hit)| is_kind(&hit.target))
+                                .map(|(position, _)| position)
+                                .collect();
+                            if positions.is_empty() {
+                                continue;
+                            }
+                            if !first_section {
+                                ui.add_space(8.0);
+                            }
+                            first_section = false;
+                            let label = tr(name);
+                            group_header(ui, &label, None, 0, |_| {});
+                            let prev_spacing = ui.spacing().item_spacing;
+                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                            let (columns, card_w) = showroom_columns(ui, 280.0);
+                            for row in positions.chunks(columns) {
+                                ui.horizontal_top(|ui| {
+                                    for &position in row {
+                                        let hit = &hits[position];
+                                        let resp = self.std_card(
+                                            ui,
+                                            StdCard {
+                                                width: card_w,
+                                                min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
+                                                title: &hit.title,
+                                                cover: &hit.cover_version_id,
+                                                cover_page: 0,
+                                                selected: selected == Some(position),
+                                                scope: None,
+                                                variant: CardVariant::Normal,
+                                            },
+                                            |_app, ui| {
+                                                if !hit.detail.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(&hit.detail)
+                                                            .size(11.5)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                    );
+                                                }
+                                                let tags = CardTags {
+                                                    language: hit.language.clone(),
+                                                    ..Default::default()
+                                                };
+                                                card_tag_row(ui, &tags, |ui| {
+                                                    chip(
+                                                        ui,
+                                                        tr(hit.target.caption()),
+                                                        ACCENT,
+                                                        CHIP_BLUE_BG,
+                                                    );
+                                                });
+                                            },
+                                        );
+                                        let signals = std_card_signals(
+                                            ui,
+                                            resp.response.rect,
+                                            ui.scope_id().with(("search-hit", position)),
+                                            egui::Sense::click(),
+                                        );
+                                        if signals.open {
+                                            drill = Some(hit.target.clone());
+                                        } else if signals.select {
+                                            selected = Some(position);
+                                        }
+                                    }
+                                });
+                            }
+                            ui.spacing_mut().item_spacing = prev_spacing;
+                        }
+                    });
+            });
+        self.workspace_controls.search_selected = selected;
+        if let Some(target) = drill {
+            self.workspace_controls.search_selected = None;
+            self.search_drill(target);
+        }
+    }
+
+    /// A search hit's drill landing (line VL's landings,
+    /// verbatim): a module opens its #31, an index opens
+    /// the #20 workspace on it, a page opens its anchor
+    /// module's #31 landed on the anchor version.
+    fn search_drill(&mut self, target: SearchTarget) {
+        match target {
+            SearchTarget::Module(id) => {
+                self.navigate_to(Page::Content);
+                self.close_unit_detail();
+                self.open_unit_detail(&id);
+            }
+            SearchTarget::Index(id) => {
+                // Land on the canonical index face with
+                // the hit open (the importing jump's
+                // reset set, applied inline: this is a
+                // jump, not a pick from the wall).
+                self.page = Page::Index;
+                self.index.canonical_selected_id = Some(id);
+                self.index.canonical_history = None;
+                self.index.canonical_pins_open = false;
+                self.index.canonical_pick_open = false;
+                self.index.canonical_replace_for = None;
+                self.index.canonical_version_for = None;
+                self.page_ref.target.leave_workspace();
+            }
+            SearchTarget::Page {
+                module_id,
+                version_id,
+            } => {
+                self.navigate_to(Page::Content);
+                self.close_unit_detail();
+                self.open_unit_detail(&module_id);
+                // Land the fresh frame on the hit's
+                // version: seed the selection on the
+                // opened snapshot, then reload through
+                // the standing keep path, whose session
+                // carry-over keeps the selection and
+                // loads that version's pages.
+                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
+                    if st.unit_id == module_id {
+                        if let Some(cu) = &mut st.canonical {
+                            cu.selected_version = Some(version_id);
+                        }
                     }
                 }
+                self.reload_canonical_frame(&module_id);
             }
         }
     }

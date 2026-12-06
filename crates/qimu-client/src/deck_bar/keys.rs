@@ -201,6 +201,24 @@ impl App {
             // there, worded by its destination like the
             // other drill returns.
             Page::Media => Some("返回设置"),
+            // The search results page (user ruling
+            // 2026-12-07, line WF): a drill-in from the page
+            // the toolbar search was run on — back returns
+            // there, worded by its destination like the
+            // other drill returns. With no recorded origin
+            // the chain stops here, as at a first-level page.
+            Page::Search => match self.workspace_controls.search_from {
+                Some(Page::Home) => Some("返回主页"),
+                Some(Page::Showroom) => Some("返回演示厅"),
+                Some(Page::Products) => Some("返回产品"),
+                Some(Page::Content) => Some("返回模块"),
+                Some(Page::Index) => Some("返回索引"),
+                Some(Page::Trash) => Some("返回回收站"),
+                Some(Page::Settings) => Some("返回设置"),
+                Some(Page::Messages) => Some("返回消息中心"),
+                Some(Page::Media) => Some("返回媒体压缩"),
+                Some(Page::Search) | None => None,
+            },
         }
     }
 
@@ -437,6 +455,17 @@ impl App {
             // lands back on 高级功能与备份).
             Page::Media => {
                 self.navigate_to(Page::Settings);
+            }
+            // The search page's one back path: return to
+            // the page the search was run from, restored
+            // exactly as left — the deep-jump returns' form
+            // (the page assignment verbatim, no navigate_to
+            // reset; the search never touched the origin
+            // page's own state).
+            Page::Search => {
+                if let Some(from) = self.workspace_controls.search_from.take() {
+                    self.page = from;
+                }
             }
         }
     }
@@ -1069,10 +1098,11 @@ impl App {
     /// DeckInfo / Present; the rest are the
     /// App-level windows and modals drawn beside it, plus the
     /// index detail's pending more-action modal and the
-    /// toolbar popup menus. The search-results window is
-    /// deliberately NOT a shield: it is a persistent companion
-    /// the wall stays fully interactive under, so selecting a
-    /// card and pressing Delete keeps working while it floats.
+    /// toolbar popup menus. (The search results are a page
+    /// of their own since line WF, not a floating window;
+    /// the page carries no delete targets, so Delete there
+    /// is the bar's usual no-target no-op and needs no
+    /// shield entry here.)
     /// (This predicate also gates the deckbar Esc-as-back
     /// key, which is why the index face's delete confirmation
     /// registers here since line US made it a true modal:

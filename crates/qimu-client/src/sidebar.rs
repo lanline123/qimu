@@ -86,6 +86,9 @@ impl App {
                     // Media tool page: its sidebar is filters
                     // and totals only — no bottom action slot.
                     Page::Media => 0.0,
+                    // Search results page (line WF): no bottom
+                    // action slot either.
+                    Page::Search => 0.0,
                 };
                 if action_height > 0.0 {
                     egui::Panel::bottom("sidebar_actions")
@@ -129,6 +132,11 @@ impl App {
                                 Page::Settings => self.st_nav_body(ui),
                                 Page::Messages => self.msg_nav_body(ui),
                                 Page::Media => self.media_nav_body(ui),
+                                // The search page's rail body is
+                                // empty (line WF): its one control
+                                // is the toolbar search box it was
+                                // launched from.
+                                Page::Search => {}
                             }
                         });
                 });
