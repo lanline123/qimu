@@ -54,19 +54,89 @@ pub(crate) fn desc_line(desc: &str, max_chars: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// The light view's bind head names the target language
-/// (prototype .lb-bind-head: 英语）, not its code.
-/// i18n wiring boundary: only the preset system names
-/// below are UI text and go through `tr`; the fallback arm
-/// renders an unrecognized code (custom language names are
-/// their own code) as data, exactly as before.
+/// The site-wide language display name (user ruling
+/// 2026-12-07 01:16): a language wears its NAME, never
+/// its code, and the name is localized by the UI
+/// language — the Chinese UI reads 中文 / 英语 / 法语…,
+/// the English UI reads Chinese / English / French….
+/// This is the ONE helper every face calls for a painted
+/// language (the card tag rows, the #105 light view, the
+/// language menus); storage, resolution and the fallback
+/// chain keep carrying the code — only the painted name
+/// changes. The stored value is first derived to its
+/// code (`lang_code_of`: a stored NAME derives to its
+/// code, a regional tag reduces to its primary subtag),
+/// then the name table answers in the UI language. A
+/// code the table does not know falls back to the
+/// stored string itself: a custom language's name IS
+/// its own code, so it renders as its own name, and
+/// only a bare unknown code renders as the code itself.
 pub(crate) fn lang_display_name(code: &str) -> String {
-    match code {
-        "en" => tr("英语").to_string(),
-        "zh" => tr("中文").to_string(),
-        "ja" => tr("日语").to_string(),
-        "bi" => tr("双语").to_string(),
-        other => other.to_uppercase(),
+    let raw = code.trim();
+    let derived = lang_code_of(raw);
+    let lowered = derived.to_ascii_lowercase();
+    let primary = lowered
+        .split(|c| c == '-' || c == '_')
+        .next()
+        .unwrap_or_default();
+    // (中文名, English name) for each language code.
+    let names: Option<(&str, &str)> = match primary {
+        "zh" => Some(("中文", "Chinese")),
+        "en" => Some(("英语", "English")),
+        "ja" => Some(("日语", "Japanese")),
+        "fr" => Some(("法语", "French")),
+        "de" => Some(("德语", "German")),
+        "ko" => Some(("韩语", "Korean")),
+        "es" => Some(("西班牙语", "Spanish")),
+        "pt" => Some(("葡萄牙语", "Portuguese")),
+        "ru" => Some(("俄语", "Russian")),
+        "ar" => Some(("阿拉伯语", "Arabic")),
+        "vi" => Some(("越南语", "Vietnamese")),
+        "it" => Some(("意大利语", "Italian")),
+        "th" => Some(("泰语", "Thai")),
+        "id" => Some(("印度尼西亚语", "Indonesian")),
+        "ms" => Some(("马来语", "Malay")),
+        "nl" => Some(("荷兰语", "Dutch")),
+        "pl" => Some(("波兰语", "Polish")),
+        "tr" => Some(("土耳其语", "Turkish")),
+        "hi" => Some(("印地语", "Hindi")),
+        "uk" => Some(("乌克兰语", "Ukrainian")),
+        "sv" => Some(("瑞典语", "Swedish")),
+        "da" => Some(("丹麦语", "Danish")),
+        "fi" => Some(("芬兰语", "Finnish")),
+        "no" | "nb" => Some(("挪威语", "Norwegian")),
+        "el" => Some(("希腊语", "Greek")),
+        "cs" => Some(("捷克语", "Czech")),
+        "hu" => Some(("匈牙利语", "Hungarian")),
+        "ro" => Some(("罗马尼亚语", "Romanian")),
+        "fa" => Some(("波斯语", "Persian")),
+        "he" => Some(("希伯来语", "Hebrew")),
+        "ur" => Some(("乌尔都语", "Urdu")),
+        "bn" => Some(("孟加拉语", "Bengali")),
+        "ta" => Some(("泰米尔语", "Tamil")),
+        "te" => Some(("泰卢固语", "Telugu")),
+        "sw" => Some(("斯瓦希里语", "Swahili")),
+        "tl" => Some(("菲律宾语", "Filipino")),
+        "lo" => Some(("老挝语", "Lao")),
+        "km" => Some(("高棉语", "Khmer")),
+        "my" => Some(("缅甸语", "Burmese")),
+        "yue" => Some(("粤语", "Cantonese")),
+        "mn" => Some(("蒙古语", "Mongolian")),
+        "bo" => Some(("藏语", "Tibetan")),
+        "ug" => Some(("维吾尔语", "Uyghur")),
+        "kk" => Some(("哈萨克语", "Kazakh")),
+        "bi" => Some(("双语", "Bilingual")),
+        _ => None,
+    };
+    match names {
+        Some((zh_name, en_name)) => {
+            if ENGLISH_UI.get() {
+                en_name.to_string()
+            } else {
+                zh_name.to_string()
+            }
+        }
+        None => raw.to_string(),
     }
 }
 

@@ -2922,12 +2922,13 @@ impl App {
                                     lang == &cu.pages_language;
                                 let has_group =
                                     active_languages.contains(lang);
+                                let lang_name = lang_display_name(lang);
                                 let label = if is_current {
-                                    format!("{lang} · {}", tr("当前"))
+                                    format!("{lang_name} · {}", tr("当前"))
                                 } else if has_group {
-                                    lang.clone()
+                                    lang_name
                                 } else {
-                                    format!("{lang} · {}", tr("新建组"))
+                                    format!("{lang_name} · {}", tr("新建组"))
                                 };
                                 if ui
                                     .add_enabled(

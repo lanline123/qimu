@@ -310,7 +310,7 @@ impl App {
                 unit_name,
                 pos,
                 total,
-                cur_lang.to_uppercase()
+                lang_display_name(&cur_lang)
             )
         } else if unit_name.is_empty() {
             format!("{} / {}", pos, total)

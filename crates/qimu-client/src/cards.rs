@@ -225,11 +225,13 @@ pub(super) struct CardTags {
     /// the #30 wall: the cover stands on the draft cover,
     /// or the module holds drafts with no formal at all).
     pub draft: bool,
-    /// 语言: the presented language's label, spelled as
-    /// the face's data already spells it (the wall
-    /// resolutions carry the language code, and the old
-    /// summary line printed it raw — the chip carries the
-    /// same string; only the form changes).
+    /// 语言: the presented language, carried as the
+    /// language CODE the face's data already carries
+    /// (the wall resolutions carry the code). The chip
+    /// never paints the code: `card_tags` renders it
+    /// through `lang_display_name`, the site-wide name
+    /// helper (user ruling 2026-12-07 01:16 — a language
+    /// wears its name, localized by the UI language).
     pub language: String,
     /// 页数: the presented page count; drawn only when
     /// > 0, as the row has always drawn it.
@@ -292,7 +294,12 @@ pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
     }
     if !tags.lang_pages.is_empty() {
         for (lang, count) in &tags.lang_pages {
-            chip(ui, lang, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+            chip(
+                ui,
+                &lang_display_name(lang),
+                palette_color(CHIP_GRAY_FG),
+                CHIP_GRAY_BG,
+            );
             if tags.show_pages {
                 if let Some(n) = count {
                     chip(
@@ -308,7 +315,7 @@ pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
         if !tags.language.is_empty() {
             chip(
                 ui,
-                &tags.language,
+                &lang_display_name(&tags.language),
                 palette_color(CHIP_GRAY_FG),
                 CHIP_GRAY_BG,
             );
