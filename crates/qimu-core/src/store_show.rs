@@ -447,40 +447,8 @@ impl Store {
         })
     }
 
-    /// Record a review decision (approval queue): the new state plus
-    /// who decided, when, and the note (the rejection reason, which
-    /// the prototype requires to travel back to the submitter).
-    pub fn review_showroom(
-        &self,
-        id: &str,
-        state: &str,
-        note: &str,
-        reviewed_by: &str,
-    ) -> SResult<()> {
-        // Showroom state is a closed vocabulary (audit L2);
-        // the two-gate chain's pending states belong to it
-        // (relay-model DESIGN §2.3).
-        if !matches!(
-            state,
-            "pending_dept" | "pending_admin" | "live" | "rejected"
-        ) {
-            return Err(format!("未知的演示状态：{state}"));
-        }
-        let n = self
-            .conn
-            .execute(
-                "UPDATE showroom SET state=?2, review_note=?3, reviewed_by=?4, reviewed_ms=?5 WHERE id=?1",
-                params![id, state, note, reviewed_by, now_ms()],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("演示条目不存在".into());
-        }
-        Ok(())
-    }
-
     pub fn set_showroom_state(&self, id: &str, state: &str) -> SResult<()> {
-        // Same closed vocabulary as review_showroom (audit L2).
+        // The showroom state vocabulary is closed (audit L2).
         if !matches!(
             state,
             "pending_dept" | "pending_admin" | "live" | "rejected"

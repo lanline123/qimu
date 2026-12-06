@@ -20,7 +20,6 @@ pub(super) enum Change {
     IndexMeta,
     OrgTree,
     ShowroomLive,
-    ShowroomPending,
     ReviewQueue,
     MySubmissions,
     Inbox,
@@ -43,7 +42,6 @@ pub(super) const D_INDEXES: u32 = 1 << 3;
 pub(super) const D_INDEX_META: u32 = 1 << 4;
 pub(super) const D_ORG_TREE: u32 = 1 << 5;
 pub(super) const D_SHOWROOM_LIVE: u32 = 1 << 6;
-pub(super) const D_SHOWROOM_PENDING: u32 = 1 << 7;
 pub(super) const D_REVIEW_QUEUE: u32 = 1 << 8;
 pub(super) const D_MY_SUBMISSIONS: u32 = 1 << 9;
 pub(super) const D_INBOX: u32 = 1 << 11;
@@ -56,7 +54,6 @@ pub(super) const D_TRASH: u32 = 1 << 17;
 pub(super) const D_LOCAL_BITS: u32 = D_FOLDERS | D_GROUPS | D_UNITS | D_INDEXES;
 pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
     | D_SHOWROOM_LIVE
-    | D_SHOWROOM_PENDING
     | D_REVIEW_QUEUE
     | D_MY_SUBMISSIONS
     | D_INBOX
@@ -91,7 +88,6 @@ impl DirtySet {
             Change::IndexMeta => self.bits |= D_INDEX_META,
             Change::OrgTree => self.bits |= D_ORG_TREE,
             Change::ShowroomLive => self.bits |= D_SHOWROOM_LIVE,
-            Change::ShowroomPending => self.bits |= D_SHOWROOM_PENDING,
             Change::ReviewQueue => self.bits |= D_REVIEW_QUEUE,
             Change::MySubmissions => self.bits |= D_MY_SUBMISSIONS,
             Change::Inbox => self.bits |= D_INBOX,
@@ -886,10 +882,9 @@ impl App {
         // without any user action; an answered call (even a
         // business error) clears the latch and the sweep runs
         // whole again.
-        let rest_slices: [fn(&mut App); 12] = [
+        let rest_slices: [fn(&mut App); 11] = [
             App::reread_org_tree,
             App::reread_showroom_live,
-            App::reread_showroom_pending,
             App::reread_review_queue,
             App::reread_my_submissions,
             App::reread_cache_policy,
@@ -1014,39 +1009,6 @@ impl App {
         // inheriting the blanks.
         self.index_covers.retain(|_, c| !c.vid.is_empty());
         self.submit_showroom_covers();
-    }
-
-    /// The O3 slice: the pending-review showroom wall.
-    pub(super) fn reread_showroom_pending(&mut self) {
-        self.submit_sweep_get(
-            RemoteKind::SweepShowroomPending,
-            "sweep:showroom-pending",
-            self.showroom_list_url("pending"),
-            0,
-        );
-    }
-
-    /// The showroom list doors' language presentation
-    /// parameters (wall language-follow fix point 3): the
-    /// global content-language preference head rides as
-    /// both the presentation language (`lang`) and its
-    /// fallback pick (`top`) — the same parameter pair the
-    /// snapshot door takes, and the same list the detail
-    /// faces read their priority from. No configured
-    /// language list → no parameters → the raw pinned rows,
-    /// exactly as before. A server that predates the
-    /// parameters ignores them and answers raw rows.
-    fn showroom_list_url(&self, state: &str) -> String {
-        let head = self.pref_lang();
-        if head.is_empty() {
-            format!("/v1/showroom?state={state}")
-        } else {
-            format!(
-                "/v1/showroom?state={state}&lang={}&top={}",
-                query_component(&head),
-                query_component(&head)
-            )
-        }
     }
 
     /// The O4 slice: the submission approval queue.
@@ -1370,7 +1332,6 @@ impl App {
         self.reread_org_tree();
         self.reread_showroom_live();
         self.sweep_chain("sweep:indexes", SWEEP_CHAIN_INDEX_META);
-        self.reread_showroom_pending();
         self.reread_review_queue();
         self.reread_my_submissions();
         self.reread_cache_policy();
@@ -1648,15 +1609,6 @@ impl App {
                     self.backfill_showroom_from_cache();
                 }
             },
-            RemoteKind::SweepShowroomPending => {
-                if let Ok(v) = outcome {
-                    self.showroom_pending = v
-                        .get("items")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                }
-            }
             RemoteKind::SweepReviewQueue => {
                 if let Ok(v) = outcome {
                     self.submissions_pending = v
@@ -2022,10 +1974,9 @@ impl App {
         // GET keeps the old value and still clears the bit — the
         // legacy sweep's semantics; the next related event
         // re-reads.
-        let org_order: [(u32, &str, fn(&mut App)); 11] = [
+        let org_order: [(u32, &str, fn(&mut App)); 10] = [
             (D_SHOWROOM_LIVE, "O2", App::reread_showroom_live),
             (D_ORG_TREE, "O1", App::reread_org_tree),
-            (D_SHOWROOM_PENDING, "O3", App::reread_showroom_pending),
             (D_REVIEW_QUEUE, "O4", App::reread_review_queue),
             (D_MY_SUBMISSIONS, "O5", App::reread_my_submissions),
             (D_INBOX, "O7", App::reread_inbox),

@@ -34,7 +34,6 @@ pub(super) fn canon_policy_is_latest(policy_json: &str) -> bool {
 /// into another item's decision).
 pub(super) enum ReviewFrame {
     Queue(ReviewQueueState),
-    Detail(ReviewDetailState),
     /// F1: a P3 submission package's content preview. The
     /// manifest and page renders come from the staged package
     /// itself (GET /v1/submissions/:id/manifest + /files/:hash),
@@ -64,25 +63,9 @@ pub(super) struct ReviewQueueState {
     /// signal made visible — the card wears the accent
     /// outline, and a double click opens its detail, the
     /// site-wide card caliber. Keyed "sub:<id>" /
-    /// "item:<id>" / "rec:<id>" so the queue's three card
-    /// sets never collide on one id.
+    /// "rec:<id>" so the queue's two card sets never
+    /// collide on one id.
     pub(super) selected: Option<String>,
-}
-
-pub(super) struct ReviewDetailState {
-    pub(super) item_id: String,
-    pub(super) reject_open: bool,
-    pub(super) reject_text: String,
-    /// Whether this frame's one content load has run.
-    pub(super) content_loaded: bool,
-    /// Canonical presentation rows (line SR3-c): built once
-    /// per detail frame from the item's `canon_entries`.
-    /// A legacy-anchored item carries no canonical entries
-    /// and loads as an empty row set (line VK): the approval
-    /// face reads canonical content only — its old index
-    /// source read is retired with the old-format stock.
-    /// None only before the frame's load has run.
-    pub(super) canon_rows: Option<Vec<Value>>,
 }
 
 pub(super) struct ReviewState {
@@ -103,7 +86,7 @@ pub(super) struct ReviewState {
     pub(super) jump_source: Option<Page>,
     /// Each review card's frame rect from the previous
     /// render (line XF), keyed by the card's queue key
-    /// ("sub:…" / "item:…" / "rec:…") or "mine:<id>" for
+    /// ("sub:…" / "rec:…") or "mine:<id>" for
     /// the my-submissions cards. The standard card's
     /// gesture signals are read over the WHOLE card, and
     /// that read must be allocated before the card's own
@@ -145,7 +128,6 @@ impl ReviewState {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReviewAfter {
     None,
-    PopDetail,
     PopSubmission,
     ClearSubReject,
 }
@@ -160,110 +142,29 @@ pub(super) enum ReviewAfter {
 /// drain's door).
 pub(super) struct ReviewWriteCtx {
     pub(super) target_id: String,
-    /// Submission-family writes (a submission's review, a
-    /// submission's withdrawal) share the `submission:{id}`
-    /// lane; showroom decisions ride `showroom-item:{id}`.
-    pub(super) submission: bool,
     pub(super) started: std::time::Instant,
     /// The success line, word for word as the synchronous
-    /// seat spoke it. None for the silent wall act, whose
-    /// synchronous seat discarded the result entirely.
+    /// seat spoke it.
     pub(super) ok_text: Option<String>,
     /// Failure-line prefix: `审批失败：` for the acts,
     /// `撤回失败：` for the withdrawal.
     pub(super) err_prefix: &'static str,
     pub(super) after: ReviewAfter,
-    /// The showroom wall's one-click approve: its
-    /// synchronous seat ignored the outcome and refreshed
-    /// unconditionally — the landing does exactly that and
-    /// nothing else.
-    pub(super) silent: bool,
     /// The acts invalidate the handled-records snapshot on
     /// success; the withdrawal never did.
     pub(super) records: bool,
 }
 
 impl App {
-    /// The review detail's canonical presentation rows
-    /// (line SR3-c): one row per entry of a canon-anchored
-    /// item's `canon_entries` — the set the list read
-    /// resolved through the unified chain, the #20.1.3
-    /// published face's own read — enriched with the
-    /// version's own facts (its module's name, its number)
-    /// and its landed language's page titles, read through
-    /// the same per-version doors the canonical faces read
-    /// (`/v1/module-versions/{id}` and its pages list). An
-    /// approval publishes exactly the set these rows show.
-    /// A version door that does not answer leaves the row
-    /// standing on the entry's own facts (policy, language)
-    /// with an empty number and no pages — the entry set
-    /// itself never depends on the enrichment.
-    pub(super) fn review_canon_rows(&self, item: &Value) -> Vec<Value> {
-        let entries = item["canon_entries"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut rows = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let version_id = s(entry, "version_id");
-            let language = s(entry, "language");
-            let detail = self
-                .call_work(
-                    "GET",
-                    &format!("/v1/module-versions/{version_id}"),
-                    None,
-                )
-                .ok();
-            let module_name = detail
-                .as_ref()
-                .and_then(|d| d.get("module"))
-                .map(|m| s(m, "name"))
-                .unwrap_or_default();
-            let number = detail
-                .as_ref()
-                .and_then(|d| d.get("version"))
-                .map(|v| s(v, "number"))
-                .unwrap_or_default();
-            let pages = self
-                .call_work(
-                    "GET",
-                    &format!(
-                        "/v1/module-versions/{version_id}/pages?language={language}"
-                    ),
-                    None,
-                )
-                .ok();
-            let page_list = pages
-                .as_ref()
-                .and_then(|p| p.get("pages").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
-            rows.push(json!({
-                "module_name": module_name,
-                "version_id": version_id,
-                "number": number,
-                "language": language,
-                "is_latest": canon_policy_is_latest(&s(entry, "policy_json")),
-                "page_count": page_list.len(),
-                "page_titles": page_list
-                    .iter()
-                    .take(3)
-                    .map(|pg| s(pg, "title"))
-                    .collect::<Vec<_>>(),
-            }));
-        }
-        rows
-    }
-
     /// Whether a review-family write for this target is in
     /// flight (or queued on its lane): while one is, a
     /// second decision for the same target is refused at
     /// the act — its premise (the standing pending row)
     /// settles with the first landing, which speaks for
     /// both. The overdue bound is the standing 150 s rule.
-    fn review_write_in_flight(&self, submission: bool, target_id: &str) -> bool {
+    fn review_write_in_flight(&self, target_id: &str) -> bool {
         self.review_write_ctx.values().any(|c| {
-            c.submission == submission
-                && c.target_id == target_id
+            c.target_id == target_id
                 && c.started.elapsed() < std::time::Duration::from_secs(150)
         })
     }
@@ -282,11 +183,7 @@ impl App {
         body: Option<Value>,
         ctx: ReviewWriteCtx,
     ) {
-        let lane = if ctx.submission {
-            format!("submission:{}", ctx.target_id)
-        } else {
-            format!("showroom-item:{}", ctx.target_id)
-        };
+        let lane = format!("submission:{}", ctx.target_id);
         match self.remote_submit_rest(kind, &lane, method, path, body, None) {
             SubmitResult::Flight(token) => {
                 self.review_write_ctx.insert(token, ctx);
@@ -313,10 +210,6 @@ impl App {
         // reset under the flight (its landing is void by the
         // generation check's own rule); nothing lands.
         let Some(ctx) = ctx else { return };
-        if ctx.silent {
-            self.refresh_all();
-            return;
-        }
         match outcome {
             Ok(_) => {
                 if let Some(text) = &ctx.ok_text {
@@ -328,13 +221,6 @@ impl App {
                 self.refresh_all();
                 match ctx.after {
                     ReviewAfter::None => {}
-                    ReviewAfter::PopDetail => {
-                        if matches!(self.review.stack.top(),
-                            ReviewFrame::Detail(d) if d.item_id == ctx.target_id)
-                        {
-                            self.review.stack.pop();
-                        }
-                    }
                     ReviewAfter::PopSubmission => {
                         if matches!(self.review.stack.top(),
                             ReviewFrame::Submission(d) if d.sub_id == ctx.target_id)
@@ -359,88 +245,13 @@ impl App {
         }
     }
 
-    /// One review decision against the server's manual approval
-    /// flow. Rejection requires a reason (server-enforced).
-    /// Async P2-C: the gates stay on this seat and speak as
-    /// before; the POST rides the TM and its verdict lands
-    /// in `on_review_write_landed`.
-    pub(super) fn review_act(
-        &mut self,
-        item_id: &str,
-        state: &str,
-        note: &str,
-        after: ReviewAfter,
-    ) {
-        if !self.require_org_online("审批演示厅投稿") {
-            return;
-        }
-        if !self.need_identity("审批演示厅投稿") {
-            return;
-        }
-        if self.review_write_in_flight(false, item_id) {
-            return;
-        }
-        let mut body = json!({ "state": state });
-        if !note.is_empty() {
-            body["note"] = json!(note);
-        }
-        let ctx = ReviewWriteCtx {
-            target_id: item_id.to_string(),
-            submission: false,
-            started: std::time::Instant::now(),
-            ok_text: Some(if state == "live" {
-                "已通过".into()
-            } else {
-                "已驳回".into()
-            }),
-            err_prefix: "审批失败：",
-            after,
-            silent: false,
-            records: true,
-        };
-        self.review_write_submit(
-            RemoteKind::ReviewShowroomAct,
-            "POST",
-            format!("/v1/showroom/{item_id}/review"),
-            Some(body),
-            ctx,
-        );
-    }
-
-    /// The showroom wall's one-click approve (async P2-C):
-    /// the synchronous seat discarded the call's result and
-    /// refreshed unconditionally, with no gate beyond the
-    /// button's own identity check — the TM act keeps
-    /// exactly that shape (see `ReviewWriteCtx::silent`).
-    pub(super) fn review_act_silent(&mut self, item_id: &str) {
-        if self.review_write_in_flight(false, item_id) {
-            return;
-        }
-        let ctx = ReviewWriteCtx {
-            target_id: item_id.to_string(),
-            submission: false,
-            started: std::time::Instant::now(),
-            ok_text: None,
-            err_prefix: "",
-            after: ReviewAfter::None,
-            silent: true,
-            records: false,
-        };
-        self.review_write_submit(
-            RemoteKind::ReviewShowroomAct,
-            "POST",
-            format!("/v1/showroom/{item_id}/review"),
-            Some(json!({ "state": "live" })),
-            ctx,
-        );
-    }
-
     /// One review decision on a P3 submission. Approval runs the
     /// server-side landing transaction — the response only comes
     /// back once the content has actually landed (or rolled back,
     /// leaving the submission pending with the reason recorded).
     /// Rejection requires a reason (server-enforced, returned to
-    /// the submitter verbatim). Async P2-C: as `review_act`.
+    /// the submitter verbatim). Async P2-C: the decision rides
+    /// the TM like every review write.
     pub(super) fn review_submission_act(
         &mut self,
         sub_id: &str,
@@ -454,7 +265,7 @@ impl App {
         if !self.need_identity("审批演示厅投稿") {
             return;
         }
-        if self.review_write_in_flight(true, sub_id) {
+        if self.review_write_in_flight(sub_id) {
             return;
         }
         let mut body = json!({ "state": state });
@@ -463,7 +274,6 @@ impl App {
         }
         let ctx = ReviewWriteCtx {
             target_id: sub_id.to_string(),
-            submission: true,
             started: std::time::Instant::now(),
             ok_text: Some(if state == "live" {
                 "已通过并落地".into()
@@ -472,7 +282,6 @@ impl App {
             }),
             err_prefix: "审批失败：",
             after,
-            silent: false,
             records: true,
         };
         self.review_write_submit(
@@ -493,12 +302,10 @@ impl App {
     pub(super) fn submission_withdraw(&mut self, sub_id: &str) {
         let ctx = ReviewWriteCtx {
             target_id: sub_id.to_string(),
-            submission: true,
             started: std::time::Instant::now(),
             ok_text: Some("已撤回".into()),
             err_prefix: "撤回失败：",
             after: ReviewAfter::None,
-            silent: false,
             records: false,
         };
         self.review_write_submit(
@@ -891,10 +698,6 @@ impl App {
     }
 
     pub(super) fn review_queue_body(&mut self, ui: &mut egui::Ui) {
-        if matches!(self.review.stack.top(), ReviewFrame::Detail(_)) {
-            self.review_detail_body(ui);
-            return;
-        }
         if matches!(self.review.stack.top(), ReviewFrame::Submission(_)) {
             self.submission_detail_body(ui);
             return;
@@ -922,13 +725,10 @@ impl App {
             new_tab = Some(t);
         }
         ui.add_space(10.0);
-        let mut open_detail: Option<(String, bool)> = None;
-        let mut approve: Option<String> = None;
         // A queue card's select signal (line WS), written
         // back to the queue state after the render.
         let mut select_key: Option<String> = None;
         if tab == 0 {
-            let pending = self.showroom_pending.clone();
             let subs = self.submissions_pending.clone();
             let mut approve_sub: Option<String> = None;
             let mut open_sub: Option<String> = None;
@@ -1096,162 +896,13 @@ impl App {
                 }
                 ui.add_space(8.0);
             }
-            for item in &pending {
-                let iid = s(item, "id");
-                // The cover (line WU): a canon item covers
-                // from its presentation's first page, served
-                // by the server's presentation thumb channel
-                // — the anchor lives in the organization's
-                // store, so the module-version thumb chain
-                // this card used before could only ever
-                // answer the placeholder for org-hosted
-                // content (and the local leg only helped a
-                // reviewer whose own library held the item).
-                // A legacy-anchored item has no canonical
-                // cover: the approval face does not read the
-                // old index cover chain (line VK), so its card
-                // stands coverless and the placeholder renders
-                // its title.
-                let tex = if s(item, "canon_index_id").is_empty() {
-                    None
-                } else {
-                    self.presentation_thumb(&iid, 0)
-                };
-                let title = s(item, "title");
-                let src_name = self
-                    .indexes
-                    .iter()
-                    .find(|x| s(x, "id") == s(item, "source_index_id"))
-                    .map(|x| s(x, "name"))
-                    .unwrap_or_else(|| s(item, "source_index_id"));
-                let landing = format!(
-                    "{} {} · {} {}",
-                    tr("发布到"),
-                    self.showroom_folder_label(&s(item, "folder_id")),
-                    tr("公开范围"),
-                    self.scope_label(&s(item, "scope"))
-                );
-                let item_key = format!("item:{iid}");
-                // The whole-card gesture read (line XF),
-                // allocated BEFORE the card so the card's
-                // own buttons keep their own rects in the
-                // hit test; the rect is the previous
-                // frame's (ReviewState::card_rects).
-                let signals = self.review.card_rects.get(&item_key).map(|rect| {
-                    std_card_signals(
-                        ui,
-                        *rect,
-                        ui.id().with(("review_item_card", iid.as_str())),
-                        egui::Sense::click(),
-                    )
-                });
-                let resp = std_list_card(
-                    ui,
-                    queue_selected.as_deref() == Some(item_key.as_str()),
-                    |ui| {
-                    ui.horizontal(|ui| {
-                        slide_cover(ui, tex, tr("演示稿"), &title, "", 84.0);
-                        ui.label(
-                            egui::RichText::new(&title)
-                                .size(13.0)
-                                .color(palette_color(TEXT_MAIN)),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            ui.vertical(|ui| {
-                                if btn_primary(ui, tr("通过")).clicked() {
-                                    approve = Some(iid.clone());
-                                }
-                                if btn_danger(ui, tr("驳回…")).clicked() {
-                                    open_detail = Some((iid.clone(), true));
-                                }
-                                if btn_default(ui, tr("查看")).clicked() {
-                                    open_detail = Some((iid.clone(), false));
-                                }
-                            });
-                        });
-                    });
-                    // The standard card's tag row (line
-                    // WS): the state pill as a caller chip,
-                    // above the meta slot.
-                    card_tag_row(ui, &CardTags::default(), |ui| {
-                        match s(item, "state").as_str() {
-                            "pending_dept" => {
-                                badge(ui, tr("待部门审核"), BadgeTone::Warn)
-                            }
-                            "pending_admin" => badge(
-                                ui,
-                                tr("待管理员发布"),
-                                BadgeTone::Warn,
-                            ),
-                            _ => badge(ui, tr("待审"), BadgeTone::Warn),
-                        }
-                    });
-                    std_list_card_meta(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {} · {} · {} {}",
-                                tr("提交人"),
-                                s(item, "submitted_by"),
-                                fmt_time(i(item, "created_ms")),
-                                tr("来源索引"),
-                                src_name
-                            ))
-                            .size(11.0)
-                            .color(palette_color(TEXT_FAINT)),
-                        );
-                        ui.label(
-                            egui::RichText::new(&landing)
-                                .size(11.0)
-                                .color(palette_color(TEXT_FAINT)),
-                        );
-                    });
-                    },
-                );
-                // The standard card's gestures + the
-                // right-click mirror (line WS), read over
-                // the whole card (line XF): a single click
-                // selects, a double click opens the detail
-                // — the 查看 button's landing. The menu
-                // mirrors the card-face buttons with their
-                // exact acts (驳回… opens the detail with
-                // its reject form raised, as the button
-                // does).
-                self.review
-                    .card_rects
-                    .insert(item_key.clone(), resp.response.rect);
-                if let Some(signals) = &signals {
-                    if signals.open {
-                        open_detail = Some((iid.clone(), false));
-                    } else if signals.select {
-                        select_key = Some(item_key.clone());
-                    }
-                    match card_context_menu(
-                        &signals.response,
-                        160.0,
-                        &[
-                            CardMenuNode::item(0, tr("通过")),
-                            CardMenuNode::item(1, tr("驳回…")),
-                            CardMenuNode::item(2, tr("查看")),
-                        ],
-                    ) {
-                        Some(0) => approve = Some(iid.clone()),
-                        Some(1) => open_detail = Some((iid.clone(), true)),
-                        Some(2) => open_detail = Some((iid.clone(), false)),
-                        _ => {}
-                    }
-                }
-                ui.add_space(8.0);
-            }
             // Prune the gesture rects of queue cards
             // that left the pending lists (line XF); the
             // records' and my-submissions' keys ride
             // along untouched.
             self.review.card_rects.retain(|k, _| {
-                !(k.starts_with("sub:") || k.starts_with("item:"))
+                !k.starts_with("sub:")
                     || subs.iter().any(|sub| *k == format!("sub:{}", s(sub, "id")))
-                    || pending
-                        .iter()
-                        .any(|item| *k == format!("item:{}", s(item, "id")))
             });
             if let Some(sid) = open_sub {
                 self.review.stack.push(ReviewFrame::Submission(SubmissionDetailState {
@@ -1390,307 +1041,6 @@ impl App {
         if let Some(t) = new_tab {
             if let ReviewFrame::Queue(q) = self.review.stack.top_mut() {
                 q.tab = t;
-            }
-        }
-        if let Some(iid) = approve {
-            self.review_act(&iid, "live", "", ReviewAfter::None);
-        }
-        if let Some((iid, reject)) = open_detail {
-            self.review
-                .stack
-                .push(ReviewFrame::Detail(ReviewDetailState {
-                    item_id: iid,
-                    reject_open: reject,
-                    reject_text: String::new(),
-                    content_loaded: false,
-                    canon_rows: None,
-                }));
-        }
-    }
-
-    pub(super) fn review_detail_body(&mut self, ui: &mut egui::Ui) {
-        let item_id = match self.review.stack.top() {
-            ReviewFrame::Detail(d) => d.item_id.clone(),
-            _ => return,
-        };
-        if self.find_showroom_item(&item_id).is_none() && !self.review.records_loaded {
-            self.review_records_load();
-        }
-        // Load the source presentation once per detail frame.
-        let need_content = match self.review.stack.top() {
-            ReviewFrame::Detail(d) => !d.content_loaded,
-            _ => false,
-        };
-        if need_content {
-            let item0 = self.find_showroom_item(&item_id);
-            // Canon-anchored items (line SR1-a) carry no legacy
-            // source index: their presentation is the item's
-            // own `canon_entries` — the pin board read through
-            // the unified resolution chain, literally the
-            // #20.1.3 published face's read — enriched per
-            // entry with the version's own facts (line SR3-c).
-            // A legacy-anchored item has no canonical entries
-            // to present: its row set is empty, the same empty
-            // presentation the server list gives it (line R6).
-            // The approval face no longer reads the item's old
-            // index source (line VK) — that read was the last
-            // approval-side consumer of the old index chain.
-            let canon_rows = match &item0 {
-                Some(it) if !s(it, "canon_index_id").is_empty() => {
-                    self.review_canon_rows(it)
-                }
-                _ => Vec::new(),
-            };
-            if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
-                d.canon_rows = Some(canon_rows);
-                d.content_loaded = true;
-            }
-        }
-        let item = self.find_showroom_item(&item_id);
-        let (canon_rows, reject_open) = match self.review.stack.top() {
-            ReviewFrame::Detail(d) => (d.canon_rows.clone(), d.reject_open),
-            _ => (None, false),
-        };
-        let mut approve = false;
-        let mut open_reject = false;
-        let mut cancel_reject = false;
-        let mut confirm_reject = false;
-        // Resolved before the scroll closure borrows `self`: the
-        // approver decides here, so the two choices the submitter froze
-        // — where it lands and who sees it — belong on this card.
-        let landing: Option<String> = item.as_ref().map(|it| {
-            format!(
-                "{} {} · {} {}",
-                tr("发布到"),
-                self.showroom_folder_label(&s(it, "folder_id")),
-                tr("公开范围"),
-                self.scope_label(&s(it, "scope"))
-            )
-        });
-        egui::ScrollArea::vertical()
-            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-            let title = item
-                .as_ref()
-                .map(|it| s(it, "title"))
-                .unwrap_or_else(|| item_id.clone());
-            crumb_bar(ui, &[tr("审批队列"), &title]);
-            ui.add_space(10.0);
-            let Some(it) = &item else {
-                ui.label(
-                    egui::RichText::new(tr("这条提交已不在队列中（可能已被处理或删除）。"))
-                        .size(12.5)
-                        .color(palette_color(TEXT_WEAK)),
-                );
-                return;
-            };
-            let state = s(it, "state");
-            // The detail header wears the standard list
-            // card (line WS): title, the state pill in the
-            // tag row, the facts in the meta slot — the
-            // queue cards' own structure.
-            std_list_card(ui, false, |ui| {
-                ui.label(
-                    egui::RichText::new(s(it, "title"))
-                        .size(14.0)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                card_tag_row(ui, &CardTags::default(), |ui| {
-                    match state.as_str() {
-                        "pending_dept" => {
-                            badge(ui, tr("待部门审核"), BadgeTone::Warn)
-                        }
-                        "pending_admin" => {
-                            badge(ui, tr("待管理员发布"), BadgeTone::Warn)
-                        }
-                        "pending" => badge(ui, tr("待审"), BadgeTone::Warn),
-                        "live" => badge(ui, tr("已通过"), BadgeTone::Ok),
-                        "rejected" => badge(ui, tr("已驳回"), BadgeTone::Bad),
-                        "expired" => badge(ui, tr("已过期"), BadgeTone::Bad),
-                        _ => {}
-                    }
-                });
-                std_list_card_meta(ui, |ui| {
-                    let intro = s(it, "intro");
-                    if !intro.is_empty() {
-                        ui.label(
-                            egui::RichText::new(intro)
-                                .size(12.0)
-                                .color(palette_color(TEXT_WEAK)),
-                        );
-                    }
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {} · {}",
-                            tr("提交人"),
-                            s(it, "submitted_by"),
-                            fmt_time(i(it, "created_ms"))
-                        ))
-                        .size(11.0)
-                        .color(palette_color(TEXT_FAINT)),
-                    );
-                    if let Some(landing) = &landing {
-                        ui.label(
-                            egui::RichText::new(landing)
-                                .size(11.0)
-                                .color(palette_color(TEXT_FAINT)),
-                        );
-                    }
-                    if !review_state_is_pending(&state) && i(it, "reviewed_ms") > 0 {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {} · {}",
-                                tr("审批人"),
-                                s(it, "reviewed_by"),
-                                fmt_time(i(it, "reviewed_ms"))
-                            ))
-                            .size(11.0)
-                            .color(palette_color(TEXT_FAINT)),
-                        );
-                        let note = s(it, "review_note");
-                        if !note.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!("{}：{}", tr("理由"), note))
-                                    .size(11.5)
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
-                        }
-                    }
-                });
-            });
-            ui.add_space(12.0);
-            // Source content: the item's resolved canonical
-            // entries (line SR3-c) — module, version, policy,
-            // landed language and page titles per entry, the
-            // #20.1.3 published face's own card facts. A
-            // legacy-anchored item's row set is empty (its
-            // load above reads no old index source, line VK),
-            // so it lands on the same no-entries notice.
-            if let Some(rows) = &canon_rows {
-                if rows.is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr("该演示的条目暂不可用，无法预览内容。"))
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                }
-                for (n, row) in rows.iter().enumerate() {
-                    let policy = if row["is_latest"].as_bool().unwrap_or(false) {
-                        tr("保持最新")
-                    } else {
-                        tr("版本锁定")
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}. {} · v{} · {}",
-                                n + 1,
-                                s(row, "module_name"),
-                                s(row, "number"),
-                                policy,
-                            ))
-                            .size(13.0)
-                            .strong()
-                            .color(palette_color(TEXT_MAIN)),
-                        );
-                        // The one 缺译 mark (ruling 2026-12-06
-                        // 00:19): the entry landed in a language
-                        // other than the reviewer's preference.
-                        let landed = s(row, "language");
-                        let pref = self.pref_lang();
-                        if !pref.is_empty()
-                            && !landed.is_empty()
-                            && lang_code_of(&landed) != pref
-                        {
-                            badge(ui, tr("缺译"), BadgeTone::Bad);
-                        }
-                    });
-                    let titles: Vec<&str> = row["page_titles"]
-                        .as_array()
-                        .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
-                        .unwrap_or_default();
-                    let mut meta = format!("{} {}", i(row, "page_count"), tr("页"));
-                    if !titles.is_empty() {
-                        meta.push_str(&format!("：{}", titles.join("、")));
-                    }
-                    ui.label(
-                        egui::RichText::new(meta)
-                            .size(11.5)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                    ui.add_space(4.0);
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new(tr("该演示的条目暂不可用，无法预览内容。"))
-                        .size(12.0)
-                        .color(palette_color(TEXT_WEAK)),
-                );
-            }
-            ui.add_space(14.0);
-            if review_state_is_pending(&state) {
-                ui.horizontal(|ui| {
-                    if btn_primary(ui, tr("通过")).clicked() {
-                        approve = true;
-                    }
-                    if !reject_open && btn_danger(ui, tr("驳回…")).clicked() {
-                        open_reject = true;
-                    }
-                });
-                if reject_open {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(tr("驳回理由（必填，将随结果一并记录）"))
-                            .size(12.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
-                    if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut d.reject_text)
-                                .desired_width(420.0)
-                                .desired_rows(3),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        let empty = match self.review.stack.top() {
-                            ReviewFrame::Detail(d) => d.reject_text.trim().is_empty(),
-                            _ => true,
-                        };
-                        if ui
-                            .add_enabled(!empty, egui::Button::new(tr("确认驳回")))
-                            .clicked()
-                        {
-                            confirm_reject = true;
-                        }
-                        if btn_default(ui, tr("取消")).clicked() {
-                            cancel_reject = true;
-                        }
-                    });
-                }
-            }
-            ui.add_space(14.0);
-        });
-        if open_reject {
-            if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
-                d.reject_open = true;
-            }
-        }
-        if cancel_reject {
-            if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
-                d.reject_open = false;
-            }
-        }
-        if approve {
-            self.review_act(&item_id, "live", "", ReviewAfter::PopDetail);
-        }
-        if confirm_reject {
-            let note = match self.review.stack.top() {
-                ReviewFrame::Detail(d) => d.reject_text.trim().to_string(),
-                _ => String::new(),
-            };
-            if !note.is_empty() {
-                self.review_act(&item_id, "rejected", &note, ReviewAfter::PopDetail);
             }
         }
     }

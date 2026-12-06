@@ -168,7 +168,7 @@ impl App {
                 if self.settings_sections().get(self.settings.section).copied() == Some("审批队列")
                     && matches!(
                         self.review.stack.top(),
-                        ReviewFrame::Detail(_) | ReviewFrame::Submission(_)
+                        ReviewFrame::Submission(_)
                     )
                 {
                     Some("返回上一层")
@@ -431,7 +431,7 @@ impl App {
                 if self.settings_sections().get(self.settings.section).copied() == Some("审批队列")
                     && matches!(
                         self.review.stack.top(),
-                        ReviewFrame::Detail(_) | ReviewFrame::Submission(_)
+                        ReviewFrame::Submission(_)
                     )
                 {
                     self.review.stack.pop();

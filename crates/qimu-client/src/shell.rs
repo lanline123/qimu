@@ -781,21 +781,6 @@ impl App {
                     .unwrap_or_else(|| "92".to_string());
                 if section == "审批队列" {
                     match self.review.stack.top() {
-                        ReviewFrame::Detail(d) => {
-                            let title = self
-                                .find_showroom_item(&d.item_id)
-                                .map(|it| s(&it, "title"))
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or_else(|| d.item_id.clone());
-                            // 审批详情 92.9.1 (renumber
-                            // 2026-12-01): the review detail
-                            // dots under its queue page 92.9.
-                            PageIdentity::new(
-                                Some("92.9.1"),
-                                "审批详情".into(),
-                                vec!["设置".into(), "审批队列".into(), title],
-                            )
-                        }
                         ReviewFrame::Submission(st) => {
                             let sub = st
                                 .manifest

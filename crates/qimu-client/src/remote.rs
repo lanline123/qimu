@@ -286,7 +286,6 @@ pub(super) enum RemoteKind {
     SweepIndexes,
     SweepOrgTree,
     SweepShowroomLive,
-    SweepShowroomPending,
     SweepReviewQueue,
     SweepMySubmissions,
     SweepCachePolicy,
@@ -317,10 +316,7 @@ pub(super) enum RemoteKind {
     /// Review writes (async P2-C): one review decision or a
     /// submission withdrawal on the approval surfaces. The
     /// landing shape rides `App::review_write_ctx` (see
-    /// review.rs); the showroom item and the submission are
-    /// different resources with different verdict lines, so
-    /// they keep separate kinds.
-    ReviewShowroomAct,
+    /// review.rs).
     ReviewSubmissionAct,
     ReviewWithdraw,
     /// The AI settings save's silent status re-read (async
@@ -433,9 +429,7 @@ pub(super) fn is_org_write_kind(kind: RemoteKind) -> bool {
 pub(super) fn is_review_write_kind(kind: RemoteKind) -> bool {
     matches!(
         kind,
-        RemoteKind::ReviewShowroomAct
-            | RemoteKind::ReviewSubmissionAct
-            | RemoteKind::ReviewWithdraw
+        RemoteKind::ReviewSubmissionAct | RemoteKind::ReviewWithdraw
     )
 }
 
@@ -1891,7 +1885,6 @@ impl App {
             | RemoteKind::SweepIndexes
             | RemoteKind::SweepOrgTree
             | RemoteKind::SweepShowroomLive
-            | RemoteKind::SweepShowroomPending
             | RemoteKind::SweepReviewQueue
             | RemoteKind::SweepMySubmissions
             | RemoteKind::SweepCachePolicy
@@ -1919,9 +1912,7 @@ impl App {
             }
             // Review writes (async P2-C): the fill-in lives in
             // review.rs beside the acts it completes.
-            RemoteKind::ReviewShowroomAct
-            | RemoteKind::ReviewSubmissionAct
-            | RemoteKind::ReviewWithdraw => {
+            RemoteKind::ReviewSubmissionAct | RemoteKind::ReviewWithdraw => {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
             // ---- async P3: pipelines and sensitive chains ----
