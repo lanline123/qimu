@@ -347,7 +347,7 @@ fn module_import_commit_call(
                     });
                     let value =
                         work_call_thread(local, server, token, "POST", &path, Some(body))?;
-                    let drafts = value
+                    let versions = value
                         .get("versions")
                         .and_then(Value::as_array)
                         .map(|a| a.len())
@@ -355,7 +355,7 @@ fn module_import_commit_call(
                     let pages =
                         value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
                     Ok(format!(
-                        "导入完成：已按计划创建 {drafts} 个草稿，共 {pages} 页"
+                        "导入完成：已按计划创建 {versions} 个正式版本，共 {pages} 页"
                     ))
                 }
                 None => {
@@ -366,9 +366,9 @@ fn module_import_commit_call(
                         value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
                     let version = value.get("version").cloned().unwrap_or(Value::Null);
                     let label = if version.get("kind").and_then(Value::as_str)
-                        == Some("draft")
+                        == Some("formal")
                     {
-                        "新草稿"
+                        "新正式版"
                     } else {
                         "模块版本"
                     };
@@ -568,7 +568,7 @@ fn module_import_lazy_call(
         .unwrap_or(0);
     let mut message = format!("导入完成：已新建导入并落地 {landed} 页");
     if let ModulePlanTarget::ExistingModule(_) = target {
-        message = format!("导入完成：已在模块中新建草稿并落地 {landed} 页");
+        message = format!("导入完成：已在模块中新建正式版并落地 {landed} 页");
     }
     let failed_pages = last
         .get("failed_pages")
@@ -758,7 +758,7 @@ impl App {
         self.start_module_import(
             path,
             ModulePlanTarget::ExistingModule(module_id),
-            "正在为模块创建草稿并导入",
+            "正在为模块创建正式版并导入",
             None,
             false,
             false,
@@ -1362,7 +1362,7 @@ impl App {
                 ui.add_space(8.0);
                 let target_note = match &prompt.target {
                     ModulePlanTarget::ExistingModule(_) => {
-                        "每一块将成为该模块的一个新草稿"
+                        "每一块将成为该模块的一个新正式版"
                     }
                     ModulePlanTarget::NewModules { .. } => {
                         "每一块将新建一个模块"

@@ -193,7 +193,7 @@ impl App {
                         Err(e) => self.msg = format!("创建草稿失败：{e}"),
                     }
                 }
-                if ui.button("导入 PPT（新建草稿）").clicked() {
+                if ui.button("导入 PPT（新建正式版）").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("PowerPoint", &["pptx"])
                         .pick_file()

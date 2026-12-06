@@ -395,10 +395,40 @@ fn land_one_page_tx(
     }
 }
 
-/// Land one block's pages into a fresh draft inside the
+/// Born-formal step of every import carrier (line UJ,
+/// ruling 2026-12-06): an import's version is formalized
+/// inside the very transaction that created it and landed
+/// its pages, so module, version, page groups and page
+/// entities commit together and the version is never
+/// observable as a draft. The number comes from the
+/// standing generator through
+/// [`crate::module_model::formalize_version_in_tx`] — the
+/// same entry the formalize path uses. The increment is
+/// Minor: the dispatch surface's standing default for an
+/// unspecified bump, and an import is a new body of
+/// content rather than a small fix. A fresh module's first
+/// formal number is 1.0.0 under every increment, so the
+/// choice only bites for imports into a module that
+/// already holds formal versions, where each block takes
+/// the module's next formal number in plan order.
+fn formalize_import_version_tx(
+    conn: &Connection,
+    version_id: &str,
+) -> Result<crate::module_model::ModuleVersion, String> {
+    crate::module_model::formalize_version_in_tx(
+        conn,
+        version_id,
+        crate::semver::Increment::Minor,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Land one block's pages into a fresh version inside the
 /// commit transaction (design §1.3's per-page step, shared
 /// by every planned-commit carrier): each page goes through
-/// [`land_one_page_tx`] in block order.
+/// [`land_one_page_tx`] in block order. The version is a
+/// draft at this step only; the carrier formalizes it
+/// before the transaction commits (line UJ).
 fn land_pages_tx(
     conn: &Connection,
     version_id: &str,
@@ -661,11 +691,11 @@ pub struct PasteFragmentLanding {
 
 impl Store {
     /// Import a PPTX directly into the canonical module model:
-    /// open the deck, then commit it as exactly one fresh draft
-    /// (see `open_module_import` / `commit_module_import` for the
+    /// open the deck, then commit it as exactly one formal
+    /// version (see `open_module_import` / `commit_module_import` for the
     /// two phases). Pages the library already knows by exact
     /// content fingerprint are reused as shared entities -- the
-    /// draft hangs new references on them -- and only unseen
+    /// version hangs new references on them -- and only unseen
     /// pages are created, with their content (and speaker
     /// notes) recorded on canonical content records the model
     /// itself owns (line C: no legacy page rows). Page IDs are
@@ -1241,10 +1271,10 @@ impl Store {
     }
 
     /// Commit an opened canonical module import (fingerprint
-    /// port design §1.3, commit phase): create the fresh draft
-    /// and land every page in ONE transaction, so a failure
+    /// port design §1.3, commit phase): create the fresh
+    /// formal version and land every page in ONE transaction, so a failure
     /// anywhere rolls the whole import back (no compensated
-    /// half-draft, unlike the per-page appends this replaces).
+    /// half-version, unlike the per-page appends this replaces).
     /// This standing one-shot shape is the planned commit
     /// (`commit_module_import_planned`) with the trivial
     /// one-block plan covering the whole deck.
@@ -1269,8 +1299,10 @@ impl Store {
 
     /// Commit an opened import into an existing module under
     /// a caller-supplied plan (design §3.2: into a module that
-    /// already exists, a block becomes a DRAFT of it): one
-    /// fresh draft per block, every block in ONE transaction
+    /// already exists, a block becomes a FORMAL version of it
+    /// — line UJ, ruling 2026-12-06: imports are born formal,
+    /// never drafts): one fresh formal version per block,
+    /// every block in ONE transaction
     /// -- the whole commit is the atomic unit (design §7.2),
     /// never one transaction per block, so a failure in a
     /// later block rolls the earlier blocks back too and the
@@ -1292,7 +1324,7 @@ impl Store {
         let tx = self.conn.transaction().map_err(|e| e.to_string())?;
         let mut landed = Vec::with_capacity(plan.len());
         for block in plan {
-            let version = crate::module_model::create_version(
+            let draft = crate::module_model::create_version(
                 &tx,
                 module_id,
                 crate::module_model::VersionKind::Draft,
@@ -1301,12 +1333,13 @@ impl Store {
             .map_err(|e| e.to_string())?;
             let (count, _first_language) = land_pages_tx(
                 &tx,
-                &version.id,
+                &draft.id,
                 opened,
                 &block.pages,
                 &fragments,
                 block.lang.as_deref(),
             )?;
+            let version = formalize_import_version_tx(&tx, &draft.id)?;
             landed.push((version, count));
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -1316,8 +1349,11 @@ impl Store {
     /// Commit an opened import as NEW modules, one per plan
     /// block (design §3.2's module-creation path: a block
     /// becomes a module -- named after the block, an unnamed
-    /// block after the file stem -- holding one fresh draft
-    /// with the block's pages). One transaction for the whole
+    /// block after the file stem -- holding one fresh formal
+    /// version with the block's pages; line UJ, ruling
+    /// 2026-12-06: imports are born formal, so the new
+    /// module's first version takes its first formal number
+    /// in the same transaction). One transaction for the whole
     /// commit, exactly like the into-module carrier. With an
     /// empty `group_id` the modules are created without an
     /// organization scope (the internal constructor); the
@@ -1364,7 +1400,7 @@ impl Store {
                 crate::module_model::create_module_in_group(&tx, name, "", group_id, folder_id)
             }
             .map_err(|e| e.to_string())?;
-            let version = crate::module_model::create_version(
+            let draft = crate::module_model::create_version(
                 &tx,
                 &module.id,
                 crate::module_model::VersionKind::Draft,
@@ -1373,12 +1409,13 @@ impl Store {
             .map_err(|e| e.to_string())?;
             let (count, first_language) = land_pages_tx(
                 &tx,
-                &version.id,
+                &draft.id,
                 opened,
                 &block.pages,
                 &fragments,
                 block.lang.as_deref(),
             )?;
+            let version = formalize_import_version_tx(&tx, &draft.id)?;
             // A validated plan block is never empty, so a
             // landing language always exists; the fallback is
             // defensive only.
@@ -1392,14 +1429,14 @@ impl Store {
     /// The completion step of a new-modules import (design
     /// §5.2): build the auto-index over the blocks the commit
     /// just landed — one follow-latest entry per block, in
-    /// plan order, anchored on each block's fresh draft.
+    /// plan order, anchored on each block's formal version.
     ///
     /// This deliberately runs OUTSIDE and AFTER the commit
     /// transaction, and its failure never rolls the import
     /// back: the index is a derived organizational artifact of
     /// the import, not part of the imported content — the
     /// commit's atomic unit is the content itself (modules,
-    /// drafts, entities, references), and an index-side
+    /// versions, entities, references), and an index-side
     /// validation failure (an anchor consumed in the meantime,
     /// a language fact that moved) must not destroy content
     /// that landed cleanly. The legacy chain held the same
@@ -1410,10 +1447,8 @@ impl Store {
     /// amendment note 5) that a retry can build from or the
     /// user can dismiss. The into-existing-module carrier
     /// never calls this: a user who named the landing module
-    /// already has an organization for the content, and an
-    /// index anchored on that module's latest would present
-    /// the module's formal versions rather than the drafts
-    /// just imported (design §5.2's stated divergence).
+    /// already has an organization for the content (design
+    /// §5.2's stated divergence).
     pub fn build_import_auto_index(
         &mut self,
         landed: &[(
@@ -1615,7 +1650,8 @@ impl Store {
     }
 
     /// Open a deck the lazy way INTO an existing module (one
-    /// placeholder draft per plan block; no auto-index is ever
+    /// placeholder draft per plan block — formalized when
+    /// the split completes, line UJ; no auto-index is ever
     /// built for this carrier — design §5.2's stated
     /// divergence, shared with its one-shot twin).
     pub fn open_module_import_lazy_into_module(
@@ -2130,7 +2166,10 @@ impl Store {
     }
 
     /// The completion jump (design V2 §4.3): when no page is
-    /// outstanding, a new-modules import builds its auto-index
+    /// outstanding, the placeholder versions that received
+    /// pages are formalized (line UJ, ruling 2026-12-06: a
+    /// completed lazy import is formal, like its one-shot
+    /// twin), a new-modules import builds its auto-index
     /// through the standing completion step — OUTSIDE the
     /// landing transactions, best-effort, its failure kept as
     /// the durable index_failed record — and the pending
@@ -2181,6 +2220,47 @@ impl Store {
         // step re-drives exactly this jump.
         if lazy_fault_armed(LAZY_FAULT_BEFORE_AUTO_INDEX) {
             return Err("懒拆注入故障：自动建索引前崩溃".to_string());
+        }
+        // Born formal at completion (line UJ, ruling
+        // 2026-12-06): every block whose placeholder received
+        // at least one landed page is formalized — one
+        // transaction over all blocks, each version taking
+        // its module's next formal number through the
+        // standing generator. A block with no landed page
+        // (every page failed or went) has nothing to
+        // formalize and stays a draft, as does a placeholder
+        // the user trashed mid-split (its landed pages keep
+        // the bin's disposition). The step is idempotent —
+        // an already-formal version is skipped — because a
+        // crash after this transaction but before the
+        // record's deletion re-drives the whole jump. A
+        // failure here aborts the jump before the index
+        // build and the record's deletion, so the completion
+        // is re-driven rather than half-applied.
+        {
+            let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+            for (ordinal, block) in rec.blocks.iter().enumerate() {
+                let landed_count = rec
+                    .pages
+                    .iter()
+                    .filter(|p| {
+                        p.block_ordinal == ordinal as i64 && p.state == "landed"
+                    })
+                    .count();
+                if landed_count == 0 {
+                    continue;
+                }
+                let version = crate::module_model::get_version(&tx, &block.version_id)
+                    .map_err(|e| e.to_string())?;
+                if let Some(version) = version {
+                    if version.kind == crate::module_model::VersionKind::Draft
+                        && version.trashed_ms.is_none()
+                    {
+                        formalize_import_version_tx(&tx, &version.id)?;
+                    }
+                }
+            }
+            tx.commit().map_err(|e| e.to_string())?;
         }
         if rec.index_id.is_empty() && rec.index_failure_id.is_empty() {
             // No outcome recorded yet: run the build (the

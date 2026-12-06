@@ -91,7 +91,7 @@ fn mixed_deck_partially_reuses_entities_across_imports() {
         "three distinct pages exist across the two imports, not four"
     );
     let pages2 = store.list_module_pages(&v2.id, "zh").unwrap();
-    assert_eq!(pages2[0].reference_count, 2, "the shared entity is referenced by both drafts");
+    assert_eq!(pages2[0].reference_count, 2, "the shared entity is referenced by both imported versions");
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

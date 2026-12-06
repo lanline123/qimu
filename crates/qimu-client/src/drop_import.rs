@@ -381,7 +381,7 @@ impl App {
             }
         }
         self.drop_import_queue.extend(jobs);
-        let mut summary = format!("已排队 {total} 份 PPT；每份文件将创建一个全新草稿");
+        let mut summary = format!("已排队 {total} 份 PPT；每份文件将创建一个全新模块");
         if !scan.skipped.is_empty() {
             summary.push_str(&format!("；跳过 {} 个非 PPT 文件", scan.skipped.len()));
         }
@@ -545,7 +545,7 @@ impl App {
             let text = self.os_drop_hint.clone().unwrap_or_else(|| {
                 if self.page == Page::Content {
                     return if self.content.module_selected_id.is_some() {
-                        "松手导入：每份 PPT 创建一个全新模块草稿".to_string()
+                        "松手导入：每份 PPT 将导入所选模块并新建正式版".to_string()
                     } else {
                         "请先选择目标模块，再拖入 PPT".to_string()
                     };

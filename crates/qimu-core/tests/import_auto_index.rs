@@ -2,7 +2,8 @@
 //! fingerprint port design §5.2 + V2 §4.3/amendment note 5):
 //! a finished new-modules import leaves an index behind — one
 //! follow-latest entry per plan block, in plan order, anchored
-//! on the block's fresh draft — while the into-existing-module
+//! on the block's formal version (imports are born formal,
+//! line UJ) — while the into-existing-module
 //! carrier builds none. The build is a best-effort completion
 //! step outside the commit transaction: its failure never
 //! rolls the import back, leaves no empty index shell, and is
@@ -15,7 +16,7 @@
 //! real sections).
 
 use qimu_core::import::ImportAutoIndexOutcome;
-use qimu_core::semver::Increment;
+use qimu_core::module_model::VersionKind;
 use qimu_core::store::Store;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -64,7 +65,11 @@ fn single_block_import_builds_auto_index_with_a_latest_entry() {
         .commit_module_import_new_modules(&opened, &opened.plan.clone(), &deck, "单块稿", "grp-a", "")
         .unwrap();
     assert_eq!(landed.len(), 1);
-    let draft_id = landed[0].1.id.clone();
+    let version_id = landed[0].1.id.clone();
+    // Line UJ: the landed version is born formal, first
+    // number, in the commit transaction itself.
+    assert_eq!(landed[0].1.kind, VersionKind::Formal);
+    assert_eq!(landed[0].1.number.as_deref(), Some("1.0.0"));
 
     let outcome = store.build_import_auto_index(
         &landed,
@@ -87,11 +92,12 @@ fn single_block_import_builds_auto_index_with_a_latest_entry() {
     assert_eq!(index.group_id, "grp-a");
     assert_eq!(index.folder_id, "");
 
-    // One entry: follow-latest, anchored on the fresh draft,
-    // in the block's landing language, carrying its origin.
+    // One entry: follow-latest, anchored on the imported
+    // formal version, in the block's landing language,
+    // carrying its origin.
     let entries = head_entries(&store, &index_id);
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].version_id, draft_id);
+    assert_eq!(entries[0].version_id, version_id);
     assert_eq!(entries[0].language, "zh");
     assert_eq!(entries[0].policy_json, "{\"mode\":\"latest\"}");
     let payload: serde_json::Value = serde_json::from_str(&entries[0].entry_json).unwrap();
@@ -107,31 +113,25 @@ fn single_block_import_builds_auto_index_with_a_latest_entry() {
     let commit = store.get_module_index_commit(&head).unwrap().unwrap();
     assert_eq!(commit.message, "导入自 单块稿.pptx");
 
-    // With no formal version yet the entry presents the
-    // imported draft itself; formalizing the draft keeps the
-    // presentation on it (now as the formal), and a later
-    // formal version is followed automatically.
+    // The entry presents the imported formal version
+    // itself; a later import into the module lands the
+    // next formal version directly, and the follow-latest
+    // entry follows it automatically.
     let resolved = head_entries_resolved(&store, &index_id);
-    assert_eq!(resolved[0].version_id, draft_id);
-    store
-        .formalize_module_version(&draft_id, Increment::Patch)
-        .unwrap();
-    let resolved = head_entries_resolved(&store, &index_id);
-    assert_eq!(resolved[0].version_id, draft_id);
+    assert_eq!(resolved[0].version_id, version_id);
 
     let deck2 = deck_bytes(&["四页", "五页"], None);
     let opened2 = store
         .open_module_import(&deck2, Some("zh"), "续稿")
         .unwrap();
-    let (second_draft, _) = store
+    let (second, _) = store
         .commit_module_import(&landed[0].0.id, &opened2, &deck2)
         .unwrap();
-    store
-        .formalize_module_version(&second_draft.id, Increment::Patch)
-        .unwrap();
+    assert_eq!(second.kind, VersionKind::Formal);
+    assert_eq!(second.number.as_deref(), Some("1.1.0"));
     let resolved = head_entries_resolved(&store, &index_id);
     assert_eq!(
-        resolved[0].version_id, second_draft.id,
+        resolved[0].version_id, second.id,
         "the follow-latest entry follows the module's newest formal version"
     );
     drop(store);
@@ -189,7 +189,10 @@ fn into_existing_module_import_builds_no_auto_index() {
     let landed = store
         .commit_module_import_planned(&module.id, &opened, &opened.plan.clone(), &deck)
         .unwrap();
-    assert_eq!(landed.len(), 2, "one draft per block landed");
+    assert_eq!(landed.len(), 2, "one formal version per block landed");
+    assert!(landed.iter().all(|(v, _)| v.kind == VersionKind::Formal));
+    assert_eq!(landed[0].0.number.as_deref(), Some("1.0.0"));
+    assert_eq!(landed[1].0.number.as_deref(), Some("1.1.0"));
 
     // The into-module carrier has no completion step: nothing
     // was indexed and nothing failed.
@@ -211,13 +214,21 @@ fn auto_index_failure_keeps_the_import_and_leaves_a_dismissable_record() {
         .commit_module_import_new_modules(&opened, &opened.plan.clone(), &deck, "失手稿", "grp-a", "")
         .unwrap();
     let module_id = landed[0].0.id.clone();
-    let draft_id = landed[0].1.id.clone();
+    let version_id = landed[0].1.id.clone();
 
     // The anchor is purged between the commit and the
     // completion step (a concurrent cleanup won the race):
-    // the entry commit can no longer validate.
-    store.delete_module_version(&draft_id).unwrap();
-    store.purge_module_version(&draft_id).unwrap();
+    // the entry commit can no longer validate. Line UJ:
+    // the anchor is the module's formal version and a
+    // module's last formal version cannot be deleted, so
+    // a second import lands in the module first to make
+    // the purge possible at all.
+    let keep = deck_bytes(&["留一页"], None);
+    store
+        .import_module_pptx(&module_id, "留稿.pptx", &keep, Some("zh"))
+        .unwrap();
+    store.delete_module_version(&version_id).unwrap();
+    store.purge_module_version(&version_id).unwrap();
 
     let outcome = store.build_import_auto_index(
         &landed,
@@ -250,7 +261,7 @@ fn auto_index_failure_keeps_the_import_and_leaves_a_dismissable_record() {
     assert_eq!(failures[0].stem, "失手稿");
     assert_eq!(failures[0].filename, "失手稿.pptx");
     assert_eq!(failures[0].blocks.len(), 1);
-    assert_eq!(failures[0].blocks[0].version_id, draft_id);
+    assert_eq!(failures[0].blocks[0].version_id, version_id);
     assert!(!failures[0].error.is_empty());
 
     // Dismissal clears the record; the content stays.
@@ -272,7 +283,7 @@ fn recorded_failure_retries_into_an_index_once_the_cause_is_gone() {
     let landed = store
         .commit_module_import_new_modules(&opened, &opened.plan.clone(), &deck, "重试稿", "grp-a", "")
         .unwrap();
-    let draft_id = landed[0].1.id.clone();
+    let version_id = landed[0].1.id.clone();
 
     // A build whose entry language the anchor version does
     // not carry fails the commit validation — the record is
@@ -301,7 +312,7 @@ fn recorded_failure_retries_into_an_index_once_the_cause_is_gone() {
 
     // Remove the cause — the version gains the language —
     // and the same record now builds its index.
-    store.ensure_module_language(&draft_id, "en").unwrap();
+    store.ensure_module_language(&version_id, "en").unwrap();
     let index_id = store
         .retry_import_index_failure(&failure_id, "tester")
         .unwrap();
@@ -311,7 +322,7 @@ fn recorded_failure_retries_into_an_index_once_the_cause_is_gone() {
     );
     let entries = head_entries(&store, &index_id);
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].version_id, draft_id);
+    assert_eq!(entries[0].version_id, version_id);
     assert_eq!(entries[0].language, "en");
     assert_eq!(entries[0].policy_json, "{\"mode\":\"latest\"}");
     drop(store);
@@ -370,7 +381,7 @@ fn duplicate_hit_imported_anyway_builds_a_deferred_name_index() {
     assert_eq!(entries.len(), 1);
     assert_eq!(
         entries[0].version_id, landed2[0].1.id,
-        "the new index anchors on the new import's drafts, never the old ones"
+        "the new index anchors on the new import's formal versions, never the old ones"
     );
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();

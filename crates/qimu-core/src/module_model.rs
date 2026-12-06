@@ -4344,6 +4344,46 @@ pub fn formalize_version_with_number(
     get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
+/// Formalize a draft inside the caller's transaction, with
+/// the number assigned by the standing generator
+/// ([`next_module_number`] — the same entry
+/// [`formalize_version`] uses; no transaction management
+/// here). The caller that needs this shape is a commit that
+/// must be born formal atomically with its content: the
+/// canonical import carriers (line UJ, ruling 2026-12-06:
+/// an import's split landing is a formal version, never a
+/// draft) create the version and land its pages inside one
+/// transaction they already hold, so the standalone path's
+/// own transaction cannot nest. The guards mirror
+/// formalize_version's (an active, unconsumed, untrashed
+/// draft).
+pub fn formalize_version_in_tx(
+    conn: &Connection,
+    version_id: &str,
+    increment: Increment,
+) -> rusqlite::Result<ModuleVersion> {
+    let current = get_version(conn, version_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if current.kind != VersionKind::Draft
+        || resolve_version_id(conn, version_id)? != version_id
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "only an active draft can be formalized".into(),
+        ));
+    }
+    if current.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a draft in the recycle bin cannot be formalized; restore it first".into(),
+        ));
+    }
+    let number = next_module_number(conn, &current.module_id, increment)?;
+    conn.execute(
+        "UPDATE module_versions SET kind='formal',number=?2 WHERE id=?1",
+        params![version_id, number],
+    )?;
+    get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
 /// Reorder a module's active versions. Draft moves have no number side effect;
 /// moving a formal version requires an increment and retains its stable ID.
 pub fn reorder_versions(conn: &mut Connection, module_id: &str, moved_version_id: &str, ordered_version_ids: &[String], increment: Option<Increment>) -> rusqlite::Result<ModuleVersion> {

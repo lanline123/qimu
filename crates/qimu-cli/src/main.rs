@@ -53,7 +53,7 @@ enum Command {
     /// Import a deck (canonical chain): open on the server, then
     /// commit the (possibly adjusted) plan — one new module per
     /// block plus the auto-index; --module lands the whole deck
-    /// as drafts of an existing module instead.
+    /// as new formal versions of an existing module instead.
     Import {
         path: String,
         #[arg(long)]

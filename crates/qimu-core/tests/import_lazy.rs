@@ -14,6 +14,7 @@
 //! real sections).
 
 use qimu_core::import::{ModuleLazyOpened, ModuleLazySplitOutcome, LAZY_FAULT_ENV};
+use qimu_core::module_model::VersionKind;
 use qimu_core::store::Store;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -103,7 +104,7 @@ fn sql_exec(root: &Path, sql: &str) {
 }
 
 /// The fingerprints of one version's zh group, in reference
-/// order — the sequence the wall presents for that draft.
+/// order — the sequence the wall presents for that version.
 fn fingerprints_in_order(root: &Path, version_id: &str) -> Vec<String> {
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let mut stmt = conn
@@ -181,7 +182,7 @@ fn lazy_open_new_modules_creates_placeholders_and_record_atomically() {
 }
 
 #[test]
-fn lazy_open_into_existing_module_creates_drafts_and_builds_no_index() {
+fn lazy_open_into_existing_module_lands_formal_and_builds_no_index() {
     let _guard = fault_lock();
     let root = temp_root("open-into");
     let mut store = Store::open(&root).unwrap();
@@ -201,16 +202,28 @@ fn lazy_open_into_existing_module_creates_drafts_and_builds_no_index() {
         )
         .unwrap();
     assert_eq!(lazy.state, "splitting");
-    // One module only (the target), one new draft inside it.
+    // One module only (the target), one new placeholder
+    // draft inside it.
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM modules"), 1);
     let versions = store.list_module_versions(&module.id).unwrap();
     assert_eq!(versions.len(), 1);
+    assert_eq!(
+        versions[0].kind,
+        VersionKind::Draft,
+        "the placeholder is a draft while the split is in flight"
+    );
 
     let outcome = drive(&mut store, &lazy.pending_id);
     assert!(outcome.done, "into-module lazy import completes: {outcome:?}");
     assert!(outcome.index_id.is_none(), "the into-module carrier builds no index");
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_indexes"), 0);
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_pending_imports"), 0);
+    // Line UJ: at completion the placeholder is formalized
+    // with the module's first formal number.
+    let versions = store.list_module_versions(&module.id).unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].kind, VersionKind::Formal);
+    assert_eq!(versions[0].number.as_deref(), Some("1.0.0"));
     let pages = store.list_module_pages(&versions[0].id, "zh").unwrap();
     assert_eq!(pages.len(), 2);
     drop(store);
@@ -233,6 +246,15 @@ fn lazy_split_lands_all_pages_and_builds_auto_index() {
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_pending_imports"), 0);
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_contents"), 5);
     assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_page_references"), 5);
+    // Line UJ: completion formalized both blocks'
+    // placeholders — no import draft remains, and each new
+    // module's version carries its first formal number.
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions WHERE kind='draft'"), 0);
+    assert_eq!(sql_count(&root, "SELECT COUNT(*) FROM module_versions WHERE kind='formal'"), 2);
+    assert_eq!(
+        sql_count(&root, "SELECT COUNT(*) FROM module_versions WHERE kind='formal' AND number='1.0.0'"),
+        2
+    );
 
     // Equivalence with the one-shot road: the same deck
     // committed in one transaction produces the same

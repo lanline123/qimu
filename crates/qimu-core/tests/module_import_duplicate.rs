@@ -7,8 +7,7 @@
 //! The deck scaffold is copied from the local dispatch
 //! tests (generated minimal decks, one text run per slide).
 
-use qimu_core::module_model::ModuleIndexEntry;
-use qimu_core::semver::Increment;
+use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
 use qimu_core::store::Store;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,31 +25,31 @@ fn temp_root(tag: &str) -> PathBuf {
     root
 }
 
-/// Import `deck` into a fresh module, formalize the draft,
-/// and build an index holding one follow-latest entry on the
-/// module — the shape the auto-index port (line P5-5) will
-/// produce from an import. Returns (module_id, index_id).
-fn import_formalize_and_index(
+/// Import `deck` into a fresh module and build an index
+/// holding one follow-latest entry on the module — the
+/// shape the auto-index port (line P5-5) produces from an
+/// import. The import is born formal (line UJ), so the
+/// imported version anchors the entry directly. Returns
+/// (module_id, index_id).
+fn import_and_index(
     store: &mut Store,
     deck: &[u8],
     index_name: &str,
 ) -> (String, String) {
-    import_formalize_and_index_language(store, deck, index_name, "zh")
+    import_and_index_language(store, deck, index_name, "zh")
 }
 
-fn import_formalize_and_index_language(
+fn import_and_index_language(
     store: &mut Store,
     deck: &[u8],
     index_name: &str,
     language: &str,
 ) -> (String, String) {
     let module = store.create_module_record("源模块", "").unwrap();
-    let (draft, _) = store
+    let (formal, _) = store
         .import_module_pptx(&module.id, "deck.pptx", deck, Some(language))
         .unwrap();
-    let formal = store
-        .formalize_module_version(&draft.id, Increment::Patch)
-        .unwrap();
+    assert_eq!(formal.kind, VersionKind::Formal);
     let index_id = store.create_module_index(index_name).unwrap();
     store
         .commit_module_index_entries(
@@ -74,7 +73,7 @@ fn reimporting_the_same_deck_hits_the_index_it_built() {
     let root = temp_root("same");
     let mut store = Store::open(&root).unwrap();
     let deck = deck_bytes_multi(&["第一页", "第二页", "第三页"]);
-    let (_module_id, index_id) = import_formalize_and_index(&mut store, &deck, "季度索引");
+    let (_module_id, index_id) = import_and_index(&mut store, &deck, "季度索引");
 
     // The very deck that produced the index hits it — the
     // deck side and the index side flatten through the one
@@ -97,7 +96,12 @@ fn reimporting_the_same_deck_hits_the_index_it_built() {
     assert_eq!(page_count, 3);
     assert_eq!(version.module_id, other.id);
     let versions = store.list_module_versions(&other.id).unwrap();
-    assert_eq!(versions.len(), 1, "exactly one new draft landed");
+    assert_eq!(versions.len(), 1, "exactly one new version landed");
+    assert_eq!(
+        versions[0].kind,
+        VersionKind::Formal,
+        "the still-imported version is born formal (line UJ)"
+    );
 
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
@@ -111,7 +115,7 @@ fn reimport_check_uses_the_recheck_landing_language_for_known_pages() {
     // The standing library fact: these pages live in an en
     // group (the first import named the language explicitly).
     let (_module_id, index_id) =
-        import_formalize_and_index_language(&mut store, &deck, "英文索引", "en");
+        import_and_index_language(&mut store, &deck, "英文索引", "en");
 
     // Re-importing without an explicit language detects the
     // Chinese text as zh at open time, but the commit's
@@ -134,7 +138,7 @@ fn changing_one_page_breaks_the_whole_deck_match() {
     let root = temp_root("changed");
     let mut store = Store::open(&root).unwrap();
     let deck = deck_bytes_multi(&["第一页", "第二页"]);
-    let (_module_id, _index_id) = import_formalize_and_index(&mut store, &deck, "季度索引");
+    let (_module_id, _index_id) = import_and_index(&mut store, &deck, "季度索引");
 
     // One page differs: no whole-deck hit (page-level reuse
     // still applies inside the commit — a separate mechanism,

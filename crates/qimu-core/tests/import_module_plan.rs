@@ -1,9 +1,9 @@
 //! Canonical import plans and section chunking, acceptance
 //! (line P5-3, design §3 + V1 §11 P5-3 checklist): the open
 //! phase produces a default plan from the deck's sections
-//! and writes nothing; a planned commit lands one draft per
-//! block into an existing module, or one new module per
-//! block on the module-creation path; plan adjustments
+//! and writes nothing; a planned commit lands one formal
+//! version per block into an existing module, or one new
+//! module per block on the module-creation path; plan adjustments
 //! (remove / merge / rename) shape exactly what lands; the
 //! plan's per-block fingerprint-hit counts match the reuse
 //! the commit actually performs. All judged on the final DB
@@ -18,6 +18,7 @@ use qimu_core::import::{
     default_import_plan, plan_merge_adjacent, plan_remove_block, plan_rename_block,
     ImportBlockSpec,
 };
+use qimu_core::module_model::VersionKind;
 use qimu_core::store::Store;
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -131,7 +132,7 @@ fn open_of_sectionless_deck_plans_one_block_named_after_the_stem() {
 }
 
 #[test]
-fn planned_commit_into_a_module_lands_one_draft_per_block() {
+fn planned_commit_into_a_module_lands_one_formal_version_per_block() {
     let root = temp_root("planned-module");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("目标模块", "").unwrap();
@@ -142,14 +143,21 @@ fn planned_commit_into_a_module_lands_one_draft_per_block() {
     let landed = store
         .commit_module_import_planned(&module.id, &opened, &opened.plan.clone(), &deck)
         .unwrap();
-    assert_eq!(landed.len(), 2, "one draft per block");
+    assert_eq!(landed.len(), 2, "one formal version per block");
     assert_eq!(landed[0].1, 2);
     assert_eq!(landed[1].1, 3);
-    assert_ne!(landed[0].0.id, landed[1].0.id, "each block is its own draft");
+    assert_ne!(landed[0].0.id, landed[1].0.id, "each block is its own version");
+    // Line UJ: both blocks are born formal inside the one
+    // commit transaction, taking the module's formal
+    // numbers in plan order.
+    assert_eq!(landed[0].0.kind, VersionKind::Formal);
+    assert_eq!(landed[0].0.number.as_deref(), Some("1.0.0"));
+    assert_eq!(landed[1].0.kind, VersionKind::Formal);
+    assert_eq!(landed[1].0.number.as_deref(), Some("1.1.0"));
     assert_eq!(
         page_titles_of(&store, &landed[0].0.id),
         vec!["甲一", "甲二"],
-        "the first draft holds exactly the first section's pages, in order"
+        "the first version holds exactly the first section's pages, in order"
     );
     assert_eq!(
         page_titles_of(&store, &landed[1].0.id),
@@ -183,6 +191,12 @@ fn planned_commit_new_modules_lands_one_module_per_block() {
     assert_eq!(landed.len(), 2, "one module per block");
     assert_eq!(landed[0].0.name, "第一章");
     assert_eq!(landed[1].0.name, "第二章");
+    // Line UJ: each new module's version is born formal
+    // with its own first formal number.
+    assert_eq!(landed[0].1.kind, VersionKind::Formal);
+    assert_eq!(landed[0].1.number.as_deref(), Some("1.0.0"));
+    assert_eq!(landed[1].1.kind, VersionKind::Formal);
+    assert_eq!(landed[1].1.number.as_deref(), Some("1.0.0"));
     assert_eq!(landed[0].0.group_id, "grp-plan");
     assert_eq!(landed[0].0.folder_id, "fld-plan");
     assert_eq!(landed[0].2, 2);
@@ -198,6 +212,16 @@ fn planned_commit_new_modules_lands_one_module_per_block() {
     let modules = store.list_module_records().unwrap();
     assert_eq!(modules.len(), 2);
     assert_eq!(db_content_record_count(&root), 5);
+    // The list read's follow-latest resolution (the #30
+    // wall's latest_resolution) finds the imported version
+    // immediately — no draft-cover fallback is involved.
+    let resolution = store
+        .latest_active_formal_module_version_for_language(&landed[0].0.id, "zh")
+        .unwrap()
+        .expect("the imported formal version resolves at once");
+    assert_eq!(resolution.version.id, landed[0].1.id);
+    assert_eq!(resolution.language, "zh");
+    assert!(!resolution.fell_back);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -239,9 +263,9 @@ fn adjusted_plan_remove_merge_rename_shapes_what_commit_lands() {
         "only the two kept blocks' pages exist; the removed block landed nothing"
     );
 
-    // Merge the first two blocks of a fresh plan: one draft
-    // holding both sections' pages in deck order, then the
-    // remaining block as its own draft.
+    // Merge the first two blocks of a fresh plan: one
+    // version holding both sections' pages in deck order,
+    // then the remaining block as its own version.
     let module = store.create_module_record("合并目标", "").unwrap();
     let mut plan = opened.plan.clone();
     plan_merge_adjacent(&mut plan, 0).unwrap();
@@ -293,7 +317,7 @@ fn plan_known_counts_match_the_reuse_commit_actually_does() {
     assert_eq!(opened.known_count(&opened.plan[1].pages.clone()), 3);
 
     // The planned commit then creates NO new entity: each
-    // block's draft references exactly the first import's
+    // block's version references exactly the first import's
     // entities at the block's positions.
     let landed = store
         .commit_module_import_planned(&module_b.id, &opened, &opened.plan.clone(), &deck)

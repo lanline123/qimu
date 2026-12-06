@@ -138,8 +138,9 @@ pub(crate) struct ModuleImportOpenReq {
 
 /// Canonical import into an existing module (line P5-8):
 /// the standing one-shot body, plus the planned form — an
-/// opened state and a caller-adjusted plan, one draft per
-/// block — when the caller opened the deck first.
+/// opened state and a caller-adjusted plan, one formal
+/// version per block (line UJ) — when the caller opened
+/// the deck first.
 #[derive(Deserialize)]
 pub(crate) struct ModuleImportPptxReq {
     #[serde(default)]
@@ -174,7 +175,8 @@ pub(crate) struct ModuleImportCommitReq {
 
 /// Canonical lazy import open (line P5-8): with
 /// `target_module_id` the blocks land in that module as
-/// drafts (and no auto-index is built); without it each
+/// placeholder drafts, formalized when the split completes
+/// (line UJ; and no auto-index is built); without it each
 /// block becomes a new module in `group_id`.
 #[derive(Deserialize)]
 pub(crate) struct ModuleImportOpenLazyReq {
@@ -999,7 +1001,7 @@ pub(crate) async fn open_module_import_v2(
 
 /// Import a deck into an existing module (line P5-8):
 /// the planned form when the caller hands back an opened
-/// state with a plan (one draft per block, one
+/// state with a plan (one formal version per block, one
 /// transaction), the standing one-shot otherwise. Publish
 /// on the module gates both, checked before any write.
 pub(crate) async fn import_module_pptx_v2(
@@ -1447,7 +1449,8 @@ mod import_route_tests {
         .unwrap();
         assert_eq!(landed["page_count"], 3);
         assert_eq!(landed["modules"].as_array().unwrap().len(), 1);
-        assert_eq!(landed["modules"][0]["version"]["kind"], "draft");
+        assert_eq!(landed["modules"][0]["version"]["kind"], "formal");
+        assert_eq!(landed["modules"][0]["version"]["number"], "1.0.0");
         assert_eq!(landed["index_name"], "计划");
         assert_eq!(landed["index_warning"], Value::Null);
         let index_id = landed["index_id"].as_str().unwrap().to_string();
@@ -1507,8 +1510,8 @@ mod import_route_tests {
         };
         let deck = deck_bytes_multi(&["甲页", "乙页"]);
 
-        // The standing one-shot: one fresh draft, page count
-        // reported — the local route's shape.
+        // The standing one-shot: one fresh formal version,
+        // page count reported — the local route's shape.
         let Json(imported) = import_module_pptx_v2(
             State(st.clone()),
             headers(&super_token),
@@ -1524,10 +1527,12 @@ mod import_route_tests {
         .await
         .unwrap();
         assert_eq!(imported["page_count"], 2);
-        assert_eq!(imported["version"]["kind"], "draft");
+        assert_eq!(imported["version"]["kind"], "formal");
+        assert_eq!(imported["version"]["number"], "1.0.0");
 
         // The planned form: a caller-split plan lands one
-        // draft per block in the same module.
+        // formal version per block in the same module, each
+        // taking the module's next formal number (line UJ).
         let deck3 = deck_bytes_multi(&["一", "二", "三"]);
         let opened = open_deck(&st, &super_token, "计划.pptx", &deck3).await;
         let plan = json!([
@@ -1550,6 +1555,10 @@ mod import_route_tests {
         .unwrap();
         assert_eq!(landed["page_count"], 3);
         assert_eq!(landed["versions"].as_array().unwrap().len(), 2);
+        assert_eq!(landed["versions"][0]["version"]["kind"], "formal");
+        assert_eq!(landed["versions"][0]["version"]["number"], "1.1.0");
+        assert_eq!(landed["versions"][1]["version"]["kind"], "formal");
+        assert_eq!(landed["versions"][1]["version"]["number"], "1.2.0");
         {
             let store = st.store.lock().unwrap();
             assert_eq!(store.list_module_versions(&module_id).unwrap().len(), 3);
@@ -1772,7 +1781,7 @@ mod import_route_tests {
         // (line P5-5's own sabotage): a build whose entry
         // language the anchor version does not carry fails
         // the commit validation and is recorded.
-        let (failure_id, draft_id) = {
+        let (failure_id, version_id) = {
             let mut store = st.store.lock().unwrap();
             let deck = deck_bytes_multi(&["失手一", "失手二"]);
             let opened = store
@@ -1788,7 +1797,7 @@ mod import_route_tests {
                     "",
                 )
                 .unwrap();
-            let draft_id = landed[0].1.id.clone();
+            let version_id = landed[0].1.id.clone();
             let mut wrong_language = landed.clone();
             wrong_language[0].3 = "en".to_string();
             let outcome = store.build_import_auto_index(
@@ -1801,7 +1810,7 @@ mod import_route_tests {
             );
             (
                 outcome.failure_id.expect("the failure is recorded"),
-                draft_id,
+                version_id,
             )
         };
 
@@ -1839,7 +1848,7 @@ mod import_route_tests {
         assert!(still_failing.is_err());
         {
             let store = st.store.lock().unwrap();
-            store.ensure_module_language(&draft_id, "en").unwrap();
+            store.ensure_module_language(&version_id, "en").unwrap();
         }
         let Json(retried) = retry_module_import_index_failure_v2(
             State(st.clone()),
@@ -1870,9 +1879,18 @@ mod import_route_tests {
                     "",
                 )
                 .unwrap();
-            let draft_id = landed[0].1.id.clone();
-            store.delete_module_version(&draft_id).unwrap();
-            store.purge_module_version(&draft_id).unwrap();
+            let version_id = landed[0].1.id.clone();
+            // Line UJ: the imported version is the module's
+            // formal version, and a module's last formal
+            // version cannot be deleted — land a second
+            // import into the module first, so the anchor
+            // version can be purged at all.
+            let keep = deck_bytes_multi(&["留一"]);
+            store
+                .import_module_pptx(&landed[0].0.id, "留稿.pptx", &keep, Some("zh"))
+                .unwrap();
+            store.delete_module_version(&version_id).unwrap();
+            store.purge_module_version(&version_id).unwrap();
             let outcome = store.build_import_auto_index(
                 &landed,
                 "弃稿.pptx",

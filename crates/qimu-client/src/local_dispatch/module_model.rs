@@ -66,10 +66,11 @@ pub(super) fn dispatch(
                     // active formal version resolves for the
                     // requested language, the #30 wall card would
                     // otherwise render blank even though the
-                    // module holds pages in a draft — canonical
-                    // import lands drafts only, so every freshly
-                    // imported module hit exactly that blank
-                    // card. The newest draft (creation time,
+                    // module holds pages in a draft — the state
+                    // every freshly imported module was in before
+                    // line UJ made imports born formal, and the
+                    // state a module with only hand-made drafts
+                    // is still in. The newest draft (creation time,
                     // then its creation sequence) then lends
                     // its identity to the card's cover and
                     // summary, resolved through the same
@@ -197,8 +198,9 @@ pub(super) fn dispatch(
                 // caller opened the deck first (module-imports/open)
                 // and hands the opened state back with a -- possibly
                 // adjusted -- plan, each block lands as its own
-                // draft in this module, all in one transaction. The
-                // language choice rode in with the open, so it is
+                // formal version in this module, all in one
+                // transaction (line UJ: imports are born formal).
+                // The language choice rode in with the open, so it is
                 // not repeated here. Without `opened`/`plan` the
                 // standing one-shot import runs exactly as before.
                 if let (Some(opened_v), Some(plan_v)) = (body.get("opened"), body.get("plan")) {
@@ -267,7 +269,7 @@ pub(super) fn dispatch(
                 // Planned commit creating one NEW module per block
                 // (line P5-3, design §3.2): each block becomes a
                 // module named after it (an unnamed block after the
-                // file stem), holding one fresh draft. The group /
+                // file stem), holding one fresh formal version. The group /
                 // folder placement matches POST /v1/modules.
                 let filename = body
                     .get("filename")
@@ -389,8 +391,9 @@ pub(super) fn dispatch(
                 // once, its pages still to land — and the
                 // split steps below drive it to completion.
                 // With `target_module_id` the blocks land in
-                // that module as drafts (and no auto-index is
-                // built); without it each block becomes a new
+                // that module as placeholder drafts, formalized
+                // when the split completes (line UJ; and no
+                // auto-index is built); without it each block becomes a new
                 // module and completion builds the auto-index.
                 // Unless the caller already decided the
                 // whole-deck duplicate question
@@ -3314,7 +3317,7 @@ mod tests {
     }
 
     #[test]
-    fn local_module_import_open_and_planned_commit_land_one_draft_per_block() {
+    fn local_module_import_open_and_planned_commit_land_one_formal_version_per_block() {
         let root = root();
         let local = LocalStore::open(&root).unwrap();
         let module = call(&local, "POST", &["v1","modules"], "", json!({
@@ -3353,7 +3356,9 @@ mod tests {
         );
 
         // The caller splits the plan by hand (the propose
-        // shape) and commits it: one draft per block.
+        // shape) and commits it: one formal version per block
+        // (line UJ — imports are born formal, each block
+        // taking the module's next formal number).
         let plan = json!([
             {"name":"上半","pages":[0,1],"form":null,"lang":null},
             {"name":"下半","pages":[2],"form":null,"lang":null}
@@ -3373,7 +3378,10 @@ mod tests {
         assert_eq!(versions.len(), 2);
         assert_eq!(versions[0]["page_count"], 2);
         assert_eq!(versions[1]["page_count"], 1);
-        assert_eq!(versions[0]["version"]["kind"], "draft");
+        assert_eq!(versions[0]["version"]["kind"], "formal");
+        assert_eq!(versions[0]["version"]["number"], "1.0.0");
+        assert_eq!(versions[1]["version"]["kind"], "formal");
+        assert_eq!(versions[1]["version"]["number"], "1.1.0");
         let detail = call(
             &local,
             "GET",
@@ -3438,6 +3446,31 @@ mod tests {
         assert_eq!(modules[1]["page_count"], 1);
         let listed = call(&local, "GET", &["v1", "modules"], "", json!({}));
         assert_eq!(listed["modules"].as_array().unwrap().len(), 2);
+
+        // Line UJ: each new module's imported version is
+        // formal from birth with the first formal number,
+        // and the list read's latest_resolution resolves it
+        // immediately — an imported module never needs the
+        // draft-cover fallback.
+        assert_eq!(modules[0]["version"]["kind"], "formal");
+        assert_eq!(modules[0]["version"]["number"], "1.0.0");
+        assert_eq!(modules[1]["version"]["kind"], "formal");
+        assert_eq!(modules[1]["version"]["number"], "1.0.0");
+        let enriched = call(&local, "GET", &["v1", "modules"], "language=zh", json!({}));
+        let enriched = enriched["modules"].as_array().unwrap();
+        assert_eq!(enriched.len(), 2);
+        for landed_module in modules {
+            let entry = enriched
+                .iter()
+                .find(|e| e["id"] == landed_module["module"]["id"])
+                .expect("the imported module is listed");
+            assert_eq!(
+                entry["latest_resolution"]["version_id"],
+                landed_module["version"]["id"]
+            );
+            assert_eq!(entry["latest_resolution"]["number"], "1.0.0");
+            assert_eq!(entry["draft_cover"], Value::Null);
+        }
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
@@ -3511,7 +3544,8 @@ mod tests {
                 .iter()
                 .all(|e| e["policy_json"] == "{\"mode\":\"latest\"}")
         );
-        // Resolved, the entries present the drafts just imported.
+        // Resolved, the entries present the formal versions
+        // just imported (line UJ).
         let resolved = branch["entries"].as_array().unwrap();
         assert_eq!(resolved[0]["version_id"], modules[0]["version"]["id"]);
 
@@ -4301,17 +4335,11 @@ mod tests {
                 "filename":"季度汇报.pptx","language":"zh","data_base64":encoded
             }),
         );
-        let draft_id = imported["version"]["id"].as_str().unwrap().to_string();
-        let formal = call(
-            &local,
-            "POST",
-            &["v1", "module-versions", &draft_id, "formalize"],
-            "",
-            json!({
-                "increment":"patch"
-            }),
-        )["version"]
-            .clone();
+        // Line UJ: the one-shot import is born formal — the
+        // imported version itself is the formal anchor (no
+        // separate formalize step exists for imports).
+        let formal = imported["version"].clone();
+        assert_eq!(formal["kind"], "formal");
         let formal_id = formal["id"].as_str().unwrap().to_string();
 
         // An index over the formal version — the shape the
@@ -4386,7 +4414,7 @@ mod tests {
         );
         assert_eq!(committed["page_count"], 2);
         assert_eq!(committed["versions"].as_array().unwrap().len(), 1);
-        assert_eq!(committed["versions"][0]["version"]["kind"], "draft");
+        assert_eq!(committed["versions"][0]["version"]["kind"], "formal");
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

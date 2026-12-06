@@ -5,7 +5,7 @@
 //! REUSES the live entity behind a hit. Two content-identical
 //! slides in one deck land as ONE page entity with two
 //! independent references, and importing the same deck twice
-//! creates a second independent draft whose references point
+//! creates a second independent formal version whose references point
 //! at the first import's entity set. Page IDs are still
 //! generated independently of content -- the fingerprint is
 //! the import path's reuse key, never an identity. Since line
@@ -19,6 +19,7 @@
 //! minimal-deck pattern): two slides carrying the exact same
 //! text, hence the exact same slide XML and fingerprint.
 
+use qimu_core::module_model::VersionKind;
 use qimu_core::store::Store;
 use rusqlite::{params, Connection};
 use std::collections::HashSet;
@@ -44,6 +45,16 @@ fn version_kind(root: &Path, version_id: &str) -> String {
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     conn.query_row(
         "SELECT kind FROM module_versions WHERE id=?1",
+        params![version_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn version_number(root: &Path, version_id: &str) -> Option<String> {
+    let conn = Connection::open(root.join("qimu.db")).unwrap();
+    conn.query_row(
+        "SELECT number FROM module_versions WHERE id=?1",
         params![version_id],
         |r| r.get(0),
     )
@@ -97,7 +108,12 @@ fn canonical_import_gives_identical_slides_one_entity_two_references() {
         .import_module_pptx(&module.id, "deck.pptx", &bytes, Some("zh"))
         .unwrap();
     assert_eq!(imported, 2);
-    assert_eq!(version_kind(&root, &version.id), "draft");
+    // Line UJ (ruling 2026-12-06): the import is born
+    // formal with the module's first formal number.
+    assert_eq!(version_kind(&root, &version.id), "formal");
+    assert_eq!(version_number(&root, &version.id).as_deref(), Some("1.0.0"));
+    assert_eq!(version.kind, VersionKind::Formal);
+    assert_eq!(version.number.as_deref(), Some("1.0.0"));
 
     // One entity, two independent references (design V2
     // §1.2.1): the second identical slide reuses the entity
@@ -131,7 +147,7 @@ fn canonical_import_gives_identical_slides_one_entity_two_references() {
 }
 
 #[test]
-fn canonical_reimport_creates_second_draft_sharing_entities() {
+fn canonical_reimport_creates_second_formal_version_sharing_entities() {
     let root = temp_root("twice");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("导入模块", "").unwrap();
@@ -144,14 +160,18 @@ fn canonical_reimport_creates_second_draft_sharing_entities() {
         .unwrap();
     assert_ne!(
         first.id, second.id,
-        "every import creates a fresh draft (T25)"
+        "every import creates a fresh version (T25)"
     );
-    assert_eq!(version_kind(&root, &first.id), "draft");
-    assert_eq!(version_kind(&root, &second.id), "draft");
+    // Line UJ: both imports are born formal; the second
+    // takes the module's next formal number.
+    assert_eq!(version_kind(&root, &first.id), "formal");
+    assert_eq!(version_kind(&root, &second.id), "formal");
+    assert_eq!(version_number(&root, &first.id).as_deref(), Some("1.0.0"));
+    assert_eq!(version_number(&root, &second.id).as_deref(), Some("1.1.0"));
 
-    // The container rule is unchanged (a fresh draft per
+    // The container rule is unchanged (a fresh version per
     // import), but the entity set is shared: the second
-    // draft's references point at the first import's entity.
+    // version's references point at the first import's entity.
     let ids_first: HashSet<String> = page_ids_of(&store, &first.id).into_iter().collect();
     let ids_second: HashSet<String> = page_ids_of(&store, &second.id).into_iter().collect();
     assert_eq!(ids_first.len(), 1, "the deck's two identical slides are one entity");
@@ -161,7 +181,7 @@ fn canonical_reimport_creates_second_draft_sharing_entities() {
     );
 
     // DB final state (line C): one canonical content record
-    // backs both drafts -- nothing was duplicated across the
+    // backs both versions -- nothing was duplicated across the
     // two imports -- and the legacy page store is still empty.
     assert_eq!(legacy_pages(&root).len(), 0);
     let all: HashSet<&str> = ids_first.iter().map(|s| s.as_str()).collect();
