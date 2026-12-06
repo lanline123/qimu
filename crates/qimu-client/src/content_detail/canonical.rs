@@ -2200,20 +2200,10 @@ impl App {
             ui.label(section_title_text(tr("页面缩略图")));
             if let Some(version) = &version {
                 ui.label(title_note_text(format!("· {}", version.label())));
-                for (lang, count) in cu.page_counts.clone() {
-                    let text = format!("{lang} ({count})");
-                    let rich = if lang == cu.pages_language {
-                        egui::RichText::new(text).strong()
-                    } else {
-                        egui::RichText::new(text)
-                    };
-                    // Orientation only (line L2): the shown
-                    // group is the global preference's
-                    // resolution for this version — switched
-                    // from the toolbar, never per module
-                    // instance.
-                    ui.label(rich);
-                }
+                // The per-language page counts are not
+                // repeated in this title row: the version
+                // card's tag row in 版本管理 below carries
+                // them (lines VF/VH).
             }
         });
         if cu.pages_fallback {
