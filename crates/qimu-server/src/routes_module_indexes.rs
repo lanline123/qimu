@@ -274,3 +274,68 @@ pub(crate) async fn clear_module_index_pins_v2(
     st.store.lock().unwrap().clear_module_index_pins(&index_id).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
 }
+
+/// The deck bytes of one canonical index (line SR3-d): the
+/// share link form's server leg for a `module_index`
+/// subject — core's canonical export snapshot over the
+/// index's resolved entries, assembled with the entries'
+/// speaker scripts written back, the same materialization
+/// the local assembly (`LocalStore::assemble_product_
+/// material_deck` over a module_index material) produces,
+/// so the share takes the index's pages from one source
+/// whichever seat assembles them. The gate is the share
+/// value domain's own funnel (`module_index_access`): the
+/// index's group visibility, or a live share of the index
+/// reaching the caller — anything the caller may open
+/// through a share, they may take as a file here.
+pub(crate) async fn export_module_index_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let index = store
+        .get_module_index(&index_id)
+        .map_err(bad)?
+        .ok_or_else(not_found)?;
+    if !store.module_index_access(&user, &index).map_err(bad)? {
+        return Err(forbidden());
+    }
+    let material = qimu_core::store::ProductMaterialRec {
+        id: String::new(),
+        product_id: String::new(),
+        kind: "ppt".to_string(),
+        title: String::new(),
+        ref_kind: "module_index".to_string(),
+        ref_id: index_id.clone(),
+        path: String::new(),
+        url: String::new(),
+        sort: 0,
+        created_ms: 0,
+    };
+    let Some((pkgs, _bindings, binding_scripts)) =
+        store.product_material_export(&material, None).map_err(bad)?
+    else {
+        return Err(bad("该索引不是 canonical 引用"));
+    };
+    if pkgs.is_empty() {
+        return Err(bad("没有可导出的页面"));
+    }
+    let page_count = pkgs.len();
+    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
+    let mut cursor = 0usize;
+    for scripts in &binding_scripts {
+        for script in scripts {
+            if !script.is_empty() {
+                qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
+            }
+            cursor += 1;
+        }
+    }
+    let deck = assembled.to_bytes().map_err(bad)?;
+    Ok(Json(json!({
+        "data_base64": b64e(&deck),
+        "page_count": page_count,
+    })))
+}

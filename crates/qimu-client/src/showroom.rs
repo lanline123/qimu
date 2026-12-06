@@ -1225,11 +1225,13 @@ impl App {
     /// right now (share extension, user ruling 2026-11-30):
     /// showroom decks open online or from a complete local
     /// bundle; unit / index references resolve through the
-    /// server, so they need the org connection.
+    /// server, so they need the org connection. A canonical
+    /// index reference (line SR3-d) lands on the canonical
+    /// face, whose reads run over the same connection.
     pub(super) fn share_ref_openable(&self, item: &Value, item_id: &str) -> bool {
         match item["item_kind"].as_str() {
             Some("showroom") => self.org_online() || self.sr_bundle_cached(item_id),
-            Some("unit") | Some("index") => self.org_online(),
+            Some("unit") | Some("index") | Some("module_index") => self.org_online(),
             _ => false,
         }
     }
@@ -1237,8 +1239,9 @@ impl App {
     /// Open a library / inbox / group reference of any shareable
     /// kind: a unit reference lands on its #101 detail and an
     /// index reference on its #7c detail — through the same
-    /// loaders the walls themselves use — while a showroom
-    /// reference keeps the deck path below.
+    /// loaders the walls themselves use — while a canonical
+    /// index reference lands on the canonical index face and
+    /// a showroom reference keeps the deck path below.
     pub(super) fn open_shared_ref(&mut self, item_kind: &str, item_id: &str, title: &str) {
         match item_kind {
             "unit" => {
@@ -1248,6 +1251,9 @@ impl App {
             "index" => {
                 self.page = Page::Index;
                 self.open_index_detail_as(item_id, "main".to_string());
+            }
+            "module_index" => {
+                self.pd_open_canonical_index(item_id);
             }
             _ => self.open_deck_for_ref(item_kind, item_id, title),
         }

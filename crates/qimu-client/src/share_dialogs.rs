@@ -21,17 +21,18 @@ enum ShareMode {
 /// share a subject's REFERENCE via POST /v1/shares when
 /// the subject has a server-side referent
 /// (`ShareSubject::server_share_kind`): a showroom `Item`,
-/// an `Index` (its index id), or a content unit — a #101
-/// `Version` subject with no single page picked, or a #6
-/// wall `Pages` subject whose selection is exactly one
-/// block. The link form assembles the subject's deck
-/// locally. A subject with no referent (a bare page
-/// sequence: several blocks, picked index entries, one
-/// picked page) rides the link form only — its PPTX is
-/// assembled locally from the very pages the user is
-/// looking at, and nothing is persisted (no new document,
-/// no showroom entry, no change of ownership for other
-/// people's content).
+/// an `Index` (its index id), a `ModuleIndex` (its
+/// canonical module-index id, line SR3-d), or a content
+/// unit — a #101 `Version` subject with no single page
+/// picked, or a #6 wall `Pages` subject whose selection
+/// is exactly one block. The link form assembles the
+/// subject's deck locally. A subject with no referent (a
+/// bare page sequence: several blocks, picked index
+/// entries, one picked page) rides the link form only —
+/// its PPTX is assembled locally from the very pages the
+/// user is looking at, and nothing is persisted (no new
+/// document, no showroom entry, no change of ownership
+/// for other people's content).
 #[derive(Clone)]
 pub(super) enum ShareSubject {
     Item(Value),
@@ -50,6 +51,18 @@ pub(super) enum ShareSubject {
         meta: String,
         index_id: String,
         branch: String,
+    },
+    /// A canonical (module) index, shared from the
+    /// canonical #20 face (line SR3-d): the server forms
+    /// share it by reference under item_kind
+    /// "module_index"; the link form assembles its deck
+    /// from the canonical export snapshot. The legacy
+    /// `Index` subject above keeps naming legacy indexes —
+    /// the two value domains never alias.
+    ModuleIndex {
+        title: String,
+        meta: String,
+        index_id: String,
     },
     Version {
         title: String,
@@ -86,6 +99,7 @@ impl ShareSubject {
         match self {
             ShareSubject::Item(_) => Some("showroom"),
             ShareSubject::Index { .. } => Some("index"),
+            ShareSubject::ModuleIndex { .. } => Some("module_index"),
             ShareSubject::Version { only_page, .. } => {
                 only_page.is_none().then_some("unit")
             }
@@ -266,7 +280,7 @@ fn share_kind_label(kind: &str) -> &'static str {
     match kind {
         "assembly" => "组装",
         "unit" | "version" => "模块",
-        "index" => "索引",
+        "index" | "module_index" => "索引",
         "pages" => "页面序列",
         "product" => "产品",
         "lan" => "局域网分享",
@@ -1523,9 +1537,10 @@ Err(error) => {
     }
 
     /// Open a code-resolved share (share-code ruling
-    /// 2026-11-30): decks open in the showroom, indexes land
-    /// on #7c, units on #101 — the same doors the share
-    /// cards use.
+    /// 2026-11-30): decks open in the showroom, legacy
+    /// indexes land on #7c, canonical indexes on the
+    /// canonical index face, units on #101 — the same
+    /// doors the share cards use.
     fn open_resolved_share(&mut self, item: &Value) {
         let kind = s(item, "item_kind");
         let item_id = s(item, "item_id");
@@ -1537,6 +1552,12 @@ Err(error) => {
             "index" => {
                 self.page = Page::Index;
                 self.open_index_detail_as(&item_id, "main".to_string());
+            }
+            // A canonical index share lands on the
+            // canonical index face (line SR3-d) — the same
+            // landing the product materials use.
+            "module_index" => {
+                self.pd_open_canonical_index(&item_id);
             }
             // A product share lands on the product detail
             // (#11b) through the shared-card door — the
@@ -1630,6 +1651,9 @@ Err(error) => {
             ShareSubject::Index {
                 index_id, branch, ..
             } => self.share_index_bytes(index_id, branch),
+            ShareSubject::ModuleIndex { index_id, .. } => {
+                self.share_module_index_bytes(index_id)
+            }
             ShareSubject::Version {
                 version, only_page, ..
             } => self.share_version_bytes(version, *only_page),
@@ -1669,6 +1693,7 @@ Err(error) => {
             ShareSubject::Item(_) => "演示稿",
             ShareSubject::Pages { .. } => "演示稿",
             ShareSubject::Index { .. } => "索引",
+            ShareSubject::ModuleIndex { .. } => "索引",
             ShareSubject::Version { .. } => "模块",
             ShareSubject::Product { .. } => "产品",
         };
@@ -2027,6 +2052,36 @@ Err(error) => {
         let v = self.call(
             "POST",
             &format!("/v1/products/{product_id}/materials/{material_id}/export"),
+            Some(json!({})),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
+        b64d(data)
+    }
+
+    /// The bytes behind the link form for a canonical
+    /// index subject (line SR3-d): the LocalStore assembly
+    /// from core's canonical export snapshot when this
+    /// library holds the index, else the server's index
+    /// export of the same snapshot — one byte source
+    /// (canon_export_material via product_material_export)
+    /// whichever seat assembles it. The twin seat
+    /// (produce.rs) carries the same leg.
+    fn share_module_index_bytes(&mut self, index_id: &str) -> Result<Vec<u8>, String> {
+        if let Some(local) = &self.local {
+            match local.assemble_product_material_deck("module_index", index_id) {
+                Some(Ok((bytes, _))) => return Ok(bytes),
+                Some(Err(e)) => {
+                    eprintln!("[qimu] 本地组装 canonical 索引失败，回退服务端导出：{e}");
+                }
+                None => {}
+            }
+        }
+        let v = self.call(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/export"),
             Some(json!({})),
         )?;
         let data = v

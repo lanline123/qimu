@@ -1483,7 +1483,7 @@ pub(crate) async fn remove_custom_group_member(
 
 #[derive(Deserialize)]
 pub(crate) struct ShareReq {
-    item_kind: String, // showroom | assembly | unit | index | product
+    item_kind: String, // showroom | assembly | unit | index | module_index | product
     item_id: String,
     target_kind: String, // user | dept | group
     target_id: String,
@@ -1583,6 +1583,19 @@ pub(crate) async fn create_share(
             }
             index.name.clone()
         }
+        "module_index" => {
+            // Canonical index (line SR3-d): the referent is
+            // the module index; the sharer must hold it under
+            // the canonical twin of the legacy index funnel.
+            let index = store
+                .get_module_index(&req.item_id)
+                .map_err(bad)?
+                .ok_or_else(not_found)?;
+            if !store.module_index_access(&user, &index).map_err(bad)? {
+                return Err(forbidden());
+            }
+            index.name.clone()
+        }
         "product" => {
             // Product module phase 1: the sharer must hold the
             // product under the same funnel its reads use
@@ -1596,7 +1609,7 @@ pub(crate) async fn create_share(
             }
             p.name.clone()
         }
-        _ => return Err(bad("item_kind 只能是 showroom、assembly、unit、index 或 product")),
+        _ => return Err(bad("item_kind 只能是 showroom、assembly、unit、index、module_index 或 product")),
 
     };
     validate_share_target(&store, &user, &req.target_kind, &req.target_id)?;
@@ -1636,7 +1649,10 @@ pub(crate) async fn create_share(
 /// in their owner's list (the share itself is the access grant);
 /// units and indexes must still exist (not deleted or trashed) —
 /// for them, too, the share itself is the access grant, and their
-/// read funnels count it (`unit_access` / `index_access`).
+/// read funnels count it (`unit_access` / `index_access`). A
+/// canonical index share (`module_index`, line SR3-d) revalidates
+/// the same way against the module index's existence; its grant
+/// is counted by `module_index_access`.
 pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Value) -> SResult<bool> {
     let item_id = share["item_id"].as_str().unwrap_or("");
     match share["item_kind"].as_str() {
@@ -1661,6 +1677,7 @@ pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Valu
             .list_indexes(None)?
             .iter()
             .any(|x| x.id == item_id)),
+        Some("module_index") => Ok(store.get_module_index(item_id)?.is_some()),
         _ => match store.get_showroom(item_id)? {
             Some(item) => store.showroom_item_access(user, &item),
             None => Ok(false),
@@ -1792,7 +1809,7 @@ pub(crate) async fn accept_share(
     // The share record alone is not proof: revalidate the payload
     // the way save_to_library does — gone is 404, unreachable is 403.
     match share["item_kind"].as_str() {
-        Some("assembly" | "unit" | "index" | "product") => {
+        Some("assembly" | "unit" | "index" | "module_index" | "product") => {
             if !share_item_still_valid(&store, &user, &share).map_err(bad)? {
                 return Err(not_found());
             }
@@ -1882,6 +1899,10 @@ pub(crate) async fn resolve_share(
             .map_err(bad)?
             .iter()
             .any(|x| x.id == item_id),
+        Some("module_index") => store
+            .get_module_index(item_id)
+            .map_err(bad)?
+            .is_some(),
         _ => store.get_showroom(item_id).map_err(bad)?.is_some(),
     };
     if !exists {
@@ -2414,3 +2435,424 @@ pub(crate) struct AssemblyReq {
     pub(crate) entries: Vec<IndexEntry>,
 }
 
+
+#[cfg(test)]
+mod share_route_tests {
+    use super::*;
+    use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+    use qimu_core::semver::Increment;
+    use qimu_core::store::Store;
+
+    /// One slide package in the client scaffold's shape
+    /// (line SR1-c's page_package, part for part): a valid
+    /// one-slide deck the canonical assembly can load.
+        fn page_package(text: &str) -> Vec<u8> {
+        let slide = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let parts: Vec<(&str, &str)> = vec![
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/presentation.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="9144000" cy="5143500"/></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+            ),
+            ("ppt/slides/slide1.xml", &slide),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+            ),
+            (
+                // The minimal body-placeholder notes page
+                // (the shape set_notes_text_or_create builds):
+                // the export funnel's best-effort notes writer
+                // fills an existing page like this one and
+                // never creates one.
+                "ppt/notesSlides/notesSlide1.xml",
+                r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+            ),
+            (
+                "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideMasters/slideMaster1.xml",
+                r#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+            ),
+            (
+                "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/theme/theme1.xml",
+                r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#,
+            ),
+        ];
+        let mut pkg = qimu_core::pptx::Package {
+            parts: std::collections::BTreeMap::new(),
+        };
+        for (name, body) in &parts {
+            pkg.parts.insert(name.to_string(), body.as_bytes().to_vec());
+        }
+        pkg.to_bytes().unwrap()
+    }
+
+
+    /// Server fixture for the share value domain (line
+    /// SR3-d): a fresh store, one group, a super user (the
+    /// sharer), two members with no grants at all (the
+    /// receiver and a bystander), one canonical index with
+    /// a two-page formal version committed and pinned, and
+    /// one live org_public showroom item anchored on it.
+    /// Returns (state, group_id, root token, bob token,
+    /// carol token, bob id, canonical index id, item id).
+    #[allow(clippy::too_many_arguments)]
+    fn fixture(
+        tag: &str,
+    ) -> (St, String, String, String, String, String, String, String) {
+        let root = std::env::temp_dir().join(format!(
+            "qimu-server-share-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        let group = store.create_group("工作组").unwrap();
+        let root_user = store
+            .create_user("root", "Root", "test-password", None, "super")
+            .unwrap();
+        let bob = store
+            .create_user("bob", "Bob", "test-password", None, "member")
+            .unwrap();
+        store
+            .create_user("carol", "Carol", "test-password", None, "member")
+            .unwrap();
+        let (root_token, _) = store.login("root", "test-password").unwrap();
+        let (bob_token, _) = store.login("bob", "test-password").unwrap();
+        let (carol_token, _) = store.login("carol", "test-password").unwrap();
+        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
+        let st: St = std::sync::Arc::new(AppState {
+            store: crate::lock_timing::TimedMutex::new(store, "store"),
+            translate_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            data_dir: root,
+            standalone: false,
+            login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            shutdown: shutdown_tx,
+            migration: MigHub {
+                sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+                notify: tokio::sync::Notify::new(),
+            },
+            stats_last: std::sync::Mutex::new(None),
+            storage_apply_error: std::sync::Mutex::new(None),
+            storage_migration: std::sync::Mutex::new(None),
+            http_port: std::sync::atomic::AtomicU16::new(8730),
+        });
+        // The canonical content, built through core exactly
+        // as the canonical faces build it.
+        let (index_id, item_id) = {
+            let mut store = st.store.lock().unwrap();
+            let module = store.create_module_record("模块甲", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("分享甲页"),
+                    "fp-share-a",
+                    "分享甲页",
+                    "",
+                    "",
+                )
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("分享乙页"),
+                    "fp-share-b",
+                    "分享乙页",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Patch)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("分享索引", &group.id, "")
+                .unwrap();
+            let entry = ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"fixed\"}".to_string(),
+                entry_json: serde_json::json!({
+                    "entry_id": "e-share",
+                    "module_id": module.id,
+                    "version_id": formal.id,
+                })
+                .to_string(),
+            };
+            let commit = store
+                .commit_module_index_entries(&index.id, "main", "root", "c1", &[entry])
+                .unwrap();
+            store.set_module_index_pins(&index.id, &commit).unwrap();
+            let item = store
+                .insert_showroom_canonical(
+                    "分享演示",
+                    "",
+                    &index.id,
+                    &commit,
+                    &root_user.id,
+                    "live",
+                    None,
+                    "org_public",
+                )
+                .unwrap();
+            (index.id, item.id)
+        };
+        (
+            st,
+            group.id,
+            root_token,
+            bob_token,
+            carol_token,
+            bob.id,
+            index_id,
+            item_id,
+        )
+    }
+
+    fn headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    async fn create_share_h(
+        st: &St,
+        token: &str,
+        item_kind: &str,
+        item_id: &str,
+        target_id: &str,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
+        let Json(value) = create_share(
+            State(st.clone()),
+            headers(token),
+            Json(ShareReq {
+                item_kind: item_kind.to_string(),
+                item_id: item_id.to_string(),
+                target_kind: "user".to_string(),
+                target_id: target_id.to_string(),
+                note: None,
+                valid_days: None,
+            }),
+        )
+        .await?;
+        Ok(value)
+    }
+
+    /// The full share chain over canonical objects (line
+    /// SR3-d): a canonical index and a canonical-anchored
+    /// deck are shared by reference, resolved by code by
+    /// another identity, accepted into that identity's
+    /// library — and the deck's export gate follows the
+    /// share grant. The final state carries no legacy pins
+    /// and no legacy index rows.
+    #[tokio::test]
+    async fn canonical_shares_run_the_full_chain_without_legacy_rows() {
+        let (st, _group, root_token, bob_token, carol_token, bob_id, index_id, item_id) =
+            fixture("chain");
+
+        // The bystander holds nothing: creating a share of
+        // the canonical index is refused, and so is the
+        // index export — she has no grant of any kind.
+        assert!(
+            create_share_h(&st, &carol_token, "module_index", &index_id, &bob_id)
+                .await
+                .is_err(),
+            "a member without the index must not share it"
+        );
+        assert!(
+            crate::routes_module_indexes::export_module_index_h(State(st.clone()), headers(&carol_token), Path(index_id.clone()))
+                .await
+                .is_err(),
+            "a member without the index must not export it"
+        );
+
+        // The sharer shares both canonical objects to bob.
+        let index_share = create_share_h(&st, &root_token, "module_index", &index_id, &bob_id)
+            .await
+            .unwrap();
+        let index_code = index_share["code"].as_str().unwrap().to_string();
+        let index_share_id = index_share["share_id"].as_str().unwrap().to_string();
+        let deck_share = create_share_h(&st, &root_token, "showroom", &item_id, &bob_id)
+            .await
+            .unwrap();
+        let deck_code = deck_share["code"].as_str().unwrap().to_string();
+        let deck_share_id = deck_share["share_id"].as_str().unwrap().to_string();
+
+        // A share of a canonical index that does not exist
+        // is a 404, never a row.
+        assert!(
+            create_share_h(&st, &root_token, "module_index", "no-such-index", &bob_id)
+                .await
+                .is_err()
+        );
+
+        // Bob resolves both shares by their codes: the code
+        // is the credential, and the resolved rows name the
+        // canonical value domain.
+        let Json(resolved) = resolve_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(ResolveShareReq { code: index_code }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved["share"]["item_kind"], "module_index");
+        assert_eq!(resolved["share"]["item_id"], index_id);
+        let Json(resolved) = resolve_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(ResolveShareReq { code: deck_code }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved["share"]["item_kind"], "showroom");
+        assert_eq!(resolved["share"]["item_id"], item_id);
+
+        // The bystander is not a recipient of either share
+        // and has claimed nothing: accepting is refused.
+        assert!(
+            accept_share(
+                State(st.clone()),
+                headers(&carol_token),
+                Path(index_share_id.clone()),
+                Json(AcceptReq { folder: None }),
+            )
+            .await
+            .is_err()
+        );
+
+        // Bob accepts both: his library now references the
+        // canonical index and the canonical deck.
+        accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(index_share_id.clone()),
+            Json(AcceptReq { folder: Some("收件夹".to_string()) }),
+        )
+        .await
+        .unwrap();
+        accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(deck_share_id.clone()),
+            Json(AcceptReq { folder: None }),
+        )
+        .await
+        .unwrap();
+
+        // The targeted share is itself bob's export grant
+        // for the index's link-form bytes: two real pages.
+        let Json(exported) = crate::routes_module_indexes::export_module_index_h(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(index_id.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(exported["page_count"], 2);
+
+        // Final state: bob's library carries both canonical
+        // references; the deck never grew legacy pins; no
+        // legacy index rows exist anywhere.
+        let store = st.store.lock().unwrap();
+        let library = store.list_library(&bob_id).unwrap();
+        assert!(
+            library.iter().any(|e| e["item_kind"] == "module_index" && e["item_id"] == index_id),
+            "bob's library must reference the canonical index: {library:?}"
+        );
+        assert!(
+            library.iter().any(|e| e["item_kind"] == "showroom" && e["item_id"] == item_id),
+            "bob's library must reference the canonical deck: {library:?}"
+        );
+        assert!(
+            store.showroom_pins(&item_id).unwrap().is_empty(),
+            "a canonical deck share must not write legacy pins"
+        );
+        assert!(
+            store.list_indexes(None).unwrap().is_empty(),
+            "the canonical share chain must not create legacy indexes"
+        );
+        assert!(store.get_module_index(&index_id).unwrap().is_some());
+    }
+
+    /// Stock shares of legacy indexes keep the legacy door
+    /// (line SR3-d's stated caliber for old shares): they
+    /// still create, resolve and accept through the `index`
+    /// kind exactly as before — the canonical kind is an
+    /// addition, never an alias.
+    #[tokio::test]
+    async fn legacy_index_shares_keep_the_legacy_door() {
+        let (st, group_id, root_token, bob_token, _carol_token, bob_id, _index_id, _item_id) =
+            fixture("legacy");
+        let legacy_id = {
+            let store = st.store.lock().unwrap();
+            store
+                .create_index("旧索引", None, &group_id, "root", "company", Vec::new())
+                .unwrap()
+                .id
+        };
+        let share = create_share_h(&st, &root_token, "index", &legacy_id, &bob_id)
+            .await
+            .unwrap();
+        let code = share["code"].as_str().unwrap().to_string();
+        let share_id = share["share_id"].as_str().unwrap().to_string();
+        let Json(resolved) = resolve_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Json(ResolveShareReq { code }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved["share"]["item_kind"], "index");
+        assert_eq!(resolved["share"]["item_id"], legacy_id);
+        accept_share(
+            State(st.clone()),
+            headers(&bob_token),
+            Path(share_id),
+            Json(AcceptReq { folder: None }),
+        )
+        .await
+        .unwrap();
+        let store = st.store.lock().unwrap();
+        let library = store.list_library(&bob_id).unwrap();
+        assert!(
+            library.iter().any(|e| e["item_kind"] == "index" && e["item_id"] == legacy_id),
+            "the legacy share must land in the library under its own kind: {library:?}"
+        );
+    }
+}

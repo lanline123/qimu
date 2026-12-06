@@ -4074,4 +4074,92 @@ mod tests {
             .is_none());
     }
 
+    // -----------------------------------------------------------------
+    // Line SR3-d: the receiving end of a canonical share —
+    // the local copy a received deck lands as.
+    // -----------------------------------------------------------------
+
+    /// A canonical index held by this library (the content
+    /// a share receiver's copy stands on, built the way the
+    /// canonical faces build it) anchors a local showroom
+    /// copy through the standing canonical channel
+    /// (`save_canonical_showroom_copy`, the org-copy
+    /// landing): the copy is born canon-anchored, presents
+    /// its entries through the canonical read, and writes
+    /// no legacy pins and no legacy index rows.
+    #[test]
+    fn received_canonical_deck_lands_as_a_canon_anchored_local_copy() {
+        use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+        use qimu_core::semver::Increment;
+
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let index_id = {
+            let mut store = local.store.lock().unwrap();
+            let module = store.create_module_record("模块甲", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("接收甲页"),
+                    "fp-recv-a",
+                    "接收甲页",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Patch)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("接收索引", "g1", "")
+                .unwrap();
+            let entry = ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"fixed\"}".to_string(),
+                entry_json: serde_json::json!({
+                    "entry_id": "e-recv",
+                    "module_id": module.id,
+                    "version_id": formal.id,
+                })
+                .to_string(),
+            };
+            store
+                .commit_module_index_entries(&index.id, "main", "tester", "c1", &[entry])
+                .unwrap();
+            index.id
+        };
+        let copy = local
+            .save_canonical_showroom_copy("收到的演示", "", &index_id)
+            .unwrap();
+        assert_eq!(
+            copy["canon_index_id"].as_str().unwrap_or(""),
+            index_id,
+            "the copy anchors on the canonical index: {copy}"
+        );
+        assert!(
+            copy["canon_entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty()),
+            "the copy presents through the canonical read: {copy}"
+        );
+        let copy_id = copy["id"].as_str().unwrap().to_string();
+        let store = local.store.lock().unwrap();
+        assert!(
+            store.showroom_pins(&copy_id).unwrap().is_empty(),
+            "the local copy must not write legacy pins"
+        );
+        assert!(
+            store.list_indexes(None).unwrap().is_empty(),
+            "the local copy must not create legacy indexes"
+        );
+        let rec = store.get_showroom(&copy_id).unwrap().unwrap();
+        assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));
+        assert!(rec.source_index_id.is_none());
+    }
+
 }

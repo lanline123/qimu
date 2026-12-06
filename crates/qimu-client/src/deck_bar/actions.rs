@@ -342,6 +342,30 @@ impl App {
                 .as_deref()
                 .and_then(|id| self.find_showroom_item(id))
                 .map(crate::share_dialogs::ShareSubject::Item)
+        } else if self.page == Page::Index && self.index.canonical_workspace {
+            // The canonical face (line SR3-d): the selected
+            // canonical index is the page's whole object —
+            // the subject names the module index and the
+            // server forms share it under the canonical
+            // value domain (item_kind "module_index"). The
+            // legacy stack arms below serve the legacy face
+            // only; on this face their frames are retired
+            // (line DF1) and must not lend a stale selection.
+            self.index.canonical_selected_id.as_deref().and_then(|id| {
+                let indexes = self
+                    .call_work("GET", "/v1/module-indexes", None)
+                    .ok()
+                    .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                indexes
+                    .iter()
+                    .find(|ix| s(ix, "id") == id)
+                    .map(|ix| crate::share_dialogs::ShareSubject::ModuleIndex {
+                        title: s(ix, "name"),
+                        meta: "整个索引".to_string(),
+                        index_id: id.to_string(),
+                    })
+            })
         } else if self.page == Page::Index {
             match self.index.stack.top() {
                 IndexFrame::Overview(ov) => ov.selected.as_deref().and_then(|id| {
@@ -1600,6 +1624,11 @@ impl App {
                                 meta,
                                 index_id,
                                 ..
+                            } => (index_id.clone(), title.clone(), meta.clone()),
+                            ShareSubject::ModuleIndex {
+                                title,
+                                meta,
+                                index_id,
                             } => (index_id.clone(), title.clone(), meta.clone()),
                             ShareSubject::Version {
                                 title,

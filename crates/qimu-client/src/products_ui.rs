@@ -1151,8 +1151,9 @@ impl App {
     /// index face on that index (the face's own
     /// SelectIndex landing), whose working face reads the
     /// same unified resolution chain the material's
-    /// presentation follows.
-    fn pd_open_canonical_index(&mut self, index_id: &str) {
+    /// presentation follows. Also the landing for a
+    /// canonical index share (line SR3-d).
+    pub(super) fn pd_open_canonical_index(&mut self, index_id: &str) {
         if self.index.canonical_selected_id.as_deref() != Some(index_id) {
             self.index.canonical_selected_id = Some(index_id.to_string());
             self.page_ref.target.leave_workspace();

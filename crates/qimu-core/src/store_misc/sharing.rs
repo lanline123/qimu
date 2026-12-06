@@ -527,6 +527,22 @@ impl Store {
             || self.share_reaches_user(user, "index", &index.id)?)
     }
 
+    /// The canonical-index twin of `index_access` (line
+    /// SR3-d): a module index is reachable when its group is
+    /// visible to the user, or when a live share of the index
+    /// itself reaches them — the share is the access grant,
+    /// the same caliber the legacy funnels apply. This is
+    /// the access funnel of the share value domain's
+    /// `module_index` kind (creation, revalidation, export).
+    pub fn module_index_access(
+        &self,
+        user: &UserRec,
+        index: &crate::module_model::ModuleIndex,
+    ) -> SResult<bool> {
+        Ok(self.can_see_group(user, &index.group_id)?
+            || self.share_reaches_user(user, "module_index", &index.id)?)
+    }
+
     /// Guest (anonymous) visibility of a showroom item (org-model
     /// G2/G3): live, and carrying the org_public scope. That is the
     /// whole of the anonymous visible set this phase (DESIGN §2.3).

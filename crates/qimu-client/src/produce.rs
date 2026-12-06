@@ -803,6 +803,9 @@ pub(super) async fn exec_produce(
                             crate::share_dialogs::ShareSubject::Item(_) => "deck",
                             crate::share_dialogs::ShareSubject::Pages { .. } => "pages",
                             crate::share_dialogs::ShareSubject::Index { .. } => "index",
+                            crate::share_dialogs::ShareSubject::ModuleIndex { .. } => {
+                                "index"
+                            }
                             crate::share_dialogs::ShareSubject::Version { .. } => "version",
                             crate::share_dialogs::ShareSubject::Product { .. } => "product",
                         };
@@ -1271,6 +1274,45 @@ async fn share_canonical_material_bytes(
     b64d(data)
 }
 
+/// A canonical index's deck bytes (line SR3-d): the
+/// LocalStore assembly from core's canonical export
+/// snapshot when this library holds the index, else the
+/// server's index export of the same snapshot — one byte
+/// source whichever seat assembles it. The twin seat
+/// (share_dialogs.rs) carries the same leg.
+async fn share_module_index_bytes_w(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    index_id: &str,
+    knocked: &mut bool,
+) -> Result<Vec<u8>, String> {
+    if let Some(local) = &snap.local {
+        match local.assemble_product_material_deck("module_index", index_id) {
+            Some(Ok((bytes, _))) => return Ok(bytes),
+            Some(Err(e)) => {
+                eprintln!("[qimu] 本地组装 canonical 索引失败，回退服务端导出：{e}");
+            }
+            None => {}
+        }
+    }
+    let v = client
+        .call(
+            &snap.server,
+            snap.token.as_deref(),
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/export"),
+            Some(json!({})),
+        )
+        .await
+        .map_err(|f| f.into_string())?;
+    *knocked = true;
+    let data = v
+        .get("data_base64")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
+    b64d(data)
+}
+
 /// The share family's acquisition, ported subject by
 /// subject (the sync acquirers' bodies, leg for leg).
 /// Returns the bytes and the subject's display title (the
@@ -1361,6 +1403,13 @@ async fn acquire_subject_unchecked(
         } => {
             let bytes =
                 share_index_bytes_w(client, snap, index_id, branch, knocked).await?;
+            Ok((bytes, title.clone()))
+        }
+        ShareSubject::ModuleIndex {
+            title, index_id, ..
+        } => {
+            let bytes =
+                share_module_index_bytes_w(client, snap, index_id, knocked).await?;
             Ok((bytes, title.clone()))
         }
         ShareSubject::Version {
