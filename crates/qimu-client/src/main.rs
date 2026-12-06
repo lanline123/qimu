@@ -2886,74 +2886,33 @@ impl App {
     }
 
     fn confirm_ui(&mut self, ui: &mut egui::Ui, c: ConfirmState) -> Option<Overlay> {
-        let mut open = true;
+        // The whole Confirm family renders through the
+        // standard confirmation dialog (line US, on
+        // modal_kit): a centered Modal with scrim in place
+        // of the old bare Window — same title/body/labels,
+        // the danger variant for destructive answers, and
+        // one dismissal (cancel, ×, backdrop, Esc all land
+        // on Cancelled). Page edit lock (phase 2): the
+        // contention dialog offers a third answer — look
+        // without claiming — through the component's alt
+        // slot; only the retry dialog carries it, every
+        // other confirm keeps the two-button form. The
+        // action dispatch below is unchanged.
+        let mut spec = if c.danger {
+            modal_kit::ConfirmSpec::danger(&c.title, &c.body, &c.confirm_label)
+        } else {
+            modal_kit::ConfirmSpec::new(&c.title, &c.body, &c.confirm_label)
+        };
+        if matches!(c.action, ConfirmAction::RetryEditOpen { .. }) {
+            spec = spec.alt(tr("只读打开"));
+        }
         let mut confirmed = false;
-        let mut cancelled = false;
         let mut readonly = false;
-        egui::Window::new(&c.title)
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                // Same C30 dialog treatment as the folder-delete
-                // confirm (dlg_frame, in-body 19px title, 13.5
-                // body, 8/14 gaps, weak-form cancel); the content
-                // width stays at this family's established 360 —
-                // its bodies are single sentences. The ✕ feeds
-                // `cancelled`, the old title-bar X's outcome.
-                ui.set_width(360.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(320.0);
-                        ui.label(title_text(&c.title));
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            cancelled = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(&c.body)
-                        .size(13.5)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let b = if c.danger {
-                            btn_danger(ui, &c.confirm_label)
-                        } else {
-                            btn_primary(ui, &c.confirm_label)
-                        };
-                        if b.clicked() {
-                            confirmed = true;
-                        }
-                        if btn_weak(ui, tr("取消")).clicked() {
-                            cancelled = true;
-                        }
-                        // Page edit lock (phase 2): the
-                        // contention dialog offers a third
-                        // answer — look without claiming.
-                        // Only the retry dialog carries it;
-                        // every other confirm keeps the
-                        // established two-button form.
-                        if matches!(c.action, ConfirmAction::RetryEditOpen { .. })
-                            && btn_weak(ui, tr("只读打开")).clicked()
-                        {
-                            readonly = true;
-                        }
-                    });
-                });
-            });
-        if !open || cancelled {
-            return None;
+        match modal_kit::confirm(ui.ctx(), egui::Id::new(("app-confirm", c.title.as_str())), spec) {
+            modal_kit::ConfirmOutcome::Confirmed => confirmed = true,
+            modal_kit::ConfirmOutcome::Alt => readonly = true,
+            modal_kit::ConfirmOutcome::Cancelled => return None,
+            modal_kit::ConfirmOutcome::Pending => {}
         }
         if readonly {
             if let ConfirmAction::RetryEditOpen {

@@ -4,7 +4,7 @@ pub(super) struct ModalSpec<'a> {
     id: egui::Id,
     title: &'a str,
     subtitle: Option<&'a str>,
-    icon: ChromeIcon,
+    icon: Option<ChromeIcon>,
     width: f32,
 }
 
@@ -14,9 +14,17 @@ impl<'a> ModalSpec<'a> {
             id,
             title,
             subtitle: None,
-            icon,
+            icon: Some(icon),
             width: 560.0,
         }
+    }
+
+    /// Drop the header icon chip: title, subtitle and the
+    /// close × carry the header alone (the standard
+    /// confirmation dialog's form, see `confirm` below).
+    pub(super) fn no_icon(mut self) -> Self {
+        self.icon = None;
+        self
     }
 
     pub(super) fn subtitle(mut self, subtitle: &'a str) -> Self {
@@ -53,12 +61,14 @@ pub(super) fn show<T>(
         .show(ctx, |ui| {
             ui.set_width(spec.width);
             ui.horizontal(|ui| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(icon_rect, 10, palette_color(ACCENT_SOFT));
-                ChromeIcons.paint(ui, spec.icon, icon_rect.center(), 20.0, ACCENT_DEEP);
-                ui.add_space(12.0);
+                if let Some(icon) = spec.icon {
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(icon_rect, 10, palette_color(ACCENT_SOFT));
+                    ChromeIcons.paint(ui, icon, icon_rect.center(), 20.0, ACCENT_DEEP);
+                    ui.add_space(12.0);
+                }
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(title_text(spec.title));
@@ -208,4 +218,154 @@ pub(super) fn footer(ui: &mut egui::Ui, primary_label: &str, primary_enabled: bo
         }
     });
     submitted
+}
+
+// ---------------------------------------------------------------------------
+// The standard confirmation dialog (line US, user ruling
+// 2026-12-06 21:43: a delete confirmation should be a
+// modern modal, built once as the standard dialog component
+// for every dialog). Every "title + body + confirm/cancel"
+// prompt in the app renders through `confirm` below, on the
+// same Modal surface as the form dialogs above: centered,
+// scrimmed, rounded, the title in the shared title kit, and
+// ONE dismissal semantics — cancel button, ×, backdrop
+// click and Esc all mean Cancelled (egui::Modal's
+// should_close). The destructive variant fills the confirm
+// button with the shared danger color; one optional third
+// answer rides the alt slot. Form dialogs with real content
+// keep using `show` + `footer` — this component is the
+// confirm-shaped shell of the same kit, and its content
+// extension point for richer prompts is exactly that
+// `show` path (a custom content closure over this frame).
+// ---------------------------------------------------------------------------
+
+/// One frame's answer from [`confirm`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmOutcome {
+    /// Still open: no answer yet.
+    Pending,
+    /// The confirm button was clicked.
+    Confirmed,
+    /// The optional third answer (`ConfirmSpec::alt`) was
+    /// clicked.
+    Alt,
+    /// Dismissed without an answer: cancel button, ×,
+    /// backdrop click or Esc.
+    Cancelled,
+}
+
+pub(super) struct ConfirmSpec<'a> {
+    title: &'a str,
+    body: &'a str,
+    confirm_label: &'a str,
+    danger: bool,
+    alt_label: Option<&'a str>,
+    icon: Option<ChromeIcon>,
+    width: f32,
+}
+
+impl<'a> ConfirmSpec<'a> {
+    pub(super) fn new(title: &'a str, body: &'a str, confirm_label: &'a str) -> Self {
+        Self {
+            title,
+            body,
+            confirm_label,
+            danger: false,
+            alt_label: None,
+            icon: None,
+            width: 360.0,
+        }
+    }
+
+    /// The destructive-answer variant: the confirm button
+    /// takes the shared danger fill (deletes, purges,
+    /// discards).
+    pub(super) fn danger(title: &'a str, body: &'a str, confirm_label: &'a str) -> Self {
+        Self {
+            danger: true,
+            ..Self::new(title, body, confirm_label)
+        }
+    }
+
+    /// A third, weak answer at the button row's left end
+    /// (the edit-lock prompt's 只读打开 is the standing
+    /// example); most prompts never set it and keep the
+    /// two-button form.
+    pub(super) fn alt(mut self, label: &'a str) -> Self {
+        self.alt_label = Some(label);
+        self
+    }
+
+    /// Show the header icon chip after all (the form
+    /// dialogs' furniture); the confirm family defaults to
+    /// no chip.
+    pub(super) fn icon(mut self, icon: ChromeIcon) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub(super) fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+}
+
+/// Draw the standard confirmation dialog for one frame and
+/// report the user's answer. The caller owns the open
+/// state (the same take / put-back idiom as the form
+/// dialogs): call while the prompt is up, run the work on
+/// Confirmed (or Alt), and drop the state on any terminal
+/// outcome — Confirmed, Alt and Cancelled all end the
+/// prompt; Pending keeps it for the next frame.
+pub(super) fn confirm(ctx: &egui::Context, id: egui::Id, spec: ConfirmSpec<'_>) -> ConfirmOutcome {
+    let mut outcome = ConfirmOutcome::Pending;
+    let mut modal = ModalSpec::new(id, spec.title, spec.icon.unwrap_or(ChromeIcon::Bell));
+    if spec.icon.is_none() {
+        modal = modal.no_icon();
+    }
+    let response = show(ctx, modal.width(spec.width), |ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(spec.body)
+                    .size(13.5)
+                    .color(palette_color(TEXT_MAIN)),
+            )
+            .wrap(),
+        );
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let confirm_button = ui.add_sized(
+                [104.0, 32.0],
+                egui::Button::new(
+                    egui::RichText::new(spec.confirm_label)
+                        .strong()
+                        .size(12.5)
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(if spec.danger { DANGER_BG } else { ACCENT })
+                .corner_radius(7),
+            );
+            if confirm_button.clicked() {
+                outcome = ConfirmOutcome::Confirmed;
+            }
+            if ui
+                .add_sized([76.0, 32.0], egui::Button::new(tr("取消")).corner_radius(7))
+                .clicked()
+            {
+                ui.close();
+            }
+            if let Some(alt_label) = spec.alt_label {
+                if btn_weak(ui, alt_label).clicked() {
+                    outcome = ConfirmOutcome::Alt;
+                }
+            }
+        });
+    });
+    if outcome == ConfirmOutcome::Pending && response.should_close() {
+        outcome = ConfirmOutcome::Cancelled;
+    }
+    outcome
 }

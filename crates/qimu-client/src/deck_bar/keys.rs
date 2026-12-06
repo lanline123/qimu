@@ -1064,6 +1064,10 @@ impl App {
     /// deliberately NOT a shield: it is a persistent companion
     /// the wall stays fully interactive under, so selecting a
     /// card and pressing Delete keeps working while it floats.
+    /// (This predicate also gates the deckbar Esc-as-back
+    /// key, which is why the index face's delete confirmation
+    /// registers here since line US made it a true modal:
+    /// its Esc must dismiss the dialog, never navigate.)
     pub(crate) fn delete_key_dialog_open(&self) -> bool {
         if !self.overlays.is_empty()
             || self.login_open
@@ -1073,6 +1077,13 @@ impl App {
             || self.media.dialog_open()
             || self.must_change_pw
             || self.folder_delete_confirm.is_some()
+            || self
+                .index
+                .canonical_index_manage
+                .as_ref()
+                .map_or(false, |m| {
+                    m.kind == crate::index::CanonicalIndexManageKind::Delete
+                })
             || self.share_dialog.is_some()
             || self.pull_dialog.is_some()
             || self.workspace_controls.menu_open()

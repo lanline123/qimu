@@ -1153,9 +1153,16 @@ impl App {
         // a cut state — including one that would downgrade at
         // #20 — is cancelled by Esc and by nothing else).
         // Overlays own Esc while any is open, so this face only
-        // answers when the overlay stack is empty.
+        // answers when the overlay stack is empty. The delete
+        // confirmation owns it too since line US made it a
+        // modal: while it stands, Esc dismisses the dialog
+        // (in the panel draw below) and nothing else answers.
         if self.overlays.is_empty()
             && !self.page_ref.clipboard.is_empty()
+            && !matches!(
+                self.index.canonical_index_manage.as_ref().map(|m| m.kind),
+                Some(CanonicalIndexManageKind::Delete)
+            )
             && ui.input(|i| i.key_pressed(egui::Key::Escape))
         {
             self.page_ref.clipboard.escape();
@@ -1815,11 +1822,13 @@ impl App {
 
     /// The index-level management dialog (line DF4, gap G4),
     /// drawn as one of this face's inline group panels, in the
-    /// pick panels' idiom. The dialog state is taken out for
-    /// the draw (its text drafts are edited in place) and put
-    /// back unless the draw dismissed it; the confirm actions
-    /// run afterwards in `canonical_apply_actions` and read
-    /// the restored state.
+    /// pick panels' idiom — except Delete, which since line
+    /// US is the standard modal confirmation (modal_kit::
+    /// confirm) and never reaches the group frame. The dialog
+    /// state is taken out for the draw (its text drafts are
+    /// edited in place) and put back unless the draw dismissed
+    /// it; the confirm actions run afterwards in
+    /// `canonical_apply_actions` and read the restored state.
     fn canonical_index_manage_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -1829,6 +1838,42 @@ impl App {
             return;
         };
         let mut keep = true;
+        if manage.kind == CanonicalIndexManageKind::Delete {
+            // The delete confirmation is the standard
+            // confirmation dialog (line US, user ruling
+            // 2026-12-06 21:43): a modern modal through
+            // modal_kit::confirm, not a panel standing in
+            // the wall. Title and body are DF4's verbatim
+            // copy and the hard-delete semantics are the
+            // same — the confirm runs the standing
+            // ConfirmDeleteIndex action, and every
+            // dismissal (cancel, ×, backdrop, Esc) lands
+            // on the CancelIndexManage outcome the inline
+            // form's 取消 produced.
+            let title = format!("删除索引「{}」？", manage.name);
+            match crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("canonical-index-delete"),
+                crate::modal_kit::ConfirmSpec::danger(
+                    &title,
+                    "该索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。",
+                    "删除",
+                ),
+            ) {
+                crate::modal_kit::ConfirmOutcome::Confirmed => {
+                    actions.push(CanonicalAction::ConfirmDeleteIndex);
+                }
+                crate::modal_kit::ConfirmOutcome::Cancelled => {
+                    actions.push(CanonicalAction::CancelIndexManage);
+                    keep = false;
+                }
+                _ => {}
+            }
+            if keep {
+                self.index.canonical_index_manage = Some(manage);
+            }
+            return;
+        }
         egui::Frame::group(ui.style()).show(ui, |ui| {
             match manage.kind {
                 CanonicalIndexManageKind::Rename => {
@@ -1892,17 +1937,9 @@ impl App {
                     }
                 }
                 CanonicalIndexManageKind::Delete => {
-                    ui.label(panel_title_text(format!("删除索引「{}」？", manage.name)));
-                    ui.label("该索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。");
-                    ui.horizontal(|ui| {
-                        if ui.button("删除").clicked() {
-                            actions.push(CanonicalAction::ConfirmDeleteIndex);
-                        }
-                        if ui.button("取消").clicked() {
-                            actions.push(CanonicalAction::CancelIndexManage);
-                            keep = false;
-                        }
-                    });
+                    // Handled above as the standard modal
+                    // confirmation (line US); this arm only
+                    // keeps the match exhaustive.
                 }
             }
         });
