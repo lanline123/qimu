@@ -158,11 +158,6 @@ pub(super) enum OrgShape {
     /// every in-memory clone, failure speaks the standing
     /// rename-failure line.
     AdminDeckRename { item_id: String, name: String },
-    /// Push-dialog folder creation: the landing writes
-    /// back into the still-open dialog (or its inline
-    /// error) and chains the folder-list re-read — both
-    /// dialog landings live in share_dialogs.rs.
-    PushFolderCreate { index_id: String },
     /// Language-list save (manager card): BOTH outcomes
     /// re-read the list — the re-read is the write's own
     /// verification tail (a refused write must show the
@@ -454,22 +449,6 @@ impl App {
                 Ok(v) => self.share_created_landed(&v, valid_days, group),
                 Err(e) => self.org_write_speak_err(&ctx, e),
             },
-            OrgShape::PushFolderCreate { ref index_id } => {
-                let index_id = index_id.clone();
-                match outcome {
-                    Ok(v) => {
-                        self.push_dialog_folder_created(&index_id, &v);
-                        let _ = self.remote_submit_work_get(
-                            RemoteKind::OrgPushFolders,
-                            "folders:showroom",
-                            "/v1/folders?scope=showroom".to_string(),
-                        );
-                    }
-                    Err(e) => {
-                        self.push_dialog_folder_failed(&index_id, &e.into_string());
-                    }
-                }
-            }
             _ => match outcome {
                 Ok(v) => {
                     self.org_write_apply_clears(&ctx);
@@ -670,13 +649,4 @@ impl App {
         }
     }
 
-    /// The push dialog's folder-list re-read landing (async
-    /// P2-C): replace the open dialog's folder rows; any
-    /// failure leaves the standing rows, as the synchronous
-    /// chain's `if let Ok` did.
-    pub(super) fn on_push_folders_landed(&mut self, outcome: Result<Value, CallFail>) {
-        if let Ok(v) = outcome {
-            self.push_dialog_folders_refreshed(&v);
-        }
-    }
 }
