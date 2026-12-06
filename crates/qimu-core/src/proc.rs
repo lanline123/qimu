@@ -74,3 +74,104 @@ pub fn pid_alive(pid: u32) -> bool {
         .unwrap_or(true)
 }
 
+/// Register this process in the library root's instance
+/// registry (multi-open §4.0) and prune registrations whose
+/// holders are provably gone. The registry is information only —
+/// "who has this library open" — and never gates the open: any
+/// number of local faces may hold the library at once (the user
+/// ruling the multi-open work implements), and a registration
+/// failure is logged and swallowed rather than failing an open
+/// the data layer is perfectly able to serve. Returns this
+/// process's own registry file (the caller removes it again on
+/// Drop); the fallback name is returned when even that could not
+/// be written, so the caller's cleanup simply finds nothing to
+/// remove.
+///
+/// This is the one registration implementation for every local
+/// face: the client's `local_store` delegates here, and the CLI's
+/// local face registers through here since line I-6 retired its
+/// exclusive `qimu-local.lock`. That lock file is no longer
+/// created, read or honoured by anyone; a file left behind by an
+/// older build is inert residue — it is deliberately not deleted
+/// here, because a still-running old-build process believes it
+/// owns it; that process's own exit removes it.
+pub fn register_instance(root: &std::path::Path) -> std::path::PathBuf {
+    let dir = root.join("qimu-instances");
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let own = dir.join(format!("{}-{started}.reg", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return own;
+    }
+    // A leftover file under our own name can only be a crashed
+    // earlier incarnation of this pid in this same second; clear
+    // it so the create_new below cannot fail on it.
+    let _ = std::fs::remove_file(&own);
+    // Prune dead holders' registrations (a crashed process never
+    // runs its cleanup). A live holder's entry stays; an entry
+    // whose pid cannot be proven dead also stays (pid_alive is
+    // conservative by contract).
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(pid) = read_lock_pid(&path) {
+                if pid != std::process::id() && !pid_alive(pid) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    // Write our own entry: pid (line 1) + start time (line 2),
+    // the payload shape the P0 lock file established, so
+    // read_lock_pid keeps reading it unchanged.
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&own)
+    {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = writeln!(f, "{}\n{started}", std::process::id());
+        }
+        Err(e) => {
+            eprintln!(
+                "[qimu] 本地库实例登记失败（不影响打开）：{}：{e}",
+                own.display()
+            );
+        }
+    }
+    own
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Registration writes this process's own entry (pid on
+    /// line 1), prunes a provably dead holder's entry, and never
+    /// touches the retired exclusive lock file.
+    #[test]
+    fn register_instance_writes_own_entry_and_prunes_dead_holders() {
+        let root = std::env::temp_dir().join(format!("qimu-proc-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("qimu-instances");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A holder pid far outside any plausible live range:
+        // kill -0 / tasklist both prove it dead.
+        let dead = dir.join("4000000000-1.reg");
+        std::fs::write(&dead, "4000000000\n1\n").unwrap();
+        let own = register_instance(&root);
+        assert!(own.is_file(), "own registration is written");
+        assert!(!dead.exists(), "dead holder registration is pruned");
+        let text = std::fs::read_to_string(&own).unwrap();
+        assert_eq!(read_lock_pid(&own), Some(std::process::id()));
+        assert!(text.lines().count() >= 2, "pid + start seconds payload");
+        assert!(
+            !root.join("qimu-local.lock").exists(),
+            "the retired lock is never created"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

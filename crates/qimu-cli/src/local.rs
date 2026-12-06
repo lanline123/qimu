@@ -1,14 +1,20 @@
 //! 本地面：`qimu lib …` —— 直开本机库（qimu-core `Store`），零网络。
 //!
 //! 与客户端进程内的 local_store 走同一条 core 路径：同一个 `Store`、
-//! 同一套写语义（发布治理、回收站、导入编排都在 core 里），打开库时
+//! 同一套写语义（版本规则、回收站、导入编排都在 core 里），打开库时
 //! 做与 `LocalStore::open` 同样的准备（种子所有者、默认组「本机」与
 //! 其四项授权；实现机制有差异：客户端走 core 的 ensure_* 原子面，
-//! 本面为查后建，见线 CL2 汇报）。咨询锁 `qimu-local.lock` 只在本面
-//! 与多开裁定（2026-12-02）之前的旧客户端之间有效：现行客户端已
-//! 退役该锁、改用实例登记（qimu-instances/），不再被本锁拒绝，
-//! 本锁现只互斥其他 CLI 进程与旧版客户端。pid 文件读取与存活
-//! 探测已抽到 `qimu_core::proc`，两面共用一份实现。
+//! 本面为查后建，见线 CL2 汇报）。实例登记与客户端同款（core
+//! `proc::register_instance`）：打开时在库根 `qimu-instances/` 写
+//! 一条 `<pid>-<started>.reg`，只作信息登记、从不拒绝打开，退出删
+//! 自己的登记文件。旧的咨询锁 `qimu-local.lock` 已随线 I-6 退役：
+//! 客户端自多开裁定（2026-12-02）起即只登记不加锁，CLI 此前仍
+//! 强制独占锁属锁制漂移——同机开着客户端时 CLI 永远打不开库，
+//! 正是本次统一要消除的；残留的旧锁文件本面不读、不删（仍在跑的
+//! 旧进程以为自己持有它，其退出时自会删）。
+//!
+//! 命令面自线 I-6 起全量走 canonical 模型（模块/版本/页面/索引/
+//! 导入）；旧 unit/version/index 命令面已摘除，处置清单见 I-6 汇报。
 //!
 //! 库定位与客户端 `library_dir()` 同一优先级（见 `resolve_library`），
 //! 但 CLI 不做客户端启动时的旧库发现/搬迁/救援：只定位、只打开现状。
@@ -16,10 +22,12 @@
 
 use base64::Engine as _;
 use clap::Subcommand;
-use qimu_core::import::{ImportBlockSpec, ImportOpened};
+use qimu_core::import::ImportBlockSpec;
 use qimu_core::manifest::{Binding, Manifest, SourceRef};
-use qimu_core::model::{EntryPolicy, Id, IndexEntry};
-use qimu_core::proc::{pid_alive, read_lock_pid};
+use qimu_core::module_model::{
+    ModuleIndexEntry, ModuleMergeRequest, VersionKind, VersionMergeRequest,
+};
+use qimu_core::semver::Increment;
 use qimu_core::store::{FolderDeleteMode, Store, UserRec};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -176,65 +184,18 @@ pub fn resolve_library(explicit: &Option<String>) -> (PathBuf, &'static str) {
     (home.join("library"), "标准目录（数据根下 library）")
 }
 
-// ---------------- 咨询锁（本面专用；客户端已退役，见文件头） ----------------
+// ---------------- 实例登记（与客户端同款；线 I-6 统一） ----------------
 
-/// 持有期间 Drop 释放（删锁文件）——CLI 正常/出错退出都不留锁。
-struct LockGuard {
-    path: PathBuf,
-}
+/// 实例登记的守卫：Drop 时删自己的登记文件（与客户端
+/// `LocalStore` 的 Drop 同口径）。登记只是信息性的——谁在跑、
+/// 进程是否还活着——从不拒绝打开；`qimu-local.lock` 的独占
+/// 强制已随线 I-6 退役，登记实现在 `qimu_core::proc` 一份，
+/// 客户端与本面共用。
+struct RegistryGuard(PathBuf);
 
-impl Drop for LockGuard {
+impl Drop for RegistryGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn acquire_lock(root: &Path) -> Result<LockGuard, String> {
-    let lock_path = root.join("qimu-local.lock");
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                let started = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let _ = writeln!(f, "{}\n{started}", std::process::id());
-                return Ok(LockGuard { path: lock_path });
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let holder = read_lock_pid(&lock_path);
-                let stale =
-                    matches!(holder, Some(pid) if pid == std::process::id() || !pid_alive(pid));
-                if stale {
-                    if attempts < 3 {
-                        let _ = std::fs::remove_file(&lock_path);
-                        continue;
-                    }
-                    return Err(format!(
-                        "本地库锁文件残留（持有者已不在运行），但重试后仍未能取得锁（锁文件 {}）；请删除该锁文件后重试",
-                        lock_path.display()
-                    ));
-                }
-                return Err(match holder {
-                    Some(pid) => format!(
-                        "本地库已被另一个启幕进程占用（持有者 PID {pid} 仍在运行；锁文件 {}）；若该进程已不在运行，删除该锁文件后重试",
-                        lock_path.display()
-                    ),
-                    None => format!(
-                        "本地库已被另一个启幕进程占用（锁文件 {}，持有者信息不可读）；若确认没有其他启幕在运行，删除该锁文件后重试",
-                        lock_path.display()
-                    ),
-                });
-            }
-            Err(e) => return Err(e.to_string()),
-        }
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -248,7 +209,7 @@ pub struct LibCtx {
     pub resolved_via: &'static str,
     /// 打开前库文件不存在（本次新建）——盘点口径用。
     pub fresh: bool,
-    _lock: LockGuard,
+    _registry: RegistryGuard,
 }
 
 impl LibCtx {
@@ -256,7 +217,7 @@ impl LibCtx {
         let (root, via) = resolve_library(explicit);
         std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let fresh = !root.join("qimu.db").is_file();
-        let lock = acquire_lock(&root)?;
+        let registry = qimu_core::proc::register_instance(&root);
         let opened = (|| -> Result<(Store, UserRec, String), String> {
             let store = Store::open(&root)?;
             if store.user_count()? == 0 {
@@ -292,7 +253,7 @@ impl LibCtx {
                 root,
                 resolved_via: via,
                 fresh,
-                _lock: lock,
+                _registry: RegistryGuard(registry),
             }),
             Err(e) => Err(e),
         }
@@ -326,19 +287,17 @@ pub enum LibCommand {
         #[arg(long)]
         index: Option<String>,
     },
-    /// 全文搜索（内容块 × 版本命中）。
-    Search { query: String },
-    /// 内容块（组织侧见 `qimu units …`）。
-    Units {
+    /// 模块（canonical；组织侧见 `qimu modules …`）。
+    Modules {
         #[command(subcommand)]
-        cmd: UnitsCmd,
+        cmd: ModulesCmd,
     },
-    /// 版本与发布治理。
+    /// 模块版本（canonical：草稿/正式化/回收站/合并/重排）。
     Versions {
         #[command(subcommand)]
         cmd: VersionsCmd,
     },
-    /// 页面实体与指纹去重。
+    /// 页面实体（canonical：共享实体、合并/撤销合并）。
     Pages {
         #[command(subcommand)]
         cmd: PagesCmd,
@@ -348,15 +307,10 @@ pub enum LibCommand {
         #[command(subcommand)]
         cmd: FoldersCmd,
     },
-    /// 索引（组织侧见 `qimu index …`）。
+    /// 索引（canonical；组织侧见 `qimu indexes …`）。
     Indexes {
         #[command(subcommand)]
         cmd: IndexesCmd,
-    },
-    /// 回收站。
-    Trash {
-        #[command(subcommand)]
-        cmd: TrashCmd,
     },
     /// 本地演示厅（本机演示）。
     Showroom {
@@ -388,256 +342,131 @@ pub enum LibCommand {
         #[command(subcommand)]
         cmd: MessagesCmd,
     },
-    /// 导入一个 PPTX 到本地库（分块→落库→建索引）。
-    /// --propose 用本地提块建议分块；--blocks 给 JSON 数组
-    /// [{name, pages:[0起], form, lang}]；缺省按节/逐页口径由 core 定。
+    /// 导入一个 PPTX 到本地库（canonical：打开→计划→落库）。
+    /// 缺省逐块新建模块落草稿并自动建索引；--module 把整份稿
+    /// 作为一个新草稿导入已有模块；--blocks 给计划 JSON 数组
+    /// [{name, pages:[0起], form, lang}] 覆盖缺省计划（按节分块）。
     Import {
         path: String,
         #[arg(long)]
+        module: Option<String>,
+        #[arg(long)]
         folder: Option<String>,
         #[arg(long)]
         group: Option<String>,
         #[arg(long)]
+        index_folder: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
+        #[arg(long)]
         blocks: Option<String>,
+        /// 兼容旧开关：旧提块链已退役，canonical 打开本身即给出
+        /// 缺省计划，此开关现等价于「用缺省计划」（无 --blocks 时
+        /// 本来就是缺省计划）。
         #[arg(long)]
         propose: bool,
     },
-    /// 本地提块建议（core propose，不开库、不联网）。
-    ImportPropose { path: String },
-    /// 两段式导入·第一步：打开（每页落一页内容块，输出 opened 状态）。
-    ImportOpen {
+    /// 导入预演（canonical 打开）：只打开并打印页计划、缺省分块
+    /// 计划与整册判重结论，不写任何 canonical 行（与本地分发
+    /// POST /v1/module-imports/open 同口径）。
+    ImportPropose {
         path: String,
         #[arg(long)]
-        folder: Option<String>,
-        #[arg(long)]
-        group: Option<String>,
-        #[arg(long)]
-        blocks: Option<String>,
-    },
-    /// 两段式导入·第二步：分组（--opened 为 import-open 的 JSON 输出文件）。
-    ImportGroup {
-        #[arg(long)]
-        opened: String,
-        #[arg(long)]
-        folder: Option<String>,
-        #[arg(long)]
-        group: Option<String>,
-        #[arg(long)]
-        blocks: Option<String>,
+        lang: Option<String>,
     },
 }
 
 #[derive(Subcommand)]
-pub enum UnitsCmd {
+pub enum ModulesCmd {
+    /// 列出全部模块。
     List,
-    Get {
-        id: String,
-    },
+    /// 模块详情（记录 + 版本列表）。
+    Get { id: String },
+    /// 新建模块。
     Create {
         #[arg(long)]
         name: String,
         #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
         folder: Option<String>,
         #[arg(long)]
         group: Option<String>,
-        #[arg(long)]
-        lang: Option<String>,
-        #[arg(long)]
-        description: Option<String>,
     },
+    /// 改名/改简介（全量口径：未给的字段按空写）。
     Update {
         id: String,
         #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        folder: Option<String>,
-        /// 把内容块移回根（无文件夹）。
-        #[arg(long)]
-        to_root: bool,
-        #[arg(long)]
-        maintainer: Option<String>,
+        name: String,
         #[arg(long)]
         description: Option<String>,
     },
-    /// 批量移动/排序：--ids 逗号分隔，--before 指定插入锚点。
-    Move {
-        #[arg(long)]
-        ids: String,
-        #[arg(long)]
-        folder: Option<String>,
-        #[arg(long)]
-        before: Option<String>,
-    },
-    /// 删除内容块（进回收站，等价 trash add --kind unit）。
-    Trash {
-        id: String,
-    },
-    /// 列出一个内容块的语言挂载（各形态版本 × 语言的同步态）。
-    LangMounts {
-        #[arg(long)]
-        unit: String,
-    },
-    /// 写一条语言挂载：--state synced|stale|missing。
-    SetLangMount {
-        #[arg(long)]
-        unit: String,
-        #[arg(long)]
-        version: String,
-        #[arg(long)]
-        lang: String,
-        #[arg(long)]
-        state: String,
-    },
-    /// 查一个内容块某形态当前选用的版本（use-sel 标记）。
-    UseSel {
-        #[arg(long)]
-        unit: String,
-        #[arg(long)]
-        rendition: String,
-    },
-    /// 写选用版本：--version 缺省即清除标记。
-    SetUseSel {
-        #[arg(long)]
-        unit: String,
-        #[arg(long)]
-        rendition: String,
-        #[arg(long)]
-        version: Option<String>,
-    },
-    /// 列出一个内容块的页面绑定。
-    Bindings {
-        #[arg(long)]
-        unit: String,
-    },
-    /// 加一条页面绑定（--kind 缺省 link；missing + --to-slot -1
-    /// 为「标缺译」行，见 core add_page_binding）。
-    Bind {
-        #[arg(long)]
-        unit: String,
-        #[arg(long)]
-        from_version: String,
-        #[arg(long)]
-        from_slot: i64,
-        #[arg(long)]
-        to_version: String,
-        #[arg(long)]
-        to_slot: i64,
-        #[arg(long)]
-        kind: Option<String>,
-    },
-    /// 删一条页面绑定（按绑定行 id）。
-    Unbind {
-        #[arg(long)]
-        unit: String,
-        #[arg(long)]
-        binding: String,
-    },
-    /// 单页并入：把单页源内容块并入目标内容块的草稿（源块
-    /// 随即溶解、不进回收站；被演示钉住的源块会被 core 拒绝）。
-    /// 破坏性，需 --yes。
-    MergePageInto {
-        #[arg(long)]
-        target: String,
+    /// 模块级合并：源模块全部版本整体过户到目标模块（版本 ID
+    /// 不变、过户后一律变草稿），源模块消解；指向源模块的保持
+    /// 最新条目同事务改锚（裁定 2026-12-05 23:30/23:52）。
+    Merge {
         #[arg(long)]
         source: String,
         #[arg(long)]
-        yes: bool,
+        target: String,
     },
 }
 
 #[derive(Subcommand)]
 pub enum VersionsCmd {
-    /// 列出一个内容块全部形态的版本行。
-    List {
-        #[arg(long)]
-        unit: String,
-    },
-    Get {
-        id: String,
-    },
-    /// 下载版本片段 PPTX。
-    Fragment {
-        id: String,
-        #[arg(short, long)]
-        out: String,
-    },
-    /// 查看逐页讲稿。
-    Scripts {
-        id: String,
-    },
-    /// 从 JSON 文件（字符串数组）替换讲稿，不升版。
-    SetScripts {
+    /// 某模块的活动版本列表。
+    List { module: String },
+    /// 版本详情（记录 + 所属模块 + 语言组）。
+    Get { id: String },
+    /// 版本在某语言下的页面（共享实体引用序）。
+    Pages {
         id: String,
         #[arg(long)]
-        file: String,
+        lang: String,
     },
-    /// 发布草稿（status=draft）为正式版本。
-    PublishDraft {
+    /// 给模块新建一个草稿版本（正式版只能由正式化生成）。
+    Create { module: String },
+    /// 复制版本：缺省复制到同模块为新草稿；--number 给定则为
+    /// 正式号目标（须符合 core 的正式号规则）。
+    Copy {
         id: String,
         #[arg(long)]
-        note: Option<String>,
+        to_module: Option<String>,
         #[arg(long)]
-        bump: Option<String>,
+        number: Option<String>,
     },
-    /// 发布未定号 working 草稿（原地定号）。
-    PublishWorking {
+    /// 正式化（转正）：--inc patch（小修改）| minor（大修改）|
+    /// major（新版本），缺省 patch。
+    Formalize {
         id: String,
-        #[arg(long)]
-        note: Option<String>,
-        #[arg(long)]
-        bump: Option<String>,
+        #[arg(long, default_value = "patch")]
+        inc: String,
     },
-    /// 定号插入：把 working 草稿定号到基准版本之后（级联移号留台账）。
-    InsertAt {
-        id: String,
+    /// 删除版本（进回收站，可多个）：活引用不拦截；任一模块
+    /// 不得删到没有活动正式版（core 不变量）。
+    Delete { ids: Vec<String> },
+    /// 某模块的回收站版本列表。
+    TrashList { module: String },
+    /// 从回收站恢复：原号未被占则原号恢复，被占则自动生成
+    /// 新号（结果里 renumbered/original_number 会标明）。
+    Restore { id: String },
+    /// 彻底删除回收站中的版本（不可恢复；无自动过期，只能
+    /// 手动，可多个）。
+    Purge { ids: Vec<String> },
+    /// 版本合并：主体版本存续（ID/号/类型不变），被合并版本
+    /// 消耗；可多个 --consumed。
+    Merge {
         #[arg(long)]
-        base: String,
+        subject: String,
+        #[arg(long)]
+        consumed: Vec<String>,
     },
-    Recall {
-        id: String,
-    },
-    Reject {
-        id: String,
+    /// 版本重排：--order 给逗号分隔的版本 id 全序（moved 为
+    /// 被拖动的版本 id）。
+    Reorder {
+        module: String,
         #[arg(long)]
-        reason: String,
-    },
-    Restore {
-        id: String,
-    },
-    Renumber {
-        id: String,
-        #[arg(long)]
-        semver: String,
-    },
-    /// 硬删版本行（不走回收站）。破坏性，需 --yes。
-    Delete {
-        id: String,
-        #[arg(long)]
-        yes: bool,
-    },
-    /// 列出一个形态的版本行显示顺序（line_pos 序，草稿除外）。
-    LineOrder {
-        #[arg(long)]
-        rendition: String,
-    },
-    /// 写整条版本线顺序：--order 为逗号分隔的版本 id 全集，
-    /// 必须与当前行集合完全一致（core 拒绝半吊子顺序）。
-    /// --renumber 同时按显示序重排 semver 号池（#101 已发布
-    /// 版本拖拽口径）；缺省只写 line_pos，不改号。
-    SetLineOrder {
-        #[arg(long)]
-        rendition: String,
-        #[arg(long)]
-        order: String,
-        #[arg(long)]
-        renumber: bool,
-    },
-    /// 调整一版的页序：--order 为逗号分隔的页 id 全集。
-    /// 定版（normal）自动先开 working 草稿再调序；只有草稿
-    /// 与 working 可直接调序。
-    ReorderPages {
-        #[arg(long)]
-        version: String,
+        moved: String,
         #[arg(long)]
         order: String,
     },
@@ -645,33 +474,25 @@ pub enum VersionsCmd {
 
 #[derive(Subcommand)]
 pub enum PagesCmd {
-    Get {
+    /// 页面实体的单页内容包：--out 写出字节；缺省只报大小与
+    /// 内容哈希（实体不存在时报错）。
+    Content {
         id: String,
+        #[arg(long)]
+        out: Option<String>,
     },
-    Variants {
-        id: String,
-    },
-    /// 疑似重复页对（指纹去重的提示信号）。
-    Suspected,
-    MergePreview {
-        a: String,
-        b: String,
-    },
-    /// 页面合并：全部引用改指 winner，loser 留作 winner 的一个变体。
-    /// 破坏性，需 --yes。
+    /// 手动合并两页为同一实体：胜者存续、败者全部引用改指
+    /// （指纹永不作合并门槛，设计 V2 §2/§8）。
     Merge {
         #[arg(long)]
         winner: String,
         #[arg(long)]
         loser: String,
-        #[arg(long)]
-        yes: bool,
     },
-    /// 撤销页面合并（按 loser 页 id）。
-    Unmerge {
-        #[arg(long)]
-        loser: String,
-    },
+    /// 撤销一次页面合并（不覆盖合并之后的后续修改）。
+    Unmerge { merge_id: String },
+    /// 一次页面合并的记录。
+    MergeInfo { merge_id: String },
 }
 
 #[derive(Subcommand)]
@@ -728,12 +549,12 @@ pub enum FoldersCmd {
 
 #[derive(Subcommand)]
 pub enum IndexesCmd {
+    /// 列出全部 canonical 索引（纯本地对象，无公开范围字段）。
     List,
-    Get {
-        id: String,
-        #[arg(long)]
-        branch: Option<String>,
-    },
+    /// 索引详情（记录 + 分支列表）。
+    Get { id: String },
+    /// 新建索引（只落本地库；公开范围在推送为演示、发布时才选，
+    /// 裁定 2026-12-06 11:00/11:03）。
     Create {
         #[arg(long)]
         name: String,
@@ -741,111 +562,79 @@ pub enum IndexesCmd {
         folder: Option<String>,
         #[arg(long)]
         group: Option<String>,
+    },
+    /// 分支头提交的条目：缺省按 --lang（或基准回退链）解析；
+    /// --stored 看存储原样（不解析、带策略原文）。
+    Entries {
+        id: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
         #[arg(long)]
-        scope: Option<String>,
-        /// 逗号分隔的 unit_id:rendition_id 对（跟随最新口径）。
+        lang: Option<String>,
+        #[arg(long)]
+        stored: bool,
+    },
+    /// 提交一版条目（整单校验：版本槽撞车/fixed 指向草稿等
+    /// 任一不过整单失败、零写入）。--entries 简式（逗号分隔）：
+    /// latest:<模块id>[:<语言>] / fixed:<版本id>[:<语言>]；
+    /// --entries-json 给完整 ModuleIndexEntry 数组 JSON。
+    Commit {
+        id: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long)]
+        message: Option<String>,
         #[arg(long)]
         entries: Option<String>,
-        /// 完整条目 JSON 数组（IndexEntry 形状，优先于 --entries）。
         #[arg(long)]
         entries_json: Option<String>,
     },
-    Commit {
-        id: String,
-        #[arg(long)]
-        message: String,
-        #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        entries_json: String,
-    },
+    /// 分支的提交历史。
     Commits {
         id: String,
-        #[arg(long)]
-        branch: Option<String>,
+        #[arg(long, default_value = "main")]
+        branch: String,
     },
-    Branch {
+    /// 分支列表（名 + 头提交）。
+    Branches { id: String },
+    /// 新建分支（--from 缺省从 main 分出）。
+    CreateBranch {
         id: String,
         #[arg(long)]
         name: String,
         #[arg(long)]
         from: Option<String>,
     },
-    Tag {
+    /// 发布：把指定提交（缺省分支头）的解析版本冻结为钉板
+    /// （已发布面与工作面共用同一条解析链）。
+    Publish {
+        id: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long)]
+        commit: Option<String>,
+    },
+    /// 已发布钉板：冻结集 + 按 --lang 解析的条目。
+    Pins {
         id: String,
         #[arg(long)]
-        name: String,
-        #[arg(long)]
-        branch: Option<String>,
+        lang: Option<String>,
     },
-    Graph {
-        id: String,
-    },
-    Rename {
+    /// 清除钉板（取消发布）。
+    ClearPins { id: String },
+    /// 改名/改文件夹/改备注（core 全量口径：未给的按现值回填）。
+    Update {
         id: String,
         #[arg(long)]
-        name: String,
-    },
-    Note {
-        id: String,
-        #[arg(long)]
-        note: String,
-    },
-    Folder {
-        id: String,
+        name: Option<String>,
         #[arg(long)]
         folder: Option<String>,
         #[arg(long)]
-        to_root: bool,
+        note: Option<String>,
     },
-    Lifecycle {
-        id: String,
-        #[arg(long)]
-        state: String,
-    },
-    MergePreview {
-        id: String,
-        #[arg(long)]
-        from: String,
-        #[arg(long)]
-        into: Option<String>,
-    },
-    /// 执行合并：--resolve key=ours|theirs 可重复；有未决冲突 core 拒绝。
-    Merge {
-        id: String,
-        #[arg(long)]
-        from: String,
-        #[arg(long)]
-        into: Option<String>,
-        #[arg(long = "resolve")]
-        resolve: Vec<String>,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum TrashCmd {
-    List,
-    /// 入回收站：--kind unit|index|version|showroom。
-    Add {
-        #[arg(long)]
-        kind: String,
-        #[arg(long)]
-        id: String,
-    },
-    Restore {
-        row: String,
-    },
-    /// 彻底删除一条回收站记录。破坏性，需 --yes。
-    Purge {
-        row: String,
-        #[arg(long)]
-        yes: bool,
-    },
-    /// 清空回收站。破坏性，需 --yes。
-    PurgeAll {
-        #[arg(long)]
-        yes: bool,
-    },
+    /// 删除索引（硬删除、无回收站——DF4 口径；canonical 索引
+    /// 是纯本地对象，演示锚行不随删）。
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -854,13 +643,24 @@ pub enum ShowroomCmd {
         #[arg(long)]
         state: Option<String>,
     },
-    Get {
-        id: String,
-    },
-    /// 提交到本地演示：钉住索引当前解析（重提同一索引即更新原行）。
+    /// 演示条目详情（canon 锚行带 canon_index_id/canon_commit_id）。
+    Get { id: String },
+    /// 推送 canonical 索引到本地演示：冻结钉板 + 写 canon 锚
+    /// （与客户端「推送到演示厅」同一 core 序列；同一索引重推
+    /// 即更新原行）。--scope 缺省 org_public（与旧口径一致），
+    /// 公开范围在此选、经审核后生效（裁定 2026-12-06 11:03）。
     Submit {
+        /// canonical 索引 id（--index，与旧口径同位）。
         #[arg(long)]
         index: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long)]
+        scope: Option<String>,
     },
     Review {
         id: String,
@@ -878,13 +678,17 @@ pub enum ShowroomCmd {
 
 #[derive(Subcommand)]
 pub enum ExportCmd {
-    /// 索引组装导出：解析分支头（或标签）提交的条目并组装成稿。
+    /// canonical 索引组装导出：解析指定提交（缺省分支头）的
+    /// 条目，经 core canon_export_material 组装成稿。
     Index {
         id: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
         #[arg(long)]
-        branch: Option<String>,
+        commit: Option<String>,
+        /// 呈现语言（缺省走基准回退链逐条目解析）。
         #[arg(long)]
-        tag: Option<String>,
+        lang: Option<String>,
         /// personal（缺省）| company（公司版，剔除个人占位）。
         #[arg(long)]
         kind: Option<String>,
@@ -906,9 +710,13 @@ pub enum ExportCmd {
         #[arg(long)]
         no_text_layer: bool,
     },
-    /// 本地演示组装导出：按条目钉版口径组装。
+    /// 本地演示组装导出：按演示的 canon 锚（冻结钉板）组装；
+    /// 旧锚（仅 source_index_id）条目已无导出路径，随批次 4
+    /// 旧面删除一并退役。
     Showroom {
         id: String,
+        #[arg(long)]
+        lang: Option<String>,
         #[arg(long)]
         kind: Option<String>,
         #[arg(long)]
@@ -930,9 +738,6 @@ pub enum ExportCmd {
     },
 }
 
-/// 渲染（进程内 DeckCraft 链，与客户端同一批入口，见 qimu-render）：
-/// 缩略图写进库内与客户端同一布局的缓存（<root>/thumbs/deckcraft-v2/<key>/r1/），
-/// PDF 由组装出的 PPTX 在进程内转出。
 #[derive(Subcommand)]
 pub enum RenderCmd {
     /// 给一个版本全部页渲染缩略图（页实体键优先，legacy 版
@@ -1134,142 +939,74 @@ fn parse_blocks(s: &Option<String>) -> Result<Option<Vec<ImportBlockSpec>>, Stri
     }
 }
 
-/// 条目解析：--entries-json（完整 IndexEntry 数组）优先；
-/// --entries 的 unit:rendition 对按本地 handler 同口径构造（跟随最新）。
-fn parse_entries(
-    pairs: &Option<String>,
+/// 索引条目简式解析（线 I-6）：逗号分隔，每项
+/// `latest:<模块id>[:<语言>]` 或 `fixed:<版本id>[:<语言>]`。
+/// latest 的锚版本取该模块当前最新活动正式版（提交时点），
+/// 策略写 {"mode":"latest"}；fixed 锚给定版本、策略
+/// {"mode":"locked"}（fixed 只能指向正式版——core 提交校验
+/// 会整单拒绝草稿）。语言缺省取锚版本的第一个语言组。
+fn parse_entry_specs(
+    store: &Store,
+    specs: &Option<String>,
     entries_json: &Option<String>,
-) -> Result<Vec<IndexEntry>, String> {
+) -> Result<Vec<ModuleIndexEntry>, String> {
     if let Some(text) = entries_json {
         return serde_json::from_str(text).map_err(|e| format!("条目 JSON 无效：{e}"));
     }
     let mut out = Vec::new();
-    if let Some(p) = pairs {
-        for pair in p.split(',').filter(|s| !s.trim().is_empty()) {
-            let mut it = pair.splitn(2, ':');
-            out.push(IndexEntry {
-                unit_id: Id(it.next().unwrap_or("").trim().to_string()),
-                rendition_id: Id(it.next().unwrap_or("").trim().to_string()),
-                lang: String::new(),
-                policy: EntryPolicy::FollowLatest,
-                locked_semver: None,
-                excerpt_slots: None,
-                provisional: None,
+    if let Some(p) = specs {
+        for item in p.split(',').filter(|s| !s.trim().is_empty()) {
+            let parts: Vec<&str> = item.trim().split(':').collect();
+            let (version_id, policy_json) = match parts.as_slice() {
+                ["latest", module_id] | ["latest", module_id, _] => {
+                    let anchor = store
+                        .latest_active_formal_module_version(module_id)?
+                        .ok_or_else(|| {
+                            format!("模块 {module_id} 尚无活动正式版，无法建保持最新条目")
+                        })?;
+                    (anchor.id, "{\"mode\":\"latest\"}".to_string())
+                }
+                ["fixed", version_id] | ["fixed", version_id, _] => {
+                    (version_id.to_string(), "{\"mode\":\"locked\"}".to_string())
+                }
+                _ => return Err(format!(
+                    "条目简式无效：{item}（应为 latest:<模块id>[:语言] 或 fixed:<版本id>[:语言]）"
+                )),
+            };
+            let language = match parts.as_slice() {
+                [_, _, lang] if !lang.trim().is_empty() => lang.trim().to_string(),
+                _ => store
+                    .list_module_languages(&version_id)?
+                    .first()
+                    .map(|l| l.language.clone())
+                    .unwrap_or_else(|| "zh".to_string()),
+            };
+            out.push(ModuleIndexEntry {
+                version_id,
+                language,
+                policy_json,
+                entry_json: "{}".to_string(),
             });
         }
     }
     Ok(out)
 }
 
-/// 回收站来源文案（与客户端 trash_origin 同口径：文件夹名，缺则类目名）。
-fn trash_origin(store: &Store, folder_id: Option<&str>, fallback: &str) -> String {
-    match folder_id {
-        Some(fid) => store
-            .list_folders()
-            .ok()
-            .and_then(|fs| fs.into_iter().find(|f| f.id == fid))
-            .map(|f| f.name)
-            .unwrap_or_else(|| fallback.to_string()),
-        None => fallback.to_string(),
-    }
-}
-
-/// 入回收站（与客户端本地 handler 的标题/来源组合逐字一致）。
-fn trash_add_local(
-    store: &Store,
-    author: &str,
-    kind: &str,
-    object_id: &str,
-) -> Result<Value, String> {
-    let (title, origin) = match kind {
-        "index" => {
-            let idx = store
-                .get_index(object_id)
-                .map_err(|_| "对象不存在".to_string())?;
-            (
-                idx.name.clone(),
-                trash_origin(store, idx.folder_id.as_deref(), "索引页"),
-            )
-        }
-        "unit" => {
-            let unit = store
-                .get_unit(object_id)
-                .map_err(|_| "对象不存在".to_string())?;
-            (
-                unit.name.clone(),
-                trash_origin(store, unit.folder_id.as_deref(), "页面"),
-            )
-        }
-        "version" => {
-            let ver = store
-                .get_version(object_id)
-                .map_err(|_| "对象不存在".to_string())?;
-            let rend = store
-                .get_rendition(&ver.rendition_id)
-                .map_err(|_| "对象不存在".to_string())?;
-            let unit = store
-                .get_unit(&rend.unit_id)
-                .map_err(|_| "对象不存在".to_string())?;
-            (
-                format!("{} · v{}", unit.name, ver.semver),
-                trash_origin(store, unit.folder_id.as_deref(), "页面"),
-            )
-        }
-        "showroom" => {
-            let item = match store.get_showroom(object_id)? {
-                Some(it) => it,
-                None => return Err("对象不存在".to_string()),
-            };
-            (item.title.clone(), "演示厅".to_string())
-        }
-        _ => return Err(format!("unknown trash kind: {kind}")),
-    };
-    let rec = store.trash_add(kind, object_id, &title, &origin, author)?;
-    Ok(val(&rec))
-}
-
-/// 组装一篇稿（与客户端 build_deck_local 相同的 core 调用序列：
-/// 逐条目解析版本 → 逐页包 → 组装 → 讲稿回写 → 个性化替换与拦截 →
-/// 嵌清单）。个性化缺值时与客户端一样拦截导出。
-fn build_deck(
+/// 组装一篇稿（线 I-6 起只吃 canonical 物料：core
+/// `canon_export_material` 产出的 (页包, 绑定, 逐条目讲稿) 三元组
+/// 与旧 build_deck 的组装尾同形——组装 → 版式裁剪 → 讲稿回写 →
+/// 个性化替换与拦截 → 嵌清单——故尾段原样保留，只换物料来源）。
+/// 个性化缺值时与客户端一样拦截导出。
+fn assemble_deck(
     store: &Store,
     exporter: &UserRec,
-    entries: &[IndexEntry],
+    pkgs: Vec<qimu_core::pptx::Package>,
+    bindings: Vec<Binding>,
+    binding_scripts: Vec<Vec<String>>,
     source: Option<SourceRef>,
     kind: &str,
     include_notes: bool,
 ) -> Result<(Vec<u8>, Manifest, i64), String> {
-    use qimu_core::pptx::Package;
-    let mut pkgs: Vec<Package> = Vec::new();
-    let mut bindings: Vec<Binding> = Vec::new();
-    let mut binding_scripts: Vec<Vec<String>> = Vec::new();
-    for e in entries {
-        let version = store
-            .resolve_entry_version(e)?
-            .ok_or_else(|| "有条目无法解析到版本（内容块尚无已发布版本）".to_string())?;
-        let singles = store.version_page_packages(&version)?;
-        let chosen: Vec<usize> = match &e.excerpt_slots {
-            Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
-            None => (0..singles.len()).collect(),
-        };
-        let mut fps = Vec::new();
-        let mut scripts = Vec::new();
-        for i in &chosen {
-            if let Some(p) = version.pages.get(*i) {
-                fps.push(p.fp.clone());
-            }
-            scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
-            pkgs.push(singles[*i].clone());
-        }
-        binding_scripts.push(scripts);
-        bindings.push(Binding {
-            unit_id: e.unit_id.0.clone(),
-            rendition_id: e.rendition_id.0.clone(),
-            version_id: version.id.clone(),
-            version_semver: version.semver.clone(),
-            page_fps: fps,
-        });
-    }
     if pkgs.is_empty() {
         return Err("没有可导出的页面".into());
     }
@@ -1359,42 +1096,20 @@ fn dir_tree_bytes(path: &Path) -> u64 {
 
 pub fn run(cmd: LibCommand, library: &Option<String>, json_out: bool) -> Result<i32, String> {
     let out = Out { json: json_out };
-    // 不开库的命令先行：本地提块只读文件。
-    if let LibCommand::ImportPropose { path } = &cmd {
-        let bytes = read_file(path)?;
-        let pkg = qimu_core::pptx::Package::load(&bytes)?;
-        let report = qimu_core::propose::propose_blocks(&pkg)?;
-        let v = val(&report);
-        let mut human = format!(
-            "提块建议（{}，共 {} 页）",
-            report.proposer, report.slide_count
-        );
-        for b in &report.blocks {
-            human.push_str(&format!(
-                "\n  {} · {} 页 · 置信 {:.2}",
-                b.name,
-                b.pages.len(),
-                b.confidence
-            ));
-        }
-        out.data(&v, human);
-        return Ok(0);
-    }
-    let ctx = LibCtx::open(library)?;
-    dispatch(&ctx, &out, cmd)
+    let mut ctx = LibCtx::open(library)?;
+    dispatch(&mut ctx, &out, cmd)
 }
 
-fn dispatch(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
+fn dispatch(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
     let store = &ctx.store;
     match cmd {
         LibCommand::Info => {
-            let units = store.list_units(None)?;
-            let indexes = store.list_indexes(None)?;
+            let modules = store.list_module_records()?;
             let mut version_count = 0usize;
-            for u in &units {
-                for r in store.list_renditions(&u.id)? {
-                    version_count += store.list_versions(&r.id)?.len();
-                }
+            let mut trashed_count = 0usize;
+            for m in &modules {
+                version_count += store.list_module_versions(&m.id)?.len();
+                trashed_count += store.list_trashed_module_versions(&m.id)?.len();
             }
             let db_bytes = std::fs::metadata(ctx.root.join("qimu.db"))
                 .map(|m| m.len())
@@ -1405,25 +1120,25 @@ fn dispatch(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
                 "owner": ctx.owner.display_name,
                 "default_group_id": ctx.default_group_id,
                 "counts": {
-                    "units": units.len(),
-                    "versions": version_count,
-                    "indexes": indexes.len(),
+                    "modules": modules.len(),
+                    "module_versions": version_count,
+                    "module_indexes": store.list_module_indexes()?.len(),
+                    "trashed_versions": trashed_count,
                     "folders": store.list_folders()?.len(),
                     "products": store.list_products()?.len(),
                     "showroom": store.list_showroom(None)?.len(),
-                    "trash": store.trash_list()?.len(),
                 },
                 "db_bytes": db_bytes,
                 "tree_bytes": dir_tree_bytes(&ctx.root),
             });
             let c = &v["counts"];
             let human = format!(
-                "库目录：{}（{}）\n所有者：{}\n计数：内容块 {} · 版本 {} · 索引 {} · 文件夹 {} · 产品 {} · 演示 {} · 回收站 {}\n体积：qimu.db {} 字节 · 全树 {} 字节{}",
+                "库目录：{}（{}）\n所有者：{}\n计数：模块 {} · 版本 {} · 索引 {} · 回收站版本 {} · 文件夹 {} · 产品 {} · 演示 {}\n体积：qimu.db {} 字节 · 全树 {} 字节{}",
                 v["library_dir"].as_str().unwrap_or(""),
                 ctx.resolved_via,
                 ctx.owner.display_name,
-                c["units"], c["versions"], c["indexes"], c["folders"],
-                c["products"], c["showroom"], c["trash"],
+                c["modules"], c["module_versions"], c["module_indexes"], c["trashed_versions"],
+                c["folders"], c["products"], c["showroom"],
                 db_bytes,
                 v["tree_bytes"],
                 if ctx.fresh { "（本次新建）" } else { "" },
@@ -1452,410 +1167,278 @@ fn dispatch(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
             out.data(&v, human.trim_end().to_string());
             Ok(0)
         }
-        LibCommand::Search { query } => {
-            let hits = store.search(&query, None)?;
-            let rows: Vec<Value> = hits
-                .iter()
-                .map(|(u, v)| json!({ "unit": val(u), "version": val(v) }))
-                .collect();
-            let v = json!({ "hits": rows });
-            let mut human = String::new();
-            for (u, ver) in &hits {
-                human.push_str(&format!("{} · {} · v{}\n", u.id, u.name, ver.semver));
-            }
-            out.data(&v, human.trim_end().to_string());
-            Ok(0)
-        }
-        LibCommand::Units { cmd } => units_cmd(ctx, out, cmd),
+        LibCommand::Modules { cmd } => modules_cmd(ctx, out, cmd),
         LibCommand::Versions { cmd } => versions_cmd(ctx, out, cmd),
         LibCommand::Pages { cmd } => pages_cmd(ctx, out, cmd),
         LibCommand::Folders { cmd } => folders_cmd(ctx, out, cmd),
         LibCommand::Indexes { cmd } => indexes_cmd(ctx, out, cmd),
-        LibCommand::Trash { cmd } => trash_cmd(ctx, out, cmd),
         LibCommand::Showroom { cmd } => showroom_cmd(ctx, out, cmd),
         LibCommand::Export { cmd } => export_cmd(ctx, out, cmd),
         LibCommand::Render { cmd } => render_cmd(ctx, out, cmd),
         LibCommand::Products { cmd } => products_cmd(ctx, out, cmd),
         LibCommand::Attachments { cmd } => attachments_cmd(ctx, out, cmd),
         LibCommand::Messages { cmd } => messages_cmd(ctx, out, cmd),
-        LibCommand::Import { .. }
-        | LibCommand::ImportOpen { .. }
-        | LibCommand::ImportGroup { .. } => import_cmd(ctx, out, cmd),
+        LibCommand::Import { .. } | LibCommand::ImportPropose { .. } => import_cmd(ctx, out, cmd),
         LibCommand::ImportPropose { .. } => unreachable!(),
     }
 }
 
-fn units_cmd(ctx: &LibCtx, out: &Out, cmd: UnitsCmd) -> Result<i32, String> {
-    let store = &ctx.store;
+fn modules_cmd(ctx: &mut LibCtx, out: &Out, cmd: ModulesCmd) -> Result<i32, String> {
+    let default_gid = ctx.default_group_id.clone();
+    let store = &mut ctx.store;
     match cmd {
-        UnitsCmd::List => {
-            let rows = store.list_units(None)?;
-            let v = json!({ "units": val(&rows) });
-            let mut human = String::new();
-            for u in &rows {
-                human.push_str(&format!("{} · {}\n", u.id, u.name));
-            }
-            out.data(&v, human.trim_end().to_string());
-        }
-        UnitsCmd::Get { id } => {
-            let unit = store.get_unit(&id)?;
-            out.data(&val(&unit), format!("{} · {}", unit.id, unit.name));
-        }
-        UnitsCmd::Create {
-            name,
-            folder,
-            group,
-            lang,
-            description,
-        } => {
-            let gid = ctx.group_or_default(&group).to_string();
-            let unit = store.create_unit(
-                &name,
-                folder.as_deref(),
-                &gid,
-                ctx.author(),
-                lang.as_deref().unwrap_or("zh"),
-                description.as_deref().unwrap_or(""),
-            )?;
-            out.data(
-                &val(&unit),
-                format!("已建内容块 {} · {}", unit.id, unit.name),
-            );
-        }
-        UnitsCmd::Update {
-            id,
-            name,
-            folder,
-            to_root,
-            maintainer,
-            description,
-        } => {
-            let folder_arg: Option<Option<&str>> = if to_root {
-                Some(None)
-            } else {
-                folder.as_deref().map(Some)
-            };
-            let unit = store.update_unit(
-                &id,
-                name.as_deref(),
-                folder_arg,
-                maintainer.as_deref(),
-                description.as_deref(),
-                None,
-            )?;
-            out.data(&val(&unit), format!("已更新内容块 {}", unit.id));
-        }
-        UnitsCmd::Move {
-            ids,
-            folder,
-            before,
-        } => {
-            let id_list: Vec<String> = ids
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            store.move_units(&id_list, folder.as_deref(), before.as_deref())?;
-            out.ok("已移动");
-        }
-        UnitsCmd::Trash { id } => {
-            let v = trash_add_local(store, ctx.author(), "unit", &id)?;
-            out.data(&v, "已移入回收站".to_string());
-        }
-        UnitsCmd::LangMounts { unit } => {
-            let rows = store.list_lang_mounts(&unit)?;
-            let v = json!({ "mounts": val(&rows) });
+        ModulesCmd::List => {
+            let rows = store.list_module_records()?;
+            let v = json!({ "modules": val(&rows) });
             let mut human = String::new();
             for m in &rows {
-                human.push_str(&format!("{} · {} · {}\n", m.version_id, m.lang, m.state));
+                human.push_str(&format!("{} · {}\n", m.id, m.name));
             }
             out.data(&v, human.trim_end().to_string());
         }
-        UnitsCmd::SetLangMount {
-            unit,
-            version,
-            lang,
-            state,
-        } => {
-            store.set_lang_mount(&unit, &version, &lang, &state)?;
-            out.ok("语言挂载已写");
-        }
-        UnitsCmd::UseSel { unit, rendition } => {
-            let sel = store.get_use_sel(&unit, &rendition)?;
-            out.data(
-                &json!({ "unit_id": unit, "rendition_id": rendition, "version_id": sel }),
-                match &sel {
-                    Some(v) => format!("选用版本：{v}"),
-                    None => "未选用版本（跟随最新）".to_string(),
-                },
-            );
-        }
-        UnitsCmd::SetUseSel {
-            unit,
-            rendition,
-            version,
-        } => {
-            store.set_use_sel(&unit, &rendition, version.as_deref())?;
-            let msg = match &version {
-                Some(v) => format!("已选用版本 {v}"),
-                None => "已清除选用标记".to_string(),
-            };
-            out.ok(&msg);
-        }
-        UnitsCmd::Bindings { unit } => {
-            let rows = store.list_page_bindings(&unit)?;
-            let v = json!({ "bindings": val(&rows) });
-            let mut human = String::new();
-            for b in &rows {
-                human.push_str(&format!(
-                    "{} · {}#{} → {}#{} · {}\n",
-                    b.id, b.from_version_id, b.from_slot, b.to_version_id, b.to_slot, b.kind
-                ));
-            }
-            out.data(&v, human.trim_end().to_string());
-        }
-        UnitsCmd::Bind {
-            unit,
-            from_version,
-            from_slot,
-            to_version,
-            to_slot,
-            kind,
-        } => {
-            let b = store.add_page_binding(
-                &unit,
-                &from_version,
-                from_slot,
-                &to_version,
-                to_slot,
-                kind.as_deref().unwrap_or("link"),
-                ctx.author(),
-            )?;
-            out.data(&val(&b), format!("已绑定 {} · {}", b.id, b.kind));
-        }
-        UnitsCmd::Unbind { unit, binding } => {
-            store.delete_page_binding(&unit, &binding)?;
-            out.ok("绑定已删除");
-        }
-        UnitsCmd::MergePageInto {
-            target,
-            source,
-            yes,
-        } => {
-            require_yes(yes, "单页并入（源内容块随即溶解）")?;
-            let (v, _rebinds) = store.merge_unit_page_into(&target, &source, ctx.author())?;
-            out.data(
-                &val(&v),
-                format!(
-                    "已并入：源块 {} 已溶解，目标草稿 {} 现 {} 页",
-                    source,
-                    v.id,
-                    v.pages.len()
-                ),
-            );
-        }
-    }
-    Ok(0)
-}
-
-fn versions_cmd(ctx: &LibCtx, out: &Out, cmd: VersionsCmd) -> Result<i32, String> {
-    let store = &ctx.store;
-    match cmd {
-        VersionsCmd::List { unit } => {
-            let mut rows: Vec<Value> = Vec::new();
-            let mut human = String::new();
-            for r in store.list_renditions(&unit)? {
-                for v in store.list_versions(&r.id)? {
-                    human.push_str(&format!(
-                        "{} · v{} · {} · {} 页\n",
-                        v.id,
-                        v.semver,
-                        v.status,
-                        v.pages.len()
-                    ));
-                    rows.push(val(&v));
-                }
-            }
-            out.data(&json!({ "versions": rows }), human.trim_end().to_string());
-        }
-        VersionsCmd::Get { id } => {
-            let v = store.get_version(&id)?;
-            out.data(&val(&v), format!("{} · v{} · {}", v.id, v.semver, v.status));
-        }
-        VersionsCmd::Fragment { id, out: dest } => {
-            let ver = store.get_version(&id)?;
-            let bytes = store.version_fragment_bytes(&ver)?;
-            std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
-            out.emit(
-                &json!({ "ok": true, "file": dest, "bytes": bytes.len() }),
-                format!("已写出 {} 字节到 {dest}", bytes.len()),
-            );
-        }
-        VersionsCmd::Scripts { id } => {
-            let ver = store.get_version(&id)?;
-            let v = json!({ "scripts": ver.scripts });
-            let mut human = String::new();
-            for (i, s) in ver.scripts.iter().enumerate() {
-                human.push_str(&format!("--- 第 {} 页 ---\n{s}\n", i + 1));
-            }
-            out.data(&v, human.trim_end().to_string());
-        }
-        VersionsCmd::SetScripts { id, file } => {
-            let text = String::from_utf8(read_file(&file)?)
-                .map_err(|e| format!("讲稿文件不是 UTF-8：{e}"))?;
-            let scripts: Vec<String> =
-                serde_json::from_str(&text).map_err(|e| format!("讲稿 JSON 无效：{e}"))?;
-            store.set_version_scripts(&id, &scripts)?;
-            out.ok("讲稿已更新（不升版）");
-        }
-        VersionsCmd::PublishDraft { id, note, bump } => {
-            let note = note.as_deref().filter(|s| !s.is_empty());
-            let v = store.publish_draft(&id, note, ctx.author(), bump.as_deref(), None)?;
-            out.data(&val(&v), format!("已发布 {} · v{}", v.id, v.semver));
-        }
-        VersionsCmd::PublishWorking { id, note, bump } => {
-            let v = store.publish_working_draft(
-                &id,
-                note.as_deref().unwrap_or(""),
-                ctx.author(),
-                bump.as_deref(),
-                None,
-            )?;
-            out.data(&val(&v), format!("已发布 {} · v{}", v.id, v.semver));
-        }
-        VersionsCmd::InsertAt { id, base } => {
-            let (v, shifts) = store.insert_working_at(&id, &base, ctx.author())?;
-            let mut hv = val(&v);
-            hv["shifts"] = val(&shifts);
-            out.data(
-                &hv,
-                format!(
-                    "已定号 {} · v{}（级联移号 {} 条）",
-                    v.id,
-                    v.semver,
-                    shifts.len()
-                ),
-            );
-        }
-        VersionsCmd::Recall { id } => {
-            store.get_version(&id)?;
-            store.set_version_status(&id, "recalled")?;
-            out.ok("已撤回");
-        }
-        VersionsCmd::Reject { id, reason } => {
-            store.reject_version(&id, &reason, ctx.author())?;
-            out.ok("已驳回");
-        }
-        VersionsCmd::Restore { id } => {
-            store.restore_version(&id)?;
-            out.ok("已恢复");
-        }
-        VersionsCmd::Renumber { id, semver } => {
-            let sv = qimu_core::semver::SemVer::parse(&semver)?;
-            store.renumber_version(&id, sv)?;
-            let v = store.get_version(&id)?;
-            out.data(&val(&v), format!("已改号为 v{}", v.semver));
-        }
-        VersionsCmd::Delete { id, yes } => {
-            require_yes(yes, "硬删版本")?;
-            store.delete_version(&id)?;
-            out.ok("版本已硬删");
-        }
-        VersionsCmd::LineOrder { rendition } => {
-            let rows = store.version_line_order(&rendition)?;
-            let v = json!({ "versions": val(&rows) });
-            let mut human = String::new();
-            for ver in &rows {
-                human.push_str(&format!("{} · v{} · {}\n", ver.id, ver.semver, ver.status));
-            }
-            out.data(&v, human.trim_end().to_string());
-        }
-        VersionsCmd::SetLineOrder {
-            rendition,
-            order,
-            renumber,
-        } => {
-            let ids = split_ids(&order);
-            if renumber {
-                let plan = store.reorder_versions_recorded(&rendition, &ids, ctx.author())?;
-                let mut human = String::new();
-                for (id, from, to) in &plan {
-                    human.push_str(&format!("{id} · v{from} → v{to}\n"));
-                }
-                out.data(
-                    &json!({ "renumbered": plan.iter().map(|(id, f, t)| json!({ "id": id, "from": f.to_string(), "to": t.to_string() })).collect::<Vec<_>>() }),
-                    if plan.is_empty() {
-                        "顺序未变，无重编号".to_string()
-                    } else {
-                        format!("已重排并重编号 {} 条：\n{}", plan.len(), human.trim_end())
-                    },
-                );
-            } else {
-                store.set_version_line_order(&rendition, &ids)?;
-                out.ok("版本线顺序已写");
-            }
-        }
-        VersionsCmd::ReorderPages { version, order } => {
-            let ids = split_ids(&order);
-            let v = store.reorder_version_pages(&version, &ids, ctx.author())?;
-            out.data(
-                &val(&v),
-                format!("已调序：版本 {} 现 {} 页", v.id, v.pages.len()),
-            );
-        }
-    }
-    Ok(0)
-}
-
-fn pages_cmd(ctx: &LibCtx, out: &Out, cmd: PagesCmd) -> Result<i32, String> {
-    let store = &ctx.store;
-    match cmd {
-        PagesCmd::Get { id } => match store.get_page(&id)? {
-            Some(p) => out.data(&val(&p), format!("{} · {}", p.id, p.title)),
-            None => return Err("页面不存在".into()),
-        },
-        PagesCmd::Variants { id } => {
-            let rows = store.list_page_variants(&id)?;
-            let v = json!({ "variants": val(&rows) });
-            let mut human = String::new();
-            for r in &rows {
-                human.push_str(&format!("{} · {} · {}\n", r.id, r.title, r.fp));
-            }
-            out.data(&v, human.trim_end().to_string());
-        }
-        PagesCmd::Suspected => {
-            let pairs = store.suspected_duplicate_pairs()?;
-            let v = json!({ "pairs": val(&pairs) });
-            let mut human = String::new();
-            for p in &pairs {
-                human.push_str(&format!(
-                    "{} · {} ↔ {} · {}\n",
-                    p.a.page_id, p.a.title, p.b.page_id, p.b.title
-                ));
-            }
-            out.data(&v, human.trim_end().to_string());
-        }
-        PagesCmd::MergePreview { a, b } => {
-            let report = store.page_merge_preview(&a, &b)?;
-            let v = val(&report);
+        ModulesCmd::Get { id } => {
+            let module = store
+                .get_module_record(&id)?
+                .ok_or_else(|| "模块不存在".to_string())?;
+            let versions = store.list_module_versions(&id)?;
             let human = format!(
-                "a：{}（被引用 {} 处） · b：{}（被引用 {} 处） · 缺省胜者：{}",
-                report.a.page.id,
-                report.a.ref_count,
-                report.b.page.id,
-                report.b.ref_count,
-                report.default_winner
+                "{} · {} · {} 个版本",
+                module.id,
+                module.name,
+                versions.len()
             );
+            let v = json!({ "module": module, "versions": val(&versions) });
             out.data(&v, human);
         }
-        PagesCmd::Merge { winner, loser, yes } => {
-            require_yes(yes, "页面合并")?;
-            let report = store.merge_pages(&winner, &loser, ctx.author())?;
-            out.data(&val(&report), "页面已合并".to_string());
+        ModulesCmd::Create {
+            name,
+            description,
+            folder,
+            group,
+        } => {
+            let gid = group.as_deref().unwrap_or(&default_gid);
+            let module = store.create_module_in_group(
+                &name,
+                description.as_deref().unwrap_or(""),
+                gid,
+                folder.as_deref().unwrap_or(""),
+            )?;
+            out.data(
+                &val(&module),
+                format!("已新建模块 {} · {}", module.id, module.name),
+            );
         }
-        PagesCmd::Unmerge { loser } => {
-            store.undo_page_merge(&loser)?;
-            out.ok("已撤销合并");
+        ModulesCmd::Update {
+            id,
+            name,
+            description,
+        } => {
+            store.update_module_record(&id, &name, description.as_deref().unwrap_or(""))?;
+            let module = store
+                .get_module_record(&id)?
+                .ok_or_else(|| "模块不存在".to_string())?;
+            out.data(
+                &val(&module),
+                format!("已更新模块 {} · {}", module.id, module.name),
+            );
+        }
+        ModulesCmd::Merge { source, target } => {
+            let outcome = store.merge_module(ModuleMergeRequest {
+                source_module_id: source,
+                target_module_id: target,
+            })?;
+            out.data(
+                &val(&outcome),
+                format!(
+                    "已合并模块：{} 个版本过户到 {}（一律变草稿），源模块消解",
+                    outcome.transferred_version_ids.len(),
+                    outcome.target_module_id
+                ),
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn versions_cmd(ctx: &mut LibCtx, out: &Out, cmd: VersionsCmd) -> Result<i32, String> {
+    let store = &mut ctx.store;
+    match cmd {
+        VersionsCmd::List { module } => {
+            let rows = store.list_module_versions(&module)?;
+            let v = json!({ "versions": val(&rows) });
+            let mut human = String::new();
+            for r in &rows {
+                let label = match &r.number {
+                    Some(n) => format!("正式版 {n}"),
+                    None => "草稿".to_string(),
+                };
+                human.push_str(&format!("{} · {}\n", r.id, label));
+            }
+            out.data(&v, human.trim_end().to_string());
+        }
+        VersionsCmd::Get { id } => {
+            let version = store
+                .get_module_version(&id)?
+                .ok_or_else(|| "版本不存在".to_string())?;
+            let module = store.get_module_record(&version.module_id)?;
+            let languages = store.list_module_languages(&id)?;
+            let human = format!(
+                "{} · {} · {} 个语言组",
+                version.id,
+                version.number.clone().unwrap_or_else(|| "草稿".into()),
+                languages.len()
+            );
+            let v = json!({ "module": module, "version": version, "languages": val(&languages) });
+            out.data(&v, human);
+        }
+        VersionsCmd::Pages { id, lang } => {
+            let rows = store.list_module_pages(&id, &lang)?;
+            let v = json!({ "pages": val(&rows) });
+            let mut human = String::new();
+            for p in &rows {
+                human.push_str(&format!("{} · {} · {}\n", p.id, p.title, p.fingerprint));
+            }
+            out.data(&v, human.trim_end().to_string());
+        }
+        VersionsCmd::Create { module } => {
+            let version = store.create_module_version(&module, VersionKind::Draft, None)?;
+            out.data(&val(&version), format!("已新建草稿版本 {}", version.id));
+        }
+        VersionsCmd::Copy {
+            id,
+            to_module,
+            number,
+        } => {
+            let source = store
+                .get_module_version(&id)?
+                .ok_or_else(|| "版本不存在".to_string())?;
+            let target = to_module.unwrap_or_else(|| source.module_id.clone());
+            let (kind, number_ref) = match &number {
+                Some(n) => (VersionKind::Formal, Some(n.as_str())),
+                None => (VersionKind::Draft, None),
+            };
+            let version = store.copy_module_version(&id, &target, kind, number_ref)?;
+            out.data(&val(&version), format!("已复制为版本 {}", version.id));
+        }
+        VersionsCmd::Formalize { id, inc } => {
+            let increment = match inc.as_str() {
+                "patch" => Increment::Patch,
+                "minor" => Increment::Minor,
+                "major" => Increment::Major,
+                other => return Err(format!("增量无效：{other}（patch | minor | major）")),
+            };
+            let version = store.formalize_module_version(&id, increment)?;
+            out.data(
+                &val(&version),
+                format!("已正式化为 {}", version.number.clone().unwrap_or_default()),
+            );
+        }
+        VersionsCmd::Delete { ids } => {
+            if ids.len() == 1 {
+                store.delete_module_version(&ids[0])?;
+            } else {
+                store.delete_module_versions(&ids)?;
+            }
+            out.ok(&format!("已删除 {} 个版本（进回收站）", ids.len()));
+        }
+        VersionsCmd::TrashList { module } => {
+            let rows = store.list_trashed_module_versions(&module)?;
+            let v = json!({ "versions": val(&rows) });
+            let mut human = String::new();
+            for r in &rows {
+                human.push_str(&format!(
+                    "{} · {}\n",
+                    r.id,
+                    r.number.clone().unwrap_or_else(|| "草稿".into())
+                ));
+            }
+            out.data(&v, human.trim_end().to_string());
+        }
+        VersionsCmd::Restore { id } => {
+            let outcome = store.restore_module_version(&id)?;
+            let note = if outcome.renumbered {
+                format!(
+                    "（原号 {} 已被占用，自动生成新号 {}）",
+                    outcome.original_number.clone().unwrap_or_default(),
+                    outcome.version.number.clone().unwrap_or_default()
+                )
+            } else {
+                String::new()
+            };
+            out.data(
+                &val(&outcome),
+                format!("已恢复版本 {}{}", outcome.version.id, note),
+            );
+        }
+        VersionsCmd::Purge { ids } => {
+            if ids.len() == 1 {
+                store.purge_module_version(&ids[0])?;
+            } else {
+                store.purge_module_versions(&ids)?;
+            }
+            out.ok(&format!("已彻底删除 {} 个版本", ids.len()));
+        }
+        VersionsCmd::Merge { subject, consumed } => {
+            let outcome = store.merge_module_versions(VersionMergeRequest {
+                subject_version_id: subject,
+                consumed_version_ids: consumed,
+            })?;
+            out.data(
+                &val(&outcome),
+                format!("已合并到主体版本 {}", outcome.survivor_version_id),
+            );
+        }
+        VersionsCmd::Reorder {
+            module,
+            moved,
+            order,
+        } => {
+            let ids = split_ids(&order);
+            let version = store.reorder_module_versions(&module, &moved, &ids, None)?;
+            out.data(&val(&version), format!("已重排，版本 {} 就位", version.id));
+        }
+    }
+    Ok(0)
+}
+
+fn pages_cmd(ctx: &mut LibCtx, out: &Out, cmd: PagesCmd) -> Result<i32, String> {
+    let author = ctx.author().to_string();
+    let store = &mut ctx.store;
+    match cmd {
+        PagesCmd::Content { id, out: dest } => {
+            let bytes = store
+                .get_module_page_content(&id)?
+                .ok_or_else(|| "页面实体不存在".to_string())?;
+            match dest {
+                Some(path) => {
+                    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+                    out.emit(
+                        &json!({ "ok": true, "page": id, "file": path, "bytes": bytes.len() }),
+                        format!("已写出 {} 字节到 {path}", bytes.len()),
+                    );
+                }
+                None => {
+                    let hash = qimu_core::store::sha256_hex(&bytes);
+                    out.emit(
+                        &json!({ "page": id, "bytes": bytes.len(), "content_hash": hash }),
+                        format!("页面 {id}：{} 字节 · sha256 {hash}", bytes.len()),
+                    );
+                }
+            }
+        }
+        PagesCmd::Merge { winner, loser } => {
+            let outcome = store.merge_module_pages(&winner, &loser, &author)?;
+            out.data(&val(&outcome), format!("已合并页面：{loser} → {winner}"));
+        }
+        PagesCmd::Unmerge { merge_id } => {
+            let outcome = store.unmerge_module_pages(&merge_id)?;
+            out.data(&val(&outcome), "已撤销页面合并".to_string());
+        }
+        PagesCmd::MergeInfo { merge_id } => {
+            let rec = store
+                .get_module_page_merge(&merge_id)?
+                .ok_or_else(|| "合并记录不存在".to_string())?;
+            out.data(&val(&rec), format!("合并记录 {}", rec.id));
         }
     }
     Ok(0)
@@ -1942,219 +1525,179 @@ fn folders_cmd(ctx: &LibCtx, out: &Out, cmd: FoldersCmd) -> Result<i32, String> 
     Ok(0)
 }
 
-fn indexes_cmd(ctx: &LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> {
-    let store = &ctx.store;
+fn indexes_cmd(ctx: &mut LibCtx, out: &Out, cmd: IndexesCmd) -> Result<i32, String> {
+    let author = ctx.author().to_string();
+    let default_gid = ctx.default_group_id.clone();
+    let store = &mut ctx.store;
     match cmd {
         IndexesCmd::List => {
-            let rows = store.list_indexes(None)?;
+            let rows = store.list_module_indexes()?;
             let v = json!({ "indexes": val(&rows) });
             let mut human = String::new();
-            for i in &rows {
-                human.push_str(&format!("{} · {} · {}\n", i.id, i.name, i.lifecycle));
+            for r in &rows {
+                human.push_str(&format!("{} · {}\n", r.id, r.name));
             }
             out.data(&v, human.trim_end().to_string());
         }
-        IndexesCmd::Get { id, branch } => {
-            let idx = store.get_index(&id)?;
-            let b = branch.as_deref().unwrap_or("main");
-            let (entries, head) = match store.branch_head(&id, b)? {
-                Some(h) => {
-                    let c = store.get_commit(&h)?;
-                    (c.entries, Some(h))
-                }
-                None => (Vec::new(), None),
-            };
-            let v = json!({
-                "index": val(&idx),
-                "branch": b,
-                "head_commit_id": head,
-                "entries": val(&entries),
-            });
-            out.data(
-                &v,
-                format!("{} · {}（{} · {} 条）", idx.id, idx.name, b, entries.len()),
-            );
+        IndexesCmd::Get { id } => {
+            let index = store
+                .get_module_index(&id)?
+                .ok_or_else(|| "索引不存在".to_string())?;
+            let branches = store.list_module_index_branches(&id)?;
+            let human = format!("{} · {}", index.id, index.name);
+            let v = json!({ "index": index, "branches": val(&branches) });
+            out.data(&v, human);
         }
         IndexesCmd::Create {
             name,
             folder,
             group,
-            scope,
-            entries,
-            entries_json,
         } => {
-            let gid = ctx.group_or_default(&group).to_string();
-            let parsed = parse_entries(&entries, &entries_json)?;
-            let idx = store.create_index_with_message(
-                &name,
-                folder.as_deref(),
-                &gid,
-                ctx.author(),
-                scope.as_deref().unwrap_or("company"),
-                "",
-                parsed,
-            )?;
-            out.data(&val(&idx), format!("已建索引 {} · {}", idx.id, idx.name));
+            let gid = group.as_deref().unwrap_or(&default_gid);
+            let index =
+                store.create_module_index_in_group(&name, gid, folder.as_deref().unwrap_or(""))?;
+            out.data(
+                &val(&index),
+                format!("已新建索引 {} · {}", index.id, index.name),
+            );
+        }
+        IndexesCmd::Entries {
+            id,
+            branch,
+            lang,
+            stored,
+        } => {
+            let head = store.get_module_index_branch_head(&id, &branch)?;
+            let (commit_id, entries) = match head {
+                None => (Value::Null, Vec::new()),
+                Some(cid) => {
+                    let rows = if stored {
+                        store.read_module_index_entries(&cid)?
+                    } else {
+                        store.read_module_index_entries_resolved_for_language(
+                            &cid,
+                            lang.as_deref(),
+                        )?
+                    };
+                    (json!(cid), rows)
+                }
+            };
+            let v = json!({ "index_id": id, "branch": branch, "head": commit_id, "entries": val(&entries) });
+            out.data(
+                &v,
+                format!("索引 {id} 分支 {branch}：{} 条条目", entries.len()),
+            );
         }
         IndexesCmd::Commit {
             id,
-            message,
             branch,
+            message,
+            entries,
             entries_json,
         } => {
-            let parsed: Vec<IndexEntry> =
-                serde_json::from_str(&entries_json).map_err(|e| format!("条目 JSON 无效：{e}"))?;
-            let c = store.create_commit(
+            let parsed = parse_entry_specs(store, &entries, &entries_json)?;
+            let commit_id = store.commit_module_index_entries(
                 &id,
-                branch.as_deref().unwrap_or("main"),
-                ctx.author(),
-                &message,
-                parsed,
+                &branch,
+                &author,
+                message.as_deref().unwrap_or(""),
+                &parsed,
             )?;
-            out.data(&val(&c), format!("已提交 {}", c.id));
+            let commit = store
+                .get_module_index_commit(&commit_id)?
+                .ok_or_else(|| "提交不存在".to_string())?;
+            let resolved =
+                store.read_module_index_entries_resolved_for_language(&commit_id, None)?;
+            let human = format!("已提交 {commit_id}（{} 条条目）", resolved.len());
+            let v = json!({ "commit": commit, "entries": val(&resolved) });
+            out.data(&v, human);
         }
         IndexesCmd::Commits { id, branch } => {
-            let rows = store.list_commits(&id, branch.as_deref().unwrap_or("main"))?;
+            let rows = store.list_module_index_commits(&id, &branch)?;
             let v = json!({ "commits": val(&rows) });
             let mut human = String::new();
             for c in &rows {
-                human.push_str(&format!("{} · {} · {}\n", c.id, c.branch, c.message));
+                human.push_str(&format!("{} · {}\n", c.id, c.message));
             }
             out.data(&v, human.trim_end().to_string());
         }
-        IndexesCmd::Branch { id, name, from } => {
-            store.create_branch(&id, &name, from.as_deref().unwrap_or("main"), ctx.author())?;
-            out.data(
-                &json!({ "index_id": &id, "branch": &name }),
-                format!("已建分支 {}", name),
-            );
-        }
-        IndexesCmd::Tag { id, name, branch } => {
-            let t = store.create_tag(&id, branch.as_deref().unwrap_or("main"), &name)?;
-            out.data(&val(&t), format!("已建标签 {}", t.name));
-        }
-        IndexesCmd::Graph { id } => {
-            let g = store.index_graph(&id)?;
-            let v = json!({
-                "branches": val(&g.branches),
-                "commits": val(&g.commits),
-                "tags": val(&g.tags),
-            });
-            out.data(
-                &v,
-                format!(
-                    "分支 {} · 提交 {} · 标签 {}",
-                    g.branches.len(),
-                    g.commits.len(),
-                    g.tags.len()
-                ),
-            );
-        }
-        IndexesCmd::Rename { id, name } => {
-            store.rename_index(&id, &name, None)?;
-            out.ok("已改名");
-        }
-        IndexesCmd::Note { id, note } => {
-            store.set_index_note(&id, &note)?;
-            out.ok("已更新备注");
-        }
-        IndexesCmd::Folder {
-            id,
-            folder,
-            to_root,
-        } => {
-            let folder_id: Option<&str> = if to_root { None } else { folder.as_deref() };
-            store.move_index_to_folder(&id, folder_id)?;
-            out.ok("文件夹已更新");
-        }
-        IndexesCmd::Lifecycle { id, state } => {
-            store.set_index_lifecycle(&id, &state)?;
-            out.ok("状态已更新");
-        }
-        IndexesCmd::MergePreview { id, from, into } => {
-            let rep = store.preview_merge(&id, &from, into.as_deref().unwrap_or("main"))?;
-            let v = val(&rep);
-            let human = format!(
-                "干净合并：{} · 合并后条目 {} 条 · 冲突 {} 条",
-                if rep.clean { "是" } else { "否" },
-                rep.merged.len(),
-                rep.conflicts.len()
-            );
-            out.data(&v, human);
-        }
-        IndexesCmd::Merge {
-            id,
-            from,
-            into,
-            resolve,
-        } => {
-            let mut resolutions = std::collections::HashMap::new();
-            for r in &resolve {
-                let (k, v) = r
-                    .split_once('=')
-                    .ok_or_else(|| format!("--resolve 需 key=ours|theirs，得到：{r}"))?;
-                resolutions.insert(k.to_string(), v.to_string());
-            }
-            let c = store.execute_merge(
-                &id,
-                &from,
-                into.as_deref().unwrap_or("main"),
-                ctx.author(),
-                &resolutions,
-            )?;
-            out.data(&val(&c), format!("已合并为提交 {}", c.id));
-        }
-    }
-    Ok(0)
-}
-
-fn trash_cmd(ctx: &LibCtx, out: &Out, cmd: TrashCmd) -> Result<i32, String> {
-    let store = &ctx.store;
-    match cmd {
-        TrashCmd::List => {
-            let rows = store.trash_list()?;
-            let v = json!({ "trash": val(&rows) });
+        IndexesCmd::Branches { id } => {
+            let rows = store.list_module_index_branches(&id)?;
+            let v = json!({ "branches": val(&rows) });
             let mut human = String::new();
-            for r in &rows {
+            for (name, head) in &rows {
                 human.push_str(&format!(
-                    "{} · {} · {} · {}\n",
-                    r.id, r.kind, r.title, r.origin
+                    "{} · {}\n",
+                    name,
+                    head.as_deref().unwrap_or("（空）")
                 ));
             }
             out.data(&v, human.trim_end().to_string());
         }
-        TrashCmd::Add { kind, id } => {
-            let v = trash_add_local(store, ctx.author(), &kind, &id)?;
-            out.data(&v, "已移入回收站".to_string());
+        IndexesCmd::CreateBranch { id, name, from } => {
+            store.create_module_index_branch(&id, &name, from.as_deref())?;
+            out.ok(&format!("已新建分支 {name}"));
         }
-        TrashCmd::Restore { row } => {
-            store.trash_restore(&row)?;
-            out.ok("已还原");
-        }
-        TrashCmd::Purge { row, yes } => {
-            require_yes(yes, "彻底删除回收站记录")?;
-            store.trash_purge(&row)?;
-            out.ok("已彻底删除");
-        }
-        TrashCmd::PurgeAll { yes } => {
-            require_yes(yes, "清空回收站")?;
-            let rows = store.trash_list()?;
-            let mut n = 0usize;
-            for r in &rows {
-                store.trash_purge(&r.id)?;
-                n += 1;
-            }
-            out.emit(
-                &json!({ "ok": true, "purged": n }),
-                format!("已清空回收站（{n} 条）"),
+        IndexesCmd::Publish { id, branch, commit } => {
+            let commit_id = match commit {
+                Some(c) => c,
+                None => store
+                    .get_module_index_branch_head(&id, &branch)?
+                    .ok_or_else(|| "分支尚无提交，无法发布".to_string())?,
+            };
+            let pin_set = store.set_module_index_pins(&id, &commit_id)?;
+            out.data(
+                &val(&pin_set),
+                format!("已发布：钉板冻结自提交 {commit_id}"),
             );
+        }
+        IndexesCmd::Pins { id, lang } => {
+            let pin_set = store.list_module_index_pins(&id)?;
+            let entries =
+                store.read_module_index_pins_resolved_for_language(&id, lang.as_deref())?;
+            let human = match &pin_set {
+                Some(p) => format!("钉板冻结自提交 {} · {} 条条目", p.commit_id, entries.len()),
+                None => "尚未发布（无钉板）".to_string(),
+            };
+            let v = json!({ "pin_set": pin_set, "entries": val(&entries) });
+            out.data(&v, human);
+        }
+        IndexesCmd::ClearPins { id } => {
+            store.clear_module_index_pins(&id)?;
+            out.ok("已清除钉板");
+        }
+        IndexesCmd::Update {
+            id,
+            name,
+            folder,
+            note,
+        } => {
+            let current = store
+                .get_module_index(&id)?
+                .ok_or_else(|| "索引不存在".to_string())?;
+            let name = name.unwrap_or_else(|| current.name.clone());
+            let folder = folder.unwrap_or_else(|| current.folder_id.clone());
+            let note = note.unwrap_or_else(|| current.note.clone());
+            store.update_module_index(&id, &name, &folder, &note)?;
+            let index = store
+                .get_module_index(&id)?
+                .ok_or_else(|| "索引不存在".to_string())?;
+            out.data(
+                &val(&index),
+                format!("已更新索引 {} · {}", index.id, index.name),
+            );
+        }
+        IndexesCmd::Delete { id } => {
+            store.delete_module_index(&id)?;
+            out.ok("已删除索引（硬删除）");
         }
     }
     Ok(0)
 }
 
-fn showroom_cmd(ctx: &LibCtx, out: &Out, cmd: ShowroomCmd) -> Result<i32, String> {
-    let store = &ctx.store;
+fn showroom_cmd(ctx: &mut LibCtx, out: &Out, cmd: ShowroomCmd) -> Result<i32, String> {
+    let author = ctx.author().to_string();
+    let store = &mut ctx.store;
     match cmd {
         ShowroomCmd::List { state } => {
             let rows = store.list_showroom(state.as_deref())?;
@@ -2171,56 +1714,58 @@ fn showroom_cmd(ctx: &LibCtx, out: &Out, cmd: ShowroomCmd) -> Result<i32, String
                 .ok_or_else(|| "演示条目不存在".to_string())?;
             out.data(&val(&item), format!("{} · {}", item.id, item.title));
         }
-        ShowroomCmd::Submit { index } => {
-            // 与客户端提交到本地演示同一口径：钉住各条目当前解析；
-            // 同一来源索引重提即更新原行（不建重复行）。
-            let idx = store.get_index(&index)?;
-            let head = store
-                .branch_head(&index, "main")?
-                .ok_or_else(|| "索引尚无提交，无法提交到演示".to_string())?;
-            let commit = store.get_commit(&head)?;
-            if commit.entries.is_empty() {
-                return Err("索引没有条目，无法提交到演示".into());
-            }
-            let mut pins: Vec<String> = Vec::new();
-            for e in &commit.entries {
-                let v = store
-                    .resolve_entry_version(e)?
-                    .ok_or_else(|| "有条目暂无可用版本，无法提交到演示".to_string())?;
-                pins.push(v.id.clone());
-            }
+        ShowroomCmd::Submit {
+            index,
+            title,
+            commit,
+            folder,
+            scope,
+        } => {
+            // 与客户端「推送到演示厅」同一 core 序列（线 SR1/SR3）：
+            // 冻结钉板 → 按 canon 锚找既有行 → 更新锚或新建行。
+            // 同一索引重推即更新原行（不建重复行）。
+            let idx = store
+                .get_module_index(&index)?
+                .ok_or_else(|| "索引不存在".to_string())?;
+            let commit_id = match commit {
+                Some(c) => c,
+                None => store
+                    .get_module_index_branch_head(&index, "main")?
+                    .ok_or_else(|| "索引尚无提交，无法推送到演示".to_string())?,
+            };
+            let title = title.unwrap_or_else(|| idx.name.clone());
+            let scope = match scope {
+                Some(s) => store.validate_showroom_scope(&s, &ctx.owner.id)?,
+                None => qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            };
+            store.set_module_index_pins(&index, &commit_id)?;
             let existing = store
                 .list_showroom(None)?
                 .into_iter()
-                .find(|it| it.source_index_id.as_deref() == Some(index.as_str()));
+                .find(|it| it.canon_index_id.as_deref() == Some(index.as_str()));
             let item = match existing {
                 Some(rec) => {
-                    store.update_showroom_commit(&rec.id, &idx.name, &head)?;
-                    store.set_showroom_pins(&rec.id, &head, &pins)?;
+                    store.update_showroom_canon_anchor(&rec.id, &title, &commit_id)?;
                     store.get_showroom(&rec.id)?.unwrap_or(rec)
                 }
-                None => {
-                    let rec = store.insert_showroom(
-                        &idx.name,
-                        "",
-                        Some(index.as_str()),
-                        Some(head.as_str()),
-                        ctx.author(),
-                        "live",
-                        None,
-                        qimu_core::store::SCOPE_ORG_PUBLIC,
-                    )?;
-                    store.set_showroom_pins(&rec.id, &head, &pins)?;
-                    rec
-                }
+                None => store.insert_showroom_canonical(
+                    &title,
+                    "",
+                    &index,
+                    &commit_id,
+                    &author,
+                    "live",
+                    folder.as_deref(),
+                    &scope,
+                )?,
             };
             out.data(
                 &val(&item),
-                format!("已提交到本地演示 {} · {}", item.id, item.title),
+                format!("已推送到本地演示 {} · {}", item.id, item.title),
             );
         }
         ShowroomCmd::Review { id, state, note } => {
-            store.review_showroom(&id, &state, note.as_deref().unwrap_or(""), ctx.author())?;
+            store.review_showroom(&id, &state, note.as_deref().unwrap_or(""), &author)?;
             out.ok("审核状态已更新");
         }
         ShowroomCmd::SetState { id, state } => {
@@ -2231,13 +1776,14 @@ fn showroom_cmd(ctx: &LibCtx, out: &Out, cmd: ShowroomCmd) -> Result<i32, String
     Ok(0)
 }
 
-fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
-    let store = &ctx.store;
+fn export_cmd(ctx: &mut LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
+    let store = &mut ctx.store;
     match cmd {
         ExportCmd::Index {
             id,
             branch,
-            tag,
+            commit,
+            lang,
             kind,
             notes,
             out: dest,
@@ -2246,43 +1792,28 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
             page,
             no_text_layer,
         } => {
-            let branch = branch.as_deref().unwrap_or("main");
-            let (commit, source) = if let Some(tag_name) = &tag {
-                let tags = store.list_tags(&id)?;
-                let t = tags
-                    .iter()
-                    .find(|t| t.name == *tag_name && t.branch == branch)
-                    .ok_or_else(|| format!("标签不存在：{tag_name}"))?;
-                let c = store.get_commit(&t.commit_id)?;
-                (
-                    c.clone(),
-                    SourceRef {
-                        index_id: id.clone(),
-                        branch: branch.to_string(),
-                        commit_id: c.id.clone(),
-                        tag: Some(tag_name.clone()),
-                    },
-                )
-            } else {
-                let head = store
-                    .branch_head(&id, branch)?
-                    .ok_or_else(|| "分支尚无提交".to_string())?;
-                let c = store.get_commit(&head)?;
-                (
-                    c.clone(),
-                    SourceRef {
-                        index_id: id.clone(),
-                        branch: branch.to_string(),
-                        commit_id: c.id.clone(),
-                        tag: None,
-                    },
-                )
+            let commit_id = match commit {
+                Some(c) => c,
+                None => store
+                    .get_module_index_branch_head(&id, &branch)?
+                    .ok_or_else(|| "分支尚无提交".to_string())?,
+            };
+            let entries = store
+                .read_module_index_entries_resolved_for_language(&commit_id, lang.as_deref())?;
+            let (pkgs, bindings, scripts) = store.canon_export_material(&entries)?;
+            let source = SourceRef {
+                index_id: id.clone(),
+                branch: branch.clone(),
+                commit_id: commit_id.clone(),
+                tag: None,
             };
             let kind = kind.as_deref().unwrap_or("personal");
-            let (deck, manifest, page_count) = build_deck(
+            let (deck, manifest, page_count) = assemble_deck(
                 store,
                 &ctx.owner,
-                &commit.entries,
+                pkgs,
+                bindings,
+                scripts,
                 Some(source),
                 kind,
                 notes,
@@ -2291,7 +1822,8 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
                 ctx,
                 out,
                 &id,
-                &commit,
+                &branch,
+                &commit_id,
                 kind,
                 deck,
                 manifest,
@@ -2305,6 +1837,7 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
         }
         ExportCmd::Showroom {
             id,
+            lang,
             kind,
             notes,
             out: dest,
@@ -2316,34 +1849,39 @@ fn export_cmd(ctx: &LibCtx, out: &Out, cmd: ExportCmd) -> Result<i32, String> {
             let item = store
                 .get_showroom(&id)?
                 .ok_or_else(|| "演示条目不存在".to_string())?;
-            let idx_id = item
-                .source_index_id
-                .clone()
-                .ok_or_else(|| "该条目没有来源索引".to_string())?;
-            let commit = match &item.commit_id {
-                Some(cid) => store.get_commit(cid)?,
-                None => {
-                    let head = store
-                        .branch_head(&idx_id, "main")?
-                        .ok_or_else(|| "来源索引尚无提交".to_string())?;
-                    store.get_commit(&head)?
-                }
-            };
-            let entries = store.pinned_commit_entries(&item, &commit)?;
+            let canon_index_id = item.canon_index_id.clone().ok_or_else(|| {
+                "该演示条目是旧锚（无 canonical 索引），导出路径已随旧面退役".to_string()
+            })?;
+            let entries = store.read_showroom_canon_entries(
+                &canon_index_id,
+                item.canon_commit_id.as_deref(),
+                lang.as_deref(),
+            )?;
+            let (pkgs, bindings, scripts) = store.canon_export_material(&entries)?;
+            let commit_id = item.canon_commit_id.clone().unwrap_or_default();
             let source = SourceRef {
-                index_id: idx_id.clone(),
+                index_id: canon_index_id.clone(),
                 branch: "main".to_string(),
-                commit_id: commit.id.clone(),
+                commit_id: commit_id.clone(),
                 tag: None,
             };
             let kind = kind.as_deref().unwrap_or("personal");
-            let (deck, manifest, page_count) =
-                build_deck(store, &ctx.owner, &entries, Some(source), kind, notes)?;
+            let (deck, manifest, page_count) = assemble_deck(
+                store,
+                &ctx.owner,
+                pkgs,
+                bindings,
+                scripts,
+                Some(source),
+                kind,
+                notes,
+            )?;
             finish_export_maybe_pdf(
                 ctx,
                 out,
-                &idx_id,
-                &commit,
+                &canon_index_id,
+                "main",
+                &commit_id,
                 kind,
                 deck,
                 manifest,
@@ -2366,7 +1904,8 @@ fn finish_export_maybe_pdf(
     ctx: &LibCtx,
     out: &Out,
     index_id: &str,
-    commit: &qimu_core::store::CommitRec,
+    branch: &str,
+    commit_id: &str,
     kind: &str,
     deck: Vec<u8>,
     manifest: Manifest,
@@ -2402,39 +1941,40 @@ fn finish_export_maybe_pdf(
             Ok(0)
         }
         "pptx" => finish_export(
-            ctx, out, index_id, commit, kind, deck, manifest, page_count, dest,
+            ctx, out, index_id, branch, commit_id, kind, deck, manifest, page_count, dest,
         ),
         other => Err(format!("格式无效：{other}（pptx | pdf）")),
     }
 }
 
 /// 导出收尾（与客户端本地导出口径一致）：稿进库内容寻址存储、
-/// 写一条导出台账、再落到 --out 的文件。
+/// 写一条导出台账、再落到 --out 的文件。台账的 index_id/branch/
+/// commit_id 自线 I-6 起记 canonical 索引坐标（旧 CommitRec 形参
+/// 已摘除）。
 fn finish_export(
     ctx: &LibCtx,
     out: &Out,
     index_id: &str,
-    commit: &qimu_core::store::CommitRec,
+    branch: &str,
+    commit_id: &str,
     kind: &str,
     deck: Vec<u8>,
     manifest: Manifest,
     page_count: i64,
     dest: &str,
 ) -> Result<i32, String> {
-    // The export gate (PPTX exits audit): the CLI's
-    // build_deck copy assembles server fragments without
-    // ever passing the gate the client's export sits
-    // behind. The deck is gated before the content-store
-    // write, the ledger insert and the file landing — a
-    // refusal is this command's error, nothing lands.
+    // The export gate (PPTX exits audit): the deck is gated
+    // before the content-store write, the ledger insert and
+    // the file landing — a refusal is this command's error,
+    // nothing lands.
     qimu_core::pptx::check_exportable(&deck)?;
     let store = &ctx.store;
     let deck_hash = store.file_put(&deck)?;
     let rec = qimu_core::store::ExportRec {
         id: qimu_core::auth::new_id("exp"),
         index_id: index_id.to_string(),
-        branch: commit.branch.clone(),
-        commit_id: commit.id.clone(),
+        branch: branch.to_string(),
+        commit_id: commit_id.to_string(),
         tag: manifest.source.as_ref().and_then(|s| s.tag.clone()),
         user_id: ctx.owner.id.clone(),
         created_ms: qimu_core::auth::now_ms(),
@@ -2709,110 +2249,129 @@ fn messages_cmd(ctx: &LibCtx, out: &Out, cmd: MessagesCmd) -> Result<i32, String
     Ok(0)
 }
 
-fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
-    let store = &ctx.store;
+/// 导入用的题干（core 导入以文件题干为缺省块名/模块名来源；
+/// 与本地分发 module-imports/open 的 stem 口径一致）。
+fn deck_stem(filename: &str) -> String {
+    Path::new(filename)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "未命名".to_string())
+}
+
+fn import_cmd(ctx: &mut LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
+    let author = ctx.author().to_string();
+    let default_gid = ctx.default_group_id.clone();
+    let store = &mut ctx.store;
     match cmd {
-        LibCommand::Import {
-            path,
-            folder,
-            group,
-            blocks,
-            propose,
-        } => {
+        LibCommand::ImportPropose { path, lang } => {
             let bytes = read_file(&path)?;
             let filename = deck_filename(&path);
-            let gid = ctx.group_or_default(&group).to_string();
-            let blocks = if propose && blocks.is_none() {
-                let pkg = qimu_core::pptx::Package::load(&bytes)?;
-                let report = qimu_core::propose::propose_blocks(&pkg)?;
-                Some(
-                    report
-                        .blocks
-                        .iter()
-                        .map(|b| ImportBlockSpec {
-                            name: b.name.clone(),
-                            pages: b.pages.clone(),
-                            form: None,
-                            lang: None,
-                        })
-                        .collect(),
-                )
-            } else {
-                parse_blocks(&blocks)?
-            };
-            let outcome = store.import_blocks(
-                &filename,
-                &bytes,
-                folder.as_deref(),
-                &gid,
-                ctx.author(),
-                blocks,
-                None,
-                None,
-                false,
-            )?;
-            let v = val(&outcome);
+            let stem = deck_stem(&filename);
+            let opened = store.open_module_import(&bytes, lang.as_deref(), &stem)?;
+            let report = store.check_module_import_duplicate(&opened)?;
             let human = format!(
-                "已导入 {}：{} 页 → {} 个内容块{}",
+                "已打开 {}：{} 页 · 缺省计划 {} 块{}",
                 filename,
-                outcome.slide_count,
-                outcome.units.len(),
-                match &outcome.index_id {
-                    Some(i) => format!(" · 索引 {i}"),
+                opened.pages.len(),
+                opened.plan.len(),
+                match &report.matched {
+                    Some(m) => format!(" · 整册判重：与索引 {} 页序一致", m.index_id),
                     None => String::new(),
                 }
             );
+            let v = json!({
+                "opened": opened,
+                "plan": opened.plan,
+                "duplicate": report.matched,
+                "incomparable_indexes": report.incomparable_indexes,
+            });
             out.data(&v, human);
             Ok(0)
         }
-        LibCommand::ImportOpen {
+        LibCommand::Import {
             path,
+            module,
             folder,
             group,
+            index_folder,
+            lang,
             blocks,
+            propose: _,
         } => {
             let bytes = read_file(&path)?;
             let filename = deck_filename(&path);
-            let gid = ctx.group_or_default(&group).to_string();
-            let blocks = parse_blocks(&blocks)?;
-            let opened = store.import_open(
-                &filename,
+            let stem = deck_stem(&filename);
+            let gid = group.as_deref().unwrap_or(&default_gid).to_string();
+            let opened = store.open_module_import(&bytes, lang.as_deref(), &stem)?;
+            let report = store.check_module_import_duplicate(&opened)?;
+            let plan = match parse_blocks(&blocks)? {
+                Some(p) => p,
+                None => opened.plan.clone(),
+            };
+            if let Some(module_id) = &module {
+                let landed =
+                    store.commit_module_import_planned(module_id, &opened, &plan, &bytes)?;
+                let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
+                let versions: Vec<Value> = landed
+                    .into_iter()
+                    .map(|(version, count)| json!({ "version": version, "page_count": count }))
+                    .collect();
+                let human = format!(
+                    "已导入 {filename}：{page_count} 页 → 模块 {module_id} 的 {} 个新草稿",
+                    versions.len()
+                );
+                let v = json!({
+                    "versions": versions,
+                    "page_count": page_count,
+                    "duplicate": report.matched,
+                });
+                out.data(&v, human);
+                return Ok(0);
+            }
+            let landed = store.commit_module_import_new_modules(
+                &opened,
+                &plan,
                 &bytes,
-                folder.as_deref(),
+                &stem,
                 &gid,
-                ctx.author(),
-                blocks.as_deref(),
-                None,
-                false,
+                folder.as_deref().unwrap_or(""),
             )?;
-            let v = val(&opened);
-            out.data(
-                &v,
-                format!(
-                    "已打开 {}：{} 页 · {} 节（用 import-group 续行分组）",
-                    opened.stem,
-                    opened.slide_count,
-                    opened.sections.as_ref().map(|s| s.len()).unwrap_or(0)
-                ),
+            let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+            // 自动建索引（线 P5-5 口径）：尽力而为——失败只记
+            // index_failed 并在结果里报告，绝不回滚已落的导入。
+            let auto_index = store.build_import_auto_index(
+                &landed,
+                &filename,
+                &stem,
+                &author,
+                &gid,
+                index_folder.as_deref().unwrap_or(""),
             );
-            Ok(0)
-        }
-        LibCommand::ImportGroup {
-            opened,
-            folder,
-            group,
-            blocks,
-        } => {
-            let text = String::from_utf8(read_file(&opened)?)
-                .map_err(|e| format!("opened 文件不是 UTF-8：{e}"))?;
-            let opened_rec: ImportOpened =
-                serde_json::from_str(&text).map_err(|e| format!("opened JSON 无效：{e}"))?;
-            let gid = ctx.group_or_default(&group).to_string();
-            let blocks = parse_blocks(&blocks)?;
-            let outcome =
-                store.import_group(&opened_rec, folder.as_deref(), &gid, ctx.author(), blocks, None, None, false)?;
-            let v = val(&outcome);
-            out.data(&v, format!("分组完成：{} 个内容块", outcome.units.len()));
+            let module_count = landed.len();
+            let modules: Vec<Value> = landed
+                .into_iter()
+                .map(|(module, version, count, _language)| {
+                    json!({ "module": module, "version": version, "page_count": count })
+                })
+                .collect();
+            let human = format!(
+                "已导入 {filename}：{page_count} 页 → {module_count} 个新模块{}",
+                match &auto_index.index_name {
+                    Some(n) => format!(" · 索引 {n}"),
+                    None => String::new(),
+                }
+            );
+            let v = json!({
+                "modules": modules,
+                "page_count": page_count,
+                "index_id": auto_index.index_id,
+                "index_name": auto_index.index_name,
+                "index_warning": auto_index.warning,
+                "index_failure_id": auto_index.failure_id,
+                "duplicate": report.matched,
+            });
+            out.data(&v, human);
             Ok(0)
         }
         _ => unreachable!(),
@@ -2820,7 +2379,9 @@ fn import_cmd(ctx: &LibCtx, out: &Out, cmd: LibCommand) -> Result<i32, String> {
 }
 
 /// 链接领取的本地落点（`qimu link claim --import` 调用）：
-/// 领取到的分享包按普通导入进本机库，分块走 core 缺省口径。
+/// 领取到的分享包按 canonical 普通导入进本机库——逐块新建
+/// 模块落草稿 + 自动建索引（线 I-6 起改走 canonical 链；
+/// 旧 import_blocks 已随批次 1 删除清单退役）。
 pub fn import_package(
     library: &Option<String>,
     json_out: bool,
@@ -2829,20 +2390,39 @@ pub fn import_package(
     folder: Option<String>,
 ) -> Result<i32, String> {
     let out = Out { json: json_out };
-    let ctx = LibCtx::open(library)?;
+    let mut ctx = LibCtx::open(library)?;
     let gid = ctx.default_group_id.clone();
-    let outcome =
-        ctx.store
-            .import_blocks(filename, bytes, folder.as_deref(), &gid, ctx.author(), None, None, None, false)?;
-    let v = val(&outcome);
+    let author = ctx.author().to_string();
+    let stem = deck_stem(filename);
+    let store = &mut ctx.store;
+    let opened = store.open_module_import(bytes, None, &stem)?;
+    let plan = opened.plan.clone();
+    let landed = store.commit_module_import_new_modules(
+        &opened,
+        &plan,
+        bytes,
+        &stem,
+        &gid,
+        folder.as_deref().unwrap_or(""),
+    )?;
+    let page_count: usize = landed.iter().map(|(_, _, n, _)| *n).sum();
+    let auto_index = store.build_import_auto_index(&landed, filename, &stem, &author, &gid, "");
+    let module_count = landed.len();
+    let modules: Vec<Value> = landed
+        .into_iter()
+        .map(|(module, version, count, _language)| {
+            json!({ "module": module, "version": version, "page_count": count })
+        })
+        .collect();
+    let v = json!({
+        "modules": modules,
+        "page_count": page_count,
+        "index_id": auto_index.index_id,
+        "index_name": auto_index.index_name,
+    });
     out.data(
         &v,
-        format!(
-            "已导入 {}：{} 页 → {} 个内容块",
-            filename,
-            outcome.slide_count,
-            outcome.units.len()
-        ),
+        format!("已导入 {filename}：{page_count} 页 → {module_count} 个新模块"),
     );
     Ok(0)
 }
@@ -2854,10 +2434,12 @@ fn thumb_cache_dir(root: &Path, key: &str) -> PathBuf {
     root.join("thumbs").join("deckcraft-v2").join(key)
 }
 
-/// 一个页实体的缩略图落缓存（0.png）：单页包存在时渲染整包
-/// （包只有一页）；无实体包直接报错（旧懒导入的底稿渲染路径
-/// 已随其链退役，六阶段批次 1）。`_out` 是历史参数（原底稿
-/// 路径的单页 PNG 落点），为兼容调用方保留签名、现不再使用。
+/// 一个页面的缩略图落缓存（0.png）：canonical 页面取其实体
+/// 内容包（单页包，渲染整包）；canonical 查不到时回落旧页实体
+/// 表（未迁 canonical 的存量页）。两处都没有即无实体包报错——旧懒
+/// 导入的底稿渲染路径已随其链退役（六阶段批次 1）。`_out` 是
+/// 历史参数（原底稿路径的单页 PNG 落点），为兼容调用方保留
+/// 签名、现不再使用。
 fn render_page_thumb(ctx: &LibCtx, page_id: &str, _out: Option<&str>) -> Result<PathBuf, String> {
     let store = &ctx.store;
     let cache_dir = thumb_cache_dir(&ctx.root, page_id);
@@ -2865,14 +2447,17 @@ fn render_page_thumb(ctx: &LibCtx, page_id: &str, _out: Option<&str>) -> Result<
     if qimu_render::read_cached_png(&cached).is_some() {
         return Ok(cached);
     }
-    let pkg = match store.get_page(page_id)? {
-        Some(rec) => store.file_get(&rec.hash).ok(),
-        None => None,
+    let pkg = match store.get_module_page_content(page_id)? {
+        Some(bytes) => Some(bytes),
+        None => match store.get_page(page_id)? {
+            Some(rec) => store.file_get(&rec.hash).ok(),
+            None => None,
+        },
     };
     match pkg {
-        // No entity package: the page never landed as an entity
-        // (the legacy lazy import's deck-backing fallback retired
-        // with its chain, phase 6 batch 1).
+        // No content package anywhere: the page never landed
+        // as an entity (the legacy lazy import's deck-backing
+        // fallback retired with its chain, phase 6 batch 1).
         None => Err("页无实体包".to_string()),
         Some(bytes) => {
             qimu_render::render_frag_thumbs(&bytes, &cache_dir)?;
@@ -2889,40 +2474,36 @@ fn render_cmd(ctx: &LibCtx, out: &Out, cmd: RenderCmd) -> Result<i32, String> {
     let store = &ctx.store;
     match cmd {
         RenderCmd::ThumbsVersion { version } => {
-            let ver = store.get_version(&version)?;
+            // Canonical（线 I-6）：版本各语言组的页面逐个按其实体
+            // 内容包渲染（render_page_thumb 先查 canonical 内容）。
+            // 同一实体被多组引用时逐引用各渲一份（缓存同键，后渲
+            // 命中缓存）。
+            let ver = store
+                .get_module_version(&version)?
+                .ok_or_else(|| "版本不存在".to_string())?;
             let mut rendered: Vec<String> = Vec::new();
-            let mut skipped_lazy = 0usize;
-            for (idx, info) in ver.pages.iter().enumerate() {
-                if info.id.is_empty() {
-                    // legacy：整片段渲染，缓存键为版本 id。
-                    let cache_dir = thumb_cache_dir(&ctx.root, &version);
-                    let frag = store.version_fragment_bytes(&ver)?;
-                    match qimu_render::cached_thumb(&frag, &cache_dir, idx) {
-                        Some(_) => rendered.push(
-                            qimu_render::epoch_dir(&cache_dir)
-                                .join(format!("{idx}.png"))
-                                .to_string_lossy()
-                                .into_owned(),
-                        ),
-                        None => skipped_lazy += 1,
-                    }
-                } else {
-                    match render_page_thumb(ctx, &info.id, None) {
+            let mut total = 0usize;
+            let mut skipped = 0usize;
+            for language in store.list_module_languages(&version)? {
+                for page in store.list_module_pages(&version, &language.language)? {
+                    total += 1;
+                    match render_page_thumb(ctx, &page.id, None) {
                         Ok(p) => rendered.push(p.to_string_lossy().into_owned()),
-                        Err(e) if e.contains("页无实体包") => skipped_lazy += 1,
+                        Err(e) if e.contains("页无实体包") => skipped += 1,
                         Err(e) => return Err(e),
                     }
                 }
             }
+            let human = format!(
+                "版本 {}：{} 页，已渲染/已缓存 {}，跳过无实体包 {}",
+                version,
+                total,
+                rendered.len(),
+                skipped
+            );
             out.data(
-                &json!({ "version": version, "pages": ver.pages.len(), "rendered": rendered, "skipped_lazy": skipped_lazy }),
-                format!(
-                    "版本 {}：{} 页，已渲染/已缓存 {}，跳过未分割 {}",
-                    version,
-                    ver.pages.len(),
-                    rendered.len(),
-                    skipped_lazy
-                ),
+                &json!({ "version": version, "module_id": ver.module_id, "pages": total, "rendered": rendered, "skipped_no_package": skipped }),
+                human,
             );
         }
         RenderCmd::ThumbsPage { page, out: dest } => {
@@ -3034,10 +2615,8 @@ pub fn build_submission_package(
         }
     };
     let commit = store.get_commit(&tag.commit_id)?;
-    let mut resolutions: Vec<(
-        qimu_core::model::IndexEntry,
-        qimu_core::store::VersionRec,
-    )> = Vec::new();
+    let mut resolutions: Vec<(qimu_core::model::IndexEntry, qimu_core::store::VersionRec)> =
+        Vec::new();
     for e in &commit.entries {
         let version = store
             .resolve_entry_version(e)?
@@ -3057,9 +2636,7 @@ pub fn build_submission_package(
         .map(|(hash, bytes)| {
             (
                 hash,
-                Value::String(
-                    base64::engine::general_purpose::STANDARD.encode(&bytes),
-                ),
+                Value::String(base64::engine::general_purpose::STANDARD.encode(&bytes)),
             )
         })
         .collect::<serde_json::Map<_, _>>();
@@ -3436,4 +3013,73 @@ pub fn mig_local_status(library: &Option<String>) -> Result<Value, String> {
             "无待落地包"
         },
     }))
+}
+
+// ---------------- 线 I-6 测试 ----------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 条目简式：fixed 带显式语言不读库即可构造；坏简式先报错。
+    #[test]
+    fn entry_specs_build_fixed_entries_and_reject_bad_shapes() {
+        let root = std::env::temp_dir().join(format!("qimu-i6-specs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        let entries =
+            parse_entry_specs(&store, &Some("fixed:ver-1:en".to_string()), &None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].version_id, "ver-1");
+        assert_eq!(entries[0].language, "en");
+        assert_eq!(entries[0].policy_json, "{\"mode\":\"locked\"}");
+        let bad = parse_entry_specs(&store, &Some("sideways:ver-1".to_string()), &None);
+        assert!(bad.is_err());
+        let via_json = parse_entry_specs(
+            &store,
+            &None,
+            &Some(
+                "[{\"version_id\":\"v9\",\"language\":\"zh\",\"policy_json\":\"{\\\"mode\\\":\\\"latest\\\"}\",\"entry_json\":\"{}\"}]"
+                    .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(via_json.len(), 1);
+        assert_eq!(via_json[0].version_id, "v9");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 锁统一回归：打开库只写实例登记、绝不写 `qimu-local.lock`；
+    /// 两个上下文同进程共存（旧独占锁下第二个打开会被拒——本
+    /// 进程同 pid 虽走 stale 自愈，但登记面不得再出现锁文件）；
+    /// 上下文全部析构后登记文件随之消失。
+    #[test]
+    fn lib_open_registers_instance_and_never_writes_the_retired_lock() {
+        let root = std::env::temp_dir().join(format!("qimu-i6-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lib = Some(root.to_string_lossy().into_owned());
+        let reg_dir = root.join("qimu-instances");
+        {
+            let _ctx1 = LibCtx::open(&lib).unwrap();
+            let _ctx2 = LibCtx::open(&lib).unwrap();
+            assert!(
+                !root.join("qimu-local.lock").exists(),
+                "the retired exclusive lock must never be written"
+            );
+            let regs: Vec<_> = std::fs::read_dir(&reg_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().map(|x| x == "reg").unwrap_or(false))
+                .collect();
+            assert_eq!(regs.len(), 1, "one registration per process");
+            let text = std::fs::read_to_string(regs[0].path()).unwrap();
+            assert!(text.starts_with(&std::process::id().to_string()));
+        }
+        assert!(
+            !reg_dir.exists() || std::fs::read_dir(&reg_dir).unwrap().next().is_none(),
+            "registration is removed when the last context drops"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

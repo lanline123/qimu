@@ -101,70 +101,16 @@ pub struct LocalStore {
 pub(crate) use qimu_core::proc::{pid_alive, read_lock_pid};
 /// Register this process in the library root's instance
 /// registry (multi-open §4.0) and prune registrations whose
-/// holders are provably gone. The registry is information only —
-/// "who has this library open" — and never gates the open: any
-/// number of clients may hold the library at once (the user
-/// ruling the multi-open work implements), and a registration
-/// failure is logged and swallowed rather than failing an open
-/// the data layer is perfectly able to serve. Returns this
-/// process's own registry file (removed again on Drop); the
-/// fallback name is returned when even that could not be
-/// written, so Drop's cleanup simply finds nothing to remove.
-///
-/// The pre-multi-open advisory lock (`qimu-local.lock`, design
-/// §9 R5) is retired in place: it is no longer created, read or
-/// honoured. A file left behind by an older build is inert
-/// residue — it is deliberately not deleted here, because a
-/// still-running old-build client believes it owns it; that
-/// client's own Drop removes it.
+/// holders are provably gone. The implementation lives in
+/// `qimu_core::proc` (line I-6: one registration implementation
+/// shared by every local face — the CLI local face registers
+/// through the same function since its exclusive
+/// `qimu-local.lock` was retired); see there for the full
+/// contract (information only, never gates the open; a leftover
+/// lock file from an older build is inert residue and is
+/// deliberately not deleted).
 fn register_instance(root: &std::path::Path) -> PathBuf {
-    let dir = root.join("qimu-instances");
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let own = dir.join(format!("{}-{started}.reg", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_err() {
-        return own;
-    }
-    // A leftover file under our own name can only be a crashed
-    // earlier incarnation of this pid in this same second; clear
-    // it so the create_new below cannot fail on it.
-    let _ = std::fs::remove_file(&own);
-    // Prune dead holders' registrations (a crashed client never
-    // runs its Drop). A live holder's entry stays; an entry
-    // whose pid cannot be proven dead also stays (pid_alive is
-    // conservative by contract).
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(pid) = read_lock_pid(&path) {
-                if pid != std::process::id() && !pid_alive(pid) {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-    }
-    // Write our own entry: pid (line 1) + start time (line 2),
-    // the payload shape the P0 lock file established, so
-    // read_lock_pid keeps reading it unchanged.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&own)
-    {
-        Ok(mut f) => {
-            use std::io::Write;
-            let _ = writeln!(f, "{}\n{started}", std::process::id());
-        }
-        Err(e) => {
-            eprintln!(
-                "[qimu] 本地库实例登记失败（不影响打开）：{}：{e}",
-                own.display()
-            );
-        }
-    }
-    own
+    qimu_core::proc::register_instance(root)
 }
 
 /// The preferred live home of a page entity, projected
