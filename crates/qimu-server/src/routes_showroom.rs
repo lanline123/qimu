@@ -925,10 +925,24 @@ mod publish_scope_route_tests {
             .unwrap();
 
         // The canonical content: one module, one formal
-        // version, one index entry pinned latest.
+        // version carrying one zh page (the commit validation
+        // requires the entry's language to exist as a group
+        // in the referenced version), one index entry pinned
+        // latest.
         let module = store.create_module_record("模块甲", "").unwrap();
         let draft = store
             .create_module_version(&module.id, VersionKind::Draft, None)
+            .unwrap();
+        store
+            .append_module_page_content_with_notes(
+                &draft.id,
+                "zh",
+                b"sr3c-fixture-page",
+                "fp-fixture-1",
+                "页一",
+                "",
+                "",
+            )
             .unwrap();
         let formal = store
             .formalize_module_version(&draft.id, Increment::Patch)
