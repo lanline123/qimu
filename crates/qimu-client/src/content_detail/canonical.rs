@@ -715,18 +715,18 @@ pub(crate) fn canonical_detail_payload(cu: &CanonicalUnit) -> Value {
 /// them.
 pub(crate) fn canonical_pages_bar_target(
     cu: &CanonicalUnit,
-) -> Option<super::super::deck_bar::BarViewTarget> {
+) -> Option<crate::BarViewTarget> {
     let version = cu.selected()?;
     if cu.pages.is_empty() {
         return None;
     }
-    Some(super::super::deck_bar::BarViewTarget::Pages {
+    Some(crate::BarViewTarget::Pages {
         title: format!("{} · {}", s(&cu.module, "name"), version.label()),
         pages: cu
             .pages
             .iter()
             .enumerate()
-            .map(|(slot, p)| crate::present::ShowroomPage {
+            .map(|(slot, p)| crate::ShowroomPage {
                 version_id: version.id.clone(),
                 slot,
                 note: p.notes_text.clone(),
