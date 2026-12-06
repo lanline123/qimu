@@ -1019,7 +1019,7 @@ struct App {
     /// (refused, same-language) tallies held while the
     /// re-translate confirmation stands open, so the batch
     /// its affirmative answer starts can report them.
-    translate_prep_notes: Option<(usize, usize)>,
+    translate_prep_notes: Option<(usize, usize, usize)>,
     /// PPT import: worker channel plus, while an import runs on
     /// its worker thread, the deck name for the in-progress
     /// readout. The import itself (base64, parse, split, verify,

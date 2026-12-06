@@ -132,9 +132,17 @@ impl App {
         match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(_) => true,
-                ContentFrame::Wall(_) => !self.wall_bar_targets().is_empty(),
+                ContentFrame::Wall(_) => {
+                    !self.wall_bar_targets().is_empty()
+                        || (self.content.module_selected_id.is_some()
+                            && !self.content.cache_open)
+                }
             },
-            Page::Index => false,
+            Page::Index => {
+                self.index.canonical_selected_id.is_some()
+                    && self.index.canonical_history.is_none()
+                    && !self.index.canonical_pins_open
+            }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(_) => true,
                 SrFrame::Wall => !self.showroom.targets().is_empty(),
@@ -166,13 +174,23 @@ impl App {
         match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
-                    let prio = self.lang_priority_codes();
-                    if let Some(shown) =
-                        crate::content_detail::unit_wall_shown_version(st, &prio)
-                    {
-                        let vid = s(&shown, "id");
-                        if !vid.is_empty() {
-                            ask.direct.push(vid);
+                    if let Some(cu) = &st.canonical {
+                        // A canonical #31 frame (line UB,
+                        // gap G-U1): the frame's own selected
+                        // version — the twin of the translation
+                        // seat's canonical arm.
+                        if let Some(vid) = &cu.selected_version {
+                            ask.direct.push(vid.clone());
+                        }
+                    } else {
+                        let prio = self.lang_priority_codes();
+                        if let Some(shown) =
+                            crate::content_detail::unit_wall_shown_version(st, &prio)
+                        {
+                            let vid = s(&shown, "id");
+                            if !vid.is_empty() {
+                                ask.direct.push(vid);
+                            }
                         }
                     }
                 }
@@ -210,9 +228,28 @@ impl App {
                             }
                         }
                     }
+                    // The canonical #30 workspace's own
+                    // selection (line UB, gap G-U1): the
+                    // twin of the translation seat's arm.
+                    if !self.content.cache_open {
+                        if let Some(mid) = self.content.module_selected_id.clone() {
+                            if let Some((vid, _)) =
+                                self.canonical_module_seat_target(&mid)
+                            {
+                                ask.direct.push(vid);
+                            }
+                        }
+                    }
                 }
             },
-            Page::Index => {},
+            Page::Index => {
+                // The canonical index face (line UB, gap
+                // G-U1): the active entry's resolved version,
+                // or the whole open index's.
+                for (_, vid, _) in self.canonical_seat_targets() {
+                    ask.direct.push(vid);
+                }
+            }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
                     review_push_entry_refs(&mut ask.version_refs, &st.item);
@@ -401,11 +438,21 @@ impl App {
 
 /// Flatten one payload's resolved entries into version ids
 /// — the twin of translate.rs's `push_entry_refs`, minus the
-/// display names.
+/// display names. A canon-anchored payload contributes its
+/// canonical entries' resolved version ids (line UB, gap
+/// G-U1), exactly as its twin does.
 fn review_push_entry_refs(refs: &mut Vec<String>, payload: &Value) {
     if let Some(rows) = payload["resolved_entries"].as_array() {
         for row in rows {
             let vid = s(&row["resolved"], "id");
+            if !vid.is_empty() {
+                refs.push(vid);
+            }
+        }
+    }
+    if let Some(rows) = payload["canon_entries"].as_array() {
+        for row in rows {
+            let vid = s(row, "version_id");
             if !vid.is_empty() {
                 refs.push(vid);
             }

@@ -236,6 +236,24 @@ pub(super) struct PresentNoteTrack {
     pub(super) my_note: Option<String>,
 }
 
+/// One canonical page's save base in the 备注视图 (line UB,
+/// gap G-U2): a canonical row's note is its page ENTITY's
+/// notes_text, written back per entity through the unified
+/// page channel (PUT /v1/module-pages/{id}) — the write
+/// carries the page's standing meta alongside the notes
+/// (the #31 canonical editor's own save shape), and the
+/// store's notes write runs the fingerprint-refresh chain
+/// (line N1), so a notes edit never leaves a stale
+/// fingerprint behind. Keyed in SrPresentState by page
+/// identity (version id + slot), like the note tracks.
+#[derive(Clone)]
+pub(super) struct CanonNoteRef {
+    pub(super) page_id: String,
+    pub(super) content_hash: String,
+    pub(super) title: String,
+    pub(super) description: String,
+}
+
 /// What hosts one opening of the 备注视图 (view slots,
 /// phase 2): the view itself — rows, note boxes, dual
 /// tracks, the scripts save — is one implementation for
@@ -310,6 +328,16 @@ pub(super) struct SrPresentState {
     /// position, so reorders cannot misfile a personal note.
     pub(super) note_tracks:
         std::collections::HashMap<(String, usize), PresentNoteTrack>,
+    /// Canonical rows' save base (line UB, gap G-U2): the
+    /// page entity behind each canonical row of this
+    /// opening. A row present here saves through the
+    /// canonical notes channel (its page entity's
+    /// notes_text); a row absent here saves through the
+    /// legacy scripts array in `scripts` — the two channels
+    /// never mix for one row, and legacy openings leave
+    /// this map empty.
+    pub(super) canon_notes:
+        std::collections::HashMap<(String, usize), CanonNoteRef>,
     /// Row drag reorder (user ruling 2026-11-30: the #211
     /// wall's long-press drag, merged into #212 alongside
     /// the 前移/后移 buttons): the candidate press on a row's

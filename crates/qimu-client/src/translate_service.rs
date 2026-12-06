@@ -70,6 +70,16 @@ pub(crate) struct TranslatePlan {
     pub existing: Vec<TranslateJob>,
     pub same_lang: usize,
     pub refused: usize,
+    /// Candidates that name a canonical (new-foundation)
+    /// module version (line UB, gap G-U1): the seat now
+    /// resolves them from the canonical faces, but the
+    /// translation landing itself still runs on the legacy
+    /// model only — they are counted apart from `refused`
+    /// (they ARE in the local library, under the new model)
+    /// and never enter the batch queue; the summary speaks
+    /// the tally truthfully until the canonical translation
+    /// channel is built.
+    pub canonical: usize,
     pub target_name: String,
 }
 
@@ -117,6 +127,9 @@ pub(crate) struct TranslateBatch {
     errs: Vec<(String, String)>,
     refused: usize,
     same_lang: usize,
+    /// The prep's canonical-model tally (see TranslatePlan):
+    /// carried so the drained batch's one summary speaks it.
+    canonical: usize,
     done_units: Vec<String>,
 }
 
@@ -134,6 +147,7 @@ impl TranslateBatch {
             errs: Vec::new(),
             refused: 0,
             same_lang: 0,
+            canonical: 0,
             done_units: Vec::new(),
         }
     }
@@ -316,9 +330,17 @@ impl App {
         match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(_) => true,
-                ContentFrame::Wall(_) => !self.wall_bar_targets().is_empty(),
+                ContentFrame::Wall(_) => {
+                    !self.wall_bar_targets().is_empty()
+                        || (self.content.module_selected_id.is_some()
+                            && !self.content.cache_open)
+                }
             },
-            Page::Index => false,
+            Page::Index => {
+                self.index.canonical_selected_id.is_some()
+                    && self.index.canonical_history.is_none()
+                    && !self.index.canonical_pins_open
+            }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(_) => true,
                 SrFrame::Wall => !self.showroom.targets().is_empty(),
@@ -349,19 +371,33 @@ impl App {
         match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
-                    let prio = self.lang_priority_codes();
-                    if let Some(shown) =
-                        crate::content_detail::unit_wall_shown_version(st, &prio)
-                    {
-                        let vid = s(&shown, "id");
-                        if !vid.is_empty() {
-                            let unit =
-                                st.detail.get("unit").cloned().unwrap_or(json!({}));
+                    if let Some(cu) = &st.canonical {
+                        // A canonical #31 frame (line UB,
+                        // gap G-U1): the module translates at
+                        // the version the face has on show —
+                        // the frame's own selected version.
+                        if let Some(vid) = &cu.selected_version {
                             ask.direct.push((
                                 st.unit_id.clone(),
-                                vid,
-                                self.obj_name(&unit, "name", None),
+                                vid.clone(),
+                                s(&cu.module, "name"),
                             ));
+                        }
+                    } else {
+                        let prio = self.lang_priority_codes();
+                        if let Some(shown) =
+                            crate::content_detail::unit_wall_shown_version(st, &prio)
+                        {
+                            let vid = s(&shown, "id");
+                            if !vid.is_empty() {
+                                let unit =
+                                    st.detail.get("unit").cloned().unwrap_or(json!({}));
+                                ask.direct.push((
+                                    st.unit_id.clone(),
+                                    vid,
+                                    self.obj_name(&unit, "name", None),
+                                ));
+                            }
                         }
                     }
                 }
@@ -401,9 +437,29 @@ impl App {
                             }
                         }
                     }
+                    // The canonical #30 workspace's own
+                    // selection (line UB, gap G-U1): the
+                    // module selected in the workspace list,
+                    // at the version its card face resolves.
+                    if !self.content.cache_open {
+                        if let Some(mid) = self.content.module_selected_id.clone() {
+                            if let Some((vid, name)) =
+                                self.canonical_module_seat_target(&mid)
+                            {
+                                ask.direct.push((mid, vid, name));
+                            }
+                        }
+                    }
                 }
             },
-            Page::Index => {},
+            Page::Index => {
+                // The canonical index face (line UB, gap
+                // G-U1): the active entry's resolved version,
+                // or the whole open index's.
+                for target in self.canonical_seat_targets() {
+                    ask.direct.push(target);
+                }
+            }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
                     push_entry_refs(&mut ask.version_refs, &st.item);
@@ -504,12 +560,14 @@ impl App {
             existing,
             same_lang,
             refused,
+            canonical,
             target_name,
         } = plan;
         if !missing.is_empty() {
             let mut batch = TranslateBatch::new(target_name.clone());
             batch.refused = refused;
             batch.same_lang = same_lang;
+            batch.canonical = canonical;
             batch.queue = missing.into();
             self.translate_batch = Some(batch);
             self.kick_translate_batch();
@@ -517,7 +575,7 @@ impl App {
         if !existing.is_empty() {
             // The tallies ride along for the batch the
             // affirmative answer may have to start itself.
-            self.translate_prep_notes = Some((refused, same_lang));
+            self.translate_prep_notes = Some((refused, same_lang, canonical));
             let names: Vec<String> = existing
                 .iter()
                 .map(|j| j.unit_name.clone())
@@ -557,6 +615,10 @@ impl App {
                 self.say(tr(
                     "该模块不在本地库中：本地翻译只处理本地对象，服务器对象请先保存到本地",
                 ));
+            } else if canonical > 0 {
+                self.say(tr(
+                    "所选版本属于新基座模块，AI 翻译通道尚未接入新基座，未翻译",
+                ));
             } else if same_lang > 0 {
                 self.say(craft_i18n::fmt(
                     tr("所选版本已是{lang}，无需翻译"),
@@ -581,9 +643,12 @@ impl App {
                 .map(|j| j.target_name.clone())
                 .unwrap_or_default();
             let mut batch = TranslateBatch::new(target_name);
-            if let Some((refused, same_lang)) = self.translate_prep_notes.take() {
+            if let Some((refused, same_lang, canonical)) =
+                self.translate_prep_notes.take()
+            {
                 batch.refused = refused;
                 batch.same_lang = same_lang;
+                batch.canonical = canonical;
             }
             self.translate_batch = Some(batch);
         }
@@ -794,6 +859,12 @@ impl App {
                 &[("n", &b.refused.to_string())],
             ));
         }
+        if b.canonical > 0 {
+            parts.push(craft_i18n::fmt(
+                tr("另有 {n} 个版本属于新基座模块，AI 翻译通道尚未接入新基座，未翻译"),
+                &[("n", &b.canonical.to_string())],
+            ));
+        }
         let m = if parts.is_empty() {
             craft_i18n::fmt(
                 tr("所选版本已是{lang}，无需翻译"),
@@ -815,12 +886,24 @@ impl App {
 /// Flatten one payload's resolved entries into version
 /// references: (version id, the entry's unit display name).
 /// One row shape everywhere — deck items, index details.
+/// A canon-anchored payload carries its references as
+/// canonical entries instead (line UB, gap G-U1): each
+/// entry's resolved version id, the version its reference
+/// resolves to — the same target the deck face presents.
 fn push_entry_refs(refs: &mut Vec<(String, String)>, payload: &Value) {
     if let Some(rows) = payload["resolved_entries"].as_array() {
         for row in rows {
             let vid = s(&row["resolved"], "id");
             if !vid.is_empty() {
                 refs.push((vid, s(row, "unit_name")));
+            }
+        }
+    }
+    if let Some(rows) = payload["canon_entries"].as_array() {
+        for row in rows {
+            let vid = s(row, "version_id");
+            if !vid.is_empty() {
+                refs.push((vid, String::new()));
             }
         }
     }
@@ -903,10 +986,13 @@ fn collect_translate_candidates(
 /// target language under one store lock. A candidate whose
 /// version does not stand in this library is refused
 /// (server-held — materialize first, the 甲案 rule); one
-/// already standing in the target language counts as
-/// same-language; one whose bound-language digest names
-/// the target counts as existing; the rest are missing
-/// and translate straight away.
+/// naming a canonical module version counts as canonical
+/// (held locally under the new model, but the translation
+/// landing has no canonical channel yet — line UB, gap
+/// G-U1); one already standing in the target language
+/// counts as same-language; one whose bound-language
+/// digest names the target counts as existing; the rest
+/// are missing and translate straight away.
 fn run_translate_prep(
     local: &crate::local_store::LocalStore,
     ask: TranslateAsk,
@@ -919,6 +1005,7 @@ fn run_translate_prep(
         existing: Vec::new(),
         same_lang: 0,
         refused,
+        canonical: 0,
         target_name: target_name.clone(),
     };
     let store = local.store.lock().unwrap();
@@ -928,7 +1015,19 @@ fn run_translate_prep(
     > = std::collections::HashMap::new();
     for (hint, vid, name) in cands {
         let Ok(v) = store.get_version(&vid) else {
-            plan.refused += 1;
+            // A canonical module version is not a refusal:
+            // the library holds it, under the new model —
+            // the seat resolved it from a canonical face
+            // (line UB, gap G-U1). The translation landing
+            // has no canonical channel yet, so the candidate
+            // counts apart and never enters the queue; the
+            // batch summary speaks the tally rather than
+            // claiming the module is not in the library.
+            if matches!(store.get_module_version(&vid), Ok(Some(_))) {
+                plan.canonical += 1;
+            } else {
+                plan.refused += 1;
+            }
             continue;
         };
         let Ok(rend) = store.get_rendition(&v.rendition_id) else {

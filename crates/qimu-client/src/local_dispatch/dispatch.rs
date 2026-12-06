@@ -1906,9 +1906,13 @@ const NOROUTE: &str = "\u{0}qimu-local-noroute";
 /// manual mark. A version this library does not hold counts
 /// as refused — the arm never falls through to REST
 /// (server-held versions follow the materialize-first
-/// discipline). The reply carries the flip counts and the
-/// affected module ids so the caller can refresh the open
-/// faces.
+/// discipline). "Held" spans both models (line UB, gap
+/// G-U1): since the seats read the canonical faces, a
+/// candidate may name a canonical module version — its
+/// existence is checked the way core's mark API checks it,
+/// and its mark lands in the same table. The reply carries
+/// the flip counts and the affected module ids so the
+/// caller can refresh the open faces.
 fn review_mark_toggle(
     store: &qimu_core::store::Store,
     body: &Value,
@@ -2025,20 +2029,30 @@ fn review_mark_toggle(
         if !seen.insert(vid.clone()) {
             continue;
         }
-        let version = match store.get_version(&vid) {
-            Ok(v) => v,
-            Err(_) => {
-                refused += 1;
-                continue;
-            }
-        };
+        // Existence accepts EITHER model — the same check
+        // core's own mark API runs (line UB, gap G-U1): a
+        // candidate may name a canonical module version,
+        // whose marks live in the same version_review_marks
+        // table (marks are keyed by version id alone). Only
+        // the legacy rendition-derived `units` refresh list
+        // stays legacy-only; canonical faces re-read their
+        // state every frame.
+        let version = store.get_version(&vid).ok();
+        let held = version.is_some()
+            || matches!(store.get_module_version(&vid), Ok(Some(_)));
+        if !held {
+            refused += 1;
+            continue;
+        }
         match store.toggle_review_mark(&vid)? {
             Some(_) => marked += 1,
             None => cleared += 1,
         }
-        if let Ok(rend) = store.get_rendition(&version.rendition_id) {
-            if !units.contains(&rend.unit_id) {
-                units.push(rend.unit_id);
+        if let Some(version) = version {
+            if let Ok(rend) = store.get_rendition(&version.rendition_id) {
+                if !units.contains(&rend.unit_id) {
+                    units.push(rend.unit_id);
+                }
             }
         }
     }

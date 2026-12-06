@@ -120,6 +120,60 @@ impl App {
         }
     }
 
+    /// The toolbar seats' target for one module selected on
+    /// this workspace (line UB, gap G-U1): the module's
+    /// in-use version — the very version the workspace's own
+    /// list read resolves for the card face (the follow-latest
+    /// resolution in the presentation language) — with the
+    /// module's display name. A module with no formal version
+    /// to follow falls back to the version its detail would
+    /// show (the #31 face's own default derivation over the
+    /// module detail read), so a draft-only module still
+    /// names the version on show in its detail.
+    pub(crate) fn canonical_module_seat_target(
+        &self,
+        module_id: &str,
+    ) -> Option<(String, String)> {
+        let pref = self.pref_lang();
+        let requested_language = if pref.is_empty() {
+            "zh".to_string()
+        } else {
+            pref
+        };
+        let modules = self
+            .call_work(
+                "GET",
+                &format!("/v1/modules?language={requested_language}"),
+                None,
+            )
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let row = modules.iter().find(|m| s(m, "id") == module_id)?;
+        let name = s(row, "name");
+        let resolved = row
+            .get("latest_resolution")
+            .map(|r| s(r, "version_id"))
+            .unwrap_or_default();
+        if !resolved.is_empty() {
+            return Some((resolved, name));
+        }
+        let detail = self
+            .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+            .ok()?;
+        let versions: Vec<crate::content_detail::CanonicalVersion> = detail
+            .get("versions")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(crate::content_detail::canonical_version_from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::content_detail::canonical_default_version(&versions)
+            .map(|vid| (vid, name))
+    }
+
     /// PR11 canonical #30/#31 workspace — since the phase-4
     /// switch (line Q) the #30 wall's only face (the legacy
     /// folder-flow wall retired wholesale in phase 6, line R2,

@@ -2624,6 +2624,66 @@ impl App {
         )
     }
 
+    /// The toolbar seats' targets on this face (line UB,
+    /// gap G-U1): the (module id, resolved version id,
+    /// module name) triples the 翻译 / 人工复核 seats act
+    /// on, resolved through this face's own head read — the
+    /// resolved half answers in the presentation language,
+    /// so the seats act on the very versions the user sees
+    /// (rulings 2026-12-04; 2026-12-06 00:18). With an
+    /// active entry card the seat's object is that ONE
+    /// entry; with no card active it is the whole open index
+    /// (an open detail is its own object — the seats'
+    /// standing rule). The history face and the pins face
+    /// are other objects: no targets while either stands.
+    pub(crate) fn canonical_seat_targets(&self) -> Vec<(String, String, String)> {
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return Vec::new();
+        };
+        if self.index.canonical_history.is_some() || self.index.canonical_pins_open {
+            return Vec::new();
+        }
+        let (stored, resolved) = self.canonical_head_entries(&index_id);
+        if stored.is_empty() {
+            return Vec::new();
+        }
+        let list = self.canonical_list_id();
+        let active = match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
+                Some(card.reference_id.clone())
+            }
+            _ => None,
+        };
+        let modules = self
+            .call_work("GET", "/v1/modules", None)
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for (stored_entry, resolved_entry) in canonical_pair_entries(&stored, &resolved) {
+            if let Some(active_id) = &active {
+                if canonical_entry_id(&stored_entry) != *active_id {
+                    continue;
+                }
+            }
+            let module_id = canonical_entry_module_id(&stored_entry);
+            let version_id = s(&resolved_entry, "version_id");
+            if module_id.is_empty() || version_id.is_empty() {
+                continue;
+            }
+            let name = modules
+                .iter()
+                .find(|m| s(m, "id") == module_id)
+                .map(|m| s(m, "name"))
+                .unwrap_or_default();
+            out.push((module_id, version_id, name));
+            if active.is_some() {
+                break;
+            }
+        }
+        out
+    }
+
     fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
         for action in actions {
             match action {
