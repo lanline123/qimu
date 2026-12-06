@@ -4,39 +4,47 @@ use super::*;
 
 impl App {
     /// 新建索引 (the index page's pill button, also its toolbar
-    /// slot): jump to the content wall and pick the blocks
-    /// there (user ruling 2026-12-02 — the #20.2 create page
-    /// is abolished; the pick confirms into the one-step name
-    /// dialog and creates the index directly).
+    /// slot): open the canonical face's one-step create dialog
+    /// on #20 (line G3 — name + folder landing + the two-stage
+    /// module pick, one confirm). A new index is a LOCAL
+    /// object (user ruling 2026-12-06 11:00): it is born in
+    /// the local library, inside the index module only —
+    /// never in the organization, never on a server — and
+    /// the dialog carries no scope or visibility control
+    /// (sharing is the later, explicit showroom push; the
+    /// scope is chosen at publish time, ruling 2026-12-06
+    /// 11:03). Every live entry to this function — the #20
+    /// toolbar slot, the file menu, the index menu, the home
+    /// launcher — now lands on that dialog.
+    ///
+    /// The legacy flow this entry used to start (the #30-wall
+    /// `PickState::CreateIndex` pick confirming into the old
+    /// name/scope dialog and its POST /v1/indexes) is retired
+    /// to UNREACHABLE by this rewrite: this was its only
+    /// constructor, so the pick state can no longer be
+    /// entered and the old dialog can no longer be armed.
+    /// Its code is not deleted here; it is phase-6 stock.
     pub(crate) fn act_new_index(&mut self) {
         if !self.need_identity_local("新建索引") {
             return;
         }
-        // Capture the sidebar folder BEFORE leaving #20: the
-        // folder the user was standing in becomes the new
-        // index's home (a create started from inside a folder
-        // keeps that folder — user ruling 2026-11-24); 全部 /
-        // 未分类 (None / Some("")) fall through to None — the
-        // default home, 未分类. There is no folder field any
-        // more: the entry context IS the choice.
-        let entry_folder = self.index.overview_folder.clone();
-        if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
-            return;
-        }
-        let folder = entry_folder.filter(|f| !f.is_empty());
-        self.pick = Some(PickState::CreateIndex {
-            folder,
-            anchor: None,
-            selected: Vec::new(),
-            versions: Vec::new(),
-        });
-        // The pick face is the wall: any unit detail left open
-        // on the content stack folds back to it (the Insert
-        // pick's entry discipline), and the navigation lands
-        // the wall on its 全部 folder selection so every block
-        // is in reach.
-        self.close_unit_detail();
-        self.navigate_to(Page::Content);
+        // The dialog's folder landing defaults to the folder
+        // the user was standing in (a create started from
+        // inside a folder keeps that folder — user ruling
+        // 2026-11-24): the canonical face's seat first (line
+        // DF3), the legacy overview seat behind it for
+        // entries arriving from legacy chrome; 全部 / 未分类
+        // (None / Some("")) fall through to the root landing.
+        // The entry context IS the default; the dialog still
+        // lets the user change it before confirming.
+        let seat = self
+            .index
+            .canonical_folder
+            .clone()
+            .or_else(|| self.index.overview_folder.clone())
+            .filter(|f| !f.is_empty());
+        self.navigate_to(Page::Index);
+        self.canonical_open_create_index(seat);
     }
 
     /// Index content for the overview, detail, or create frame.

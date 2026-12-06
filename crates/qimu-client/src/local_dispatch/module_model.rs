@@ -840,6 +840,18 @@ mod tests {
             .expect("canonical route succeeds")
     }
 
+    /// The exact seat `App::call_work` reads (line G3's
+    /// local-only evidence): a call reaches REST only when
+    /// this outcome is NotHeld or NoRoute, so an Answered
+    /// outcome — success or honest local error alike —
+    /// proves the call never left the machine.
+    fn call_work_seat(local: &LocalStore, method: &str, path: &str, body: Value) -> Result<Value, String> {
+        match local.dispatch_ui_outcome(method, path, Some(&body)) {
+            crate::local_dispatch::DispatchOutcome::Answered(r) => r,
+            _ => panic!("{method} {path} was not answered by the local library"),
+        }
+    }
+
     #[test]
     fn local_version_routes_formalize_move_without_changing_identity_and_merge_by_subject() {
         let root = root();
@@ -1082,6 +1094,105 @@ mod tests {
         assert_eq!(commit["entries"].as_array().unwrap().len(), 1);
         let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
         assert_eq!(head["entries"].as_array().unwrap().len(), 1);
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn g3_new_index_flow_is_answered_locally_end_to_end() {
+        // Line G3 (ruling 2026-12-06 11:00): a new index is
+        // born in the LOCAL library only. This drives the
+        // exact call sequence the one-step create dialog
+        // runs — module reads, the create (name + folder
+        // landing, no group, no scope), the first commit
+        // with the picked entries — through the call_work
+        // seat: every call must be Answered by the local
+        // dispatcher, which is the mechanical proof that no
+        // organization request is emitted anywhere in the
+        // flow (call_work falls through to REST only on
+        // NotHeld / NoRoute).
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+
+        // Fixture: one module with two formals (1.0.0 and
+        // the newer one), each carrying a zh group.
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"G3 module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+        let mut formal_ids: Vec<String> = Vec::new();
+        for hash in ["g3-p1", "g3-p2"] {
+            let draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+            let draft_id = draft["id"].as_str().unwrap();
+            call(&local, "POST", &["v1","module-versions",draft_id,"languages"], "", json!({"language":"zh"}));
+            call(&local, "POST", &["v1","module-versions",draft_id,"pages"], "", json!({
+                "language":"zh","content_hash":hash,"title":"Page","description":""
+            }));
+            let formal = call(&local, "POST", &["v1","module-versions",draft_id,"formalize"], "", json!({"increment":"patch"}))["version"].clone();
+            formal_ids.push(formal["id"].as_str().unwrap().to_string());
+        }
+        let (v_old, v_new) = (formal_ids[0].clone(), formal_ids[1].clone());
+
+        // The dialog's reads are local answers too.
+        let modules = call_work_seat(&local, "GET", "/v1/modules", json!({}))
+            .expect("module list is a local answer");
+        assert!(modules["modules"].as_array().unwrap().iter().any(|m| m["id"] == module_id));
+        call_work_seat(&local, "GET", &format!("/v1/modules/{module_id}"), json!({}))
+            .expect("module detail is a local answer");
+
+        // The create: the face's body — name + folder
+        // landing, no group_id, no scope (ruling 2026-12-06
+        // 11:00).
+        let created = call_work_seat(&local, "POST", "/v1/module-indexes", json!({
+            "name": "G3 验收索引", "folder_id": "g3-folder"
+        })).expect("the create is answered locally");
+        let index = created["index"].clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        assert_eq!(index["folder_id"], "g3-folder");
+        assert!(index.get("scope").is_none(), "a canonical index carries no scope");
+
+        // The first commit: the dialog's picks — the
+        // module's latest slot plus a fixed slot on the
+        // older formal, in canonical_pick_entry's row shape.
+        let commit_path = format!("/v1/module-indexes/{index_id}/branches/main/commits");
+        call_work_seat(&local, "POST", &commit_path, json!({
+            "message": "创建索引",
+            "entries": [
+                { "version_id": v_new, "language": "zh", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}" },
+                { "version_id": v_old, "language": "zh", "policy_json": "{\"mode\":\"locked\"}", "entry_json": "{}" }
+            ]
+        })).expect("the first commit is answered locally");
+
+        // DB final state: the index stands in the local
+        // library with both entries on its head.
+        let head = call_work_seat(&local, "GET", &format!("/v1/module-indexes/{index_id}/branches/main"), json!({}))
+            .expect("the head read is a local answer");
+        let stored = head["stored_entries"].as_array().unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().any(|e| e["version_id"] == v_new && e["policy_json"] == "{\"mode\":\"latest\"}"));
+        assert!(stored.iter().any(|e| e["version_id"] == v_old && e["policy_json"] == "{\"mode\":\"locked\"}"));
+        let listed = local.store.lock().unwrap().list_module_indexes().unwrap();
+        let mine: Vec<_> = listed.iter().filter(|ix| ix.name == "G3 验收索引").collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].folder_id, "g3-folder");
+
+        // A slot collision inside one commit fails the
+        // WHOLE order at the same seat (rulings 2026-12-06
+        // 02:15/02:19): two fresh rows claiming the module's
+        // latest slot are refused, and the head does not
+        // move.
+        let clash = call_work_seat(&local, "POST", &commit_path, json!({
+            "message": "撞槽",
+            "entries": [
+                { "version_id": v_new, "language": "zh", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}" },
+                { "version_id": v_new, "language": "zh", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}" }
+            ]
+        }));
+        assert!(clash.is_err(), "a duplicate slot must refuse the whole commit");
+        let head_after = call_work_seat(&local, "GET", &format!("/v1/module-indexes/{index_id}/branches/main"), json!({}))
+            .expect("the head read is a local answer");
+        assert_eq!(head_after["stored_entries"].as_array().unwrap().len(), 2);
+
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }

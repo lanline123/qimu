@@ -178,6 +178,62 @@ pub(super) fn canonical_index_update_body(name: &str, folder_id: &str, note: &st
     json!({ "name": name, "folder_id": folder_id, "note": note })
 }
 
+/// The POST body for creating a canonical index (line G3):
+/// the name, plus the folder landing when the index is filed
+/// into a folder — nothing else. There is deliberately no
+/// group and no scope on this body (ruling 2026-12-06
+/// 11:00): a new index is a LOCAL object, born in the local
+/// library only, and the local route files it under the
+/// library's own default group; no visibility is derived
+/// from anything the create carries. Sharing is a later,
+/// explicit act — push the index to the showroom and
+/// publish; the scope is chosen at publish time (ruling
+/// 2026-12-06 11:03).
+pub(super) fn canonical_create_index_body(name: &str, folder_id: &str) -> Value {
+    let mut body = json!({ "name": name });
+    if !folder_id.is_empty() {
+        body["folder_id"] = json!(folder_id);
+    }
+    body
+}
+
+/// Build the first-commit rows for a NEW index from prepared
+/// picks (line G3): each item is one pick with its module's
+/// version list and the landing language the pick's anchor
+/// resolved to (the insert confirm's two per-pick reads,
+/// prepared by the caller). The build is whole-order: a
+/// version-slot collision INSIDE the selection, or a pick
+/// that builds no row (no formal version, a draft named as a
+/// fixed pin, no usable language), fails the entire creation
+/// before anything is written — the slot keys are the
+/// panel's own (`canonical_pick_slot`), the same keys the
+/// core's commit check enforces (rulings 2026-12-06
+/// 02:15/02:19), so face and core speak one language. An
+/// empty selection builds an empty row set: the name-only
+/// create.
+pub(super) fn canonical_create_entries(
+    prepared: &[(CanonicalPick, Vec<Value>, String)],
+) -> Result<Vec<Value>, String> {
+    let slots: Vec<(String, String)> = prepared
+        .iter()
+        .map(|(pick, _, _)| canonical_pick_slot(&pick.module_id, pick.version_id.as_deref()))
+        .collect();
+    if canonical_first_slot_collision(&[], &slots).is_some() {
+        return Err("所选条目中有重复的版本槽：同一模块的保持最新、或同一版本，只能选一次".to_string());
+    }
+    let mut rows = Vec::with_capacity(prepared.len());
+    for (pick, versions, language) in prepared {
+        if language.is_empty() {
+            return Err("所选版本没有可用语言".to_string());
+        }
+        let Some(row) = canonical_pick_entry(versions, pick.version_id.as_deref(), language) else {
+            return Err("所选模块暂无正式版，或所选版本不可用".to_string());
+        };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// One commit row built from a stored entry, verbatim: the
 /// caller hands back exactly what it read, entry_id included.
 pub(super) fn canonical_commit_row(entry: &Value) -> Value {
@@ -765,7 +821,6 @@ struct CanonicalCardData {
 
 enum CanonicalAction {
     SelectIndex(String),
-    CreateIndex,
     OpenWorkFace,
     OpenHistoryList,
     OpenPinsFace,
@@ -791,6 +846,18 @@ enum CanonicalAction {
     },
     ConfirmPick,
     CancelPick,
+    /// Open the one-step create dialog (line G3): the pick
+    /// target switches to a NEW index and the folder landing
+    /// seeds from the face's seat.
+    OpenCreateIndex,
+    /// Set the create dialog's folder landing (a draft
+    /// choice; the write happens at the confirm).
+    SetCreateFolder(String),
+    /// Confirm the create dialog: create the index locally,
+    /// then land its first commit with the picked entries.
+    ConfirmCreateIndex,
+    /// Close the create dialog without creating anything.
+    CancelCreateIndex,
     ReplaceWith {
         entry_id: String,
         module_id: String,
@@ -947,7 +1014,11 @@ impl App {
             create = ui.button("创建索引").clicked();
         });
         if create {
-            actions.push(CanonicalAction::CreateIndex);
+            // The face's create is the one-step dialog
+            // (line G3): name + folder landing + module
+            // picks, one confirm. The name field above is
+            // the dialog's name draft.
+            actions.push(CanonicalAction::OpenCreateIndex);
         }
         ui.add_space(8.0);
 
@@ -982,6 +1053,13 @@ impl App {
         // header whichever sub-face is showing.
         if self.index.canonical_index_manage.is_some() {
             self.canonical_index_manage_panel(ui, &mut actions);
+        }
+        // The one-step create dialog (line G3) stands at the
+        // same face level: name draft (the top bar's field),
+        // folder landing, and the two-stage pick in
+        // new-index mode.
+        if self.index.canonical_create_open {
+            self.canonical_create_panel(ui, &modules, &mut actions);
         }
 
         let selected_id = self.index.canonical_selected_id.clone();
@@ -1281,8 +1359,13 @@ impl App {
         // canonical funnel a drop on this folder in #20
         // runs (line P5-8).
         if let Some((fid, label)) = empty_new {
-            self.index.canonical_folder = Some(fid);
+            self.index.canonical_folder = Some(fid.clone());
             self.index.canonical_name_focus = true;
+            // The placeholder's folder becomes the create
+            // dialog's default landing (line G3): the seat
+            // the button stood in is the folder the new
+            // index is born in, preselected in the dialog.
+            self.canonical_open_create_index(Some(fid));
             self.msg = format!("在上方输入名称，新索引将建在「{label}」");
         }
         if let Some(fid) = empty_import {
@@ -1290,6 +1373,73 @@ impl App {
         }
 
         self.canonical_apply_actions(actions, &indexes, &modules);
+    }
+
+    /// Open the one-step create dialog (line G3) with the
+    /// given folder as its landing — or, with None, the
+    /// face's current folder seat (line DF3). Every entry
+    /// point (the face's create button, the empty-folder
+    /// placeholder, `act_new_index` from the toolbar / menus
+    /// / home) funnels through here, so the dialog always
+    /// starts from the same clean state: an empty pick
+    /// selection and no other picker standing.
+    pub(super) fn canonical_open_create_index(&mut self, folder: Option<String>) {
+        let seat = self
+            .index
+            .canonical_folder
+            .clone()
+            .filter(|f| !f.is_empty());
+        self.index.canonical_create_folder = folder
+            .filter(|f| !f.is_empty())
+            .or(seat)
+            .unwrap_or_default();
+        self.index.canonical_create_open = true;
+        self.index.canonical_pick_selection.clear();
+        self.index.canonical_pick_open = false;
+        self.index.canonical_replace_for = None;
+        self.index.canonical_version_for = None;
+    }
+
+    /// The one-step create dialog (line G3): the folder
+    /// landing over the two-stage pick in new-index mode;
+    /// the name is the top bar's draft field above. One
+    /// confirm creates the index in the LOCAL library and
+    /// lands its first commit with the picked entries. No
+    /// scope or visibility control stands here (ruling
+    /// 2026-12-06 11:00): an index is born local; sharing is
+    /// the later, explicit showroom push, where the scope
+    /// is chosen at publish time (ruling 2026-12-06 11:03).
+    fn canonical_create_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        modules: &[Value],
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("新建索引（本地）").strong());
+            ui.label("在上方填写名称，索引建在本机库中；需要共享时，把建好的索引推送为演示，再在发布时选择公开范围。");
+            ui.label("建在文件夹：");
+            let priority = self.lang_priority_codes();
+            let current = self.index.canonical_create_folder.clone();
+            if ui.selectable_label(current.is_empty(), "未分类（根目录）").clicked() {
+                actions.push(CanonicalAction::SetCreateFolder(String::new()));
+            }
+            for folder in &self.folders {
+                if s(folder, "scope") != "index" {
+                    continue;
+                }
+                let fid = s(folder, "id");
+                if fid.is_empty() {
+                    continue;
+                }
+                let label = index_controls::folder_chain_label(&self.folders, folder, &priority);
+                if ui.selectable_label(current == fid, label).clicked() {
+                    actions.push(CanonicalAction::SetCreateFolder(fid));
+                }
+            }
+        });
+        ui.add_space(6.0);
+        self.canonical_pick_panel(ui, modules, &[], actions, true);
     }
 
     /// The index-level management dialog (line DF4, gap G4),
@@ -1533,7 +1683,7 @@ impl App {
         // Pickers render above the list; opening or cancelling
         // them never touches the target (spec SS3.5).
         if self.index.canonical_pick_open {
-            self.canonical_pick_panel(ui, modules, &stored_entries, actions);
+            self.canonical_pick_panel(ui, modules, &stored_entries, actions, false);
         }
         if let Some(entry_id) = self.index.canonical_replace_for.clone() {
             self.canonical_replace_panel(ui, &entry_id, modules, &stored_entries, actions);
@@ -1770,13 +1920,19 @@ impl App {
         modules: &[Value],
         stored_entries: &[Value],
         actions: &mut Vec<CanonicalAction>,
+        for_new_index: bool,
     ) {
         let taken: Vec<(String, String)> = stored_entries
             .iter()
             .map(canonical_stored_entry_slot)
             .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(egui::RichText::new("选择要插入的模块与版本（按点击顺序插入）").strong());
+            let heading = if for_new_index {
+                "选择要放入新索引的模块与版本（按点击顺序）"
+            } else {
+                "选择要插入的模块与版本（按点击顺序插入）"
+            };
+            ui.label(egui::RichText::new(heading).strong());
             for module in modules {
                 let module_id = s(module, "id");
                 let detail = self
@@ -1828,11 +1984,20 @@ impl App {
                 });
             }
             ui.horizontal(|ui| {
-                if ui.button("确认插入").clicked() {
-                    actions.push(CanonicalAction::ConfirmPick);
-                }
-                if ui.button("取消").clicked() {
-                    actions.push(CanonicalAction::CancelPick);
+                if for_new_index {
+                    if ui.button("创建索引").clicked() {
+                        actions.push(CanonicalAction::ConfirmCreateIndex);
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::CancelCreateIndex);
+                    }
+                } else {
+                    if ui.button("确认插入").clicked() {
+                        actions.push(CanonicalAction::ConfirmPick);
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::CancelPick);
+                    }
                 }
             });
         });
@@ -2222,42 +2387,126 @@ impl App {
                         self.index.canonical_history = None;
                         self.index.canonical_pins_open = false;
                         self.index.canonical_pick_open = false;
+                        self.index.canonical_create_open = false;
                         self.index.canonical_replace_for = None;
                         self.index.canonical_version_for = None;
                     }
                 }
-                CanonicalAction::CreateIndex => {
+                CanonicalAction::OpenCreateIndex => {
+                    self.canonical_open_create_index(None);
+                }
+                CanonicalAction::SetCreateFolder(folder_id) => {
+                    self.index.canonical_create_folder = folder_id;
+                }
+                CanonicalAction::CancelCreateIndex => {
+                    // No target was ever armed for the
+                    // create dialog (it has no insertion
+                    // position), so closing it is purely the
+                    // dialog's own state.
+                    self.index.canonical_create_open = false;
+                    self.index.canonical_pick_selection.clear();
+                }
+                CanonicalAction::ConfirmCreateIndex => {
                     let name = self.index.canonical_new_name.trim().to_string();
                     if name.is_empty() {
                         self.msg = "请先填写索引名称".to_string();
-                    } else {
-                        // The create landing is the face's
-                        // folder seat (line DF3): the route
-                        // accepts folder_id and files the new
-                        // index there (its group defaults
-                        // server-side); the 全部 / 未分类
-                        // seats file it folder-less.
-                        let mut body = json!({ "name": name });
-                        if let Some(folder) = self
-                            .index
-                            .canonical_folder
-                            .clone()
-                            .filter(|f| !f.is_empty())
-                        {
-                            body["folder_id"] = json!(folder);
-                        }
-                        match self.call_work("POST", "/v1/module-indexes", Some(body)) {
-                            Ok(v) => {
-                                let id = v.get("index").map(|ix| s(ix, "id")).unwrap_or_default();
-                                self.index.canonical_new_name.clear();
-                                if !id.is_empty() {
-                                    self.index.canonical_selected_id = Some(id);
-                                    self.page_ref.target.leave_workspace();
-                                }
-                                self.msg = "索引已创建".to_string();
+                        continue;
+                    }
+                    // Prepare every pick BEFORE any write —
+                    // the insert confirm's per-pick reads: the
+                    // module's versions, then the landing
+                    // language the pick's anchor version
+                    // resolves to (the global preference
+                    // through the base-language chain; the
+                    // version's first group only when the
+                    // chain resolves to no group at all). The
+                    // pure build below then validates the
+                    // WHOLE selection at once: a slot
+                    // collision inside it, or a pick that
+                    // builds no row, fails the creation with
+                    // nothing written anywhere.
+                    let picks = self.index.canonical_pick_selection.clone();
+                    let mut prepared: Vec<(CanonicalPick, Vec<Value>, String)> =
+                        Vec::with_capacity(picks.len());
+                    for pick in picks {
+                        let detail = self
+                            .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                            .ok();
+                        let versions = detail
+                            .as_ref()
+                            .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                            .unwrap_or_default();
+                        let anchor = match &pick.version_id {
+                            Some(version_id) => Some(version_id.clone()),
+                            None => canonical_latest_formal(&versions),
+                        };
+                        let mut language = anchor
+                            .as_deref()
+                            .map(|a| self.canonical_resolved_landing_language(a))
+                            .unwrap_or_default();
+                        if language.is_empty() {
+                            if let Some(anchor) = &anchor {
+                                language = self
+                                    .call_work("GET", &format!("/v1/module-versions/{anchor}"), None)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("languages")
+                                            .and_then(Value::as_array)
+                                            .and_then(|ls| ls.first())
+                                            .map(|l| s(l, "language"))
+                                    })
+                                    .unwrap_or_default();
                             }
-                            Err(e) => self.msg = format!("创建索引失败：{e}"),
                         }
+                        prepared.push((pick, versions, language));
+                    }
+                    let rows = match canonical_create_entries(&prepared) {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            self.msg = format!("创建失败：{e}");
+                            continue;
+                        }
+                    };
+                    // The create itself: name + folder
+                    // landing only — no group, no scope
+                    // (ruling 2026-12-06 11:00). The local
+                    // dispatch answers this in the local
+                    // library; with the library closed the
+                    // seat refuses it in local words. It
+                    // never lands on a server.
+                    let body = canonical_create_index_body(
+                        &name,
+                        &self.index.canonical_create_folder.clone(),
+                    );
+                    match self.call_work("POST", "/v1/module-indexes", Some(body)) {
+                        Ok(v) => {
+                            let id = v.get("index").map(|ix| s(ix, "id")).unwrap_or_default();
+                            self.index.canonical_new_name.clear();
+                            self.index.canonical_create_open = false;
+                            self.index.canonical_pick_selection.clear();
+                            if id.is_empty() {
+                                self.msg = "索引已创建".to_string();
+                                continue;
+                            }
+                            self.index.canonical_selected_id = Some(id.clone());
+                            self.page_ref.target.leave_workspace();
+                            if rows.is_empty() {
+                                self.msg = "索引已创建".to_string();
+                            } else if self.canonical_commit_entries(&id, rows, "创建索引") {
+                                self.msg = "索引已创建".to_string();
+                            } else {
+                                // The create landed; only the
+                                // first commit failed. The
+                                // empty index stands locally
+                                // and can be filled from its
+                                // own face — say exactly that
+                                // (the commit helper already
+                                // named the failure; this is
+                                // the state it left behind).
+                                self.msg = "索引已创建（暂无条目）：条目提交失败，可在索引中继续添加".to_string();
+                            }
+                        }
+                        Err(e) => self.msg = format!("创建索引失败：{e}"),
                     }
                 }
                 CanonicalAction::OpenWorkFace => {
@@ -2324,6 +2573,7 @@ impl App {
                                 self.index.canonical_history = None;
                                 self.index.canonical_pins_open = false;
                                 self.index.canonical_pick_open = false;
+                                self.index.canonical_create_open = false;
                                 self.index.canonical_pick_selection.clear();
                                 self.index.canonical_replace_for = None;
                                 self.index.canonical_version_for = None;
@@ -2411,6 +2661,7 @@ impl App {
                 CanonicalAction::OpenPick => {
                     self.page_ref.target.picker_opened();
                     self.index.canonical_pick_open = true;
+                    self.index.canonical_create_open = false;
                     self.index.canonical_pick_selection.clear();
                     self.index.canonical_replace_for = None;
                     self.index.canonical_version_for = None;
@@ -2438,10 +2689,20 @@ impl App {
                             .retain(|p| p.module_id != module_id);
                         continue;
                     }
-                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
-                    let (stored, _) = self.canonical_head_entries(&index_id);
-                    let taken: Vec<(String, String)> =
-                        stored.iter().map(canonical_stored_entry_slot).collect();
+                    // The taken slots the default strategy
+                    // is chosen against: the target index's
+                    // stored entries for an insert — none at
+                    // all when the panel targets a NEW index
+                    // (line G3: a fresh index holds nothing,
+                    // so every slot is free and no index
+                    // needs to be open).
+                    let taken: Vec<(String, String)> = if self.index.canonical_create_open {
+                        Vec::new()
+                    } else {
+                        let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                        let (stored, _) = self.canonical_head_entries(&index_id);
+                        stored.iter().map(canonical_stored_entry_slot).collect()
+                    };
                     let detail = self
                         .call_work("GET", &format!("/v1/modules/{module_id}"), None)
                         .ok();
@@ -3863,6 +4124,92 @@ mod tests {
             canonical_index_sections(&section_indexes(), &folders, &[], Some(&set));
         assert_eq!(section_keys(&sections), ["__root__"]);
         assert_eq!(sections[0].rows.len(), 1);
+    }
+
+    #[test]
+    fn create_index_body_carries_name_and_folder_only() {
+        // Line G3 (ruling 2026-12-06 11:00): the create
+        // body is name + the folder landing — never a group
+        // (the local library files its own creates) and
+        // never a scope (an index is born local; the scope
+        // is chosen when a showroom deck is published).
+        let filed = canonical_create_index_body("季度索引", "folder-1");
+        assert_eq!(filed["name"], "季度索引");
+        assert_eq!(filed["folder_id"], "folder-1");
+        assert!(filed.get("group_id").is_none());
+        assert!(filed.get("scope").is_none());
+        let root = canonical_create_index_body("季度索引", "");
+        assert_eq!(root["name"], "季度索引");
+        assert!(root.get("folder_id").is_none());
+        assert!(root.get("group_id").is_none());
+        assert!(root.get("scope").is_none());
+    }
+
+    #[test]
+    fn create_entries_latest_and_fixed_picks_coexist() {
+        // The version-slot ruling (2026-12-06 02:19) at the
+        // create door: one module may contribute its latest
+        // slot AND fixed slots to the same new index — even
+        // the fixed slot naming the very version the latest
+        // entry currently anchors on.
+        let versions = versions_fixture();
+        let prepared = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v2".to_string()) }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v1".to_string()) }, versions, "zh".to_string()),
+        ];
+        let rows = canonical_create_entries(&prepared).expect("the three slots are distinct");
+        assert_eq!(rows.len(), 3);
+        // The latest pick anchors on the newest formal with
+        // a follow-latest policy (canonical_pick_entry's
+        // explicit-strategy rule).
+        assert_eq!(s(&rows[0], "version_id"), "v2");
+        assert_eq!(s(&rows[0], "policy_json"), "{\"mode\":\"latest\"}");
+        // A fixed pick on that same version still pins it.
+        assert_eq!(s(&rows[1], "version_id"), "v2");
+        assert_eq!(s(&rows[1], "policy_json"), "{\"mode\":\"locked\"}");
+        assert_eq!(s(&rows[2], "version_id"), "v1");
+        assert_eq!(s(&rows[2], "policy_json"), "{\"mode\":\"locked\"}");
+    }
+
+    #[test]
+    fn create_entries_slot_collision_fails_the_whole_order() {
+        // Line G3's whole-order rule (rulings 2026-12-06
+        // 02:15/02:19): a duplicate slot inside the
+        // selection fails the creation outright — no
+        // partial row set is ever produced.
+        let versions = versions_fixture();
+        let dup_latest = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+        ];
+        assert!(canonical_create_entries(&dup_latest).is_err());
+        let dup_fixed = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v1".to_string()) }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v1".to_string()) }, versions, "zh".to_string()),
+        ];
+        assert!(canonical_create_entries(&dup_fixed).is_err());
+    }
+
+    #[test]
+    fn create_entries_unbuildable_pick_fails_the_whole_order() {
+        // A fixed pick naming a draft (fixed-purity, ruling
+        // 2026-12-06 00:12), or a pick whose anchor resolved
+        // to no language at all, fails the whole creation —
+        // the index is not created half-filled.
+        let versions = versions_fixture();
+        let draft_pin = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v3".to_string()) }, versions.clone(), "zh".to_string()),
+        ];
+        assert!(canonical_create_entries(&draft_pin).is_err());
+        let no_language = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions, "".to_string()),
+        ];
+        assert!(canonical_create_entries(&no_language).is_err());
+        // And the empty selection is the name-only create:
+        // it builds no rows and is not an error.
+        assert_eq!(canonical_create_entries(&[]).map(|r| r.len()), Ok(0));
     }
 
     #[test]

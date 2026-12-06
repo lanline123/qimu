@@ -166,6 +166,27 @@ pub(super) struct IndexState {
     /// move folder / delete) open on the canonical surface,
     /// if any (line DF4, gap G4).
     pub(super) canonical_index_manage: Option<CanonicalIndexManage>,
+    /// The one-step create dialog (line G3): open while the
+    /// face's 新建索引 dialog stands. Its picks are the same
+    /// `canonical_pick_selection` the insert panel edits,
+    /// with the pick target switched to a NEW index — the
+    /// selection means "the entries the new index is born
+    /// with", and one confirm creates the index and lands
+    /// its first commit in a single act. A create is a LOCAL
+    /// act (ruling 2026-12-06 11:00): indexes are born in
+    /// the local library only — never in the organization,
+    /// never on a server — so the dialog carries no scope
+    /// or visibility control of any kind; sharing is the
+    /// later, explicit showroom push, where the scope is
+    /// chosen at publish time (ruling 2026-12-06 11:03).
+    pub(super) canonical_create_open: bool,
+    /// The create dialog's folder landing: the folder the
+    /// new index will be filed into ("" = 未分类). Seeded
+    /// when the dialog opens — from the face's folder seat,
+    /// or from the empty-folder placeholder's own folder
+    /// (line DF3's seat becomes the dialog's default
+    /// landing, line G3).
+    pub(super) canonical_create_folder: String,
 }
 
 impl Default for IndexState {
@@ -192,6 +213,8 @@ impl Default for IndexState {
             canonical_index_folders: std::collections::HashMap::new(),
             canonical_name_focus: false,
             canonical_index_manage: None,
+            canonical_create_open: false,
+            canonical_create_folder: String::new(),
         }
     }
 }
@@ -205,7 +228,9 @@ impl IndexState {
     /// them are temporary interaction state over the old
     /// display set. The index management dialog (line DF4)
     /// retires with them: its drafts are unsaved edits,
-    /// which the rebuild discards outright. The face's
+    /// which the rebuild discards outright. The create
+    /// dialog (line G3) is a pick session too and retires
+    /// the same way, folder landing included. The face's
     /// identity state (the open index, the branch, which
     /// of the working / history / pin faces stands) is NOT
     /// interaction state and stays; the activation target
@@ -217,6 +242,8 @@ impl IndexState {
         self.canonical_replace_for = None;
         self.canonical_version_for = None;
         self.canonical_index_manage = None;
+        self.canonical_create_open = false;
+        self.canonical_create_folder.clear();
     }
 }
 
@@ -242,6 +269,8 @@ mod canonical_pick_session_tests {
                 folder_id: String::new(),
                 note: String::new(),
             }),
+            canonical_create_open: true,
+            canonical_create_folder: "folder-1".to_string(),
             ..Default::default()
         };
         st.clear_canonical_pick_session();
@@ -252,6 +281,11 @@ mod canonical_pick_session_tests {
         // The management dialog's unsaved drafts die with the
         // rebuild like every other piece of interaction state.
         assert!(st.canonical_index_manage.is_none());
+        // The create dialog (line G3) is a pick session over
+        // the same display set: it retires too, landing and
+        // all.
+        assert!(!st.canonical_create_open);
+        assert!(st.canonical_create_folder.is_empty());
         // Identity state is not interaction state.
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
     }
