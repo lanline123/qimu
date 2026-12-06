@@ -312,7 +312,6 @@ impl App {
                     ),
                     Err(e) => format!("导出失败：{e}"),
                 };
-                self.load_index_detail();
             }
             ProduceCtx::IndexBarPptx { path } => {
                 self.msg = match (err, bytes) {

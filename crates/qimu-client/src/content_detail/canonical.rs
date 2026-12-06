@@ -1666,7 +1666,7 @@ impl App {
     /// session stacks keep the chords — the two systems
     /// never mix on one face (§9.5).
     pub(crate) fn page_ref_face_active(&self) -> bool {
-        if self.page == Page::Index && self.index.canonical_workspace {
+        if self.page == Page::Index {
             return true;
         }
         match self.content.stack.top() {
@@ -1674,9 +1674,7 @@ impl App {
                 st.canonical.as_ref().is_some_and(|cu| cu.found)
             }
             ContentFrame::Wall(_) => {
-                self.content.module_workspace
-                    && self.pick.is_none()
-                    && self.version_swap.is_none()
+                self.content.module_workspace && self.pick.is_none()
             }
             _ => false,
         }

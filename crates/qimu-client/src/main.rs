@@ -125,9 +125,7 @@ use deck_bar::*;
 use drag::*;
 use ext_open::*;
 use fonts::*;
-use index_controls::{
-    swap_lang_row, IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx,
-};
+use index_controls::{swap_lang_row, IndexSubmitCtx};
 use org_floor::*;
 use org_copy::{
     MatCont, MatCtx, MatGate, MatJob, NotesCont, NotesSurface, ResolveJob, ResolveMode,
@@ -136,7 +134,6 @@ use org_copy::{
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
 use share_dialogs::{DialogCtx, NameProbeSite};
-use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
 use palette::*;
 use qimu_core::store::{

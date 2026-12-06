@@ -2132,7 +2132,7 @@ impl App {
             | RemoteKind::IndexRelatedUnit
             | RemoteKind::IndexCommits
             | RemoteKind::IndexExports
-            | RemoteKind::LangProbe => self.on_index_read_landed(ev),
+            | RemoteKind::LangProbe => {}
             RemoteKind::DeckPages | RemoteKind::DeckLangProbe => {
                 self.on_deck_read_landed(ev)
             }
@@ -2221,7 +2221,7 @@ impl App {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
             // ---- async P3: pipelines and sensitive chains ----
-            RemoteKind::LangApplyIndex => self.on_lang_apply_index_landed(ev),
+            RemoteKind::LangApplyIndex => {}
             RemoteKind::LangApplyDeck => self.on_lang_apply_deck_landed(ev),
             RemoteKind::UndoChain => self.on_undo_chain_landed(ev.outcome, undo_ctx),
             RemoteKind::MatPipeline => self.on_mat_landed(ev.outcome, mat_ctx),

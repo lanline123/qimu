@@ -53,7 +53,7 @@ impl App {
                 title: &title,
                 cover: &cover,
                 cover_page: 0,
-                selected: if let Some(PickState::Bind { blocks, .. }) = &self.pick {                    } else if let Some(PickState::Bind { blocks, .. }) = &self.pick {
+                selected: if let Some(PickState::Bind { blocks, .. }) = &self.pick {
                         // The bind session's whole-block take
                         // (user ruling 2026-12-03): the ring
                         // reads the session's block set, not
