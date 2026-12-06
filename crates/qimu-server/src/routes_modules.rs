@@ -286,6 +286,29 @@ pub(crate) async fn update_module_v2(
     Ok(Json(json!({ "module": module })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ModuleFolderReq {
+    #[serde(default)]
+    folder_id: String,
+}
+
+/// Re-file a module under another folder (line UF, the local
+/// dispatch's POST /v1/modules/:id/folder twin): filing only —
+/// identity, versions and index references stay where they are.
+pub(crate) async fn set_module_folder_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ModuleFolderReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_for_access(&st, &user, &id, "publish")?;
+    let store = st.store.lock().unwrap();
+    store.update_module_folder(&id, &req.folder_id).map_err(bad)?;
+    let module = store.get_module_record(&id).map_err(bad)?.ok_or_else(not_found)?;
+    Ok(Json(json!({ "module": module })))
+}
+
 pub(crate) async fn create_module_version_v2(
     State(st): State<St>,
     headers: HeaderMap,

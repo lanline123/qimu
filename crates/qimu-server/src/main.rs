@@ -938,6 +938,7 @@ async fn main() {
         .route("/v1/module-indexes/:index_id/export", post(export_module_index_h))
         .route("/v1/modules", get(list_modules_v2).post(create_module_v2))
         .route("/v1/modules/:id", get(get_module_v2).put(update_module_v2))
+        .route("/v1/modules/:id/folder", post(set_module_folder_v2))
         .route("/v1/modules/:module_id/versions", post(create_module_version_v2))
         .route("/v1/modules/:module_id/versions/reorder", post(reorder_module_versions_v2))
         .route("/v1/modules/:module_id/versions/delete-batch", post(delete_module_versions_batch_v2))

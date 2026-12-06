@@ -665,6 +665,25 @@ pub fn update_module(
     Ok(())
 }
 
+/// Re-file a module under another folder (line UF: the #30
+/// wall's card drop onto a folder section, and the card menu's
+/// move-to-folder). Folder filing is pure placement: the
+/// module's identity, versions and index references do not
+/// move with it (move ≠ merge). An empty folder id files the
+/// module under 未分类.
+pub fn set_module_folder(
+    conn: &Connection,
+    module_id: &str,
+    folder_id: &str,
+) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE modules SET folder_id=?2 WHERE id=?1",
+        params![module_id, folder_id.trim()],
+    )?;
+    if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    Ok(())
+}
+
 /// Create an independent draft or formal module version.
 pub fn create_version(
     conn: &Connection,
@@ -8552,6 +8571,10 @@ impl crate::store::Store {
 
     pub fn update_module_record(&self, module_id: &str, name: &str, description: &str) -> Result<(), String> {
         update_module(&self.conn, module_id, name, description).map_err(|e| e.to_string())
+    }
+
+    pub fn update_module_folder(&self, module_id: &str, folder_id: &str) -> Result<(), String> {
+        set_module_folder(&self.conn, module_id, folder_id).map_err(|e| e.to_string())
     }
 
     /// Return only an active version. Consumed identities are historical

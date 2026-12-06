@@ -139,6 +139,37 @@ impl App {
         } else {
             Vec::new()
         };
+        // The #30 wall's own selection (line UF, gap G-U8):
+        // while the content wall stands, the wall's anchor +
+        // multi set (ContentState — the seats the wall itself
+        // writes) feed the three clipboard-group slots whose
+        // canonical equivalents exist: copy / cut of the ONE
+        // selected module's in-use version (the §4.5
+        // (module, version) payload, resolved by the same
+        // seat read the toolbar seats use, line UB) and
+        // combine-into-index (which seeds the canonical
+        // create dialog's picks and lands on the index face —
+        // the G3 flow itself is untouched). The version read
+        // runs only in exactly that posture.
+        let wall_sel: Vec<String> = if self.page == Page::Content
+            && matches!(self.content.stack.top(), ContentFrame::Wall(_))
+        {
+            if !self.content.module_multi.is_empty() {
+                self.content.module_multi.clone()
+            } else if let Some(id) = &self.content.module_selected_id {
+                vec![id.clone()]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let wall_one_version: Option<(String, String)> = if wall_sel.len() == 1 {
+            self.canonical_module_seat_target(&wall_sel[0])
+                .map(|(version_id, _name)| (wall_sel[0].clone(), version_id))
+        } else {
+            None
+        };
         // Index-detail entry selection (user ruling
         // 2026-11-27): while the index detail is the open
         // frame, its entry wall's effective selection is a
@@ -953,8 +984,11 @@ impl App {
         // may stand placeholder but is never deleted), so
         // they render as placeholders in their old seats
         // below and light up when a canonical equivalent
-        // lands. What remains live of the group is
-        // 清空选择 and 删除 below.
+        // lands. Three have since lit on the content wall
+        // (line UF, gap G-U8: copy / cut / combine-into-
+        // index — see their seats below); the rest still
+        // stand placeholder. What remains live of the group
+        // is 清空选择 and 删除 below.
         // The bar lays out right-to-left, so the slots are
         // added in reverse of their reading order — read
         // visually (left to right) the group is: 清空选择 ·
@@ -970,14 +1004,102 @@ impl App {
             ChromeIcon::PasteGroup,
             "整组成块：剪贴板各页合为一个多页组块",
         );
-        self.deckbar_placeholder(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板");
-        self.deckbar_placeholder(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板");
+        // Copy / cut (line UF, gap G-U8): lit on the content
+        // wall for exactly one selected module — the payload
+        // is the module's in-use version in the §4.5
+        // (module, version) form, the same clipboard the #31
+        // version wall writes; a #20 paste turns it into
+        // entries pinned at that version, and a cut degrades
+        // to a copy there (the version never leaves its
+        // module). Everywhere else the slots stand
+        // placeholder, as they have since R4-FIX.
+        if let Some((module_id, version_id)) = &wall_one_version {
+            if ChromeIcons
+                .tool(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板", true, false, true)
+                .clicked()
+            {
+                self.page_ref.clipboard.set_copy_versions(
+                    vec![crate::page_ref_state::ClipVersion {
+                        module_id: module_id.clone(),
+                        version_id: version_id.clone(),
+                    }],
+                    crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::ContentWall,
+                        format!("module:{module_id}"),
+                    ),
+                );
+                self.msg = "已复制 1 个版本：粘贴到索引将生成钉住该版本的条目".to_string();
+            }
+            if ChromeIcons
+                .tool(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板", true, false, true)
+                .clicked()
+            {
+                self.page_ref.clipboard.set_cut_versions(
+                    vec![crate::page_ref_state::ClipVersion {
+                        module_id: module_id.clone(),
+                        version_id: version_id.clone(),
+                    }],
+                    crate::page_ref_state::ListId::new(
+                        crate::page_ref_state::WorkspaceKind::ContentWall,
+                        format!("module:{module_id}"),
+                    ),
+                );
+                self.msg = "已剪切 1 个版本：粘贴到索引按复制生成条目，版本不离开模块（规范 §4.5）".to_string();
+            }
+        } else {
+            self.deckbar_placeholder(ui, ChromeIcon::CopyPpt, "复制到 PPT 剪贴板");
+            self.deckbar_placeholder(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板");
+        }
         self.deckbar_placeholder(ui, ChromeIcon::Split, "解除组合：将多页模块拆为单页块");
-        self.deckbar_placeholder(
-            ui,
-            ChromeIcon::NewIndex,
-            "组合为索引：将选中的多个模块组合为一个新索引",
-        );
+        // Combine-into-index (line UF, gap G-U8): lit on the
+        // content wall with modules selected — it seeds the
+        // canonical create dialog (line G3) with the selected
+        // modules as follow-latest picks and lands on the
+        // index face, where the name is given and the one
+        // confirm creates the index; the create flow itself
+        // is the dialog's own, unchanged.
+        if !wall_sel.is_empty() {
+            if ChromeIcons
+                .tool(
+                    ui,
+                    ChromeIcon::NewIndex,
+                    "组合为索引：将选中的多个模块组合为一个新索引",
+                    true,
+                    false,
+                    true,
+                )
+                .clicked()
+            {
+                let seat = self
+                    .index
+                    .canonical_folder
+                    .clone()
+                    .filter(|f| !f.is_empty());
+                self.index.canonical_create_folder = seat.unwrap_or_default();
+                self.index.canonical_create_open = true;
+                self.index.canonical_pick_open = false;
+                self.index.canonical_replace_for = None;
+                self.index.canonical_version_for = None;
+                self.index.canonical_pick_selection = wall_sel
+                    .iter()
+                    .map(|id| crate::index::CanonicalPick {
+                        module_id: id.clone(),
+                        version_id: None,
+                    })
+                    .collect();
+                self.page = Page::Index;
+                self.msg = format!(
+                    "已带 {} 个模块到新建索引：填名确认即建",
+                    wall_sel.len()
+                );
+            }
+        } else {
+            self.deckbar_placeholder(
+                ui,
+                ChromeIcon::NewIndex,
+                "组合为索引：将选中的多个模块组合为一个新索引",
+            );
+        }
         self.deckbar_placeholder(
             ui,
             ChromeIcon::Combine,

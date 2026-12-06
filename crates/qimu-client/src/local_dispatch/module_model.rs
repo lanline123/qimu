@@ -109,6 +109,22 @@ pub(super) fn dispatch(
                     .ok_or_else(|| "模块不存在".to_string())?;
                 Ok(json!({ "module": module }))
             }
+            // Re-file a module under another folder (line UF):
+            // the #30 wall's card drop onto a folder section and
+            // the card menu's move-to-folder land here. Filing
+            // only — identity, versions and references stay.
+            ("POST", ["v1", "modules", id, "folder"]) => {
+                let folder = body
+                    .get("folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let store = local.store.lock().unwrap();
+                store.update_module_folder(id, folder)?;
+                let module = store
+                    .get_module_record(id)?
+                    .ok_or_else(|| "模块不存在".to_string())?;
+                Ok(json!({ "module": module }))
+            }
             ("POST", ["v1", "modules", module_id, "import-pptx"]) => {
                 let filename = body
                     .get("filename")

@@ -55,6 +55,31 @@ pub(crate) struct ContentState {
     /// VERSION merge inside one module.
     pub(crate) module_merge_module_source: Option<String>,
     pub(crate) module_drag_payload: Option<(String, String)>,
+    /// The #30 wall's own interaction state (line UF, the
+    /// original wall's form restored over the canonical data):
+    /// the name search over the card grid (presentation only),
+    /// the Ctrl/⌘ multi-selection of module cards (click
+    /// order; `module_selected_id` stays the anchor — the
+    /// deck bar's lit clipboard/combine slots and the wall's
+    /// own bulk gestures read this set), the card rename
+    /// dialog (module id + name draft + the description the
+    /// rename write must carry back verbatim), the create field's
+    /// one-shot focus (armed by an empty folder's 新建模块
+    /// placeholder), and a card-drop module merge awaiting
+    /// its explicit confirmation (source, target) — a drop
+    /// never merges on release alone.
+    pub(crate) module_search: String,
+    pub(crate) module_multi: Vec<String>,
+    pub(crate) module_rename: Option<(String, String, String)>,
+    pub(crate) module_name_focus: bool,
+    pub(crate) module_pending_merge_drop: Option<(String, String)>,
+    /// The module card currently being dragged on the wall
+    /// (line UF): homegrown drag state in the version drag's
+    /// posture (a payload read at release time cannot rely on
+    /// egui's DragAndDrop store, which clears as the pointer
+    /// lifts). Set at drag start, spent by the drop checks in
+    /// the same render, cleared on release.
+    pub(crate) module_card_drag: Option<String>,
     pub(crate) stack: NavStack<ContentFrame>,
 }
 
@@ -74,6 +99,12 @@ impl Default for ContentState {
             module_merge_source: None,
             module_merge_module_source: None,
             module_drag_payload: None,
+            module_search: String::new(),
+            module_multi: Vec::new(),
+            module_rename: None,
+            module_name_focus: false,
+            module_pending_merge_drop: None,
+            module_card_drag: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
     }
