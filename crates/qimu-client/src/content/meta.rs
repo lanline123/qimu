@@ -180,6 +180,16 @@ impl App {
         // directly with the unit header; back navigation rides on the
         // bottom bar back button and Esc (stack pop one level at a time).
         self.unit_header_ui(ui, st, &unit);
+        // The build-an-index drill's confirm bar (line
+        // XN-3): while a build session's version drill
+        // stands on this frame, the blue bar rides here —
+        // under the header, outside the scroll area, so
+        // the confirm seat never scrolls away with the
+        // version wall. It renders nothing at any other
+        // time; the drill's bookkeeping (confirm, and
+        // clearing the drill on an unconfirmed close)
+        // lives with the bar in content_detail/canonical.
+        self.unit_drill_bar(ui, st);
         // The body rides the mount's body_frame sides
         // directly (line WR): the scroll area below is
         // this body's own statement, inside the one

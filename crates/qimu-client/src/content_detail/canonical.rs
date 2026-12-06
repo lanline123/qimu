@@ -2379,6 +2379,165 @@ impl App {
 // ----------------------------------------------------------------
 
 impl App {
+    /// The build-an-index drill's confirm bar (line XN-3,
+    /// user ruling 2026-12-07 03:32; XN plan §3.4): while
+    /// a build session's version drill stands on this
+    /// frame — the session's drill_module names this
+    /// module — the blue bar rides at the top of #31,
+    /// above the scroll area (unit_detail calls this
+    /// between the header and the body), naming the
+    /// module and the version the card pick currently
+    /// selects. In this context the version cards' click
+    /// keeps its standing SelectVersion act; the bar is
+    /// what borrows that selection as the to-be-pinned
+    /// version. Confirming re-pins the module's pick to
+    /// fixed(selected) in place (the session's own
+    /// pin_module_fixed), clears the drill and closes
+    /// the frame, landing back on the #30 session face.
+    /// A draft selection can never be confirmed (the
+    /// fixed-purity caliber: drafts are never fixed
+    /// options) — the bar names the reason and the
+    /// confirm seat stays disabled.
+    ///
+    /// Leaving without confirming writes nothing back:
+    /// every close path for this frame (bottom-bar back,
+    /// Esc, the bottom-bar delete) funnels through the
+    /// frame's closed flag, and the pop draw still runs
+    /// this method once with the flag standing — the
+    /// drill context clears there, the pick keeping the
+    /// strategy it had on entry. The confirm itself is
+    /// session state only (no store work), so it lands
+    /// here in the draw rather than through
+    /// run_canonical_act — whose trailing reload would
+    /// reopen the very frame the confirm closes.
+    ///
+    /// Outside the drill this method renders nothing and
+    /// the face is byte-identical to its standing form;
+    /// the one other reconciliation it performs is for a
+    /// frame standing over (or in place of) the drill
+    /// frame: the drill survives a pushed child frame
+    /// (its own frame still stands in the stack beneath),
+    /// and clears when that frame is gone for good.
+    pub(crate) fn unit_drill_bar(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
+        let Some(drill) = self
+            .build_index
+            .as_ref()
+            .and_then(|session| session.drill_module.clone())
+        else {
+            return;
+        };
+        if drill != st.unit_id {
+            let drill_frame_stands = self.content.stack.frames.iter().any(
+                |frame| matches!(frame, ContentFrame::Unit(u) if u.unit_id == drill),
+            );
+            if !drill_frame_stands {
+                if let Some(session) = &mut self.build_index {
+                    session.drill_module = None;
+                }
+            }
+            return;
+        }
+        if st.closed {
+            if let Some(session) = &mut self.build_index {
+                session.drill_module = None;
+            }
+            return;
+        }
+        let Some(cu) = st.canonical.as_ref() else {
+            return;
+        };
+        if !cu.found {
+            return;
+        }
+        let module_name = s(&cu.module, "name");
+        let selected = cu.selected().cloned();
+        let can_confirm = selected.as_ref().is_some_and(|v| v.is_formal());
+        let mut confirm = false;
+        egui::Frame::NONE
+            .fill(palette_color(ACCENT))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    match &selected {
+                        Some(version) => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}「{}」{} {}",
+                                    tr("为"),
+                                    module_name,
+                                    tr("固定版本"),
+                                    version.label()
+                                ))
+                                .size(13.0)
+                                .color(egui::Color32::WHITE),
+                            );
+                            if !version.is_formal() {
+                                ui.label(
+                                    egui::RichText::new(tr(
+                                        "草稿不能固定，请在下方版本管理中选择正式版本",
+                                    ))
+                                    .size(12.5)
+                                    .color(egui::Color32::from_white_alpha(200)),
+                                );
+                            }
+                        }
+                        None => {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}「{}」{}",
+                                    tr("为"),
+                                    module_name,
+                                    tr("固定版本")
+                                ))
+                                .size(13.0)
+                                .color(egui::Color32::WHITE),
+                            );
+                            ui.label(
+                                egui::RichText::new(tr("暂无可固定的版本"))
+                                    .size(12.5)
+                                    .color(egui::Color32::from_white_alpha(200)),
+                            );
+                        }
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            let button = egui::Button::new(
+                                egui::RichText::new(tr("确认"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette_color(ACCENT)),
+                            )
+                            .fill(egui::Color32::WHITE)
+                            .corner_radius(6)
+                            .min_size(egui::vec2(72.0, 28.0));
+                            if ui.add_enabled(can_confirm, button).clicked() {
+                                confirm = true;
+                            }
+                        },
+                    );
+                });
+            });
+        ui.add_space(10.0);
+        if confirm {
+            let version = selected.expect("a confirmable selection stands");
+            if let Some(session) = &mut self.build_index {
+                session.pin_module_fixed(&st.unit_id, &version.id);
+                session.drill_module = None;
+            }
+            st.closed = true;
+            self.say(format!(
+                "{}「{}」{} {}",
+                tr("已为"),
+                module_name,
+                tr("固定版本"),
+                version.label()
+            ));
+        }
+    }
+
     pub(crate) fn unit_canonical_body(
         &mut self,
         ui: &mut egui::Ui,

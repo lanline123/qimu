@@ -119,6 +119,15 @@ impl App {
     /// selection, exactly what the old field pair did.
     pub(crate) fn close_unit_detail(&mut self) {
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
+        // A stack teardown ends any build-an-index
+        // version drill standing on a popped frame (line
+        // XN-3): this path pops without another draw, so
+        // the drill context clears here — the module's
+        // pick keeps the strategy it had, leaving never
+        // writes back.
+        if let Some(session) = &mut self.build_index {
+            session.drill_module = None;
+        }
         self.content.stack.pop_to(0);
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
             w.selected = None;
