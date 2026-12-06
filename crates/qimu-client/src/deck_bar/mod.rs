@@ -314,6 +314,21 @@ impl App {
                     }
                 }
                 ContentFrame::Unit(st) => {
+                    // A canonical module frame (line VB): the
+                    // page-scoped target is the ACTIVE version's
+                    // shown-language pages — the legacy resolver
+                    // below reads the frame detail's renditions,
+                    // which a canonical payload never carries, so
+                    // it could only ever answer None here and
+                    // every bottom-bar view button stood grey on
+                    // #31. The standing scope keeps the legacy
+                    // read: the bar's other seats (share scope,
+                    // the selection readout) do not move.
+                    if page_scoped {
+                        if let Some(cu) = &st.canonical {
+                            return super::content_detail::canonical_pages_bar_target(cu);
+                        }
+                    }
                     super::content_detail::resolve_unit_bar_version(st, &self.lang_priority_codes())
                         .and_then(|(t, non_latest)| {
                         let page_count = i(&t.version, "page_count");

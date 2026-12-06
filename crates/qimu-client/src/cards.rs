@@ -276,6 +276,14 @@ pub(super) enum CardVariant {
     Normal,
     Mine,
     Rejected,
+    /// A draft's card (line VB, the #31 version wall):
+    /// the frame stroke stands transparent at the same
+    /// width — identical geometry — and the caller
+    /// paints the dashed amber border over the card
+    /// rect afterwards (dashed_card_border), the
+    /// prototype's draft form that egui's solid frame
+    /// strokes cannot draw.
+    Draft,
 }
 
 pub(super) fn standard_card_v<R>(
@@ -299,6 +307,15 @@ pub(super) fn standard_card_v<R>(
         frame = frame.stroke(egui::Stroke::new(1.5, palette_color(ROSE)));
     } else if let Some(color) = scope {
         frame = frame.stroke(egui::Stroke::new(1.5, color));
+    }
+    if variant == CardVariant::Draft {
+        // Over the selected stroke too: a selected draft
+        // wears ACCENT dashes, painted by the caller —
+        // the frame's own stroke only ever stands aside.
+        frame = frame.stroke(egui::Stroke::new(
+            CARD_STROKE_W,
+            egui::Color32::TRANSPARENT,
+        ));
     }
     frame.show(ui, |ui| {
         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), add)

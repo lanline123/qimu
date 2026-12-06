@@ -83,6 +83,16 @@ impl App {
         // opener below.
         let unit_frame_top = self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Unit(_));
+        // The canonical twin of the seat above (line VB):
+        // the top Unit frame carries a canonical snapshot.
+        // The five view buttons check it first — their
+        // native #101 landings read the legacy detail,
+        // which a canonical frame's payload never fills.
+        let canon_unit_top = unit_frame_top
+            && matches!(
+                self.content.stack.top(),
+                ContentFrame::Unit(st) if st.canonical.is_some()
+            );
         // The group-A lit view (缩略 / 备注 / 普通), from
         // the one arbitration: at most one of the three
         // buttons below is lit, and it is the view on
@@ -594,7 +604,14 @@ impl App {
             )
             .clicked()
         {
-            if let Some(target) = &page_view_target {
+            if canon_unit_top {
+                // Canonical module (line VB): the show
+                // assembles from the local material channel
+                // over the ACTIVE version — the Pages
+                // target's own opener resolves legacy page
+                // payloads, which canonical pages are not.
+                self.open_canonical_show_for_top_frame(DcMode::Play);
+            } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Play);
             }
         }
@@ -609,7 +626,11 @@ impl App {
             )
             .clicked()
         {
-            if let Some(target) = &page_view_target {
+            if canon_unit_top {
+                // Canonical module (line VB): same channel
+                // as Play above, presenter mode.
+                self.open_canonical_show_for_top_frame(DcMode::Presenter);
+            } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Presenter);
             }
         }
@@ -624,7 +645,17 @@ impl App {
             )
             .clicked()
         {
-            if unit_frame_top {
+            if canon_unit_top {
+                // Canonical module (line VB): the notes
+                // slot over the ACTIVE version's canonical
+                // pages — the native #101 landing below
+                // reads the legacy detail this frame's
+                // payload never fills. The light closes
+                // first, the same disposition as the seats
+                // below.
+                self.close_light();
+                self.open_canonical_notes_for_top_frame();
+            } else if unit_frame_top {
                 // A content block's notes view is native to
                 // the #101 detail body (the hosted show
                 // refuses editor views and the embedded
@@ -685,7 +716,19 @@ impl App {
             )
             .clicked()
         {
-            if unit_frame_top {
+            if canon_unit_top {
+                // Canonical module (line VB): the unified
+                // thumbnails slot over the page-scoped Pages
+                // target (the ACTIVE version's shown-language
+                // pages) — the native #101 landing below
+                // reads the legacy detail. The light closes
+                // first, the same disposition as the seats
+                // below.
+                self.close_light();
+                if let Some(target) = &page_view_target {
+                    self.open_view(ui, ViewKind::Thumbnails, target);
+                }
+            } else if unit_frame_top {
                 // A content block's thumbnails view is
                 // native to the #101 detail body (same
                 // disposition as the notes view above).
