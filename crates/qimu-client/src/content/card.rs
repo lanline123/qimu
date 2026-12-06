@@ -53,24 +53,19 @@ impl App {
                 title: &title,
                 cover: &cover,
                 cover_page: 0,
-                selected: if let Some(PickState::Bind { blocks, .. }) = &self.pick {
-                        // The bind session's whole-block take
-                        // (user ruling 2026-12-03): the ring
-                        // reads the session's block set, not
-                        // the wall's own selection.
-                        blocks.contains(&uid)
-                    } else {
-                        // The effective-set rule, rendered:
-                        // the multi set decides when it holds
-                        // anything, else the anchor alone (a
-                        // Ctrl-toggled-off anchor must not
-                        // keep its ring while out of the set).
-                        if w.multi.is_empty() {
-                            w.selected.as_deref() == Some(uid.as_str())
-                        } else {
-                            w.multi.contains(&uid)
-                        }
-                    },
+                // The effective-set rule, rendered: the
+                // multi set decides when it holds anything,
+                // else the anchor alone (a Ctrl-toggled-off
+                // anchor must not keep its ring while out of
+                // the set). (The bind session's whole-block
+                // take read its own block set here until the
+                // session retired with the binding model,
+                // line R1.)
+                selected: if w.multi.is_empty() {
+                    w.selected.as_deref() == Some(uid.as_str())
+                } else {
+                    w.multi.contains(&uid)
+                },
                 scope: None,
                 variant: if !my_name.is_empty() && s(&unit, "maintainer") == my_name {
                     CardVariant::Mine
@@ -250,7 +245,6 @@ impl App {
         // open card-rename editor is the editor's (it starts a
         // text selection), never the drag's.
         if self.card_press.is_none()
-            && self.pick.is_none()
             && !import_locked
             && ui.input(|i| {
                 i.pointer.primary_pressed()
@@ -306,7 +300,7 @@ impl App {
         // clicks are exempt: they feed the pick's own
         // selection, the wall's pin is not theirs to move,
         // and the seam machine already stands down there.
-        if self.pick.is_none() && (click.clicked() || click.double_clicked()) {
+        if click.clicked() || click.double_clicked() {
             w.pinned_seam = None;
         }
         if drag_armed {
@@ -315,42 +309,8 @@ impl App {
             // render.
         } else if import_locked && (click.clicked() || click.double_clicked()) {
             self.say("该页正在导入成块，完成后再操作");
-        } else if matches!(self.pick, Some(PickState::Bind { .. }))
-            && (click.clicked() || click.double_clicked())
-        {
-            // The bind session's block-grained click (user
-            // ruling 2026-12-03): the wall's own selection is
-            // not the session's to move. A double-click dives
-            // into the block's #31 (the session and its bar
-            // follow; a multi-version block's version choice
-            // happens there, on its version cards). A plain
-            // click takes the block whole only when it has
-            // exactly one candidate version
-            // (bind_block_version_count): its pages route per
-            // language at confirm. A multi-version block
-            // refuses with the dive hint; a versionless block
-            // says there is nothing to take.
-            if click.double_clicked() {
-                self.bind_dive_into_block(&uid);
-            } else {
-                match bind_block_version_count(item) {
-                    1 => {
-                        if let Some(PickState::Bind { blocks, .. }) = &mut self.pick {
-                            if let Some(pos) = blocks.iter().position(|u| u == &uid) {
-                                blocks.remove(pos);
-                            } else {
-                                blocks.push(uid.clone());
-                            }
-                        }
-                    }
-                    0 => self.say(tr("该模块暂无版本，无法整块选择")),
-                    _ => self.say(tr("有多个版本，双击进入选择")),
-                }
-            }
         } else if click.double_clicked() {
-            if self.pick.is_none() {
-                self.open_unit_detail(&uid);
-            }
+            self.open_unit_detail(&uid);
         } else if click.clicked() {
             // Any card click that lands a selection retires a
             // selected placeholder: the wall holds one anchor.
@@ -431,7 +391,7 @@ impl App {
         // before the menu reads it; on a card inside the
         // selection the multi-selection stands, and the
         // marking lands on every selected block.
-        if !import_locked && self.pick.is_none() {
+        if !import_locked {
             if click.secondary_clicked() {
                 let in_selection = if !w.multi.is_empty() {
                     w.multi.iter().any(|id| id == &uid)

@@ -27,11 +27,6 @@ impl App {
         let Some(first) = rows.first() else {
             return;
         };
-        // (The bind session enters this frame through
-        // start_bind31_pick, which lands the frame on the
-        // clicked module's line before the frame renders —
-        // the entry owns the landing; the body only runs its
-        // entry default below.)
         if st
             .selected_rendition
             .as_ref()
@@ -104,11 +99,8 @@ impl App {
         self.unit_thumbs_ui(ui, st, &rows, &shown, &mut acts);
         self.unit_history_ui(ui, st, &mut acts);
         let unit_id = st.unit_id.clone();
-        // The bind confirm flow reads the frame's own binding
-        // snapshot (the same one the wall rendered from).
-        let bindings = st.bindings.clone();
         for act in acts {
-            self.run_detail_act(&unit_id, &bindings, act);
+            self.run_detail_act(&unit_id, act);
         }
     }
 
@@ -122,19 +114,6 @@ impl App {
     ) {
         let version_id = s(&shown.version, "id");
         let page_count = i(&shown.version, "page_count").max(0) as usize;
-        // The bind session on this frame (user ruling
-        // 2026-12-03): the anchor block's own detail hosts
-        // the session's entry frame — its page wall stands
-        // down as context (drags and the rendition switch
-        // belong to the session's own gestures: the version
-        // cards' double-click dive and the thumbnails
-        // face's page picks).
-        let bind_here: Option<usize> = match &self.pick {
-            Some(PickState::Bind { light, .. }) if light.unit_id == st.unit_id => {
-                Some(light.slot)
-            }
-            _ => None,
-        };
         // Version tag for every card of the wall (user
         // ruling 2026-12-01): the shown version's number in
         // the version line's bigver chip form, worn at the
@@ -157,8 +136,6 @@ impl App {
             .find(|r| r.rendition_id == shown.rendition_id)
             .and_then(|r| row_using_version(r, &order_codes))
             .is_some_and(|v| s(&v, "id") == version_id);
-        let targets = binding_targets(&st.detail, &version_id);
-        let lang_codes = self.bind_lang_codes(&shown.lang, &targets);
         ui.horizontal(|ui| {
             // Section title (16px strong, plain line box): the
             // title-to-grid distance is carried by the explicit
@@ -169,15 +146,6 @@ impl App {
             // the gain lands above the text (the failed
             // 2026-12-01 line-height attempt).
             ui.label(egui::RichText::new("页面缩略图").strong().size(16.0));
-            if let Some(anchor_slot) = bind_here {
-                ui.label(
-                    egui::RichText::new(craft_i18n::fmt(
-                        tr("为第 {page} 页绑定——双击下方版本卡进入缩略图选页"),
-                        &[("page", (anchor_slot + 1).to_string().as_str())],
-                    ))
-                    .color(palette_color(ACCENT_DEEP)),
-                );
-            }
             // Language-group switch: the prototype's segctl
             // form, right-aligned on the section title row.
             // Since the language-per-version ruling
@@ -201,9 +169,6 @@ impl App {
             // language (the switch read as dead, user
             // report 2026-12-03). The other internal state
             // keys (draft slots, use marks) are unchanged.
-            // During the bind pick the frame's group is
-            // pinned to the target language, so the switch
-            // stands down.
             let seg_groups: Vec<(String, String, String, String, String)> = {
                 // (form, lang code) -> (label, rep rendition
                 // id, rep version id, rep is the row's
@@ -285,7 +250,7 @@ impl App {
                     .map(|(form, code, label, rid, rep_vid, _)| (label, rid, form, code, rep_vid))
                     .collect()
             };
-            if seg_groups.len() > 1 && bind_here.is_none() {
+            if seg_groups.len() > 1 {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let labels: Vec<String> =
                         seg_groups.iter().map(|(l, _, _, _, _)| l.clone()).collect();
@@ -335,7 +300,6 @@ impl App {
                         st.visual_sel = None;
                         st.pinned_seam = None;
                         st.seam_press = None;
-                        st.bind_panel = None;
                         st.thumb_cell_h.clear();
                         st.hist_card_h.clear();
                     }
@@ -350,7 +314,6 @@ impl App {
         // below is unchanged; this space rides on top of it
         // via the cursor.
         ui.add_space(10.0);
-        let picking = bind_here.is_some();
         // Wall page drag (user ruling 2026-11-25 21:22): EVERY
         // shown version's wall is draggable — drafts and the
         // working draft reorder in place, a published version's
@@ -360,8 +323,7 @@ impl App {
         // drag stays off there. The per-slot rects are collected
         // during the wall's draw and resolved afterwards, the
         // N4 showroom wall's pattern.
-        let draggable = !picking
-            && page_count >= 2
+        let draggable = page_count >= 2
             && shown
                 .version
                 .get("pages")
@@ -440,98 +402,28 @@ impl App {
                                     &page_title(&shown.version, slot),
                                 );
                                 thumb_rects.push((slot, response.rect));
-                                if picking {
-                                    // Bind-session context: the
-                                    // wall stands down while the
-                                    // session is live on this
-                                    // frame (the in-page bind
-                                    // pick that once consumed
-                                    // this click was retired —
-                                    // user ruling 2026-12-04).
-                                } else {
-                                    // While a page drag is armed the
-                                    // release belongs to the drop, not
-                                    // to the click (N4's rule).
-                                    if response.clicked() && st.page_drag.is_none() {
-                                        let mods = ui.input(|i| i.modifiers);
-                                        unit_page_note_click(st, slot, mods.ctrl, mods.shift);
-                                        st.selected_page = Some(slot);
-                                        st.visual_sel = Some(UnitVisualSel::Page(slot));
-                                        // Cross-face single
-                                        // activation (user ruling
-                                        // 2026-12-02): a page-face
-                                        // selection that leaves no
-                                        // multi-selection standing
-                                        // (page_sel empty after the
-                                        // click) retires the
-                                        // version face's selection
-                                        // and both seam pins
-                                        // (seam/selection mutual
-                                        // exclusion: a card click
-                                        // releases the seams, the
-                                        // #30 discipline).
-                                        if st.page_sel.is_empty() {
-                                            st.selected_version = None;
-                                            st.selected_working_card = false;
-                                            st.pinned_seam = None;
-                                            st.seam_press = None;
-                                            st.vh_pinned_seam = None;
-                                            st.vh_seam_press = None;
-                                        }
-                                    }
-                                    // While the bind session is
-                                    // live the double-click must
-                                    // not open the light: its first
-                                    // click already landed the
-                                    // frame's own selection in the
-                                    // click arm above, and opening
-                                    // #105 here would eject the
-                                    // user from the page pick (the
-                                    // version cards' dive guard in
-                                    // unit_version_history.rs, same
-                                    // PickState test).
-                                    if response.double_clicked()
-                                        && st.page_drag.is_none()
-                                        && !matches!(
-                                            self.pick,
-                                            Some(PickState::Bind { .. })
-                                        )
-                                    {
-                                        self.open_light(st, &shown.version, slot);
-                                    }
-                                    // Right-click language marking
-                                    // (user rulings 2026-12-01 and
-                                    // 2026-12-03): a
-                                    // secondary click on an
-                                    // unselected tile
-                                    // single-selects it first
-                                    // (Explorer discipline, same
-                                    // as the #30 wall); the menu
-                                    // marks the whole effective
-                                    // page selection — the full
-                                    // set relabels the shown
-                                    // VERSION, a subset
-                                    // migrates (run_detail_act
-                                    // decides by the pick's size).
-                                    if response.secondary_clicked()
-                                        && !unit_page_is_selected(st, slot)
-                                    {
-                                        unit_page_note_click(st, slot, false, false);
-                                        st.selected_page = Some(slot);
-                                        st.visual_sel =
-                                            Some(UnitVisualSel::Page(slot));
-                                        // Cross-face single
-                                        // activation (user ruling
-                                        // 2026-12-02): the
-                                        // converge is a plain
-                                        // single select (the note
-                                        // above cleared the set),
-                                        // so the version face's
-                                        // selection retires with
-                                        // it, and both seam pins
-                                        // retire with the click
-                                        // (seam/selection mutual
-                                        // exclusion).
+                                // While a page drag is armed the
+                                // release belongs to the drop, not
+                                // to the click (N4's rule).
+                                if response.clicked() && st.page_drag.is_none() {
+                                    let mods = ui.input(|i| i.modifiers);
+                                    unit_page_note_click(st, slot, mods.ctrl, mods.shift);
+                                    st.selected_page = Some(slot);
+                                    st.visual_sel = Some(UnitVisualSel::Page(slot));
+                                    // Cross-face single
+                                    // activation (user ruling
+                                    // 2026-12-02): a page-face
+                                    // selection that leaves no
+                                    // multi-selection standing
+                                    // (page_sel empty after the
+                                    // click) retires the
+                                    // version face's selection
+                                    // and both seam pins
+                                    // (seam/selection mutual
+                                    // exclusion: a card click
+                                    // releases the seams, the
+                                    // #30 discipline).
+                                    if st.page_sel.is_empty() {
                                         st.selected_version = None;
                                         st.selected_working_card = false;
                                         st.pinned_seam = None;
@@ -539,122 +431,165 @@ impl App {
                                         st.vh_pinned_seam = None;
                                         st.vh_seam_press = None;
                                     }
-                                    let mark_options = self.mark_lang_options();
-                                    let mark_targets =
-                                        unit_page_targets(st, page_count);
-                                    response.context_menu(|ui| {
-                                        // Cut / copy / delete
-                                        // (user supplement
-                                        // 2026-12-02): the
-                                        // bottom-bar page
-                                        // arms on the card
-                                        // menu — the acts
-                                        // run the very
-                                        // machines the bar
-                                        // buttons call, on
-                                        // the effective
-                                        // page selection.
-                                        if ui.button("剪切").clicked() {
-                                            acts.push(DetailAct::CutPages {
-                                                version_id: version_id.clone(),
-                                                slots: mark_targets.clone(),
-                                            });
-                                            ui.close();
-                                        }
-                                        if ui.button("复制").clicked() {
-                                            acts.push(DetailAct::CopyPages {
-                                                version_id: version_id.clone(),
-                                                slots: mark_targets.clone(),
-                                            });
-                                            ui.close();
-                                        }
-                                        if ui.button("删除").clicked() {
-                                            acts.push(DetailAct::DeletePages {
-                                                version_id: version_id.clone(),
-                                                slots: mark_targets.clone(),
-                                            });
-                                            ui.close();
-                                        }
-                                        ui.separator();
-                                        ui.menu_button("标记语言", |ui| {
-                                            ui.set_min_width(140.0);
-                                            for (code, label) in &mark_options {
-                                                // The highlight and
-                                                // the act's from-language
-                                                // read the SHOWN
-                                                // VERSION's own
-                                                // language (per-version
-                                                // model, user ruling
-                                                // 2026-12-03) — shown.lang
-                                                // already carries it,
-                                                // normalized to a code
-                                                // here; an unset
-                                                // language is Chinese
-                                                // by the standing
-                                                // default.
-                                                let shown_code = {
-                                                    let c = lang_code_of(&shown.lang);
-                                                    if c.is_empty() {
-                                                        "zh".to_string()
-                                                    } else {
-                                                        c
-                                                    }
-                                                };
-                                                let current = shown_code == *code;
-                                                if ui
-                                                    .add_enabled(
-                                                        !current,
-                                                        swap_lang_row(
-                                                            label.clone(),
-                                                            current,
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    let pages = shown
-                                                        .version
-                                                        .get("pages")
-                                                        .and_then(Value::as_array)
-                                                        .cloned()
-                                                        .unwrap_or_default();
-                                                    let page_ids: Vec<String> =
-                                                        mark_targets
-                                                            .iter()
-                                                            .filter_map(|&t| {
-                                                                pages
-                                                                    .get(t)
-                                                                    .map(|p| s(p, "id"))
-                                                            })
-                                                            .collect();
-                                                    let all_page_ids: Vec<String> =
-                                                        pages
-                                                            .iter()
-                                                            .map(|p| s(p, "id"))
-                                                            .collect();
-                                                    if !page_ids.is_empty() {
-                                                        acts.push(
-                                                            DetailAct::MarkLangPages {
-                                                                version_id: s(
-                                                                    &shown.version,
-                                                                    "id",
-                                                                ),
-                                                                rendition_id: shown
-                                                                    .rendition_id
-                                                                    .clone(),
-                                                                page_ids,
-                                                                all_page_ids,
-                                                                cur_lang: shown_code
-                                                                    .clone(),
-                                                                lang: code.clone(),
-                                                            },
-                                                        );
-                                                    }
-                                                    ui.close();
-                                                }
-                                            }
-                                        });
-                                    });
                                 }
+                                if response.double_clicked() && st.page_drag.is_none() {
+                                    self.open_light(st, &shown.version, slot);
+                                }
+                                // Right-click language marking
+                                // (user rulings 2026-12-01 and
+                                // 2026-12-03): a
+                                // secondary click on an
+                                // unselected tile
+                                // single-selects it first
+                                // (Explorer discipline, same
+                                // as the #30 wall); the menu
+                                // marks the whole effective
+                                // page selection — the full
+                                // set relabels the shown
+                                // VERSION, a subset
+                                // migrates (run_detail_act
+                                // decides by the pick's size).
+                                if response.secondary_clicked()
+                                    && !unit_page_is_selected(st, slot)
+                                {
+                                    unit_page_note_click(st, slot, false, false);
+                                    st.selected_page = Some(slot);
+                                    st.visual_sel =
+                                        Some(UnitVisualSel::Page(slot));
+                                    // Cross-face single
+                                    // activation (user ruling
+                                    // 2026-12-02): the
+                                    // converge is a plain
+                                    // single select (the note
+                                    // above cleared the set),
+                                    // so the version face's
+                                    // selection retires with
+                                    // it, and both seam pins
+                                    // retire with the click
+                                    // (seam/selection mutual
+                                    // exclusion).
+                                    st.selected_version = None;
+                                    st.selected_working_card = false;
+                                    st.pinned_seam = None;
+                                    st.seam_press = None;
+                                    st.vh_pinned_seam = None;
+                                    st.vh_seam_press = None;
+                                }
+                                let mark_options = self.mark_lang_options();
+                                let mark_targets =
+                                    unit_page_targets(st, page_count);
+                                response.context_menu(|ui| {
+                                    // Cut / copy / delete
+                                    // (user supplement
+                                    // 2026-12-02): the
+                                    // bottom-bar page
+                                    // arms on the card
+                                    // menu — the acts
+                                    // run the very
+                                    // machines the bar
+                                    // buttons call, on
+                                    // the effective
+                                    // page selection.
+                                    if ui.button("剪切").clicked() {
+                                        acts.push(DetailAct::CutPages {
+                                            version_id: version_id.clone(),
+                                            slots: mark_targets.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("复制").clicked() {
+                                        acts.push(DetailAct::CopyPages {
+                                            version_id: version_id.clone(),
+                                            slots: mark_targets.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("删除").clicked() {
+                                        acts.push(DetailAct::DeletePages {
+                                            version_id: version_id.clone(),
+                                            slots: mark_targets.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    ui.menu_button("标记语言", |ui| {
+                                        ui.set_min_width(140.0);
+                                        for (code, label) in &mark_options {
+                                            // The highlight and
+                                            // the act's from-language
+                                            // read the SHOWN
+                                            // VERSION's own
+                                            // language (per-version
+                                            // model, user ruling
+                                            // 2026-12-03) — shown.lang
+                                            // already carries it,
+                                            // normalized to a code
+                                            // here; an unset
+                                            // language is Chinese
+                                            // by the standing
+                                            // default.
+                                            let shown_code = {
+                                                let c = lang_code_of(&shown.lang);
+                                                if c.is_empty() {
+                                                    "zh".to_string()
+                                                } else {
+                                                    c
+                                                }
+                                            };
+                                            let current = shown_code == *code;
+                                            if ui
+                                                .add_enabled(
+                                                    !current,
+                                                    swap_lang_row(
+                                                        label.clone(),
+                                                        current,
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                let pages = shown
+                                                    .version
+                                                    .get("pages")
+                                                    .and_then(Value::as_array)
+                                                    .cloned()
+                                                    .unwrap_or_default();
+                                                let page_ids: Vec<String> =
+                                                    mark_targets
+                                                        .iter()
+                                                        .filter_map(|&t| {
+                                                            pages
+                                                                .get(t)
+                                                                .map(|p| s(p, "id"))
+                                                        })
+                                                        .collect();
+                                                let all_page_ids: Vec<String> =
+                                                    pages
+                                                        .iter()
+                                                        .map(|p| s(p, "id"))
+                                                        .collect();
+                                                if !page_ids.is_empty() {
+                                                    acts.push(
+                                                        DetailAct::MarkLangPages {
+                                                            version_id: s(
+                                                                &shown.version,
+                                                                "id",
+                                                            ),
+                                                            rendition_id: shown
+                                                                .rendition_id
+                                                                .clone(),
+                                                            page_ids,
+                                                            all_page_ids,
+                                                            cur_lang: shown_code
+                                                                .clone(),
+                                                            lang: code.clone(),
+                                                        },
+                                                    );
+                                                }
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
                                 // .tb: 8 top / 10 sides / 10 bottom.
                                 // Wrap chips cleanly within inner_w - 20.
                                 let tb_w = (inner_w - 20.0).max(20.0);
@@ -722,7 +657,7 @@ impl App {
                                                 CHIP_GRAY_BG,
                                             );
                                             let mut bound_here = bound_langs_of(
-                                                &st.bindings,
+                                                &[],
                                                 &st.detail,
                                                 &self.units,
                                                 &version_id,
@@ -740,16 +675,6 @@ impl App {
                                                     CHIP_GRAY_BG,
                                                 );
                                             }
-                                            self.bind_bar_ui(
-                                                ui,
-                                                st,
-                                                shown,
-                                                slot,
-                                                &targets,
-                                                &lang_codes,
-                                                acts,
-                                                picking,
-                                            );
                                         });
                                         let desc = page_desc(&shown.version, slot);
                                         if !desc.is_empty() {
@@ -1108,10 +1033,6 @@ impl App {
                                     // armed).
                                     st.vh_pinned_seam = None;
                                     st.vh_seam_press = None;
-                                    // The panel addresses pages of
-                                    // the pre-reorder sequence; it
-                                    // closes with the drop.
-                                    st.bind_panel = None;
                                     acts.push(DetailAct::ReorderPages {
                                         version_id: version_id.clone(),
                                         page_ids,
@@ -1137,285 +1058,113 @@ impl App {
         // esc_interaction_active) — deliberately NOT gated by
         // `draggable`, whose Esc above only serves the drag;
         // an arming page drag retires the pin too, the drag's
-        // own seam taking over the gesture. While a bind pick
-        // runs, the wall's clicks belong to the pick, so the
-        // seam stands down with it.
-        if !picking {
-            if let Some(seat) = st.pinned_seam {
-                if seat > page_count {
-                    st.pinned_seam = None;
-                }
-            }
-            if ui.ctx().memory(|m| m.focused().is_none())
-                && ui.input(|i| i.key_pressed(egui::Key::Escape))
-            {
+        // own seam taking over the gesture.
+        if let Some(seat) = st.pinned_seam {
+            if seat > page_count {
                 st.pinned_seam = None;
-                st.seam_press = None;
-            }
-            if st.page_drag.is_some() {
-                st.pinned_seam = None;
-                st.seam_press = None;
-            }
-            let mut bands: Vec<(egui::Rect, usize)> = Vec::new();
-            for (slot, r) in &cell_rects {
-                bands.push((
-                    egui::Rect::from_min_max(
-                        egui::pos2(r.left() - 12.0, r.top()),
-                        egui::pos2(r.left(), r.bottom()),
-                    ),
-                    *slot,
-                ));
-            }
-            if let Some((_, r)) = cell_rects.last() {
-                bands.push((
-                    egui::Rect::from_min_max(
-                        egui::pos2(r.right(), r.top()),
-                        egui::pos2(r.right() + 12.0, r.bottom()),
-                    ),
-                    page_count,
-                ));
-            }
-            let seam_at = |p: egui::Pos2| {
-                bands
-                    .iter()
-                    .find(|(r, _)| r.contains(p))
-                    .map(|(_, seat)| *seat)
-            };
-            let paint_seat = |ui: &egui::Ui, seat: usize, stroke: egui::Stroke| {
-                let painter = ui.painter();
-                if let Some((_, r)) = cell_rects.get(seat) {
-                    let x = r.left() - 6.0;
-                    painter.line_segment(
-                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                        stroke,
-                    );
-                } else if let Some((_, r)) = cell_rects.last() {
-                    let x = r.right() + 6.0;
-                    painter.line_segment(
-                        [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
-                        stroke,
-                    );
-                }
-            };
-            let pointer = ui.input(|i| i.pointer.interact_pos());
-            if ui.input(|i| i.pointer.primary_pressed()) {
-                st.seam_press =
-                    pointer.and_then(|p| seam_at(p).map(|seat| (p, seat)));
-            }
-            if ui.input(|i| i.pointer.primary_released()) {
-                if let Some((origin, seat)) = st.seam_press.take() {
-                    let still = pointer.is_some_and(|p| {
-                        p.distance(origin) <= BLANK_CLICK_TRAVEL
-                            && seam_at(p) == Some(seat)
-                    });
-                    if still {
-                        st.pinned_seam = Some(seat);
-                        // One paste pin per detail page
-                        // (2026-12-02): this pin releases the
-                        // version wall's seam pin.
-                        st.vh_pinned_seam = None;
-                        st.vh_seam_press = None;
-                        // Cross-face single activation (user
-                        // ruling 2026-12-02): the pin is a
-                        // page-face activation — it also
-                        // retires the version face's
-                        // selection AND the page face's
-                        // own selection (seam/selection
-                        // mutual exclusion: a pin clears
-                        // every selection), unless a page
-                        // multi-selection stands (exempt).
-                        if st.page_sel.is_empty() {
-                            st.selected_version = None;
-                            st.selected_working_card = false;
-                            st.selected_page = None;
-                            st.page_anchor = None;
-                        }
-                    }
-                }
-            }
-            if let Some(p) = pointer {
-                if let Some(seat) = seam_at(p) {
-                    if st.pinned_seam != Some(seat) {
-                        paint_seat(
-                            ui,
-                            seat,
-                            egui::Stroke::new(2.0, palette_color(TEXT_WEAK)),
-                        );
-                    }
-                }
-            }
-            if let Some(seat) = st.pinned_seam {
-                paint_seat(ui, seat, egui::Stroke::new(2.5, ACCENT));
             }
         }
-        // The bind panel renders directly after the wall
-        // (prototype @2603 concatenation order) — also while a
-        // pick is running (SPEC §4: picking never hides it).
-        if st.bind_panel.is_some() {
-            self.unit_bind_panel_ui(ui, st, shown, &targets, &lang_codes, acts);
+        if ui.ctx().memory(|m| m.focused().is_none())
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            st.pinned_seam = None;
+            st.seam_press = None;
+        }
+        if st.page_drag.is_some() {
+            st.pinned_seam = None;
+            st.seam_press = None;
+        }
+        let mut bands: Vec<(egui::Rect, usize)> = Vec::new();
+        for (slot, r) in &cell_rects {
+            bands.push((
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() - 12.0, r.top()),
+                    egui::pos2(r.left(), r.bottom()),
+                ),
+                *slot,
+            ));
+        }
+        if let Some((_, r)) = cell_rects.last() {
+            bands.push((
+                egui::Rect::from_min_max(
+                    egui::pos2(r.right(), r.top()),
+                    egui::pos2(r.right() + 12.0, r.bottom()),
+                ),
+                page_count,
+            ));
+        }
+        let seam_at = |p: egui::Pos2| {
+            bands
+                .iter()
+                .find(|(r, _)| r.contains(p))
+                .map(|(_, seat)| *seat)
+        };
+        let paint_seat = |ui: &egui::Ui, seat: usize, stroke: egui::Stroke| {
+            let painter = ui.painter();
+            if let Some((_, r)) = cell_rects.get(seat) {
+                let x = r.left() - 6.0;
+                painter.line_segment(
+                    [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                    stroke,
+                );
+            } else if let Some((_, r)) = cell_rects.last() {
+                let x = r.right() + 6.0;
+                painter.line_segment(
+                    [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                    stroke,
+                );
+            }
+        };
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            st.seam_press =
+                pointer.and_then(|p| seam_at(p).map(|seat| (p, seat)));
+        }
+        if ui.input(|i| i.pointer.primary_released()) {
+            if let Some((origin, seat)) = st.seam_press.take() {
+                let still = pointer.is_some_and(|p| {
+                    p.distance(origin) <= BLANK_CLICK_TRAVEL
+                        && seam_at(p) == Some(seat)
+                });
+                if still {
+                    st.pinned_seam = Some(seat);
+                    // One paste pin per detail page
+                    // (2026-12-02): this pin releases the
+                    // version wall's seam pin.
+                    st.vh_pinned_seam = None;
+                    st.vh_seam_press = None;
+                    // Cross-face single activation (user
+                    // ruling 2026-12-02): the pin is a
+                    // page-face activation — it also
+                    // retires the version face's
+                    // selection AND the page face's
+                    // own selection (seam/selection
+                    // mutual exclusion: a pin clears
+                    // every selection), unless a page
+                    // multi-selection stands (exempt).
+                    if st.page_sel.is_empty() {
+                        st.selected_version = None;
+                        st.selected_working_card = false;
+                        st.selected_page = None;
+                        st.page_anchor = None;
+                    }
+                }
+            }
+        }
+        if let Some(p) = pointer {
+            if let Some(seat) = seam_at(p) {
+                if st.pinned_seam != Some(seat) {
+                    paint_seat(
+                        ui,
+                        seat,
+                        egui::Stroke::new(2.0, palette_color(TEXT_WEAK)),
+                    );
+                }
+            }
+        }
+        if let Some(seat) = st.pinned_seam {
+            paint_seat(ui, seat, egui::Stroke::new(2.5, ACCENT));
         }
     }
 
-    /// The per-page bind bar (SPEC §4, bindBarHtml @2744):
-    /// after the two user rulings of 2026-12-03 below, the
-    /// only chips left on it are the Missing ones, in the
-    /// .lang-chip form enlarged for the thumb bar
-    /// (min-width 32, height 24). (The .bind-open panel-open
-    /// pill that followed the chips was removed by user
-    /// ruling 2026-12-03; the panel stays reachable through
-    /// other entries.)
-    /// The chip set was the full content-language set until
-    /// the first ruling of 2026-12-03 took the unbound
-    /// languages off the card, leaving Bound and Missing.
-    /// The second ruling of 2026-12-03 took the Bound chips
-    /// off too: as pure display they repeated the tag row's
-    /// bound-language labels (bound_langs_of already lists
-    /// every language bound to this page), so a bound
-    /// language showed its name twice on one card, and the
-    /// chip's click-to-unbind was ruled useless — unbinding
-    /// lives in the bind panel and #105. A Missing mark is
-    /// the one binding state the tag row does NOT show
-    /// (bound_langs_of skips kind="missing" rows), so the
-    /// Missing chips stay, with their click-to-unmark below
-    /// untouched. The Bound arms stand in the colour /
-    /// tooltip / click matches below but no longer have a
-    /// chip to be rendered or clicked from this bar.
-    /// While a pick runs the bar renders but is inert.
-    #[allow(clippy::too_many_arguments)]
-    fn bind_bar_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        st: &mut UnitState,
-        shown: &UnitVersion,
-        slot: usize,
-        targets: &[UnitVersion],
-        lang_codes: &[String],
-        acts: &mut Vec<DetailAct>,
-        picking: bool,
-    ) {
-        let version_id = s(&shown.version, "id");
-        for lang in lang_codes {
-            let target = targets.iter().find(|t| &t.lang == lang);
-            let state = target.map(|t| {
-                page_bind_state(&st.bindings, &version_id, slot, &s(&t.version, "id"))
-            });
-            // Only a Missing mark keeps a chip on this bar
-            // (user rulings 2026-12-03: the unbound language
-            // buttons left the card — the full bindable set
-            // lives in the bind panel alone — and the Bound
-            // chips left too, repeating the tag row's
-            // bound-language labels with a click-to-unbind
-            // the user ruled useless). A missing-translation
-            // mark is a kind="missing" binding row, read by
-            // the same page_bind_state; it is the one
-            // binding state the tag row never shows, so its
-            // chip stays, with its toggle click below
-            // untouched. Bound, Unbound and no-version
-            // languages render nothing here.
-            if !matches!(&state, Some(PageBindState::Missing(_))) {
-                continue;
-            }
-            // Chip form follows the #30 chip() spec
-            // (tag-style alignment 2026-12-03): no stroke
-            // on any state — the Missing state's orange
-            // pair carries the state on its own. (The
-            // Bound arm of the colour match below is
-            // unreachable since the 2026-12-03 ruling
-            // took the Bound chips off this bar; it
-            // stands with the other Bound arms.)
-            let (fill, stroke, fg) = match &state {
-                Some(PageBindState::Bound(_)) => {
-                    (ACCENT, egui::Stroke::NONE, egui::Color32::WHITE)
-                }
-                Some(PageBindState::Missing(_)) => (
-                    CHIP_ORANGE_BG,
-                    egui::Stroke::NONE,
-                    palette_color(CHIP_ORANGE_FG),
-                ),
-                _ => (
-                    palette_color(CHIP_GRAY_BG),
-                    egui::Stroke::NONE,
-                    palette_color(TEXT_WEAK),
-                ),
-            };
-            let tip = match &state {
-                Some(PageBindState::Bound(b)) => craft_i18n::fmt(
-                    tr("{lang} · 已绑定 ↔ 第 {page} 页（点击解绑）"),
-                    &[
-                        ("lang", &lang_display_name(lang)),
-                        ("page", &(i(b, "to_slot") + 1).to_string()),
-                    ],
-                ),
-                Some(PageBindState::Missing(_)) => craft_i18n::fmt(
-                    tr("{lang} · 已标缺译（点击取消）"),
-                    &[("lang", &lang_display_name(lang))],
-                ),
-                _ => craft_i18n::fmt(
-                    tr("{lang} · 未绑定（点击绑定到第 {page} 页）"),
-                    &[
-                        ("lang", &lang_display_name(lang)),
-                        ("page", &(slot + 1).to_string()),
-                    ],
-                ),
-            };
-            // 11px text, radius 4, 20px floor: the #30
-            // chip() geometry on a Button body (tag-style
-            // alignment 2026-12-03). The strong face and
-            // the 32px min width stay — they are the
-            // button's own affordance, not the chip spec.
-            let chip = egui::Button::new(
-                egui::RichText::new(self.lang_list_name(lang)).size(11.0).strong().color(fg),
-            )
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(4)
-            .min_size(egui::vec2(32.0, 20.0));
-            if ui.add(chip).on_hover_text(tip).clicked() && !picking {
-                match (target, state) {
-                    // Unreachable from this bar since the
-                    // 2026-12-03 ruling (Bound chips no
-                    // longer render here); unbinding is
-                    // done in the bind panel and #105.
-                    (Some(_), Some(PageBindState::Bound(b))) => {
-                        acts.push(DetailAct::Unbind {
-                            binding_id: s(&b, "id"),
-                            ok_msg: format!(
-                                "已解绑：第 {} 页 · {}",
-                                slot + 1,
-                                lang_display_name(lang)
-                            ),
-                        });
-                    }
-                    (Some(_), Some(PageBindState::Missing(b))) => {
-                        acts.push(DetailAct::Unbind {
-                            binding_id: s(&b, "id"),
-                            ok_msg: format!("已取消缺译标记（第 {} 页）。", slot + 1),
-                        });
-                    }
-                    (Some(t), _) if slot < i(&t.version, "page_count").max(0) as usize => {
-                        acts.push(DetailAct::Bind(PageBindingRequest {
-                            unit_id: st.unit_id.clone(),
-                            from_version_id: version_id.clone(),
-                            from_slot: slot as i64,
-                            to_version_id: s(&t.version, "id"),
-                            to_slot: slot as i64,
-                        }));
-                    }
-                    _ => {
-                        st.bind_panel = Some(BindPanelState {
-                            page: slot,
-                            lang: lang.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        // The .bind-open pill that used to sit here was
-        // removed by user ruling 2026-12-03 (the 「绑定」
-        // button leaves the page thumbnail cards). The bind
-        // panel itself is untouched and stays reachable
-        // through the chip-click fallback above and the
-        // other entries (e.g. #105).
-    }
 }
-

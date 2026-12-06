@@ -11,9 +11,7 @@ mod chrome_icons;
 mod clipboard;
 mod community;
 mod content;
-mod content_bind;
 mod content_detail;
-mod content_drawer;
 mod unit_create;
 mod unit_header;
 mod unit_notes;
@@ -71,6 +69,7 @@ mod toolbar;
 mod translate_service;
 mod trash;
 mod update_check;
+mod version_labels;
 mod view_slots;
 mod widgets;
 mod workspace_controls;
@@ -109,15 +108,9 @@ use share_dialogs::{
 use cards::*;
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
-use content_bind::{
-    binding_group_lang, binding_targets, bound_langs_of, exact_binding, is_cross_binding,
-    occupied_binding, sort_langs_by_priority,
-    page_bind_state, version_owner, BindPanelState, CrossBindingRequest, CrossTarget,
-    PageBindState, PageBindingRequest,
-};
-use content_drawer::{
-    bind_pick_page_state, BindDrawerState, BindPickPageState, CrossActs, CrossCardHit,
-    DrawerActions, DrawerPageRef,
+use version_labels::{
+    binding_targets, bound_langs_of, cross_bound_lang_codes, is_cross_binding,
+    sort_langs_by_priority, version_owner,
 };
 use content_detail::{
     display_versions, latest_version, rendition_rows, resolve_unit_bar_version, unit_shown_lang,
@@ -139,7 +132,7 @@ use unit_text::{
     desc_line, lang_code_of, lang_display_name, page_desc, page_id_at, page_note, page_title,
     resolve_priority_lang,
 };
-use content_light::{light_pages_of, BindCardHit, LightCtx, LightPage, LightState};
+use content_light::{light_pages_of, LightCtx, LightPage, LightState};
 use deck_bar::*;
 use drag::*;
 use ext_open::*;
@@ -419,7 +412,6 @@ enum ConfirmAction {
     /// deck frame, discarding the working order (the pinned
     /// order and the item itself are never touched).
     DiscardDeckReorder,
-    MovePageBinding(PageBindingRequest),
     /// Transplant T1: the in-process PDF export hit TextLoss and
     /// the user accepted the raster-only retry (no text layer).
     /// Carries the deck bytes as assembled when the warning was
@@ -576,7 +568,6 @@ struct App {
     /// layer pointer beside the legacy home, and the root is
     /// adopted at the next launch.
     data_root_input: String,
-    pick: Option<PickState>,
     /// Cross-page deep-jump source (nav ruler 3): set when Home
     /// opens a detail on another page; that page's root then shows
     /// a back row returning here. Manual tab/menu switches clear it.
@@ -664,17 +655,6 @@ struct App {
     /// The content-wall card currently being pressed (long-press
     /// card drag gate); see CardPress.
     card_press: Option<CardPress>,
-    /// The #105 cross-source page picker's state (language
-    /// modules phase 2, plan A + the drag design's docked
-    /// drawer): anchored to one stage page, rendered in place
-    /// of the light sidebar's bind face. None while closed.
-    bind_drawer: Option<BindDrawerState>,
-    /// Read-side resolution cache for cross-unit binding rows
-    /// (content_drawer::App::resolve_cross_target), keyed by
-    /// the viewing page's anchor + binding id + target page
-    /// id — a page turn keys a fresh resolution, so a target
-    /// rendition's newer version is picked up on the turn.
-    cross_cache: std::collections::HashMap<String, CrossTarget>,
     /// Folder sync dialog (user ruling 2026-11-25): open flag,
     /// the server folder list fetched when the dialog opened,
     /// and the ids the user has ticked for pulling down. Sync is
@@ -1438,7 +1418,6 @@ impl App {
             data_root_input: custom_data_root()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            pick: None,
             deep_source: None,
             folder_edit: None,
             folder_edit_focus: false,
@@ -1461,8 +1440,6 @@ impl App {
             light_note_h: load_light_note_h(),
             light_note_closed: load_light_note_closed(),
             card_press: None,
-            bind_drawer: None,
-            cross_cache: std::collections::HashMap::new(),
             folder_sync_open: false,
             folder_sync_list: vec![],
             folder_sync_checked: std::collections::HashSet::new(),
@@ -2893,21 +2870,11 @@ impl App {
                         self.overlays.last(),
                         Some(Overlay::Light(l)) if l.note_edit.is_some()
                     );
-                    // An armed rail drag takes the Esc next
-                    // (drag-bind design §3.2): it cancels the
-                    // drag and the press is consumed here, so
-                    // one Esc never both cancels a drag AND
-                    // closes the light under it. The add-language
-                    // panel ranks below the drag (the two never
-                    // coexist — a press cannot start inside the
-                    // panel) and above the close.
-                    let dragging = matches!(
-                        self.overlays.last(),
-                        Some(Overlay::Light(l)) if l
-                            .rail_press
-                            .as_ref()
-                            .is_some_and(|p| p.gate.armed)
-                    );
+                    // The add-language panel ranks above the
+                    // close. (An armed rail drag took the Esc
+                    // between the edit and the panel until the
+                    // rail drag retired with the binding
+                    // model, line R1.)
                     let lang_menu = matches!(
                         self.overlays.last(),
                         Some(Overlay::Light(l)) if l.lang_menu_open
@@ -2916,10 +2883,6 @@ impl App {
                         if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
                             l.note_edit = None;
                             l.note_edit_focus = false;
-                        }
-                    } else if dragging {
-                        if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
-                            l.rail_press = None;
                         }
                     } else if lang_menu {
                         if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
@@ -3352,7 +3315,6 @@ impl App {
                     // before popping.
                     self.back_from_showroom_detail();
                 }
-                ConfirmAction::MovePageBinding(req) => self.apply_page_binding(req),
                 ConfirmAction::PdfRasterFallback { deck, form, page, stem } => {
                     // Audit2 E-L5: raster-export the deck bytes
                     // captured when the TextLoss warning was raised.

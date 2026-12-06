@@ -2061,10 +2061,6 @@ impl App {
                 1 => "minor",
                 _ => "patch",
             };
-            let bindings = match self.content.stack.top() {
-                ContentFrame::Unit(st) if st.unit_id == state.unit_id => st.bindings.clone(),
-                _ => Vec::new(),
-            };
             let note = state.note.trim().to_string();
             let act = match state.kind {
                 DraftPublishKind::Working {
@@ -2090,7 +2086,7 @@ impl App {
                     bump: bump.to_string(),
                 },
             };
-            self.run_detail_act(&state.unit_id, &bindings, act);
+            self.run_detail_act(&state.unit_id, act);
             return None;
         }
         if !open || close {

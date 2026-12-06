@@ -450,14 +450,12 @@ impl App {
         slot: usize,
         target_version_id: &str,
     ) {
-        // Language split (user ruling 2026-12-02): a page
-        // dropped on a version of ANOTHER language does not
-        // move — it binds to that version's pages, paired by
-        // sequence order (its own ordinal, clamped to the
-        // target's last page), and stays in its own version.
+        // Cross-language drops (the 2026-12-02 language
+        // split) used to bind instead of moving; the
+        // page-binding model retired wholesale (D2, line
+        // R1), so a cross-language drop is refused outright.
         // An unresolved language on either side refuses the
-        // whole gesture (user ruling 2026-12-03 18:51,
-        // aligning this path with the version-card drop):
+        // whole gesture too (user ruling 2026-12-03 18:51):
         // a page whose language cannot be confirmed never
         // silently degrades into the plain move below.
         let Some(detail) = self.unit_detail_snapshot(unit_id) else {
@@ -472,68 +470,8 @@ impl App {
             return;
         };
         if src_lang != dst_lang {
-                    let anchor_ids =
-                        detail_version_page_ids(&detail, target_version_id)
-                            .unwrap_or_default();
-                    if anchor_ids.is_empty() {
-                        self.say(tr("绑定失败：目标版本没有页面可配对（源页未动）"));
-                        return;
-                    }
-                    // 卷入即转正 (user ruling 2026-12-03):
-                    // the binding names both versions, so a
-                    // working draft on either side takes its
-                    // number first, in place, before the
-                    // binding lands — through the matched
-                    // channel (binding same-number, user
-                    // ruling 2026-12-03), so the pair shares
-                    // one number. A failed formalization
-                    // stops the gesture with its own toast.
-                    let Some(src_num) = self.formalize_bind_version(
-                        unit_id,
-                        src_version_id,
-                        Some((unit_id, target_version_id)),
-                        None,
-                    ) else {
-                        return;
-                    };
-                    let ov = (!src_num.is_empty()).then_some(src_num.as_str());
-                    if self
-                        .formalize_bind_version(
-                            unit_id,
-                            target_version_id,
-                            Some((unit_id, src_version_id)),
-                            ov,
-                        )
-                        .is_none()
-                    {
-                        return;
-                    }
-                    let anchor_slot = slot.min(anchor_ids.len() - 1);
-                    let (landed, added) = self.bind_split_batch(
-                        unit_id,
-                        target_version_id,
-                        anchor_ids.len(),
-                        anchor_slot,
-                        unit_id,
-                        src_version_id,
-                        &[(page_id.to_string(), slot as i64)],
-                    );
-                    if landed == 0 {
-                        self.say(tr("绑定失败：绑定未能写入（源页未动）"));
-                        return;
-                    }
-                    self.push_bind_split_undo(unit_id, added);
-                    self.reload_unit_detail(unit_id);
-                    self.changed(Change::Units);
-                    self.say(craft_i18n::fmt(
-                        tr("已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（语言不同，未并入页面）"),
-                        &[
-                            ("from", &(anchor_slot + 1).to_string()),
-                            ("lang", &lang_display_name(&src_lang)),
-                            ("to", &(slot + 1).to_string()),
-                        ],
-                    ));
-                    return;
+            self.say(tr("语言不同：页面绑定已退役，不能把页面移入另一语言的版本（源页未动）"));
+            return;
         }
         let page_ids = [page_id.to_string()];
         let eff_src = match self.move_editable_endpoint(src_version_id) {
@@ -646,14 +584,13 @@ impl App {
         rendition_id: &str,
         seat: usize,
     ) {
-        // Language split (user ruling 2026-12-02): a page
-        // dropped on a seam of ANOTHER language's line does
-        // not birth a version there — it binds to the seam
-        // base version's pages instead, paired by sequence
-        // order, and stays in its own version. An
-        // unresolved language on either side refuses the
-        // whole gesture (user ruling 2026-12-03 18:51,
-        // aligning this path with the version-card drop):
+        // Cross-language drops (the 2026-12-02 language
+        // split) used to bind to the seam base version's
+        // pages instead of birthing a version there; the
+        // page-binding model retired wholesale (D2, line
+        // R1), so a cross-language drop is refused outright.
+        // An unresolved language on either side refuses the
+        // whole gesture too (user ruling 2026-12-03 18:51):
         // a page whose language cannot be confirmed never
         // silently degrades into the birth + move below.
         let Some(detail) = self.unit_detail_snapshot(unit_id) else {
@@ -679,67 +616,8 @@ impl App {
             return;
         };
         if src_lang != line_lang {
-                    let anchor = seam_anchor_version(&detail, rendition_id, seat);
-                    let Some((anchor_vid, anchor_ids)) = anchor else {
-                        self.say(tr("绑定失败：目标版本线没有页面可配对（源页未动）"));
-                        return;
-                    };
-                    if anchor_ids.is_empty() {
-                        self.say(tr("绑定失败：目标版本没有页面可配对（源页未动）"));
-                        return;
-                    }
-                    // 卷入即转正 (user ruling 2026-12-03):
-                    // the seam bind names the source version
-                    // and the anchor — a working draft on
-                    // either side takes its number first,
-                    // through the matched channel (binding
-                    // same-number, user ruling 2026-12-03).
-                    let Some(src_num) = self.formalize_bind_version(
-                        unit_id,
-                        src_version_id,
-                        Some((unit_id, anchor_vid.as_str())),
-                        None,
-                    ) else {
-                        return;
-                    };
-                    let ov = (!src_num.is_empty()).then_some(src_num.as_str());
-                    if self
-                        .formalize_bind_version(
-                            unit_id,
-                            &anchor_vid,
-                            Some((unit_id, src_version_id)),
-                            ov,
-                        )
-                        .is_none()
-                    {
-                        return;
-                    }
-                    let anchor_slot = slot.min(anchor_ids.len() - 1);
-                    let (landed, added) = self.bind_split_batch(
-                        unit_id,
-                        &anchor_vid,
-                        anchor_ids.len(),
-                        anchor_slot,
-                        unit_id,
-                        src_version_id,
-                        &[(page_id.to_string(), slot as i64)],
-                    );
-                    if landed == 0 {
-                        self.say(tr("绑定失败：绑定未能写入（源页未动）"));
-                        return;
-                    }
-                    self.push_bind_split_undo(unit_id, added);
-                    self.reload_unit_detail(unit_id);
-                    self.changed(Change::Units);
-                    self.say(craft_i18n::fmt(
-                        tr("已绑定：第 {from} 页 · {lang} ↔ 第 {to} 页（语言不同，未并入页面）"),
-                        &[
-                            ("from", &(anchor_slot + 1).to_string()),
-                            ("lang", &lang_display_name(&src_lang)),
-                            ("to", &(slot + 1).to_string()),
-                        ],
-                    ));
-                    return;
+            self.say(tr("语言不同：页面绑定已退役，不能把页面移入另一语言的版本线（源页未动）"));
+            return;
         }
         let page_ids = [page_id.to_string()];
         let eff_src = match self.move_editable_endpoint(src_version_id) {

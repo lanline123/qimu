@@ -665,10 +665,6 @@ impl App {
             paste_log("paste_key", "pressed; guard follow-up prompt open -> swallowed");
             return;
         }
-        if self.pick.is_some() {
-            paste_log("paste_key", "pressed; guard pick in flight -> swallowed");
-            return;
-        }
         // Canonical #31 face (line W): paste lands through
         // the unified page-reference service on the face's
         // shown group (spec §5) — the fragment paste below
@@ -745,9 +741,6 @@ impl App {
             return;
         }
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
-            return;
-        }
-        if self.pick.is_some() {
             return;
         }
         // Canonical #31 face (line W): the chord registers
@@ -846,9 +839,6 @@ impl App {
         if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
-        if self.pick.is_some() {
-            return;
-        }
         // Canonical #31 face (line W): see cut_key — the
         // chord registers the click-ordered page selection
         // in the app clipboard as a copy (spec §4).
@@ -901,28 +891,9 @@ impl App {
         if self.card_press.is_some() || self.folder_press.is_some() {
             return true;
         }
-        // The #105 bind session (user ruling 2026-12-03):
-        // Esc is the session's own — it steps back a dive
-        // level or cancels back to the light — consumed by
-        // the hosting face in its own render pass (the wall
-        // and the unit detail), so the app-level back key
-        // stands down while the session is live.
-        if matches!(self.pick, Some(PickState::Bind { .. })) {
-            return true;
-        }
-        // The #105 bind drawer (phase 2): while it matches the
-        // open light's page, Esc belongs to it — an armed or
-        // pending drag cancels, a bare drawer closes — and
-        // must not fall through to closing the light itself
-        // (the drawer face settles the key in its own pass).
-        if let Some(drawer) = &self.bind_drawer {
-            if self.overlays.iter().any(|o| match o {
-                Overlay::Light(l) => drawer.matches(l),
-                _ => false,
-            }) {
-                return true;
-            }
-        }
+        // (The #105 bind session and bind drawer owned Esc
+        // here too until both retired with the binding
+        // model, line R1.)
         if let ContentFrame::Unit(st) = self.content.stack.top() {
             if st.page_press.is_some()
                 || st.page_drag.is_some()

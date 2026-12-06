@@ -202,13 +202,9 @@ pub(super) enum RemoteKind {
     /// #31 open: the unit detail GET (content.rs
     /// `open_unit_detail_with_stack`): res_key = unit id.
     UnitOpenDetail,
-    /// #31 open: the page-bindings GET riding the same open.
-    UnitOpenBindings,
     /// #31 reload: the unit detail GET (content.rs
     /// `reload_unit_detail`): res_key = unit id.
     UnitReloadDetail,
-    /// #31 reload: the page-bindings GET riding the reload.
-    UnitReloadBindings,
     /// #20.1.1 open: the index detail GET (index/detail.rs
     /// `open_index_detail_as`): res_key = index id.
     IndexOpenDetail,
@@ -2085,12 +2081,8 @@ impl App {
             // generation check above is the cross-session line,
             // the surface check is the cross-page one.
             RemoteKind::Attachments => self.on_attachments_landed(ev),
-            RemoteKind::UnitOpenDetail | RemoteKind::UnitOpenBindings => {
-                self.on_unit_open_landed(ev)
-            }
-            RemoteKind::UnitReloadDetail | RemoteKind::UnitReloadBindings => {
-                self.on_unit_reload_landed(ev)
-            }
+            RemoteKind::UnitOpenDetail => self.on_unit_open_landed(ev),
+            RemoteKind::UnitReloadDetail => self.on_unit_reload_landed(ev),
             RemoteKind::IndexOpenDetail
             | RemoteKind::IndexLoadDetail
             | RemoteKind::IndexBranchDetail

@@ -246,7 +246,7 @@ impl App {
     /// The unit detail payload for an export resolution: the
     /// open #31 frame's own payload when it is this unit's
     /// frame (no round-trip), else a direct read —
-    /// light_bind_data's channel.
+    /// light_target_data's channel.
     fn unit_detail_for_export(&mut self, unit_id: &str) -> Option<Value> {
         if self.page == Page::Content {
             if let ContentFrame::Unit(st) = self.content.stack.top() {

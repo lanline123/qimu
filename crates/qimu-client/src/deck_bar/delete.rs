@@ -432,7 +432,6 @@ impl App {
                             st.selected_version = None;
                             st.selected_working_card = false;
                             st.selected_page = None;
-                            st.bind_panel = None;
                         }
                     }
                 }

@@ -12,27 +12,13 @@ use super::*;
 /// so every store-touching follow-up is collected and executed
 /// after the section has been drawn.
 pub(crate) enum DetailAct {
-    Bind(PageBindingRequest),
-    Unbind {
-        binding_id: String,
-        ok_msg: String,
-    },
-    MarkMissing {
-        from_version_id: String,
-        from_slot: i64,
-        to_version_id: String,
-    },
-    /// Version-set bind: the target version joins the shown
-    /// (anchor) version's set whole, by number.
-    BindVersionSet {
-        target_version_id: String,
-        anchor_version_id: String,
-    },
-    /// Version-set unbind: the target version leaves its set
-    /// by taking a fresh module-unique number.
-    UnbindVersionSet {
-        target_version_id: String,
-    },
+    // (The Bind / Unbind / MarkMissing page-binding acts and
+    // the BindVersionSet / UnbindVersionSet panel acts
+    // retired with the page-binding model, line R1 — their
+    // only producers were the deleted binding panel and
+    // bind drawer. Version-set membership itself survives
+    // through the #105 light rail and the bind/unbind
+    // routes.)
     /// A numbered draft's publish (its card's inline input).
     PublishDraft {
         version_id: String,

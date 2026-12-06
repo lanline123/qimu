@@ -69,50 +69,6 @@ impl App {
             Some((st.unit_id.clone(), rid, seat))
         })();
         if let Some((unit_id, rid, seat)) = vh_seam {
-            // Copy language split (user ruling 2026-12-02
-            // 23:28): different-language pages of an in-app
-            // copy bind to the seam base version's pages
-            // instead of birthing in this line; the rest
-            // birth as they always did. None = not a split
-            // case — the birth below is untouched.
-            if let Some(rest) = self.copy_bind_split(
-                bytes,
-                &unit_id,
-                &CutBindAnchor::Seam {
-                    rendition_id: rid.clone(),
-                    seat,
-                },
-            ) {
-                if rest.halt {
-                    return;
-                }
-                if rest.same_indices.is_empty() {
-                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        st.vh_pinned_seam = None;
-                        st.vh_seam_press = None;
-                        st.pinned_seam = None;
-                        st.seam_press = None;
-                        st.page_anchor = None;
-                        st.page_sel.clear();
-                    }
-                    self.msg = rest.note;
-                    self.reload_unit_detail(&unit_id);
-                    self.changed(Change::Units);
-                    return;
-                }
-                let sub = match self.clip_pick_pages(bytes, &rest.same_indices) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        self.msg = format!("粘贴失败：{e}");
-                        return;
-                    }
-                };
-                self.paste_birth_at_seam(&sub, unit_id, rid, seat, per_page);
-                if !rest.note.is_empty() {
-                    self.msg = format!("{} · {}", self.msg, rest.note);
-                }
-                return;
-            }
             self.paste_birth_at_seam(bytes, unit_id, rid, seat, per_page);
             return;
         }
@@ -143,50 +99,6 @@ impl App {
         })() else {
             return;
         };
-        // Copy language split (user ruling 2026-12-02
-        // 23:28): different-language pages of an in-app
-        // copy bind to the shown version's pages instead
-        // of joining its sequence; the anchor-language
-        // pages insert as they always did, through the
-        // duplicate guard below on the surviving
-        // sub-fragment alone. None = not a split case —
-        // the landing below is untouched.
-        let mut split_sub: Option<Vec<u8>> = None;
-        let mut split_note = String::new();
-        if let Some(rest) = self.copy_bind_split(
-            bytes,
-            &unit_id,
-            &CutBindAnchor::Version {
-                version_id: version_id.clone(),
-            },
-        ) {
-            if rest.halt {
-                return;
-            }
-            if rest.same_indices.is_empty() {
-                if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                    st.pinned_seam = None;
-                    st.seam_press = None;
-                    st.page_anchor = None;
-                    st.page_sel.clear();
-                }
-                self.msg = rest.note;
-                self.reload_unit_detail(&unit_id);
-                self.changed(Change::Units);
-                return;
-            }
-            match self.clip_pick_pages(bytes, &rest.same_indices) {
-                Ok(b) => {
-                    split_note = rest.note;
-                    split_sub = Some(b);
-                }
-                Err(e) => {
-                    self.msg = format!("粘贴失败：{e}");
-                    return;
-                }
-            }
-        }
-        let bytes: &[u8] = split_sub.as_deref().unwrap_or(bytes);
         // Duplicate guard (paste phase 2 item 3): the
         // whole segment already sits in the shown version's
         // page sequence, in order — the insert channel

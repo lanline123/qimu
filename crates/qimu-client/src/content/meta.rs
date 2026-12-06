@@ -227,26 +227,6 @@ impl App {
                 // stack-side close helper must not run here.)
                 self.commit_unit_notes(st);
                 st.deck_view = UnitDeckView::Detail;
-            } else if let Some(PickState::Bind {
-                restore_len,
-                entry_pushed,
-                ..
-            }) = &self.pick
-            {
-                // The bind session's Esc on a detail frame
-                // (user ruling 2026-12-03): a frame dived
-                // deeper than the entry frame steps back one
-                // level, session intact; the entry frame
-                // itself (the stack at the session's restore
-                // depth, plus its own frame when the entry
-                // pushed it) cancels the session back to the
-                // stashed #105 light.
-                let entry_depth = *restore_len + usize::from(*entry_pushed);
-                if self.content.stack.depth() > entry_depth {
-                    st.closed = true;
-                } else {
-                    self.cancel_bind_pick();
-                }
             }
         }
         if st.deck_view != UnitDeckView::Detail {

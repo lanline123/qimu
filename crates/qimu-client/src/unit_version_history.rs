@@ -4,7 +4,7 @@
 // that is `page_history.rs` (page-reference operations).
 // ----------------------------------------------------------------
 use super::*;
-use crate::content_bind::cross_bound_lang_codes;
+use crate::version_labels::cross_bound_lang_codes;
 use crate::unit_text::page_id_at;
 use crate::content_detail::row_using_version;
 use crate::content_detail::unit_using_version;
@@ -882,7 +882,7 @@ impl App {
                 // birth language.
                 let own_code = lang_code_of(&hist_version_lang(v, &row.lang));
                 let langs =
-                    bound_langs_of(&st.bindings, &st.detail, &self.units, &vid, None);
+                    bound_langs_of(&[], &st.detail, &self.units, &vid, None);
                 (vid, own_code, langs)
             })
             .collect();
@@ -892,7 +892,7 @@ impl App {
             .map(|v| {
                 let vid = s(v, "id");
                 let codes = cross_bound_lang_codes(
-                    &st.bindings,
+                    &[],
                     &st.detail,
                     &self.units,
                     &st.unit_id,
@@ -2213,47 +2213,8 @@ impl App {
                         };
                     }
                     if resp.double_clicked() && st.vh_drag.is_none() {
-                        if matches!(self.pick, Some(PickState::Bind { .. })) {
-                            // The bind session's second hop
-                            // (user ruling 2026-12-03): the
-                            // double-click lands on THIS
-                            // version card — the card is
-                            // selected through the frame's own
-                            // selection fields (the click's
-                            // writes above, restated for the
-                            // card this thumb belongs to) —
-                            // and the block's thumbnails face
-                            // opens on the card's version,
-                            // where the page-level picks
-                            // happen. The bar and the session
-                            // ride along: the face renders
-                            // under ct_main_body's Unit branch,
-                            // which draws the bar over it.
-                            // The hop is multi-page only (user
-                            // ruling 2026-12-03): a one-page
-                            // version has nothing to drill
-                            // into — its page is picked on the
-                            // thumbnails face reached through
-                            // the bottom bar's view button —
-                            // and the session never opens the
-                            // #105 light from here (the card
-                            // press resolver's own manual
-                            // double-click carries the same
-                            // guard, so the two consumers of
-                            // one double-click cannot split:
-                            // the light no longer lands on
-                            // top of the face this hop opens).
-                            if page_count > 1 {
-                                st.selected_working_card = working_card;
-                                st.selected_version = select_version_id.clone();
-                                st.selected_rendition =
-                                    Some(s(version, "rendition_id"));
-                                st.deck_view = UnitDeckView::Thumbnails;
-                            }
-                        } else {
-                            let v = version.clone();
-                            self.open_light(st, &v, p);
-                        }
+                        let v = version.clone();
+                        self.open_light(st, &v, p);
                     }
                     if let Some(card_mark) = card_mark {
                         // Right-click language marking on a
@@ -3230,12 +3191,13 @@ impl App {
                             } else {
                                 UnitVisualSel::VersionCard(key.clone())
                             });
-                            // Double-click: outside a bind
-                            // session it opens the #105 light
-                            // at page 0 with the card's own
-                            // version; inside one it is the
-                            // session's second hop (see the
-                            // guard in the arm below).
+                            // Double-click: opens the #105
+                            // light at page 0 with the card's
+                            // own version. (Inside a bind
+                            // session it was the session's
+                            // second hop until the session
+                            // retired with the binding model,
+                            // line R1.)
                             let now = ui.input(|i| i.time);
                             let dbl = st
                                 .vh_last_click
@@ -3258,49 +3220,7 @@ impl App {
                                         .cloned()
                                 };
                                 if let Some(v) = version {
-                                    if matches!(
-                                        self.pick,
-                                        Some(PickState::Bind { .. })
-                                    ) {
-                                        // The bind session owns
-                                        // the card double-click
-                                        // (user ruling 2026-12-03):
-                                        // this resolver's manual
-                                        // double-click is the
-                                        // second consumer of the
-                                        // same gesture the
-                                        // thumbnails strip's arm
-                                        // reads, and unguarded it
-                                        // opened the #105 light
-                                        // over the thumbnails
-                                        // face the hop had just
-                                        // switched to — the light
-                                        // had to be closed before
-                                        // the face showed. Inside
-                                        // the session the gesture
-                                        // is the second hop
-                                        // itself, multi-page only
-                                        // (a one-page version's
-                                        // page is picked on the
-                                        // thumbnails face reached
-                                        // through the bottom
-                                        // bar's view button). The
-                                        // click resolution above
-                                        // already wrote this
-                                        // card's selection; only
-                                        // the rendition landing
-                                        // and the face switch
-                                        // remain to write.
-                                        if i(&v, "page_count") > 1 {
-                                            st.selected_rendition = Some(
-                                                ctx.row.rendition_id.clone(),
-                                            );
-                                            st.deck_view =
-                                                UnitDeckView::Thumbnails;
-                                        }
-                                    } else {
-                                        self.open_light(st, &v, 0);
-                                    }
+                                    self.open_light(st, &v, 0);
                                 }
                                 st.vh_last_click = None;
                             } else {

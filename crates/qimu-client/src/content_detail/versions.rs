@@ -482,30 +482,6 @@ pub(crate) fn seam_anchor_version(
     Some((s(base, "id"), version_page_ids(base)))
 }
 
-/// Where a deferred cut's language-split bindings anchor
-/// (user ruling 2026-12-02): the base version of a pinned
-/// version seam, or one named version (the selected version
-/// card / the shown version of the page landing).
-pub(crate) enum CutBindAnchor {
-    Seam { rendition_id: String, seat: usize },
-    Version { version_id: String },
-}
-
-/// What a copy gesture's language split leaves for the
-/// standing paste landing (user ruling 2026-12-02
-/// 23:28): the fragment indices that still land through
-/// the standing path (the anchor language's own pages),
-/// and the spoken line for the pages that bound instead.
-/// `halt` marks a spoken total failure (no binding could
-/// be written): the gesture stops there, exactly like a
-/// refused cut split — nothing pastes, and nothing merges
-/// into the page wall in silence either.
-pub(crate) struct CopySplitRest {
-    pub(super) same_indices: Vec<usize>,
-    pub(super) note: String,
-    pub(super) halt: bool,
-}
-
 /// Resolve which rendition version is active for the bottom-bar play /
 /// view actions when #101 is open:
 /// - selected working card -> `row.working.or(row.latest)`

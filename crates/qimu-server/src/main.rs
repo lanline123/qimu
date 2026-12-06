@@ -1121,18 +1121,6 @@ async fn main() {
             axum::routing::put(put_version_scripts),
         )
         .route(
-            "/v1/units/:id/page-bindings",
-            get(list_page_bindings).post(add_page_binding),
-        )
-        .route(
-            "/v1/units/:id/page-bindings/:bid/delete",
-            post(delete_page_binding),
-        )
-        .route(
-            "/v1/units/:id/page-bindings/:bid/meta",
-            post(update_page_binding_meta),
-        )
-        .route(
             "/v1/units/:id/versions/:vid/bind",
             post(bind_version_into_set),
         )

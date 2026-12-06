@@ -97,39 +97,11 @@ impl App {
         // deck frame's current display pages before
         // anything renders.
         self.refresh_light_projection(&mut light);
-        let mut request = None;
-        let mut unbind = None;
-        // A set unbind settled by the rail drag resolve
-        // (version-set model): the member version dragged
-        // to the rail-foot zone leaves its set by number;
-        // the epilogue runs the version-level unbind.
-        let mut unbind_version: Option<String> = None;
-        // A member-list reorder settled by the rail drag
-        // resolve: (member version, from index, insertion
-        // index); the epilogue resolves the version's page
-        // ids and persists the permuted order as the
-        // version's own page order.
-        let mut rail_reorder: Option<(String, usize, usize)> = None;
         // The language-module card clicked this frame
         // (target version + slot), recorded by the render
         // pass and applied to the light's module selection
         // in the epilogue, beside the bind it may ride with.
         let mut select_card: Option<(String, i64)> = None;
-        // The module whose "+" button was double-clicked
-        // this frame (language code + display name); the
-        // epilogue jumps to the #30 wall bind pick for
-        // exactly that language.
-        let mut bind_jump: Option<(String, String)> = None;
-        // The module whose deferred "+" single click came
-        // due this frame — set by the pending-commit
-        // governor in the epilogue, never by the render
-        // pass; the epilogue jumps to the #31 bind pick.
-        let mut bind31_jump: Option<(String, String)> = None;
-        // A module's "+" was clicked this frame, in either
-        // form: the pending-commit governor stands down —
-        // the render pass has already written the pending
-        // item's new state.
-        let mut plus_touched = false;
         // The module whose switch button was clicked this
         // frame (language code); the epilogue swaps the
         // stage to that language's version.
@@ -139,31 +111,8 @@ impl App {
         // epilogue runs the split and pushes the composite
         // undo entry.
         let mut split_out: Option<(String, String)> = None;
-        // A drag-bind drop on the stage / own module: applied
-        // directly in the epilogue, WITHOUT the move-bind
-        // confirm the click path keeps (drag-bind design §六,
-        // D8 — the drag's hover copy already promised the
-        // outcome, and Ctrl+Z is the way back).
-        let mut drag_request: Option<PageBindingRequest> = None;
         // A language name chosen in the add-language panel.
         let mut add_lang: Option<String> = None;
-        // Drag geometry collected while rendering: the stage
-        // rect (the primary drop target), each module's rect
-        // (secondary targets / invalid dimming), each card's
-        // rect (the bound source's dim-out), and the sidebar
-        // column's (left, width, body bottom) for the unbind
-        // zone the resolve pass paints at the rail's foot.
-        let mut stage_rect = egui::Rect::NOTHING;
-        let mut module_rects: Vec<(String, egui::Rect)> = Vec::new();
-        let mut card_hits: Vec<BindCardHit> = Vec::new();
-        // Cross-source binding maintenance (user ruling
-        // 2026-12-02): the cross section's group geometry
-        // and card hits for the rail drag resolve pass, and
-        // its deferred cut / paste actions for the epilogue.
-        let mut cross_groups: Vec<(String, egui::Rect)> = Vec::new();
-        let mut cross_hits: Vec<CrossCardHit> = Vec::new();
-        let mut cross_acts = CrossActs::default();
-        let mut side_zone: Option<(f32, f32, f32)> = None;
         // The language rail's collapse toggle clicked this
         // frame (user ruling 2026-12-03): recorded by the
         // render pass (the rail header's fold button, or the
@@ -172,24 +121,6 @@ impl App {
         // deferred actions. Some(true) folds, Some(false)
         // reopens.
         let mut rail_toggle: Option<bool> = None;
-        // #105 drawer (phase 2): its rail entry button was
-        // removed by the 2026-12-01 module redesign (the
-        // cross-source pick now lives on each module's +
-        // button), so `open_drawer` never arms; the drawer
-        // face and its settlement below stay in place,
-        // unreachable, until a later cleanup line retires
-        // them (see this line's REPORT).
-        let open_drawer = false;
-        let mut drawer_acts = DrawerActions::default();
-        // A drawer anchored to another page (paged away, or a
-        // different light's page) retires on sight: its binds
-        // were snapshotted to that page (drag design §3.2),
-        // and the language faces recompute per page.
-        if let Some(drawer) = &self.bind_drawer {
-            if !drawer.matches(&light) {
-                self.bind_drawer = None;
-            }
-        }
         if light.targets.is_empty() {
             light.target_index = 0;
         } else {
@@ -334,23 +265,16 @@ impl App {
                             .cloned()
                     });
                     zh_version.and_then(|zv| {
-                            let zvid = s(&zv, "id");
                             let zpages = i(&zv, "page_count").max(0) as usize;
                             if zpages == 0 {
                                 return None;
                             }
-                            let mapped_slot = light
-                                .bindings
-                                .iter()
-                                .find(|b| {
-                                    s(b, "from_version_id") == zvid
-                                        && s(b, "to_version_id") == ver_id
-                                        && i(b, "to_slot") == light.slot as i64
-                                        && s(b, "kind") != "missing"
-                                })
-                                .map(|b| i(b, "from_slot").max(0) as usize)
-                                .unwrap_or(light.slot)
-                                .min(zpages - 1);
+                            // The counterpart slot used to be
+                            // read off the page-binding rows;
+                            // the binding model retired (line
+                            // R1), so the original shows the
+                            // same slot, clamped to its list.
+                            let mapped_slot = light.slot.min(zpages - 1);
                             let zsem = s(&zv, "semver");
                             let zlabel = if zsem.is_empty() {
                                 "草稿".to_string()
@@ -484,9 +408,7 @@ impl App {
         // makes no difference to the seat itself; a
         // language the block merely holds, unbound, earns
         // no module. A language with no set member builds
-        // no module; it is reached through the 新增语言
-        // panel instead, whose rows jump straight into the
-        // bind pick, and the module appears once the first
+        // no module; the module appears once the first
         // version joins the set. Inside a module that IS
         // on the rail, the member version's pages render
         // as plain cards — membership is per-version now,
@@ -535,15 +457,6 @@ impl App {
             }
             None => modules.len() + 1,
         };
-        // The drag state at render time: an armed press
-        // suppresses the cards' click-bind (the release that
-        // ends a drag must not also read as a click — the
-        // resolve pass owns that release).
-        let rail_drag_armed = light
-            .rail_press
-            .as_ref()
-            .is_some_and(|p| p.gate.armed);
-
         // Render inside CentralPanel (.sheetpage #lightDlg inside #pageHost):
         // top bar, 268px left sidebar, and 46px bottom bar remain visible.
         egui::Frame::NONE
@@ -567,16 +480,6 @@ impl App {
                 let rail_collapsed = self.light_rail_collapsed;
                 let side_width = if rail_collapsed { 30.0 } else { 300.0 };
                 let left_width = (avail_w - 14.0 - side_width).max(260.0);
-                // The unbind zone's anchor for the drag resolve
-                // pass: the sidebar column's left edge and the
-                // light body's bottom (the zone is painted
-                // viewport-fixed at the rail's foot, below the
-                // scrolling rail content).
-                side_zone = Some((
-                    ui.max_rect().min.x + left_width + 14.0,
-                    side_width,
-                    ui.max_rect().max.y,
-                ));
                 // Notes split (user ruling 2026-12-03): the
                 // stage's height budget is whatever the
                 // notes pane leaves behind — the pane's
@@ -634,7 +537,7 @@ impl App {
                                 if stage_width < left_width {
                                     ui.horizontal(|ui| {
                                         ui.add_space(((left_width - stage_width) / 2.0).max(0.0));
-                                        let (present, rect) = self.light_stage_ui(
+                                        let (present, _) = self.light_stage_ui(
                                             ui,
                                             &light.version,
                                             light.slot,
@@ -642,13 +545,12 @@ impl App {
                                             &eyebrow,
                                             &version_tag,
                                         );
-                                        stage_rect = rect;
                                         if present {
                                             launch_present = true;
                                         }
                                     });
                                 } else {
-                                    let (present, rect) = self.light_stage_ui(
+                                    let (present, _) = self.light_stage_ui(
                                         ui,
                                         &light.version,
                                         light.slot,
@@ -656,7 +558,6 @@ impl App {
                                         &eyebrow,
                                         &version_tag,
                                     );
-                                    stage_rect = rect;
                                     if present {
                                         launch_present = true;
                                     }
@@ -1312,7 +1213,6 @@ impl App {
                             // never had variants.
                             ui.vertical(|ui| {
                                 ui.set_width(side_width);
-                                let side_left = ui.cursor().min.x;
                                 if rail_collapsed {
                                     // Folded rail (user ruling
                                     // 2026-12-03): only the
@@ -1339,23 +1239,6 @@ impl App {
                                     return;
                                 }
                                 if matches!(light.ctx, LightCtx::Deck { .. }) {
-                                    return;
-                                }
-                                // The docked drawer (phase 2)
-                                // replaces the module face in
-                                // place while it matches this
-                                // page — Deck lights never reach
-                                // here (returned above).
-                                if self
-                                    .bind_drawer
-                                    .as_ref()
-                                    .is_some_and(|d| d.matches(&light))
-                                {
-                                    self.bind_drawer_sidebar(
-                                        ui,
-                                        &light,
-                                        &mut drawer_acts,
-                                    );
                                     return;
                                 }
                                 // ---- Rail header: 多语言 + 新增语言 ----
@@ -1435,14 +1318,14 @@ impl App {
                                     );
                                 });
                                 if light.lang_menu_open {
-                                    // The add-language panel (D1/D2): the
-                                    // unbound listed languages' bind door
-                                    // above, plus a custom name. The
-                                    // preset nine were removed (user
-                                    // ruling 2026-12-03) — custom input
-                                    // alone covers every language. #105
-                                    // only ever adds — removal stays on
-                                    // the settings page.
+                                    // The add-language panel (D1/D2): a
+                                    // custom name only — the preset
+                                    // nine were removed (user ruling
+                                    // 2026-12-03), and the unbound
+                                    // languages' bind-door rows retired
+                                    // with the binding model (line R1).
+                                    // #105 only ever adds — removal
+                                    // stays on the settings page.
                                     ui.add_space(8.0);
                                     egui::Frame::NONE
                                         .fill(palette_color(PANEL_BG))
@@ -1455,153 +1338,6 @@ impl App {
                                         })
                                         .show(ui, |ui| {
                                             ui.set_width(side_width - 20.0);
-                                            // Listed languages with
-                                            // no module on the rail
-                                            // (rail membership, user
-                                            // ruling 2026-12-05:
-                                            // bound only): nothing
-                                            // bound in them, whether
-                                            // or not the block holds
-                                            // a version of theirs
-                                            // (draft or published),
-                                            // so this panel is their
-                                            // bind door — a row carries the
-                                            // module "+" gestures from
-                                            // another seat (single
-                                            // click, deferred, into
-                                            // the #31 bind pick;
-                                            // double click into the
-                                            // #30 wall pick; user
-                                            // ruling 2026-12-03);
-                                            // once a binding lands,
-                                            // the module appears.
-                                            // Target languages the
-                                            // list does not name get
-                                            // the same rows appended
-                                            // below — the block
-                                            // holding their versions
-                                            // must not strand them
-                                            // without a door.
-                                            let mut unbound_listed: Vec<(String, String)> =
-                                                self.content_language_pairs()
-                                                    .into_iter()
-                                                    .filter(|(code, _)| {
-                                                        *code != bind_cur_lang
-                                                            && !modules
-                                                                .iter()
-                                                                .any(|m| &m.code == code)
-                                                    })
-                                                    .collect();
-                                            for t in &light.targets {
-                                                if lang_code_of(&t.lang) == bind_cur_lang
-                                                    || modules
-                                                        .iter()
-                                                        .any(|m| m.code == t.lang)
-                                                    || unbound_listed
-                                                        .iter()
-                                                        .any(|(c, _)| *c == t.lang)
-                                                {
-                                                    continue;
-                                                }
-                                                unbound_listed.push((
-                                                    t.lang.clone(),
-                                                    lang_display_name(&t.lang),
-                                                ));
-                                            }
-                                            if !unbound_listed.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new(tr("尚未绑定"))
-                                                        .size(12.0)
-                                                        .color(palette_color(TEXT_FAINT)),
-                                                );
-                                                ui.add_space(4.0);
-                                                for (code, name) in &unbound_listed {
-                                                    let row = ui
-                                                        .add(
-                                                            egui::Button::new(format!(
-                                                                "{} · {}",
-                                                                name,
-                                                                tr("去绑定")
-                                                            ))
-                                                            .min_size(egui::vec2(
-                                                                side_width - 20.0,
-                                                                26.0,
-                                                            )),
-                                                        )
-                                                        .on_hover_text(tr(
-                                                            "单击：从版本中选页绑定 · 双击：从模块墙选页",
-                                                        ));
-                                                    // The module "+"
-                                                    // pattern from
-                                                    // another seat (user
-                                                    // ruling 2026-12-03):
-                                                    // the second click
-                                                    // of a double-click
-                                                    // reports clicked()
-                                                    // as well, so the
-                                                    // double form is
-                                                    // tested first — it
-                                                    // cancels the pending
-                                                    // single click and
-                                                    // jumps to the #30
-                                                    // wall pick at once.
-                                                    // The single form
-                                                    // registers the same
-                                                    // deferred pending
-                                                    // the module "+"
-                                                    // uses; the light_ui
-                                                    // epilogue fires the
-                                                    // #31 jump at the
-                                                    // deadline and closes
-                                                    // this menu then. The
-                                                    // menu stays open
-                                                    // during the window —
-                                                    // closing it on the
-                                                    // first click would
-                                                    // remove the row from
-                                                    // the next frame and
-                                                    // no second click
-                                                    // could ever land on
-                                                    // it.
-                                                    if row.double_clicked() {
-                                                        light.plus_pending = None;
-                                                        bind_jump = Some((
-                                                            code.clone(),
-                                                            name.clone(),
-                                                        ));
-                                                        light.lang_menu_open = false;
-                                                        plus_touched = true;
-                                                    } else if row.clicked() {
-                                                        let now =
-                                                            ui.input(|inp| inp.time);
-                                                        let window =
-                                                            ui.ctx().options(|o| {
-                                                                o.input_options
-                                                                    .max_double_click_delay
-                                                            });
-                                                        light.plus_pending =
-                                                            Some(PlusPending {
-                                                                code: code.clone(),
-                                                                name: name.clone(),
-                                                                deadline: now + window,
-                                                                page_index: light.index,
-                                                                version_id: s(
-                                                                    &light.version,
-                                                                    "id",
-                                                                ),
-                                                            });
-                                                        plus_touched = true;
-                                                        ui.ctx().request_repaint_after(
-                                                            std::time::Duration::from_secs_f64(
-                                                                window,
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                                ui.add_space(6.0);
-                                                ui.separator();
-                                                ui.add_space(6.0);
-                                            }
                                             ui.horizontal(|ui| {
                                                 ui.add(
                                                     egui::TextEdit::singleline(
@@ -1667,7 +1403,6 @@ impl App {
                                         // 11px apart).
                                         ui.add(egui::Separator::default().spacing(2.0));
                                     }
-                                    let module_top = ui.cursor().min.y;
                                     let bound_count = module.target.as_ref().map_or(0, |t| {
                                         // The count is the member
                                         // version's LIST length
@@ -1699,30 +1434,21 @@ impl App {
                                     // 2026-12-02): the language
                                     // name on the left; on the
                                     // same row at its right, the
-                                    // module's two tool buttons —
-                                    // the merged "+" and the
-                                    // switch button. There is no
-                                    // separate action row any
-                                    // more: the retired 绑定 text
-                                    // button's #31 bind pick is
-                                    // the "+" single click
-                                    // (deferred past the
-                                    // double-click window), the
-                                    // old "+" button's #30 wall
-                                    // pick is the "+" double
-                                    // click, and the switch
-                                    // button (user ruling
+                                    // module's tool buttons — the
+                                    // switch button (user ruling
                                     // 2026-12-02, replacing the
                                     // set-main star) swaps this
-                                    // language onto the stage —
+                                    // language onto the stage,
                                     // its jump and its no-target
                                     // disabling unchanged from
-                                    // the star's. In the
+                                    // the star's. The merged "+"
+                                    // (the retired bind picks'
+                                    // door) left with the binding
+                                    // model (line R1). In the
                                     // right-to-left row the add
                                     // order is rightmost-first,
                                     // so the switch is added
-                                    // first and the visual order
-                                    // reads + then 切换.
+                                    // first.
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             egui::RichText::new(&module.name)
@@ -1754,66 +1480,6 @@ impl App {
                                                 {
                                                     set_main = Some(module.code.clone());
                                                 }
-                                                let plus = ChromeIcons.tool_with_tip(
-                                                    ui,
-                                                    ChromeIcon::Plus,
-                                                    "选页绑定",
-                                                    "单击：从版本中选页绑定 · 双击：从模块墙选页",
-                                                    true,
-                                                    false,
-                                                    true,
-                                                );
-                                                // The second click of a
-                                                // double-click reports
-                                                // clicked() as well, so
-                                                // the double form is
-                                                // tested first (the
-                                                // toolbar tabs' standing
-                                                // pattern): it cancels
-                                                // the pending single
-                                                // click and jumps to
-                                                // the #30 wall pick at
-                                                // once.
-                                                if plus.double_clicked() {
-                                                    light.plus_pending = None;
-                                                    bind_jump = Some((
-                                                        module.code.clone(),
-                                                        module.name.clone(),
-                                                    ));
-                                                    plus_touched = true;
-                                                } else if plus.clicked() {
-                                                    // Deferred commit:
-                                                    // the #31 bind pick
-                                                    // waits out the
-                                                    // fork's double-click
-                                                    // window, read live
-                                                    // from the context
-                                                    // options so the two
-                                                    // can never drift
-                                                    // apart. The light_ui
-                                                    // epilogue governs
-                                                    // the pending item
-                                                    // from here (fire /
-                                                    // retire); this
-                                                    // repaint request
-                                                    // guarantees a frame
-                                                    // at the deadline.
-                                                    let now = ui.input(|inp| inp.time);
-                                                    let window = ui.ctx().options(|o| {
-                                                        o.input_options.max_double_click_delay
-                                                    });
-                                                    light.plus_pending = Some(PlusPending {
-                                                        code: module.code.clone(),
-                                                        name: module.name.clone(),
-                                                        deadline: now + window,
-                                                        page_index: light.index,
-                                                        version_id: s(&light.version, "id"),
-                                                    });
-                                                    plus_touched = true;
-                                                    ui.ctx().request_repaint_after(
-                                                        std::time::Duration::from_secs_f64(window),
-                                                    );
-                                                }
                                                 // Split-out (user ruling
                                                 // 2026-12-03): this
                                                 // module's whole
@@ -1822,7 +1488,7 @@ impl App {
                                                 // Added last in the
                                                 // right-to-left row, so
                                                 // the visual order reads
-                                                // 拆出, +, 切换. Greyed
+                                                // 拆出, 切换. Greyed
                                                 // with its reason when
                                                 // the block is down to
                                                 // one language line.
@@ -1970,7 +1636,6 @@ impl App {
                                                 // belongs to the resolve pass, not to this
                                                 // click (drag-bind design §三).
                                                 if card_rect.is_positive()
-                                                    && !rail_drag_armed
                                                     && ui.input(|inp| {
                                                         inp.pointer.primary_clicked()
                                                     })
@@ -2003,65 +1668,6 @@ impl App {
                                                         }
                                                     }
                                                 }
-                                                // Rail drag press (the shared
-                                                // drag machine, in the
-                                                // CardPress discipline; user
-                                                // ruling 2026-12-03): a
-                                                // primary press starting
-                                                // anywhere on the card — its
-                                                // thumbnail or its body —
-                                                // becomes a candidate
-                                                // RailPress; the
-                                                // shared long-press gate arms
-                                                // it after 0.25s, and the
-                                                // resolve pass after the
-                                                // render settles the drop.
-                                                // The click path above stays
-                                                // as it was — an armed
-                                                // release is owned by the
-                                                // resolve pass.
-                                                if light.rail_press.is_none()
-                                                    && card_rect.is_positive()
-                                                    && ui.input(|inp| {
-                                                        inp.pointer.primary_pressed()
-                                                    })
-                                                {
-                                                    if let Some(origin) =
-                                                        ui.input(|inp| inp.pointer.press_origin())
-                                                    {
-                                                        if card_rect.contains(origin) {
-                                                            let now = ui.input(|inp| inp.time);
-                                                            light.rail_press = Some(RailPress {
-                                                                drag: RailDrag::Bind {
-                                                                    from_version_id: s(
-                                                                        &light.version,
-                                                                        "id",
-                                                                    ),
-                                                                    from_slot: light.slot as i64,
-                                                                    to_version_id: target_id
-                                                                        .clone(),
-                                                                    to_slot: slot as i64,
-                                                                    lang: module.code.clone(),
-                                                                    bound: true,
-                                                                    occupied: false,
-                                                                },
-                                                                title: card_title.clone(),
-                                                                gate: LongPressGate::start(
-                                                                    now, origin,
-                                                                ),
-                                                                grab: origin
-                                                                    - card_rect.min,
-                                                                size: card_rect.size(),
-                                                            });
-                                                        }
-                                                    }
-                                                }
-                                                card_hits.push(BindCardHit {
-                                                    to_version_id: target_id.clone(),
-                                                    to_slot: slot as i64,
-                                                    card_rect,
-                                                    exact: true,
-                                                });
                                             }
                                         }
                                         None => {
@@ -2071,31 +1677,7 @@ impl App {
                                             // only.
                                         }
                                     }
-                                    let module_bottom = ui.cursor().min.y;
-                                    module_rects.push((
-                                        module.code.clone(),
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(side_left, module_top),
-                                            egui::pos2(side_left + side_width, module_bottom),
-                                        ),
-                                    ));
                                 }
-                                // Cross-source bound rows (phase
-                                // 2): pages bound to this page
-                                // from other blocks, grouped by
-                                // their own language below the
-                                // modules.
-                                self.cross_bound_section(
-                                    ui,
-                                    &mut light,
-                                    &mut unbind,
-                                    &mut select_card,
-                                    &mut card_hits,
-                                    rail_drag_armed,
-                                    &mut cross_groups,
-                                    &mut cross_hits,
-                                    &mut cross_acts,
-                                );
                             });
                         });
                     });
@@ -2110,873 +1692,6 @@ impl App {
             save_light_rail_collapsed(collapsed);
         }
 
-        // ---- Rail drag resolve (the shared drag machine,
-        // in the #30 wall's form; user ruling 2026-12-03) ----
-        // One press type for both rail card families
-        // (RailPress, drag.rs): the gate advances here, after
-        // the rail rendered (the cards created the press
-        // during the render). On Arm the RailCardDrag payload
-        // is set and kept warm every frame, the content wall's
-        // CardDrag discipline; Escape is routed by the overlay
-        // stack (main.rs) — an armed rail drag takes the Esc
-        // and only the drag dies, never the light under it.
-        // An armed release settles the drop against the
-        // geometry this frame collected: the stage and the
-        // press's own-language module for a bind, the
-        // rail-foot unbind zone for a bound card, another
-        // language group / module for a re-bind, the home
-        // group for a re-order. The anchor is the press's
-        // snapshot from the drag-start frame: the current page
-        // may have been flipped mid-drag; the drop still
-        // names the page the drag started from. An unarmed
-        // release was a click; the click paths already handled
-        // it during the render. Nothing paints before the gate
-        // arms — a resting press is not a drag yet (the walls'
-        // discipline; the retired rail passes painted their
-        // whole theatre on a mere hold).
-        if light.rail_press.is_some() {
-            let released = ui.input(|inp| inp.pointer.primary_released());
-            let mut press = light.rail_press.take().unwrap();
-            let mut keep = false;
-            if released {
-                if press.gate.armed {
-                    let pos = ui.input(|inp| inp.pointer.interact_pos());
-                    match &press.drag {
-                        RailDrag::Bind {
-                            from_version_id,
-                            from_slot,
-                            to_version_id,
-                            to_slot,
-                            lang,
-                            bound,
-                            ..
-                        } => {
-                            // A bound drag from a language
-                            // module card is a SET gesture now
-                            // (version-set model): its target
-                            // version is one of the light's own
-                            // module targets. The rail-foot
-                            // zone unbinds the VERSION (it
-                            // leaves the set by number); a drop
-                            // back inside its own module
-                            // reorders the member's page list.
-                            // A bound drag whose target is NOT
-                            // a module target is the cross
-                            // section's card — it still carries
-                            // a borrowing ROW, and its zone
-                            // drop deletes that row exactly as
-                            // before.
-                            let is_member = light
-                                .targets
-                                .iter()
-                                .any(|t| s(&t.version, "id") == *to_version_id);
-                            if *bound && is_member {
-                                if let Some(pos) = pos {
-                                    let mut in_zone = false;
-                                    if let Some((zx, zw, zb)) = side_zone {
-                                        let zone = egui::Rect::from_min_max(
-                                            egui::pos2(zx, zb - 44.0),
-                                            egui::pos2(zx + zw, zb - 8.0),
-                                        );
-                                        in_zone = zone.contains(pos);
-                                    }
-                                    if in_zone {
-                                        unbind_version =
-                                            Some(to_version_id.clone());
-                                    } else {
-                                        let own_module = module_rects
-                                            .iter()
-                                            .find(|(code, _)| code == lang)
-                                            .map(|(_, r)| *r);
-                                        if own_module
-                                            .is_some_and(|r| r.contains(pos))
-                                        {
-                                            let from = *to_slot as usize;
-                                            let hits: Vec<&BindCardHit> =
-                                                card_hits
-                                                    .iter()
-                                                    .filter(|h| {
-                                                        h.to_version_id
-                                                            == *to_version_id
-                                                    })
-                                                    .collect();
-                                            let new_idx = hits
-                                                .iter()
-                                                .enumerate()
-                                                .filter(|(i2, h)| {
-                                                    *i2 != from
-                                                        && h.card_rect.center().y
-                                                            < pos.y
-                                                })
-                                                .count();
-                                            if new_idx != from {
-                                                rail_reorder = Some((
-                                                    to_version_id.clone(),
-                                                    from,
-                                                    new_idx,
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if *bound {
-                                if let (Some(pos), Some((zx, zw, zb))) =
-                                    (pos, side_zone)
-                                {
-                                    let zone = egui::Rect::from_min_max(
-                                        egui::pos2(zx, zb - 44.0),
-                                        egui::pos2(zx + zw, zb - 8.0),
-                                    );
-                                    if zone.contains(pos) {
-                                        let probe = PageBindingRequest {
-                                            unit_id: light.unit_id.clone(),
-                                            from_version_id: from_version_id
-                                                .clone(),
-                                            from_slot: *from_slot,
-                                            to_version_id: to_version_id.clone(),
-                                            to_slot: *to_slot,
-                                        };
-                                        if let Some(row) =
-                                            exact_binding(&light.bindings, &probe)
-                                        {
-                                            unbind = Some(row);
-                                        }
-                                    }
-                                }
-                            } else if let Some(pos) = pos {
-                                let own_module = module_rects
-                                    .iter()
-                                    .find(|(code, _)| code == lang)
-                                    .map(|(_, r)| *r);
-                                if stage_rect.contains(pos)
-                                    || own_module.is_some_and(|r| r.contains(pos))
-                                {
-                                    drag_request = Some(PageBindingRequest {
-                                        unit_id: light.unit_id.clone(),
-                                        from_version_id: from_version_id.clone(),
-                                        from_slot: *from_slot,
-                                        to_version_id: to_version_id.clone(),
-                                        to_slot: *to_slot,
-                                    });
-                                }
-                            }
-                        }
-                        RailDrag::Cross {
-                            binding_id,
-                            group,
-                            ..
-                        } => {
-                            if let Some(pos) = pos {
-                                // Drop targets: the cross
-                                // groups themselves, and the
-                                // language modules above them
-                                // — a cross card dropped on a
-                                // language module re-binds to
-                                // that language exactly as if it
-                                // had landed on the language's
-                                // cross group (the two are one
-                                // language's two faces in this
-                                // rail; cross cards participate
-                                // with full rights, user ruling
-                                // 2026-12-02 22:35). The home
-                                // cross group is the re-order
-                                // landing; the home language's
-                                // module is a plain return
-                                // (no-op).
-                                let over_group = cross_groups
-                                    .iter()
-                                    .find(|(_, r)| r.contains(pos))
-                                    .map(|(g, _)| g.clone());
-                                let over_module = module_rects
-                                    .iter()
-                                    .find(|(_, r)| r.contains(pos))
-                                    .map(|(g, _)| g.clone());
-                                let home =
-                                    over_group.as_deref() == Some(group.as_str());
-                                let target = over_group
-                                    .filter(|g| g != group)
-                                    .or_else(|| {
-                                        over_module.filter(|c| c != group)
-                                    });
-                                if home {
-                                    // Re-order inside the
-                                    // group: the insertion
-                                    // index counts the group's
-                                    // OTHER cards whose centers
-                                    // sit above the pointer
-                                    // (the hits ride in display
-                                    // order), then the group's
-                                    // sorts are rewritten
-                                    // whole — one meta write,
-                                    // one undo entry.
-                                    let group_hits: Vec<&CrossCardHit> =
-                                        cross_hits
-                                            .iter()
-                                            .filter(|h| h.group == *group)
-                                            .collect();
-                                    let old_idx = group_hits
-                                        .iter()
-                                        .position(|h| {
-                                            h.binding_id == *binding_id
-                                        });
-                                    if let Some(old_idx) = old_idx {
-                                        let new_idx = group_hits
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(i2, h)| {
-                                                *i2 != old_idx
-                                                    && h.card_rect.center().y
-                                                        < pos.y
-                                            })
-                                            .count();
-                                        if new_idx != old_idx {
-                                            let mut order: Vec<String> =
-                                                group_hits
-                                                    .iter()
-                                                    .map(|h| {
-                                                        h.binding_id.clone()
-                                                    })
-                                                    .collect();
-                                            let moved = order.remove(old_idx);
-                                            order.insert(new_idx, moved);
-                                            let changes: Vec<(
-                                                String,
-                                                Option<String>,
-                                                Option<i64>,
-                                            )> = order
-                                                .iter()
-                                                .enumerate()
-                                                .map(|(i2, bid)| {
-                                                    (
-                                                        bid.clone(),
-                                                        None,
-                                                        Some(
-                                                            ((i2 + 1) * 1024)
-                                                                as i64,
-                                                        ),
-                                                    )
-                                                })
-                                                .collect();
-                                            if self.apply_binding_meta(
-                                                &light.unit_id,
-                                                &changes,
-                                                "绑定排序",
-                                            ) {
-                                                self.msg =
-                                                    tr("已调整绑定顺序")
-                                                        .to_string();
-                                                self.refresh_light_bindings(
-                                                    &mut light,
-                                                );
-                                            }
-                                        }
-                                    }
-                                } else if let Some(target_group) = target {
-                                    // Re-bind: attribution
-                                    // becomes the drop group;
-                                    // the row lands at the
-                                    // group's end.
-                                    let max_sort = cross_hits
-                                        .iter()
-                                        .filter(|h| h.group == target_group)
-                                        .filter_map(|h| {
-                                            light.bindings.iter().find(|b| {
-                                                s(b, "id") == h.binding_id
-                                            })
-                                        })
-                                        .map(|b| i(b, "sort"))
-                                        .max()
-                                        .unwrap_or(0);
-                                    let changes = vec![(
-                                        binding_id.clone(),
-                                        Some(target_group.clone()),
-                                        Some(max_sort + 1024),
-                                    )];
-                                    if self.apply_binding_meta(
-                                        &light.unit_id,
-                                        &changes,
-                                        "换绑",
-                                    ) {
-                                        self.msg = craft_i18n::fmt(
-                                            tr("已换绑到{lang}。"),
-                                            &[(
-                                                "lang",
-                                                &lang_display_name(
-                                                    &target_group,
-                                                ),
-                                            )],
-                                        );
-                                        self.refresh_light_bindings(&mut light);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // An unarmed release was a click; the click
-                // paths already handled it during the render.
-            } else {
-                match press.gate.update(ui.ctx()) {
-                    LongPressStep::Cancel => {}
-                    LongPressStep::Arm | LongPressStep::Keep => {
-                        keep = true;
-                    }
-                }
-            }
-            if keep {
-                if press.gate.armed {
-                    // The payload rides from the arm on, kept
-                    // warm every frame (the content wall's
-                    // CardDrag discipline).
-                    egui::DragAndDrop::set_payload(
-                        ui.ctx(),
-                        RailCardDrag {
-                            drag: press.drag.clone(),
-                        },
-                    );
-                    // Paint the drag in the shared inks, and
-                    // only once armed: the source card dims
-                    // (the walls' dragged-set dim), the
-                    // hovered target wears the folder drop's
-                    // dashed frame, the home group shows its
-                    // insertion seam, the unbind zone announces
-                    // itself at the rail's foot for a bound
-                    // source, and the ghost is the shared drag
-                    // ghost (drag_ghost_rect + paint_drag_ghost
-                    // — the pressed card's size and grip, its
-                    // title, no count line: a rail drag always
-                    // carries the one pressed card).
-                    let pos = ui.input(|inp| inp.pointer.interact_pos());
-                    let painter = ui.painter().clone();
-                    let dim =
-                        egui::Color32::from_rgba_unmultiplied(10, 10, 14, 153);
-                    match &press.drag {
-                        RailDrag::Bind {
-                            to_version_id,
-                            to_slot,
-                            ..
-                        } => {
-                            if let Some(hit) = card_hits.iter().find(|h| {
-                                &h.to_version_id == to_version_id
-                                    && h.to_slot == *to_slot
-                            }) {
-                                painter.rect_filled(hit.card_rect, 6.0, dim);
-                            }
-                        }
-                        RailDrag::Cross { binding_id, .. } => {
-                            if let Some(hit) = cross_hits
-                                .iter()
-                                .find(|h| &h.binding_id == binding_id)
-                            {
-                                painter.rect_filled(hit.card_rect, 6.0, dim);
-                            }
-                        }
-                    }
-                    if let Some(pos) = pos {
-                        let dashed = |r: egui::Rect| {
-                            let r = r.shrink(0.5);
-                            let corners = [
-                                r.left_top(),
-                                r.right_top(),
-                                r.right_bottom(),
-                                r.left_bottom(),
-                                r.left_top(),
-                            ];
-                            for shape in egui::Shape::dashed_line(
-                                &corners,
-                                egui::Stroke::new(1.0, ACCENT),
-                                5.0,
-                                4.0,
-                            ) {
-                                painter.add(shape);
-                            }
-                        };
-                        match &press.drag {
-                            RailDrag::Bind { lang, bound, .. } => {
-                                if *bound {
-                                    if let Some((zx, zw, zb)) = side_zone {
-                                        let zone = egui::Rect::from_min_max(
-                                            egui::pos2(zx, zb - 44.0),
-                                            egui::pos2(zx + zw, zb - 8.0),
-                                        );
-                                        let hover = zone.contains(pos);
-                                        if hover {
-                                            painter.rect_filled(
-                                                zone,
-                                                6.0,
-                                                palette_color(ROSE)
-                                                    .gamma_multiply(0.10),
-                                            );
-                                            painter.rect_stroke(
-                                                zone,
-                                                6.0,
-                                                egui::Stroke::new(
-                                                    1.5,
-                                                    palette_color(ROSE),
-                                                ),
-                                                egui::StrokeKind::Inside,
-                                            );
-                                        } else {
-                                            let r = zone.shrink(0.5);
-                                            let corners = [
-                                                r.left_top(),
-                                                r.right_top(),
-                                                r.right_bottom(),
-                                                r.left_bottom(),
-                                                r.left_top(),
-                                            ];
-                                            for shape in
-                                                egui::Shape::dashed_line(
-                                                    &corners,
-                                                    egui::Stroke::new(
-                                                        1.0,
-                                                        palette_color(TEXT_WEAK),
-                                                    ),
-                                                    5.0,
-                                                    4.0,
-                                                )
-                                            {
-                                                painter.add(shape);
-                                            }
-                                        }
-                                        painter.text(
-                                            zone.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            if hover {
-                                                "松开：解除绑定"
-                                            } else {
-                                                "拖到这里解除绑定"
-                                            },
-                                            egui::FontId::proportional(12.5),
-                                            if hover {
-                                                palette_color(ROSE)
-                                            } else {
-                                                palette_color(TEXT_WEAK)
-                                            },
-                                        );
-                                    }
-                                } else if stage_rect.contains(pos) {
-                                    dashed(stage_rect);
-                                } else if let Some((_, r)) =
-                                    module_rects.iter().find(|(code, r)| {
-                                        code == lang && r.contains(pos)
-                                    })
-                                {
-                                    dashed(*r);
-                                }
-                            }
-                            RailDrag::Cross {
-                                binding_id,
-                                group,
-                                ..
-                            } => {
-                                if let Some((g, r)) = cross_groups
-                                    .iter()
-                                    .find(|(_, r)| r.contains(pos))
-                                {
-                                    if g == group {
-                                        // The insertion seam
-                                        // inside the home group,
-                                        // at the position the
-                                        // release would take —
-                                        // the seam ink of
-                                        // paint_drag_seam's
-                                        // horizontal branch (a
-                                        // vertical stack has no
-                                        // vertical seam).
-                                        let group_hits: Vec<&CrossCardHit> =
-                                            cross_hits
-                                                .iter()
-                                                .filter(|h| h.group == *group)
-                                                .collect();
-                                        if let Some(old_idx) =
-                                            group_hits.iter().position(|h| {
-                                                h.binding_id == *binding_id
-                                            })
-                                        {
-                                            let others: Vec<&&CrossCardHit> =
-                                                group_hits
-                                                    .iter()
-                                                    .enumerate()
-                                                    .filter(|(i2, _)| {
-                                                        *i2 != old_idx
-                                                    })
-                                                    .map(|(_, h)| h)
-                                                    .collect();
-                                            let new_idx = others
-                                                .iter()
-                                                .filter(|h| {
-                                                    h.card_rect.center().y < pos.y
-                                                })
-                                                .count();
-                                            if new_idx != old_idx
-                                                && !others.is_empty()
-                                            {
-                                                let seam_y = if new_idx == 0 {
-                                                    others[0].card_rect.top()
-                                                        - 3.0
-                                                } else if new_idx
-                                                    >= others.len()
-                                                {
-                                                    others[others.len() - 1]
-                                                        .card_rect
-                                                        .bottom()
-                                                        + 3.0
-                                                } else {
-                                                    (others[new_idx - 1]
-                                                        .card_rect
-                                                        .bottom()
-                                                        + others[new_idx]
-                                                            .card_rect
-                                                            .top())
-                                                        / 2.0
-                                                };
-                                                painter.rect_filled(
-                                                    egui::Rect::from_min_max(
-                                                        egui::pos2(
-                                                            r.left() + 2.0,
-                                                            seam_y - 1.0,
-                                                        ),
-                                                        egui::pos2(
-                                                            r.right() - 2.0,
-                                                            seam_y + 1.0,
-                                                        ),
-                                                    ),
-                                                    1.0,
-                                                    ACCENT,
-                                                );
-                                            }
-                                        }
-                                    } else {
-                                        dashed(*r);
-                                    }
-                                } else if let Some((_, r)) =
-                                    module_rects.iter().find(|(code, r)| {
-                                        code != group && r.contains(pos)
-                                    })
-                                {
-                                    dashed(*r);
-                                }
-                            }
-                        }
-                        let ghost = drag_ghost_rect(
-                            pos,
-                            press.grab,
-                            press.size,
-                            ui.clip_rect(),
-                        );
-                        paint_drag_ghost(ui, ghost, &press.title, 1);
-                    }
-                }
-                light.rail_press = Some(press);
-            }
-        }
-
-        // ---- #105 drawer settlement (phase 2) ----
-        if open_drawer {
-            self.bind_drawer = Some(BindDrawerState::new(
-                light.unit_id.clone(),
-                s(&light.version, "id"),
-                light.slot as i64,
-            ));
-        }
-        if drawer_acts.close {
-            self.bind_drawer = None;
-        }
-        let mut drawer_bind: Vec<DrawerPageRef> = drawer_acts.bind;
-        // An armed drawer drag: paint the stage feedback and
-        // the ghost, and settle the drop against the stage
-        // rect captured this frame. The drag set and the
-        // press ride out of the drawer state first, so the
-        // thumbnail cache can be borrowed freely.
-        let drag_view = self.bind_drawer.as_ref().and_then(|d| {
-            d.drag
-                .as_ref()
-                .map(|set| (set.clone(), d.press.clone()))
-        });
-        if let Some((set, press)) = drag_view {
-            let painter = ui.painter().clone();
-            match ui.input(|i| i.pointer.interact_pos()) {
-                Some(pos) => {
-                    let over_stage =
-                        stage_rect.is_positive() && stage_rect.contains(pos);
-                    if over_stage {
-                        painter.rect_filled(
-                            stage_rect,
-                            6.0,
-                            egui::Color32::from_rgba_unmultiplied(
-                                ACCENT.r(),
-                                ACCENT.g(),
-                                ACCENT.b(),
-                                26,
-                            ),
-                        );
-                        painter.rect_stroke(
-                            stage_rect,
-                            6.0,
-                            egui::Stroke::new(1.5, ACCENT),
-                            egui::StrokeKind::Inside,
-                        );
-                        let label = if set.len() > 1 {
-                            format!("松开：绑定所选 {} 页到当前页", set.len())
-                        } else {
-                            "松开：绑定到当前页".to_string()
-                        };
-                        let font = egui::FontId::new(
-                            12.5,
-                            egui::FontFamily::Proportional,
-                        );
-                        let galley = painter.layout_no_wrap(
-                            label,
-                            font,
-                            palette_color(ACCENT),
-                        );
-                        let chip_size = galley.size() + egui::vec2(20.0, 12.0);
-                        let chip_rect = egui::Rect::from_center_size(
-                            egui::pos2(
-                                stage_rect.center().x,
-                                stage_rect.max.y - 14.0 - chip_size.y / 2.0,
-                            ),
-                            chip_size,
-                        );
-                        painter.rect_filled(
-                            chip_rect,
-                            6.0,
-                            palette_color(PANEL_BG),
-                        );
-                        painter.galley(
-                            chip_rect.min + egui::vec2(10.0, 6.0),
-                            galley,
-                            palette_color(ACCENT),
-                        );
-                    } else if stage_rect.is_positive() {
-                        let corners = [
-                            stage_rect.min,
-                            egui::pos2(stage_rect.max.x, stage_rect.min.y),
-                            stage_rect.max,
-                            egui::pos2(stage_rect.min.x, stage_rect.max.y),
-                            stage_rect.min,
-                        ];
-                        for shape in egui::Shape::dashed_line(
-                            &corners,
-                            egui::Stroke::new(1.0, ACCENT),
-                            5.0,
-                            4.0,
-                        ) {
-                            painter.add(shape);
-                        }
-                    }
-                    // The ghost: the first page's real
-                    // thumbnail, alpha 205, 1.5px accent
-                    // stroke — the #31 wall's ghost verbatim
-                    // (drag design §7), with the group count
-                    // as a corner chip.
-                    if let Some(first) = set.first() {
-                        let size = press
-                            .as_ref()
-                            .map(|p| p.size)
-                            .unwrap_or(egui::vec2(180.0, 101.0));
-                        let grab = press
-                            .as_ref()
-                            .map(|p| p.grab)
-                            .unwrap_or(size * 0.5);
-                        let ghost =
-                            egui::Rect::from_min_size(pos - grab, size);
-                        if let Some(tex) =
-                            self.thumb(&first.version_id, first.slot)
-                        {
-                            painter.image(
-                                tex.id(),
-                                ghost,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::from_rgba_unmultiplied(
-                                    255, 255, 255, 205,
-                                ),
-                            );
-                        } else {
-                            painter.rect_filled(
-                                ghost,
-                                0.0,
-                                palette_color(HOVER_BG),
-                            );
-                        }
-                        painter.rect_stroke(
-                            ghost,
-                            0.0,
-                            egui::Stroke::new(1.5, ACCENT),
-                            egui::StrokeKind::Middle,
-                        );
-                        if set.len() > 1 {
-                            let font = egui::FontId::new(
-                                12.5,
-                                egui::FontFamily::Proportional,
-                            );
-                            let galley = painter.layout_no_wrap(
-                                format!("共 {} 页", set.len()),
-                                font,
-                                palette_color(ACCENT),
-                            );
-                            let chip_size =
-                                galley.size() + egui::vec2(16.0, 8.0);
-                            let chip_rect = egui::Rect::from_min_max(
-                                ghost.max - chip_size,
-                                ghost.max,
-                            );
-                            painter.rect_filled(
-                                chip_rect,
-                                6.0,
-                                palette_color(PANEL_BG),
-                            );
-                            painter.galley(
-                                chip_rect.min + egui::vec2(8.0, 4.0),
-                                galley,
-                                palette_color(ACCENT),
-                            );
-                        }
-                    }
-                    if ui.input(|i| i.pointer.primary_released()) {
-                        if over_stage {
-                            drawer_bind.extend(set);
-                        }
-                        if let Some(d) = &mut self.bind_drawer {
-                            d.drag = None;
-                            d.press = None;
-                        }
-                    }
-                }
-                None => {
-                    if !ui.input(|i| i.pointer.primary_down()) {
-                        if let Some(d) = &mut self.bind_drawer {
-                            d.drag = None;
-                            d.press = None;
-                        }
-                    }
-                }
-            }
-        }
-        if !drawer_bind.is_empty() {
-            // Every bind lands on the drawer's anchor snapshot
-            // (drag design §3.2), never on a page the light
-            // may have moved to in the meantime.
-            let (from_version_id, from_slot) = self
-                .bind_drawer
-                .as_ref()
-                .map(|d| (d.from_version_id.clone(), d.from_slot))
-                .unwrap_or_else(|| (s(&light.version, "id"), light.slot as i64));
-            let mut landed = 0usize;
-            for page in &drawer_bind {
-                let request = CrossBindingRequest {
-                    unit_id: light.unit_id.clone(),
-                    from_version_id: from_version_id.clone(),
-                    from_slot,
-                    to_version_id: page.version_id.clone(),
-                    to_slot: page.slot as i64,
-                    to_page_id: page.page_id.clone(),
-                    to_lang: page.lang.clone(),
-                    to_unit_name: page.unit_name.clone(),
-                };
-                if self.apply_cross_page_binding(&request) {
-                    landed += 1;
-                }
-            }
-            if landed > 1 {
-                self.msg = format!("已绑定 {landed} 页到当前页。");
-            }
-            if landed > 0 {
-                // Refresh the light's own binding rows from
-                // the store (the Unit-frame backfill below
-                // only speaks for the frame's unit face; the
-                // drawer also serves Plain lights).
-                if let Ok(v) = self.call_work(
-                    "GET",
-                    &format!("/v1/units/{}/page-bindings", light.unit_id),
-                    None,
-                ) {
-                    light.bindings =
-                        v["bindings"].as_array().cloned().unwrap_or_default();
-                }
-                if let Some(d) = &mut self.bind_drawer {
-                    d.selected.clear();
-                    d.anchor = None;
-                }
-            }
-        }
-
-        // Merged "+" pending commit (user ruling
-        // 2026-12-02; unbound panel rows joined the same
-        // pending 2026-12-03): a module "+" or an unbound
-        // panel row single click registered
-        // a deferred #31 bind jump in the render pass; this
-        // governor is its only consumer. Frames where a "+"
-        // was clicked (plus_touched) stand down — the
-        // render pass already wrote the pending item's new
-        // state (a fresh item, or none after a double
-        // click). On any other frame the item fires only
-        // when its deadline has passed AND the frame's
-        // final state still matches the click's context;
-        // every other gesture retires it silently instead:
-        // Esc pressed this frame; any other click this
-        // frame (another module's "+" replaces it by
-        // re-registering — the plus_touched path above;
-        // the star, a card, the stage, empty space — any
-        // click at all retires it); the page flipped since
-        // the click (index / version no longer the
-        // click's); a drag-bind press in flight; the
-        // click's seat vanished (the module left the
-        // rail, or the panel language was removed or
-        // became the stage's own — main-language swap
-        // re-derivation, language removed). A light that
-        // closes or navigates away takes the item with it
-        // (it lives on LightState), and the bind jumps
-        // below consume the light whole — no path leaves
-        // a pending item behind to fire later.
-        if !plus_touched {
-            if let Some(pending) = light.plus_pending.take() {
-                let now = ui.input(|inp| inp.time);
-                // The click's seat must still exist: a
-                // module of that code in the rail, or —
-                // for a pending registered by an unbound
-                // panel row — the language still listed or
-                // still named by one of the block's targets,
-                // still not the stage's own, and still
-                // without a module (the panel's own
-                // unbound filter, recomputed here).
-                let seat_alive = modules.iter().any(|m| m.code == pending.code)
-                    || (pending.code != bind_cur_lang
-                        && (self
-                            .content_language_pairs()
-                            .iter()
-                            .any(|(code, _)| *code == pending.code)
-                            || light.targets.iter().any(|t| t.lang == pending.code)));
-                let retire = pending.page_index != light.index
-                    || pending.version_id != s(&light.version, "id")
-                    || !seat_alive
-                    || light.rail_press.is_some()
-                    || ui.input(|inp| inp.key_pressed(egui::Key::Escape))
-                    || ui.input(|inp| inp.pointer.any_click());
-                if !retire {
-                    if now >= pending.deadline {
-                        bind31_jump = Some((pending.code, pending.name));
-                        // A row-seat pending kept the
-                        // add-language menu open during its
-                        // window (its second click had to
-                        // land somewhere); the jump closes
-                        // it, as the row's old immediate
-                        // click did.
-                        light.lang_menu_open = false;
-                    } else {
-                        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
-                            (pending.deadline - now).max(0.0),
-                        ));
-                        light.plus_pending = Some(pending);
-                    }
-                }
-            }
-        }
-
         if let Some((to_version_id, to_slot)) = select_card {
             light.module_sel = Some((
                 s(&light.version, "id"),
@@ -2985,165 +1700,10 @@ impl App {
                 to_slot,
             ));
         }
-        if let Some(binding) = unbind {
-            // A cut naming the row that just went away dies
-            // with it — its paste targets would have nothing
-            // left to land.
-            if light
-                .bind_cut
-                .as_ref()
-                .is_some_and(|cut| cut.binding_id == s(&binding, "id"))
-            {
-                light.bind_cut = None;
-            }
-            self.delete_page_binding(&light.unit_id, &s(&binding, "id"));
-            self.refresh_light_bindings(&mut light);
-        }
-        if let Some(version_id) = unbind_version {
-            // Set unbind (version-set model): the member
-            // version leaves the set by number — no row is
-            // deleted, the set keeps the old number.
-            self.unbind_version_from_set_ui(&light.unit_id, &version_id);
-            self.refresh_light_bindings(&mut light);
-        }
-        if let Some((version_id, from_idx, new_idx)) = rail_reorder {
-            // Member-list reorder (version-set model): the
-            // dragged order persists as the member version's
-            // OWN page order, so the set's presentation
-            // follows at once. The version's page ids are
-            // resolved from a fresh detail read; the write
-            // goes through the member reorder route (the
-            // core rebuilds the version's fragment in the
-            // new order).
-            let mut landed = false;
-            if let Ok(detail) =
-                self.call_work("GET", &format!("/v1/units/{}", light.unit_id), None)
-            {
-                let mut ids: Vec<String> = Vec::new();
-                for row in rendition_rows(&detail) {
-                    for v in row
-                        .working
-                        .iter()
-                        .chain(row.versions.iter())
-                        .chain(row.latest.iter())
-                    {
-                        if s(v, "id") == version_id {
-                            ids = v
-                                .get("pages")
-                                .and_then(Value::as_array)
-                                .map(|ps| ps.iter().map(|p| s(p, "id")).collect())
-                                .unwrap_or_default();
-                        }
-                    }
-                }
-                if from_idx < ids.len() && !ids.iter().any(|id| id.is_empty()) {
-                    let moved = ids.remove(from_idx);
-                    let at = new_idx.min(ids.len());
-                    ids.insert(at, moved);
-                    match self.call_work(
-                        "POST",
-                        &format!("/v1/versions/{version_id}/reorder-member-pages"),
-                        Some(json!({ "page_ids": ids })),
-                    ) {
-                        Ok(_) => landed = true,
-                        Err(e) => {
-                            self.msg = format!("调整清单顺序失败：{e}");
-                        }
-                    }
-                }
-            }
-            if landed {
-                self.msg = tr("已调整该语言清单顺序").to_string();
-                self.reload_unit_detail_if_open(&light.unit_id);
-                self.changed(Change::Units);
-            }
-            self.refresh_light_bindings(&mut light);
-        }
-        // Binding maintenance (user ruling 2026-12-02): the
-        // cross section's cut / paste actions land here.
-        if cross_acts.cancel_cut {
-            light.bind_cut = None;
-        }
-        if let Some((row, group)) = cross_acts.cut {
-            light.bind_cut = Some(BindCut {
-                binding_id: s(&row, "id"),
-                from_version_id: s(&row, "from_version_id"),
-                from_slot: i(&row, "from_slot"),
-                group,
-            });
-            self.msg = tr("已剪切绑定卡：在目标语言组点「粘贴到此组」完成换绑").to_string();
-        }
-        if let Some(target_group) = cross_acts.paste_to {
-            if let Some(cut) = light.bind_cut.take() {
-                if cut.group == target_group {
-                    // Pasted back onto its home group: a
-                    // return, not a re-bind — the row never
-                    // moved.
-                    self.msg = tr("绑定卡已回原位").to_string();
-                } else {
-                    let anchor_vid = s(&light.version, "id");
-                    let max_sort = light
-                        .bindings
-                        .iter()
-                        .filter(|b| {
-                            s(b, "from_version_id") == anchor_vid
-                                && i(b, "from_slot") == light.slot as i64
-                                && is_cross_binding(&self.units, &light.unit_id, b)
-                        })
-                        .filter(|b| {
-                            let fallback = version_owner(
-                                &self.units,
-                                &s(b, "to_version_id"),
-                            )
-                            .map(|(_, _, lang, _)| lang)
-                            .unwrap_or_default();
-                            binding_group_lang(b, &fallback) == target_group
-                        })
-                        .map(|b| i(b, "sort"))
-                        .max()
-                        .unwrap_or(0);
-                    let changes = vec![(
-                        cut.binding_id.clone(),
-                        Some(target_group.clone()),
-                        Some(max_sort + 1024),
-                    )];
-                    if self.apply_binding_meta(&light.unit_id, &changes, "换绑") {
-                        self.msg = craft_i18n::fmt(
-                            tr("已换绑到{lang}。"),
-                            &[("lang", &lang_display_name(&target_group))],
-                        );
-                        self.refresh_light_bindings(&mut light);
-                    } else {
-                        // The write refused: the cut stands
-                        // so the paste can be retried.
-                        light.bind_cut = Some(cut);
-                    }
-                }
-            }
-        }
-        if let Some(request) = request {
-            self.request_page_binding(request, &light.bindings);
-            self.refresh_light_bindings(&mut light);
-        }
-        if let Some(request) = drag_request {
-            // Drag-bind lands directly (D8): no move-bind
-            // confirm — the hover copy promised the outcome,
-            // and the write entered the undo stack (D10).
-            self.apply_page_binding(request);
-            self.refresh_light_bindings(&mut light);
-        }
         if let Some(name) = add_lang {
             if self.add_content_language(&name) {
                 light.lang_menu_open = false;
                 light.lang_input.clear();
-                // The bind door (rail membership, user ruling
-                // 2026-12-02): a just-added language has no
-                // bindings, so it builds no module to carry a
-                // "+" — adding it here continues straight
-                // into the #31 bind pick for it, and the
-                // module appears once the first binding
-                // lands.
-                bind31_jump = Some((lang_code_of(&name), name.clone()));
             }
             // On failure the panel stays open (its state is
             // untouched) so the name can be corrected.
@@ -3153,29 +1713,6 @@ impl App {
         }
         if let Some((code, display_name)) = split_out {
             self.split_out_module(&mut light, &code, &display_name, &unit_name);
-        }
-        if let Some((lang, lang_name)) = bind31_jump {
-            // Jump to the #31 bind pick (user ruling
-            // 2026-12-01): the light is stashed whole in the
-            // pick state and restored on settle, exactly like
-            // the #30 jump below. A refused entry (the unit's
-            // detail frame would not open) hands the light
-            // back and the view simply stays.
-            match self.start_bind31_pick(light, lang, lang_name) {
-                Some(returned) => return Some(Overlay::Light(returned)),
-                None => return None,
-            }
-        }
-        if let Some((lang, lang_name)) = bind_jump {
-            // Jump to the #30 bind pick (user口径 2026-12-01
-            // 19:06): the light is stashed whole in the pick
-            // state and restored on settle, so the flow works
-            // the same over a unit frame and under a Plain
-            // light — the old #31 arm below this point needed
-            // the frame and dead-ended without one. Returning
-            // None closes the overlay for the jump's duration.
-            self.start_bind_pick(light, lang, lang_name);
-            return None;
         }
         if launch_present {
             match &light.ctx {
@@ -3291,7 +1828,7 @@ impl App {
                         );
                     }
                 }
-                self.refresh_light_bindings(light);
+                self.refresh_light_targets(light);
                 let framed = match self.content.stack.top() {
                     ContentFrame::Unit(st) => st.unit_id == unit_id,
                     _ => false,

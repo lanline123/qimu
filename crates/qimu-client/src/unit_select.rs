@@ -242,12 +242,12 @@ pub(crate) fn unit_page_note_click(st: &mut UnitState, slot: usize, ctrl: bool, 
     }
 }
 
-/// The #31 reload's two-leg accumulator (async P1-B): the
-/// detail and page-bindings reads land independently and
-/// apply together, or not at all (content.rs
-/// `on_unit_reload_landed`).
+/// The #31 reload's accumulator (async P1-B): the detail
+/// read stages here and applies on landing, or not at all
+/// (content.rs `on_unit_reload_landed`). It carried a
+/// page-bindings leg until the binding model retired
+/// (line R1).
 pub(crate) struct UnitReloadAcc {
     pub(crate) detail: Option<Value>,
-    pub(crate) bindings: Option<Vec<Value>>,
 }
 

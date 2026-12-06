@@ -547,8 +547,8 @@ impl App {
             // used to ride empty and the sidebar then claimed
             // 暂无其他语言版本 for blocks that have versions).
             let pages = light_pages_of(&version);
-            let (bindings, targets, cur_lang) =
-                self.light_bind_data(&unit_id, &s(&version, "id"));
+            let (targets, cur_lang) =
+                self.light_target_data(&unit_id, &s(&version, "id"));
             self.overlays
                 .retain(|o| !matches!(o, Overlay::Light(_)));
             self.overlays.push(Overlay::Light(LightState {
@@ -558,7 +558,6 @@ impl App {
                 pages,
                 index: slot,
                 ctx: LightCtx::Plain,
-                bindings,
                 targets,
                 target_index: 0,
                 note_edit: None,
@@ -570,10 +569,7 @@ impl App {
                 variants_for: None,
                 main_lang: None,
                 cur_lang,
-                rail_press: None,
                 module_sel: None,
-                plus_pending: None,
-                bind_cut: None,
                 lang_menu_open: false,
                 lang_input: String::new(),
             }));

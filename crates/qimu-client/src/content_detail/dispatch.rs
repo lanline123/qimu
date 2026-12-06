@@ -32,8 +32,7 @@ impl App {
     /// version has no counterpart in the copy fails here
     /// with the honest reason and writes nothing anywhere.
     /// Acts whose machinery cannot be re-keyed — the
-    /// binding family (binding rows are not materialized
-    /// content), the working-draft acts (a copy holds no
+    /// working-draft acts (a copy holds no
     /// mirror of the server's working draft), and the
     /// drag / clipboard machines (they carry their own
     /// local-store snapshot guards) — pass through with
@@ -353,7 +352,7 @@ impl App {
         Ok((local_unit, act))
     }
 
-    pub(crate) fn run_detail_act(&mut self, unit_id: &str, bindings: &[Value], act: DetailAct) {
+    pub(crate) fn run_detail_act(&mut self, unit_id: &str, act: DetailAct) {
         // Admin in place (relay model, user ruling
         // 2026-12-04): a re-keyable act on a unit this
         // library does not hold dispatches with the server
@@ -379,7 +378,7 @@ impl App {
         if rekeyable && self.org_admin_in_place() {
             if let Some(local) = self.local.as_ref() {
                 if !local.has_local_unit(unit_id) {
-                    self.dispatch_detail_act(unit_id, bindings, act);
+                    self.dispatch_detail_act(unit_id, act);
                     return;
                 }
             }
@@ -412,7 +411,7 @@ impl App {
                         return;
                     }
                 };
-                self.dispatch_detail_act(&uid2, bindings, act2);
+                self.dispatch_detail_act(&uid2, act2);
             }
             Some((required, lenient)) => {
                 let job = ResolveJob {
@@ -427,7 +426,6 @@ impl App {
                     last_err: None,
                     then: ResolveThen::DetailAct {
                         unit_id: unit_id.to_string(),
-                        bindings: bindings.to_vec(),
                         act,
                     },
                 };
@@ -438,35 +436,8 @@ impl App {
 
     /// The act dispatch: everything `run_detail_act` did
     /// after the locality gate, verbatim.
-    pub(crate) fn dispatch_detail_act(
-        &mut self,
-        unit_id: &str,
-        bindings: &[Value],
-        act: DetailAct,
-    ) {
+    pub(crate) fn dispatch_detail_act(&mut self, unit_id: &str, act: DetailAct) {
         match act {
-            DetailAct::Bind(request) => {
-                self.request_page_binding(request, bindings);
-            }
-            DetailAct::Unbind { binding_id, ok_msg } => {
-                self.delete_page_binding_msg(unit_id, &binding_id, &ok_msg);
-            }
-            DetailAct::MarkMissing {
-                from_version_id,
-                from_slot,
-                to_version_id,
-            } => {
-                self.apply_missing_mark(unit_id, &from_version_id, from_slot, &to_version_id);
-            }
-            DetailAct::BindVersionSet {
-                target_version_id,
-                anchor_version_id,
-            } => {
-                self.bind_version_into_set_ui(unit_id, &target_version_id, &anchor_version_id);
-            }
-            DetailAct::UnbindVersionSet { target_version_id } => {
-                self.unbind_version_from_set_ui(unit_id, &target_version_id);
-            }
             DetailAct::PublishDraft {
                 version_id,
                 note,

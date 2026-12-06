@@ -104,32 +104,14 @@ impl App {
                 return;
             }
         }
-        match self.remote_submit_work_get(
-            RemoteKind::UnitOpenBindings,
-            unit_id,
-            format!("/v1/units/{unit_id}/page-bindings"),
-        ) {
-            SubmitResult::Flight(_) => {}
-            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
-                self.on_unit_open_landed(RemoteEvent {
-                    token: 0,
-                    kind: RemoteKind::UnitOpenBindings,
-                    res_key: unit_id.to_string(),
-                    session_gen: self.session_gen,
-                    knocked: false,
-                    outcome: Err(fail),
-                });
-            }
-        }
     }
 
-    /// Fill-in for the #31 open's two reads (async P1-B): the
-    /// detail leg completes the frame the open pushed (or
-    /// retires it, on failure), the bindings leg fills the
-    /// frame's binding rows. A frame that has since closed or
-    /// been replaced makes both legs no-ops — the synchronous
-    /// open had no such window, the checks are what keep the
-    /// asynchronous one honest.
+    /// Fill-in for the #31 open's detail read (async P1-B):
+    /// the leg completes the frame the open pushed (or
+    /// retires it, on failure). A frame that has since closed
+    /// or been replaced makes the leg a no-op — the
+    /// synchronous open had no such window, the checks are
+    /// what keep the asynchronous one honest.
     pub(crate) fn on_unit_open_landed(&mut self, ev: RemoteEvent) {
         let unit_id = ev.res_key.clone();
         match ev.kind {
@@ -196,22 +178,6 @@ impl App {
                     }
                 }
             },
-            RemoteKind::UnitOpenBindings => {
-                if let Ok(b) = ev.outcome {
-                    let rows = b
-                        .get("bindings")
-                        .and_then(|x| x.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    for frame in self.content.stack.iter_mut() {
-                        if let ContentFrame::Unit(st) = frame {
-                            if st.unit_id == unit_id {
-                                st.bindings = rows.clone();
-                            }
-                        }
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -233,17 +199,14 @@ impl App {
             self.open_unit_detail(unit_id);
             return;
         }
-        // Async P1-B: both reads ride the TM; the pair is
-        // applied together by `on_unit_reload_landed` when
-        // both legs have landed — the synchronous version
-        // applied nothing unless both reads succeeded, and
-        // the asynchronous one keeps that all-or-nothing
-        // shape (a failed leg reports and discards the pair).
+        // Async P1-B: the detail read rides the TM; it is
+        // applied by `on_unit_reload_landed` when it lands —
+        // the synchronous version applied nothing unless the
+        // read succeeded, and the asynchronous one keeps
+        // that all-or-nothing shape (a failed leg reports
+        // and discards the read).
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-            st.reload_acc = Some(UnitReloadAcc {
-                detail: None,
-                bindings: None,
-            });
+            st.reload_acc = Some(UnitReloadAcc { detail: None });
         }
         match self.remote_submit_work_get(
             RemoteKind::UnitReloadDetail,
@@ -263,37 +226,19 @@ impl App {
                 return;
             }
         }
-        match self.remote_submit_work_get(
-            RemoteKind::UnitReloadBindings,
-            unit_id,
-            format!("/v1/units/{unit_id}/page-bindings"),
-        ) {
-            SubmitResult::Flight(_) => {}
-            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
-                self.on_unit_reload_landed(RemoteEvent {
-                    token: 0,
-                    kind: RemoteKind::UnitReloadBindings,
-                    res_key: unit_id.to_string(),
-                    session_gen: self.session_gen,
-                    knocked: false,
-                    outcome: Err(fail),
-                });
-            }
-        }
     }
 
-    /// Fill-in for the #31 reload's two reads (async P1-B):
-    /// legs accumulate in the frame's `reload_acc`; the pair
-    /// applies together, or the first failure reports with
+    /// Fill-in for the #31 reload's detail read (async
+    /// P1-B): the leg stages in the frame's `reload_acc`;
+    /// on landing it applies, or the failure reports with
     /// the synchronous version's own wording and discards
-    /// the pair. Legs that arrive after the frame has closed
-    /// or changed are dropped.
+    /// the read. A leg that arrives after the frame has
+    /// closed or changed is dropped.
     pub(crate) fn on_unit_reload_landed(&mut self, ev: RemoteEvent) {
         let unit_id = ev.res_key.clone();
-        let is_detail = ev.kind == RemoteKind::UnitReloadDetail;
         // Stage the leg into the accumulator.
         let mut failed: Option<String> = None;
-        let mut ready: Option<(Value, Vec<Value>)> = None;
+        let mut ready: Option<Value> = None;
         if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
             if st.unit_id != unit_id {
                 return;
@@ -304,30 +249,13 @@ impl App {
             match ev.outcome {
                 Ok(v) => {
                     let acc = st.reload_acc.as_mut().unwrap();
-                    if is_detail {
-                        acc.detail = Some(v);
-                    } else {
-                        acc.bindings = Some(
-                            v.get("bindings")
-                                .and_then(|x| x.as_array())
-                                .cloned()
-                                .unwrap_or_default(),
-                        );
-                    }
-                    if acc.detail.is_some() && acc.bindings.is_some() {
-                        let acc = st.reload_acc.take().unwrap();
-                        ready = Some((acc.detail.unwrap(), acc.bindings.unwrap()));
-                    }
+                    acc.detail = Some(v);
+                    let acc = st.reload_acc.take().unwrap();
+                    ready = acc.detail;
                 }
                 Err(e) => {
                     st.reload_acc = None;
-                    failed = Some(
-                        if is_detail {
-                            format!("刷新失败：{}", e.into_string())
-                        } else {
-                            format!("刷新绑定失败：{}", e.into_string())
-                        },
-                    );
+                    failed = Some(format!("刷新失败：{}", e.into_string()));
                 }
             }
         } else {
@@ -337,15 +265,13 @@ impl App {
             self.msg = msg;
             return;
         }
-        if let Some((detail, bindings)) = ready {
+        if let Some(detail) = ready {
             if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                 st.detail = detail.clone();
-                st.bindings = bindings.clone();
             }
             for overlay in &mut self.overlays {
                 if let Overlay::Light(light) = overlay {
                     if light.unit_id == unit_id {
-                        light.bindings = bindings.clone();
                         light.targets = binding_targets(&detail, &s(&light.version, "id"));
                     }
                 }
@@ -354,15 +280,15 @@ impl App {
     }
 
     /// reload_unit_detail for callers whose unit frame may not
-    /// be open at all — the page-binding writes exercised from
-    /// a #105 light floating over another page (language module
-    /// phase 1): when the block's own detail frame is not the
-    /// stack top, a plain reload would NAVIGATE the content
-    /// stack to that block (open_unit_detail), resetting the
-    /// user's drill path behind the light. Those callers
-    /// refresh their own surface instead (the light re-reads
-    /// its bindings directly), so this variant simply stands
-    /// down. Frame-open callers see reload_unit_detail verbatim.
+    /// be open at all — writes exercised from a #105 light
+    /// floating over another page (language module phase 1):
+    /// when the block's own detail frame is not the stack
+    /// top, a plain reload would NAVIGATE the content stack
+    /// to that block (open_unit_detail), resetting the user's
+    /// drill path behind the light. Those callers refresh
+    /// their own surface instead, so this variant simply
+    /// stands down. Frame-open callers see reload_unit_detail
+    /// verbatim.
     pub(crate) fn reload_unit_detail_if_open(&mut self, unit_id: &str) {
         if self.rendering_unit.as_deref() == Some(unit_id) {
             self.pending_unit_reload = Some(unit_id.to_string());

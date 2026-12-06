@@ -767,7 +767,6 @@ pub(super) enum ResolveThen {
     /// Err lands bare in `self.msg` (the sync seat).
     DetailAct {
         unit_id: String,
-        bindings: Vec<Value>,
         act: DetailAct,
     },
     /// content.rs `commit_meta_edit`: Ok carries the resolved
@@ -1450,16 +1449,10 @@ impl App {
         out: Result<ResolveOut, String>,
     ) {
         match then {
-            ResolveThen::DetailAct {
-                unit_id,
-                bindings,
-                act,
-            } => match out {
+            ResolveThen::DetailAct { unit_id, act } => match out {
                 Ok(ResolveOut::Map(map)) => {
                     match self.localize_finish(&unit_id, act, &map) {
-                        Ok((uid2, act2)) => {
-                            self.dispatch_detail_act(&uid2, &bindings, act2)
-                        }
+                        Ok((uid2, act2)) => self.dispatch_detail_act(&uid2, act2),
                         Err(e) => self.msg = e,
                     }
                 }

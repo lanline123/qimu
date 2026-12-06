@@ -1,4 +1,4 @@
-//! #105 状态与绑定数据：LightState 家族、打开入口与语言模块派生。
+//! #105 状态：LightState 家族、打开入口与语言模块派生。
 
 use super::*;
 
@@ -23,7 +23,7 @@ pub(crate) struct LightPage {
 }
 
 /// Where the light was opened from. Unit: the #101 detail's
-/// own frame (bindings / targets / editor door live). Plain:
+/// own frame (targets / editor door live). Plain:
 /// an index-side face (#7c cards, the sequence thumbnails
 /// view) — the version rides whole, no bind panel. Deck: a
 /// showroom deck's page sequence — the deck frame stays
@@ -63,7 +63,6 @@ pub(crate) struct LightState {
     pub pages: Vec<LightPage>,
     pub index: usize,
     pub ctx: LightCtx,
-    pub bindings: Vec<Value>,
     pub targets: Vec<UnitVersion>,
     pub target_index: usize,
     /// #406 note inline edit (user ruling 2026-11-30): the
@@ -124,16 +123,6 @@ pub(crate) struct LightState {
     /// language (set at open, never rewritten), which is
     /// what a swap back compares to.
     pub main_lang: Option<String>,
-    /// An in-progress press on a rail card — a
-    /// language-module page card or a cross-source bound
-    /// card (the shared drag machine's RailPress, user
-    /// ruling 2026-12-03): pending until the long-press
-    /// gate arms, a drag from then on. Lives here (not in
-    /// a frame) because the light itself is the drag's
-    /// whole world — source cards, stage, modules, cross
-    /// groups and the unbind zone all render inside
-    /// light_ui.
-    pub rail_press: Option<RailPress>,
     /// The language-module card selection (user ruling
     /// 2026-12-02: a module card's thumbnail takes the same
     /// click the card itself does): (anchor version, anchor
@@ -148,29 +137,6 @@ pub(crate) struct LightState {
     /// stage's current page, so paging retires it without a
     /// write path. View-local, never persisted.
     pub module_sel: Option<(String, i64, String, i64)>,
-    /// A cross-source binding row marked by the right-click
-    /// cut (binding maintenance, user ruling 2026-12-02),
-    /// waiting for its paste onto a group header: the row
-    /// stays in place, dimmed, until the paste lands the
-    /// re-bind or the cut is cancelled — the deferred-cut
-    /// discipline the page cuts use site-wide. The anchor
-    /// (from_version_id / from_slot) and the group it was
-    /// cut from ride along: the paste targets only render
-    /// while the light still shows that anchor page, and a
-    /// paste back onto the home group is a plain return.
-    pub bind_cut: Option<BindCut>,
-    /// A single click on a language module's merged "+"
-    /// button — or on an unbound language's panel row,
-    /// which carries the same gestures (user ruling
-    /// 2026-12-03) — waiting out the double-click window
-    /// before it commits to the #31 bind pick (user
-    /// ruling 2026-12-02: one "+" carries both picks —
-    /// single click #31, double click #30). Governed by
-    /// the light_ui epilogue: it fires only if nothing
-    /// else happened in the meantime; every other
-    /// gesture retires it silently. Lives here so it
-    /// dies with the light.
-    pub plus_pending: Option<PlusPending>,
     /// The add-language panel under the sidebar's 语言 header
     /// is expanded (language module phase 1). An inline
     /// expansion, not a floating popup: it lives inside the
@@ -191,48 +157,6 @@ pub(crate) struct LangModule {
     pub code: String,
     pub name: String,
     pub target: Option<UnitVersion>,
-}
-
-/// The deferred commit behind a language module's "+"
-/// button (user ruling 2026-12-02) and behind an unbound
-/// panel row (user ruling 2026-12-03 — the same gestures
-/// from the panel seat): the language it was clicked
-/// for, the frame time by which it must fire, and the
-/// page context it was clicked in — the epilogue refuses
-/// to fire it for any other page.
-#[derive(Clone)]
-pub(crate) struct PlusPending {
-    pub code: String,
-    pub name: String,
-    pub deadline: f64,
-    pub page_index: usize,
-    pub version_id: String,
-}
-
-/// A cross-source binding row held by the #105 cut
-/// (binding maintenance, user ruling 2026-12-02): which row,
-/// the anchor page it binds (the paste targets render only
-/// for that page), and the group it was cut from (a paste
-/// back onto it is a return, not a re-bind).
-#[derive(Clone)]
-pub(crate) struct BindCut {
-    pub binding_id: String,
-    pub from_version_id: String,
-    pub from_slot: i64,
-    pub group: String,
-}
-
-/// One rendered language-module card's hit geometry, kept for
-/// the frame's drag resolve pass (the bound source card's
-/// dim-out paints over its card rect). The cross-source bound
-/// cards register here too (user ruling 2026-12-02: that
-/// section takes the module cards' gestures whole), so the
-/// type is visible to the drawer's section code.
-pub(crate) struct BindCardHit {
-    pub(crate) to_version_id: String,
-    pub(crate) to_slot: i64,
-    pub(crate) card_rect: egui::Rect,
-    pub(crate) exact: bool,
 }
 
 impl LightState {
@@ -267,7 +191,6 @@ impl App {
         }
         let unit_id = st.unit_id.clone();
         let version_id = s(version, "id");
-        let bindings = st.bindings.clone();
         let targets = binding_targets(&st.detail, &version_id);
         // The stage version's OWN language (per-version
         // model, user ruling 2026-12-03); its row's birth
@@ -297,7 +220,6 @@ impl App {
             pages: light_pages_of(version),
             index: slot,
             ctx: LightCtx::Unit,
-            bindings,
             targets,
             target_index: 0,
             note_edit: None,
@@ -309,10 +231,7 @@ impl App {
             variants_for: None,
             cur_lang,
             main_lang: None,
-            rail_press: None,
             module_sel: None,
-            plus_pending: None,
-            bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
         };
@@ -336,7 +255,7 @@ impl App {
     /// targets and syncs the frame's page selection, exactly
     /// like open_light; from the wall or an index entry no
     /// unit frame stands underneath, so the bind data is read
-    /// directly for the unit (light_bind_data — it used to
+    /// directly for the unit (light_target_data — it used to
     /// ride empty, which made the sidebar falsely claim
     /// 暂无其他语言版本 there, PLAN §2.6) while the context
     /// stays Unit — a light never survives page
@@ -360,14 +279,12 @@ impl App {
         }
         let slot = from.min(page_count - 1);
         let version_id = s(version, "id");
-        let mut bindings: Vec<Value> = Vec::new();
         let mut targets: Vec<UnitVersion> = Vec::new();
         let mut cur_lang = String::new();
         let mut framed = false;
         if self.page == Page::Content {
             if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                 if st.unit_id == unit_id {
-                    bindings = st.bindings.clone();
                     targets = binding_targets(&st.detail, &version_id);
                     // The stage version's OWN language
                     // (per-version model, user ruling
@@ -405,8 +322,7 @@ impl App {
             // sidebar claim 暂无其他语言版本 for blocks that
             // have other-language versions (PLAN §2.6, fixed
             // with the language modules).
-            let (b, t, lang) = self.light_bind_data(unit_id, &version_id);
-            bindings = b;
+            let (t, lang) = self.light_target_data(unit_id, &version_id);
             targets = t;
             cur_lang = lang;
         }
@@ -427,7 +343,6 @@ impl App {
             pages,
             index,
             ctx: LightCtx::Unit,
-            bindings,
             targets,
             target_index: 0,
             note_edit: None,
@@ -439,10 +354,7 @@ impl App {
             variants_for: None,
             cur_lang,
             main_lang: None,
-            rail_press: None,
             module_sel: None,
-            plus_pending: None,
-            bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
         };
@@ -460,22 +372,21 @@ impl App {
         self.overlays.push(Overlay::Light(light));
     }
 
-    /// Bind data for a light whose unit frame is not
+    /// Language targets for a light whose unit frame is not
     /// underneath (Plain lights; wall- / index-opened Unit
-    /// lights): the unit detail and its binding rows, read
-    /// directly — the fix for the sidebar's false
-    /// 暂无其他语言版本 on those faces (PLAN §2.6). Returns
-    /// (bindings, targets, the version's own language —
-    /// empty when the detail cannot be read).
-    pub(crate) fn light_bind_data(
+    /// lights): the unit detail read directly, its per-language
+    /// representative versions derived from it — the fix for
+    /// the sidebar's false 暂无其他语言版本 on those faces
+    /// (PLAN §2.6). Returns (targets, the version's own
+    /// language — empty when the detail cannot be read).
+    pub(crate) fn light_target_data(
         &mut self,
         unit_id: &str,
         version_id: &str,
-    ) -> (Vec<Value>, Vec<UnitVersion>, String) {
+    ) -> (Vec<UnitVersion>, String) {
         let Ok(detail) = self.call_work("GET", &format!("/v1/units/{unit_id}"), None) else {
-            return (Vec::new(), Vec::new(), String::new());
+            return (Vec::new(), String::new());
         };
-        let bindings = self.fetch_page_bindings(unit_id).unwrap_or_default();
         let targets = binding_targets(&detail, version_id);
         // The version's OWN language (per-version model,
         // user ruling 2026-12-03), read off the version
@@ -499,20 +410,17 @@ impl App {
                     })
             })
             .unwrap_or_default();
-        (bindings, targets, lang)
+        (targets, lang)
     }
 
-    /// Refresh a light's bindings / targets after a binding
-    /// write: from its own unit frame when that frame is the
-    /// stack top (the frame's reload already syncs open
-    /// lights, this just mirrors its state), otherwise by
-    /// direct read — a Plain light's writes must show on its
-    /// cards at once, never read as "not bound" (drag-bind
-    /// design §八).
-    pub(crate) fn refresh_light_bindings(&mut self, light: &mut LightState) {
+    /// Refresh a light's language targets after a write
+    /// that can move them: from its own unit frame when that
+    /// frame is the stack top (the frame's reload already
+    /// syncs open lights, this just mirrors its state),
+    /// otherwise by direct read.
+    pub(crate) fn refresh_light_targets(&mut self, light: &mut LightState) {
         if let ContentFrame::Unit(st) = self.content.stack.top() {
             if st.unit_id == light.unit_id {
-                light.bindings = st.bindings.clone();
                 light.targets = binding_targets(&st.detail, &s(&light.version, "id"));
                 return;
             }
@@ -520,9 +428,8 @@ impl App {
         if light.unit_id.is_empty() {
             return;
         }
-        let (bindings, targets, _) =
-            self.light_bind_data(&light.unit_id, &s(&light.version, "id"));
-        light.bindings = bindings;
+        let (targets, _) =
+            self.light_target_data(&light.unit_id, &s(&light.version, "id"));
         light.targets = targets;
     }
 
@@ -572,9 +479,8 @@ impl App {
         } else {
             Some(code.to_string())
         };
-        light.rail_press = None;
         light.sync_to(landing);
-        self.refresh_light_bindings(light);
+        self.refresh_light_targets(light);
     }
 
     /// The global content-language list as (code, name)

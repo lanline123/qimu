@@ -9,8 +9,8 @@ pub(crate) struct UnitState {
     /// is a canonical module, this snapshot is the body's
     /// whole data source and every #31 read/write goes
     /// through the canonical routes; `detail` then only
-    /// carries the synthesized header payload and `bindings`
-    /// stays empty. None on old-model frames.
+    /// carries the synthesized header payload. None on
+    /// old-model frames.
     pub(crate) canonical: Option<CanonicalUnit>,
     /// Async P1-B: the open's detail read is still in flight
     /// (the frame was pushed over an empty detail); the
@@ -28,7 +28,6 @@ pub(crate) struct UnitState {
     pub(crate) publish_lang: String,
     pub(crate) publish_note: String,
     pub(crate) publish_file: Option<std::path::PathBuf>,
-    pub(crate) bindings: Vec<Value>,
     pub(crate) selected_rendition: Option<String>,
     /// The history version the user clicked in the version list:
     /// the card selection, and the version the bottom-bar views
@@ -105,10 +104,6 @@ pub(crate) struct UnitState {
     /// wall, remembered until the release (the content wall's
     /// seam_press pattern): (press origin, insertion index).
     pub(crate) seam_press: Option<(egui::Pos2, usize)>,
-    /// The #101 bind panel's open state (prototype bindPanel):
-    /// which page of the shown version it serves, and the target
-    /// language its candidates currently show.
-    pub(crate) bind_panel: Option<BindPanelState>,
     /// Header meta inline edit: (field, draft text) while the
     /// title or the intro is being edited in place.
     pub(crate) meta_edit: Option<(MetaField, String)>,
@@ -255,7 +250,6 @@ impl UnitState {
             publish_lang: String::new(),
             publish_note: String::new(),
             publish_file: None,
-            bindings: Vec::new(),
             selected_rendition: None,
             selected_version: None,
             wall_lang_pin: None,
@@ -273,7 +267,6 @@ impl UnitState {
             vh_pinned_seam: None,
             vh_seam_press: None,
             vh_blank_press: None,
-            bind_panel: None,
             meta_edit: None,
             meta_edit_focus: false,
             renum_edit: None,

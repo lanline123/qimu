@@ -88,12 +88,12 @@ pub(crate) struct PendingCut {
 /// each page's source language exactly like a copy's.
 /// The flag keeps the two gestures apart where they
 /// must stay apart: the #31 copy language split
-/// (copy_bind_split) is a COPY gesture — it binds the
-/// source pages into the anchor and leaves the source
-/// standing — so it declines a cut record outright,
-/// and the cut's pages land through the standing paste
-/// paths like any unattributed fragment's, only with
-/// their language attributed.
+/// (copy_bind_split, retired with the page-binding
+/// model — D2, line R1) was a COPY gesture, and the
+/// record's cut flag still guards the paste paths that
+/// distinguish the gestures: a cut's pages land through
+/// the standing paste paths like any unattributed
+/// fragment's, only with their language attributed.
 #[derive(Clone)]
 pub(crate) struct ClipCopySource {
     pub pages: Vec<(String, String, String)>,
@@ -606,6 +606,26 @@ impl App {
             out.push(lang);
         }
         Some(out)
+    }
+
+    /// The unit's current binding rows, read from the local
+    /// store directly (line R1: the page-bindings REST arms
+    /// retired with the binding model; the pending cut's
+    /// binding fingerprint below is this read's last
+    /// consumer, and it serves local units only). The rows
+    /// serialize exactly as the retired route's payload
+    /// carried them.
+    pub(crate) fn fetch_page_bindings(&mut self, unit_id: &str) -> Result<Vec<Value>, String> {
+        let Some(local) = self.local.as_ref() else {
+            return Err("本地库未打开".to_string());
+        };
+        let store = local.store.lock().unwrap();
+        store.get_unit(unit_id).map_err(|_| "模块不存在".to_string())?;
+        let rows = store.list_related_page_bindings(unit_id)?;
+        Ok(rows
+            .iter()
+            .map(|b| serde_json::to_value(b).unwrap_or(Value::Null))
+            .collect())
     }
 
     /// Register a deferred cut over the selected pages

@@ -655,88 +655,6 @@ impl LocalStore {
                     };
                     Ok(serde_json::to_value(&ver).unwrap_or(Value::Null))
                 }
-                ("GET", ["v1", "units", id, "page-bindings"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    // The related read: rows other units filed
-                    // against this unit's versions ride along,
-                    // so the target side of a cross-unit
-                    // binding shows its labels too. Display
-                    // only — the core keeps every write scoped
-                    // to the owning unit.
-                    let bindings = store.list_related_page_bindings(id)?;
-                    Ok(json!({ "bindings": bindings }))
-                }
-                ("POST", ["v1", "units", id, "page-bindings"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    // A body carrying `to_page_id` is a cross-unit
-                    // bind (#105 drawer, plan A): it goes through
-                    // the core's controlled cross branch, which
-                    // verifies the named page entity sits at the
-                    // named slot. Same-unit binds (no page id)
-                    // keep the original path untouched.
-                    let to_page_id = str_field(&body, "to_page_id").unwrap_or_default();
-                    let mut b = if to_page_id.is_empty() {
-                        store.add_page_binding(
-                            id,
-                            &str_field(&body, "from_version_id").unwrap_or_default(),
-                            body.get("from_slot").and_then(|v| v.as_i64()).unwrap_or(0),
-                            &str_field(&body, "to_version_id").unwrap_or_default(),
-                            body.get("to_slot").and_then(|v| v.as_i64()).unwrap_or(0),
-                            &str_field(&body, "kind").unwrap_or_else(|| "manual".to_string()),
-                            &self.owner.display_name,
-                        )?
-                    } else {
-                        store.add_cross_page_binding(
-                            id,
-                            &str_field(&body, "from_version_id").unwrap_or_default(),
-                            body.get("from_slot").and_then(|v| v.as_i64()).unwrap_or(0),
-                            &str_field(&body, "to_version_id").unwrap_or_default(),
-                            body.get("to_slot").and_then(|v| v.as_i64()).unwrap_or(0),
-                            &to_page_id,
-                            &self.owner.display_name,
-                        )?
-                    };
-                    // Language attribution (merge-by-language
-                    // foundation): creation defaults the row to
-                    // the bound page's own language inside the
-                    // core; a body that names a `lang` is a
-                    // restore / re-file asking for that exact
-                    // attribution, applied through the core's
-                    // attribution setter.
-                    let want_lang = str_field(&body, "lang").unwrap_or_default();
-                    let mut b = if !want_lang.is_empty() && lang_code_of(&want_lang) != b.lang {
-                        store.set_page_binding_lang(id, &b.id, &want_lang)?
-                    } else {
-                        b
-                    };
-                    // A body carrying the #105 maintenance
-                    // fields (binding attribution / module
-                    // order, user ruling 2026-12-02) applies
-                    // them onto the row the add landed — the
-                    // undo swap's verbatim restore rides this
-                    // door, so a restored row keeps the group
-                    // and order it was snapshotted with.
-                    let meta_lang = str_field(&body, "lang");
-                    let meta_sort = body.get("sort").and_then(|v| v.as_i64());
-                    if meta_lang.is_some() || meta_sort.is_some() {
-                        let landed_id = b.id.clone();
-                        b = store.update_page_binding_meta(
-                            id,
-                            &landed_id,
-                            meta_lang.as_deref(),
-                            meta_sort,
-                        )?;
-                    }
-                    Ok(serde_json::to_value(&b).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "units", id, "page-bindings", bid, "delete"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    store.delete_page_binding(id, bid)?;
-                    Ok(json!({ "ok": true }))
-                }
                 ("POST", ["v1", "units", id, "versions", vid, "bind"]) => {
                     // Version-set bind (server
                     // bind_version_into_set twin, version-set
@@ -764,22 +682,6 @@ impl LocalStore {
                     Ok(json!({
                         "version": serde_json::to_value(&v).unwrap_or(Value::Null),
                     }))
-                }
-                ("POST", ["v1", "units", id, "page-bindings", bid, "meta"]) => {
-                    // #105 binding maintenance (user ruling
-                    // 2026-12-02): re-bind （换绑 — rewrite the
-                    // row's language group) and module-internal
-                    // re-order, in place; absent fields keep
-                    // their stored values.
-                    let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let b = store.update_page_binding_meta(
-                        id,
-                        bid,
-                        str_field(&body, "lang").as_deref(),
-                        body.get("sort").and_then(|v| v.as_i64()),
-                    )?;
-                    Ok(serde_json::to_value(&b).unwrap_or(Value::Null))
                 }
                 // ---- versions (working-data reads/writes) ----
                 ("GET", ["v1", "versions", id, "fragment"]) => {

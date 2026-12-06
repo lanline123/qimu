@@ -2,7 +2,6 @@
 //!
 //! 子模块分工：
 //! - `overview`：页面入口——新建索引动作与主体分发（恒 canonical 面）；
-//! - `pick`：选页条——只余 #105 绑定选页（PickState::Bind）的条面；
 //! - `canonical`：新基座索引面（线 E）——canonical resolved 读与
 //!   commit、钉板与发布/历史面（同一条解析链）；
 //! 本文件只留共享状态类型与页面导航壳（ix_nav_body）。
@@ -15,7 +14,6 @@ use super::*;
 
 mod canonical;
 mod overview;
-mod pick;
 
 
 /// One pick in the canonical insert panel (ruling
@@ -374,78 +372,6 @@ impl LangSwitchMark {
             }
         )
     }
-}
-
-/// A temporary pick session hosted on the content page.
-/// Only the Bind variant survives phase 6: the #105-initiated
-/// session (user口径 2026-12-01 19:06) — a language module's
-/// 绑定 button jumps here to pick the counterpart pages on
-/// the page wall; confirm binds them and returns to the
-/// stashed light, cancel returns without binding. The
-/// index-initiated variants (Pages / Insert / SwapModule /
-/// CreateIndex) died with the legacy index face in batch 2.
-#[derive(Clone)]
-pub(super) enum PickState {
-    Bind {
-        /// The #105 light the button was clicked in, stashed
-        /// whole: settle restores it verbatim (bindings
-        /// refreshed), so the return lands on the same page of
-        /// the same light whatever host rendered it.
-        light: LightState,
-        /// The page the light was opened over — the return
-        /// address (the pick itself lives on Page::Content).
-        home_page: Page,
-        /// The clicked module's language: code + display name.
-        /// Entry context only (the #31 entry lands the frame
-        /// on this language's line): the unified session
-        /// (user ruling 2026-12-03) selects pages of EVERY
-        /// language and routes each at confirm — same
-        /// language as the anchor page groups with it,
-        /// a different language binds into its own module.
-        lang: String,
-        lang_name: String,
-        /// The shared wall selection model (select.rs), keyed
-        /// by page entity id — the drawer's keying, reused.
-        /// Feeds the #31 thumbnails face's page picks.
-        anchor: Option<String>,
-        selected: Vec<String>,
-        /// Whole blocks taken on the #30 wall (user ruling
-        /// 2026-12-03: the wall pick is block-grained — a
-        /// single-version block's card click takes the whole
-        /// block; its pages expand and route per language at
-        /// confirm). Unit ids, click order.
-        blocks: Vec<String>,
-        /// The subject unit's binding rows at pick start: the
-        /// 已绑 / 已被其他页占用 tests read them.
-        bindings: Vec<Value>,
-        /// Page stock of every block whose detail the session
-        /// has opened (the anchor block at the #31 entry,
-        /// each block dived into from the wall): the confirm
-        /// resolves the page picks against it, and the
-        /// thumbnails face reads its states from it.
-        stock: Vec<DrawerPageRef>,
-        /// Settle bookkeeping (user ruling 2026-12-03): the
-        /// content stack is truncated back to this many
-        /// frames when the session settles — the frames the
-        /// session pushed (its #31 entry frame, wall dives)
-        /// go away, the frames it found stand.
-        restore_len: usize,
-        /// Whether the #31 entry pushed its own detail frame
-        /// (false when it reused the frame the light was
-        /// floating over, and for the wall entry, which owns
-        /// no frame): a detail-frame Esc cancels the session
-        /// on the entry frame and steps back one level on a
-        /// frame dived deeper — the threshold is restore_len
-        /// plus this frame when it stands.
-        entry_pushed: bool,
-        /// A host unit frame the wall entry popped to reach
-        /// the wall (the light was floating over that
-        /// block's #31): settle reopens it (through the
-        /// content state's deferred restore) so the restored
-        /// light has its unit host again. Only set when the
-        /// light's home is the content page itself.
-        restore_unit: Option<String>,
-    },
 }
 
 impl App {

@@ -59,16 +59,6 @@ pub(crate) struct ContentState {
     /// VERSION merge inside one module.
     pub(crate) module_merge_module_source: Option<String>,
     pub(crate) module_drag_payload: Option<(String, String)>,
-    /// Deferred host-frame restore of the bind session
-    /// (user ruling 2026-12-03): the wall entry pops the
-    /// unit frame the #105 light was floating over, and the
-    /// settle records its unit here instead of reopening it
-    /// on the spot — settles fire mid-render, while the top
-    /// frame is out of the stack behind a placeholder, and
-    /// reopening then would strand the placeholder as the
-    /// wall root. ct_main_body's tail consumes it after the
-    /// rendered frame is back in place.
-    pub(crate) bind_host_restore: Option<String>,
     pub(crate) stack: NavStack<ContentFrame>,
 }
 
@@ -89,7 +79,6 @@ impl Default for ContentState {
             module_merge_source: None,
             module_merge_module_source: None,
             module_drag_payload: None,
-            bind_host_restore: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
     }

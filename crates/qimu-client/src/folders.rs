@@ -120,7 +120,7 @@ impl App {
             match domain {
                 TreeDomain::Content => {
                     self.content.folder_anchor = Some(dbl);
-                    if self.pick.is_none() && self.content.stack.depth() > 1 {
+                    if self.content.stack.depth() > 1 {
                         self.close_unit_detail();
                     }
                 }
@@ -150,19 +150,9 @@ impl App {
             match domain {
                 TreeDomain::Content => {
                     self.content.folder_anchor = None;
-                    if self.pick.is_none() {
-                        self.content.scroll_intent = Some(selected.clone());
-                        if self.content.stack.depth() > 1 {
-                            self.close_unit_detail();
-                        }
-                    } else if self.content.stack.depth() == 1 {
-                        // A pick session standing on the wall
-                        // itself keeps its standing landing:
-                        // the pick wall follows the click (the
-                        // session is the working surface, not
-                        // a depth to return from), and nothing
-                        // pops under it.
-                        self.content.scroll_intent = Some(selected.clone());
+                    self.content.scroll_intent = Some(selected.clone());
+                    if self.content.stack.depth() > 1 {
+                        self.close_unit_detail();
                     }
                 }
                 TreeDomain::Index => {
