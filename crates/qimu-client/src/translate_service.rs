@@ -41,6 +41,12 @@ use super::*;
 // organization server is never knocked; a module that does
 // not stand in the local library is refused with the 甲案
 // wording (server objects materialize locally first).
+// Canonical (new-foundation) versions share the provider
+// pipeline and the result shape, but land through the
+// canonical channel (line UT): the source version's
+// presented language group is translated page by page and
+// lands as a new draft version in the same module, born
+// with the machine review mark.
 // ------------------------------------------------------------
 
 /// One per-version translation job: the unit, the ONE
@@ -70,16 +76,6 @@ pub(crate) struct TranslatePlan {
     pub existing: Vec<TranslateJob>,
     pub same_lang: usize,
     pub refused: usize,
-    /// Candidates that name a canonical (new-foundation)
-    /// module version (line UB, gap G-U1): the seat now
-    /// resolves them from the canonical faces, but the
-    /// translation landing itself still runs on the legacy
-    /// model only — they are counted apart from `refused`
-    /// (they ARE in the local library, under the new model)
-    /// and never enter the batch queue; the summary speaks
-    /// the tally truthfully until the canonical translation
-    /// channel is built.
-    pub canonical: usize,
     pub target_name: String,
 }
 
@@ -127,9 +123,6 @@ pub(crate) struct TranslateBatch {
     errs: Vec<(String, String)>,
     refused: usize,
     same_lang: usize,
-    /// The prep's canonical-model tally (see TranslatePlan):
-    /// carried so the drained batch's one summary speaks it.
-    canonical: usize,
     done_units: Vec<String>,
 }
 
@@ -147,7 +140,6 @@ impl TranslateBatch {
             errs: Vec::new(),
             refused: 0,
             same_lang: 0,
-            canonical: 0,
             done_units: Vec::new(),
         }
     }
@@ -268,6 +260,15 @@ impl App {
         let mut codes: Vec<String> = Vec::new();
         for (_, vid, _) in &cands {
             let Ok(v) = store.get_version(vid) else {
+                // A canonical candidate (line UT): its
+                // source language is the group the version
+                // presents — the same resolution the prep
+                // classifies by, so menu and prep agree.
+                if let Some(code) = canonical_source_language(&store, vid) {
+                    if !codes.contains(&code) {
+                        codes.push(code);
+                    }
+                }
                 continue;
             };
             let code = {
@@ -560,14 +561,12 @@ impl App {
             existing,
             same_lang,
             refused,
-            canonical,
             target_name,
         } = plan;
         if !missing.is_empty() {
             let mut batch = TranslateBatch::new(target_name.clone());
             batch.refused = refused;
             batch.same_lang = same_lang;
-            batch.canonical = canonical;
             batch.queue = missing.into();
             self.translate_batch = Some(batch);
             self.kick_translate_batch();
@@ -575,7 +574,7 @@ impl App {
         if !existing.is_empty() {
             // The tallies ride along for the batch the
             // affirmative answer may have to start itself.
-            self.translate_prep_notes = Some((refused, same_lang, canonical));
+            self.translate_prep_notes = Some((refused, same_lang));
             let names: Vec<String> = existing
                 .iter()
                 .map(|j| j.unit_name.clone())
@@ -615,10 +614,6 @@ impl App {
                 self.say(tr(
                     "该模块不在本地库中：本地翻译只处理本地对象，服务器对象请先保存到本地",
                 ));
-            } else if canonical > 0 {
-                self.say(tr(
-                    "所选版本属于新基座模块，AI 翻译通道尚未接入新基座，未翻译",
-                ));
             } else if same_lang > 0 {
                 self.say(craft_i18n::fmt(
                     tr("所选版本已是{lang}，无需翻译"),
@@ -643,12 +638,11 @@ impl App {
                 .map(|j| j.target_name.clone())
                 .unwrap_or_default();
             let mut batch = TranslateBatch::new(target_name);
-            if let Some((refused, same_lang, canonical)) =
+            if let Some((refused, same_lang)) =
                 self.translate_prep_notes.take()
             {
                 batch.refused = refused;
                 batch.same_lang = same_lang;
-                batch.canonical = canonical;
             }
             self.translate_batch = Some(batch);
         }
@@ -859,12 +853,6 @@ impl App {
                 &[("n", &b.refused.to_string())],
             ));
         }
-        if b.canonical > 0 {
-            parts.push(craft_i18n::fmt(
-                tr("另有 {n} 个版本属于新基座模块，AI 翻译通道尚未接入新基座，未翻译"),
-                &[("n", &b.canonical.to_string())],
-            ));
-        }
         let m = if parts.is_empty() {
             craft_i18n::fmt(
                 tr("所选版本已是{lang}，无需翻译"),
@@ -986,13 +974,15 @@ fn collect_translate_candidates(
 /// target language under one store lock. A candidate whose
 /// version does not stand in this library is refused
 /// (server-held — materialize first, the 甲案 rule); one
-/// naming a canonical module version counts as canonical
-/// (held locally under the new model, but the translation
-/// landing has no canonical channel yet — line UB, gap
-/// G-U1); one already standing in the target language
-/// counts as same-language; one whose bound-language
-/// digest names the target counts as existing; the rest
-/// are missing and translate straight away.
+/// already standing in the target language counts as
+/// same-language; one whose bound-language digest names
+/// the target counts as existing; the rest are missing
+/// and translate straight away. A candidate naming a
+/// canonical module version classifies by the same rules
+/// against the canonical model (line UT, see
+/// `classify_canonical_candidate`): the presented language
+/// group is its source, and a group already standing in
+/// the target makes it existing.
 fn run_translate_prep(
     local: &crate::local_store::LocalStore,
     ask: TranslateAsk,
@@ -1005,7 +995,6 @@ fn run_translate_prep(
         existing: Vec::new(),
         same_lang: 0,
         refused,
-        canonical: 0,
         target_name: target_name.clone(),
     };
     let store = local.store.lock().unwrap();
@@ -1015,18 +1004,22 @@ fn run_translate_prep(
     > = std::collections::HashMap::new();
     for (hint, vid, name) in cands {
         let Ok(v) = store.get_version(&vid) else {
-            // A canonical module version is not a refusal:
-            // the library holds it, under the new model —
-            // the seat resolved it from a canonical face
-            // (line UB, gap G-U1). The translation landing
-            // has no canonical channel yet, so the candidate
-            // counts apart and never enters the queue; the
-            // batch summary speaks the tally rather than
-            // claiming the module is not in the library.
-            if matches!(store.get_module_version(&vid), Ok(Some(_))) {
-                plan.canonical += 1;
-            } else {
-                plan.refused += 1;
+            // Not a legacy version: a canonical module
+            // version classifies against the canonical
+            // model instead (line UT) and enters the same
+            // queues — only a version NEITHER model holds
+            // is a refusal.
+            match classify_canonical_candidate(
+                &store,
+                &vid,
+                &name,
+                target_code,
+                &target_name,
+            ) {
+                CanonicalClass::Missing(job) => plan.missing.push(job),
+                CanonicalClass::Existing(job) => plan.existing.push(job),
+                CanonicalClass::SameLang => plan.same_lang += 1,
+                CanonicalClass::Refused => plan.refused += 1,
             }
             continue;
         };
@@ -1104,6 +1097,18 @@ fn run_local_translate(
     use qimu_core::translate::{
         GlossaryPair, OpenAiCompat, StubTranslator, Translator,
     };
+    // A canonical (new-foundation) version does not stand
+    // in the legacy store at all: it lands through the
+    // canonical channel (line UT), which shares this
+    // worker's provider pipeline and result shape.
+    let canonical = {
+        let store = local.store.lock().unwrap();
+        store.get_version(version_id).is_err()
+            && matches!(store.get_module_version(version_id), Ok(Some(_)))
+    };
+    if canonical {
+        return run_local_translate_canonical(local, unit_id, version_id, target_raw, tx, gen);
+    }
     let (src_version, src_rendition, frag_bytes, glossary, provider_cfg, codes) = {
         let store = local.store.lock().unwrap();
         store
@@ -1292,6 +1297,416 @@ fn run_local_translate(
         "rendition_id": rend.id,
         "provider": provider_name,
         "translated_runs": run_count,
+        "glossary": {
+            "checked": gloss.checked,
+            "repaired": gloss.repaired,
+            "unresolved": gloss.unresolved,
+        },
+    }))
+}
+
+/// The presented language of a canonical module version:
+/// the group the global content-language preference
+/// resolves to (the base-language order as fallback), else
+/// the version's first group. This is the group the
+/// canonical faces present for the version, so it is the
+/// group a translation of "the version on show" translates
+/// FROM — the prep's classification, the toolbar menu's
+/// source filter and the canonical worker share this one
+/// resolution and cannot disagree.
+fn canonical_source_language(store: &qimu_core::store::Store, version_id: &str) -> Option<String> {
+    let langs = store.list_module_languages(version_id).ok()?;
+    if langs.is_empty() {
+        return None;
+    }
+    if let Ok(Some(lc)) =
+        store.resolve_module_language_with_fallback(version_id, &store.content_language(), None)
+    {
+        return Some(lc.language);
+    }
+    langs.first().map(|lc| lc.language.clone())
+}
+
+/// How one canonical candidate classifies against the
+/// target language (line UT): the canonical twin of the
+/// legacy prep rules — the presented group is the source,
+/// a version already holding a group in the target waits
+/// for the one confirmation, and only a version held by
+/// neither model is a refusal.
+enum CanonicalClass {
+    Missing(TranslateJob),
+    Existing(TranslateJob),
+    SameLang,
+    Refused,
+}
+
+fn classify_canonical_candidate(
+    store: &qimu_core::store::Store,
+    version_id: &str,
+    name_hint: &str,
+    target_code: &str,
+    target_name: &str,
+) -> CanonicalClass {
+    let Ok(Some(mv)) = store.get_module_version(version_id) else {
+        return CanonicalClass::Refused;
+    };
+    let Ok(langs) = store.list_module_languages(version_id) else {
+        return CanonicalClass::Refused;
+    };
+    let name = if !name_hint.is_empty() {
+        name_hint.to_string()
+    } else {
+        store
+            .get_module_record(&mv.module_id)
+            .ok()
+            .flatten()
+            .map(|m| m.name)
+            .unwrap_or_default()
+    };
+    let job = TranslateJob {
+        unit_id: mv.module_id.clone(),
+        version_id: version_id.to_string(),
+        unit_name: name,
+        target_name: target_name.to_string(),
+    };
+    if langs.is_empty() {
+        // Nothing to translate FROM: the job still runs,
+        // so the batch summary names the failure instead
+        // of the candidate vanishing into a tally.
+        return CanonicalClass::Missing(job);
+    }
+    let target_code = target_code.trim().to_ascii_lowercase();
+    if canonical_source_language(store, version_id).as_deref() == Some(target_code.as_str()) {
+        return CanonicalClass::SameLang;
+    }
+    if langs.iter().any(|lc| lc.language == target_code) {
+        return CanonicalClass::Existing(job);
+    }
+    CanonicalClass::Missing(job)
+}
+
+/// Remove a just-landed canonical translation draft after
+/// a landing failure: the draft goes to the recycle bin
+/// and is purged from it, so no unmarked or half-landed
+/// translation draft survives anywhere — the canonical
+/// form of the legacy worker's delete-the-draft rollback.
+/// Returns the cleanup error, when there was one.
+fn rollback_canonical_translation_draft(
+    store: &mut qimu_core::store::Store,
+    draft_id: &str,
+) -> Option<String> {
+    if let Err(e) = store.delete_module_version(draft_id) {
+        return Some(e);
+    }
+    if let Err(e) = store.purge_module_version(draft_id) {
+        return Some(e);
+    }
+    None
+}
+
+/// The canonical translation landing (line UT): translate
+/// one module version's presented language group into the
+/// target language and land it as a NEW DRAFT version in
+/// the same module carrying the target language group —
+/// the canonical form of the legacy pipeline's
+/// new-rendition draft (ruling 2026-12-04: a missing
+/// language translates straight into a fresh draft; a
+/// language the version already holds retranslates into
+/// another draft after the one confirmation; standing
+/// versions are never modified). Pages translate one by
+/// one: slide runs through the core chunked pipeline, the
+/// speaker notes alongside them and back into the page
+/// package (notes are part of the page's content
+/// identity), and each translated page is born as a new
+/// page entity through the canonical content-write chain,
+/// its fingerprint recomputed from the very bytes landed.
+/// A page that cannot be translated fails the whole job
+/// before anything lands — no half-finished draft is ever
+/// reported as success. The draft is born with the
+/// machine review mark; a mark failure rolls the whole
+/// draft back, exactly as the legacy landing does.
+fn run_local_translate_canonical(
+    local: &crate::local_store::LocalStore,
+    unit_id: &str,
+    version_id: &str,
+    target_raw: &str,
+    tx: &std::sync::mpsc::Sender<TranslateEvent>,
+    gen: u64,
+) -> Result<Value, String> {
+    use qimu_core::pptx::Package;
+    use qimu_core::translate::{GlossaryPair, OpenAiCompat, StubTranslator, Translator};
+    // One lock takes the snapshot: the source version, its
+    // presented group's pages with their content bytes,
+    // and the provider configuration + language whitelist
+    // the legacy worker reads — the two landings share the
+    // local AI channel and its settings verbatim.
+    let (module_id, src_lang, pages, glossary, provider_cfg, codes) = {
+        let store = local.store.lock().unwrap();
+        let mv = store
+            .get_module_version(version_id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| tr("源版本不在本地库中").to_string())?;
+        if !unit_id.is_empty() && mv.module_id != unit_id {
+            return Err(tr("版本不属于该模块").into());
+        }
+        let src_lang = canonical_source_language(&store, version_id)
+            .ok_or_else(|| tr("源版本没有可翻译的语言内容").to_string())?;
+        let page_rows = store
+            .list_module_pages(version_id, &src_lang)
+            .map_err(|e| e.to_string())?;
+        let mut pages: Vec<(qimu_core::module_model::Page, Vec<u8>)> = Vec::new();
+        for page in page_rows {
+            let bytes = store
+                .get_module_page_content(&page.id)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| {
+                    craft_i18n::fmt(
+                        tr("页面「{title}」没有可读的内容包，无法翻译"),
+                        &[("title", &page.title)],
+                    )
+                })?;
+            pages.push((page, bytes));
+        }
+        let get = |k: &str| store.get_setting(k).ok().flatten().unwrap_or_default();
+        let glossary: Vec<GlossaryPair> = store
+            .get_setting("glossary")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        // The target whitelist is THIS library's own
+        // language list (localization 口径）: the same names
+        // the local dispatcher's languages arm serves, with
+        // the same default.
+        let names: Vec<String> = store
+            .get_setting("languages")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+            .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
+        let mut codes: Vec<String> = Vec::new();
+        for name in &names {
+            let code = lang_code_of(name);
+            if !code.is_empty() && !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        (
+            mv.module_id.clone(),
+            src_lang,
+            pages,
+            glossary,
+            (
+                get("ai_provider"),
+                get("ai_endpoint"),
+                get("ai_model"),
+                get("ai_api_key"),
+            ),
+            codes,
+        )
+    };
+    let target_lang = lang_code_of(target_raw);
+    if target_lang == src_lang {
+        return Err(craft_i18n::fmt(
+            tr("所选版本已是{lang}，无需翻译"),
+            &[("lang", &target_raw.to_string())],
+        ));
+    }
+    if !codes.contains(&target_lang) {
+        return Err(craft_i18n::fmt(
+            tr("目标语言「{target}」不在内容语言清单中（当前清单：{list}），请先在设置中维护内容语言"),
+            &[
+                ("target", &target_raw.to_string()),
+                ("list", &codes.join("、")),
+            ],
+        ));
+    }
+    let (provider_raw, endpoint, model, api_key) = provider_cfg;
+    let translator: Box<dyn Translator + Send> = match provider_raw.as_str() {
+        "openai-compat" => {
+            if endpoint.is_empty() || api_key.is_empty() || model.is_empty() {
+                return Err(tr("本地 AI 翻译未配置完整（endpoint / model / api_key），请先在设置 → AI 翻译的本地卡中配置，或使用 stub 提供方").into());
+            }
+            Box::new(OpenAiCompat::new(endpoint, api_key, model))
+        }
+        "" | "stub" => Box::new(StubTranslator),
+        other => {
+            return Err(craft_i18n::fmt(
+                tr("未知的 AI 提供方「{provider}」，请在设置中选择 stub 或 openai-compat"),
+                &[("provider", &other.to_string())],
+            ))
+        }
+    };
+    let provider_name = if provider_raw.is_empty() {
+        "stub".to_string()
+    } else {
+        provider_raw
+    };
+
+    // Prepare every page before translating any: each page
+    // package must be the single-slide package the
+    // canonical content chain writes, and the progress
+    // denominator is the whole job's run count.
+    let mut prepared: Vec<(Package, usize, String)> = Vec::new();
+    let mut grand_total = 0usize;
+    for (page, bytes) in &pages {
+        let pkg = Package::load(bytes)?;
+        let slides = qimu_core::pptx::slides(&pkg).map_err(|e| e.to_string())?;
+        if slides.len() != 1 {
+            return Err(craft_i18n::fmt(
+                tr("页面「{title}」的内容包不是单页包，无法翻译"),
+                &[("title", &page.title)],
+            ));
+        }
+        let n = qimu_core::translate::count_translatable_runs(&pkg)?;
+        grand_total += n;
+        if !page.notes_text.trim().is_empty() {
+            grand_total += 1;
+        }
+        prepared.push((pkg, n, page.notes_text.clone()));
+    }
+
+    struct TranslatedPage {
+        bytes: Vec<u8>,
+        fingerprint: String,
+        title: String,
+        description: String,
+        notes_text: String,
+    }
+    let mut translated: Vec<TranslatedPage> = Vec::new();
+    let mut total_runs = 0usize;
+    let mut gloss = qimu_core::translate::GlossaryReport::default();
+    let mut base = 0usize;
+    for (idx, (pkg, pkg_runs, notes)) in prepared.into_iter().enumerate() {
+        let (mut new_pkg, run_count, rep) = {
+            let mut cb = |d: usize, _t: usize| {
+                let _ = tx.send(TranslateEvent::Progress(gen, base + d, grand_total));
+            };
+            qimu_core::translate::translate_package_chunked(
+                &pkg,
+                translator.as_ref(),
+                &target_lang,
+                &glossary,
+                &mut cb,
+            )?
+        };
+        gloss.merge(rep);
+        total_runs += run_count;
+        base += pkg_runs;
+        // Translate the speaker notes too, and write them
+        // into the package (the legacy run's own
+        // discipline): the notes are part of the page's
+        // content identity, so the new entity's package
+        // must carry them for its fingerprint to describe
+        // them.
+        let mut notes_text = String::new();
+        let mut notes_in_package = true;
+        if !notes.trim().is_empty() {
+            let (out, rep) = {
+                let mut cb = |d: usize, _t: usize| {
+                    let _ = tx.send(TranslateEvent::Progress(gen, base + d, grand_total));
+                };
+                qimu_core::translate::translate_texts_chunked(
+                    translator.as_ref(),
+                    std::slice::from_ref(&notes),
+                    &target_lang,
+                    &glossary,
+                    &mut cb,
+                )?
+            };
+            gloss.merge(rep);
+            notes_text = out.into_iter().next().unwrap_or_default();
+            notes_in_package =
+                qimu_core::pptx::set_notes_text_or_create(&mut new_pkg, 0, &notes_text);
+            base += 1;
+        }
+        let new_bytes = new_pkg.to_bytes()?;
+        // The fingerprint and the card metadata are taken
+        // from the very bytes being landed (the content
+        // chain's discipline): when the notes could not be
+        // written into the package, the fingerprint stays
+        // blank — pending recompute, never a value that
+        // describes other content.
+        let check = Package::load(&new_bytes)?;
+        let check_slides = qimu_core::pptx::slides(&check).map_err(|e| e.to_string())?;
+        if check_slides.len() != 1 {
+            return Err(tr("译文页面包页数异常，已放弃整单翻译").into());
+        }
+        let fingerprint = if notes_in_package {
+            check_slides[0].fingerprint.clone()
+        } else {
+            String::new()
+        };
+        let xml = check.get_text(&check_slides[0].part)?;
+        let mut title = qimu_core::text::slide_title(&xml);
+        if title.is_empty() {
+            title = pages[idx].0.title.clone();
+        }
+        let mut description = qimu_core::text::slide_desc(&xml);
+        if description.is_empty() {
+            description = pages[idx].0.description.clone();
+        }
+        translated.push(TranslatedPage {
+            bytes: new_bytes,
+            fingerprint,
+            title,
+            description,
+            notes_text,
+        });
+    }
+
+    // Land in one lock: a new draft version in the source's
+    // own module, carrying only the target language group,
+    // its pages in the source group's order.
+    let mut store = local.store.lock().unwrap();
+    let draft = store.create_module_version(
+        &module_id,
+        qimu_core::module_model::VersionKind::Draft,
+        None,
+    )?;
+    let landed = (|| -> Result<(), String> {
+        for page in &translated {
+            store.append_module_page_content_with_notes(
+                &draft.id,
+                &target_lang,
+                &page.bytes,
+                &page.fingerprint,
+                &page.title,
+                &page.description,
+                &page.notes_text,
+            )?;
+        }
+        Ok(())
+    })();
+    if let Err(land_err) = landed {
+        let _ = rollback_canonical_translation_draft(&mut store, &draft.id);
+        return Err(land_err);
+    }
+    // Review mark (user ruling 2026-12-04): a version born
+    // from AI translation carries the machine mark from
+    // birth — the pure reminder bit the 人工复核 seat later
+    // clears once a human has reviewed the version.
+    // Do not swallow persistence failures: remove the draft
+    // so callers never receive a successful, unmarked translation.
+    if let Err(mark_err) = store.set_review_mark(&draft.id, "machine") {
+        if let Some(cleanup_err) = rollback_canonical_translation_draft(&mut store, &draft.id) {
+            return Err(craft_i18n::fmt(
+                tr("译文草稿已生成，但机翻标记写入失败（{mark_err}），且清理草稿失败（{cleanup_err}）"),
+                &[
+                    ("mark_err", &mark_err.to_string()),
+                    ("cleanup_err", &cleanup_err.to_string()),
+                ],
+            ));
+        }
+        return Err(craft_i18n::fmt(
+            tr("机翻标记写入失败，已回滚译文草稿：{mark_err}"),
+            &[("mark_err", &mark_err.to_string())],
+        ));
+    }
+    Ok(json!({
+        "version": draft,
+        "provider": provider_name,
+        "translated_runs": total_runs,
         "glossary": {
             "checked": gloss.checked,
             "repaired": gloss.repaired,
