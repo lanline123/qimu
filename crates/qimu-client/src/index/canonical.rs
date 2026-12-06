@@ -863,7 +863,10 @@ struct CanonicalCardData {
     resolved: Value,
     module_name: String,
     version_number: String,
-    page_titles: Vec<String>,
+    /// The resolved module version's id — the rich card's
+    /// cover and page tiles key on it through the canonical
+    /// thumbnail channel (line UA / line UE).
+    resolved_version_id: String,
     page_count: usize,
     missing_translation: bool,
     is_latest: bool,
@@ -2048,20 +2051,14 @@ impl App {
                     None,
                 )
                 .ok();
-            let (page_titles, page_count, landed_language) = match &pages {
-                Some(p) => {
-                    let list = p
-                        .get("pages")
+            let (page_count, landed_language) = match &pages {
+                Some(p) => (
+                    p.get("pages")
                         .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    (
-                        list.iter().take(3).map(|pg| s(pg, "title")).collect::<Vec<_>>(),
-                        list.len(),
-                        s(p, "language"),
-                    )
-                }
-                None => (Vec::new(), 0, String::new()),
+                        .map_or(0, |list| list.len()),
+                    s(p, "language"),
+                ),
+                None => (0, String::new()),
             };
             // One shared mark (ruling 2026-12-06 00:19): the
             // pages actually presented landed in another language
@@ -2079,7 +2076,7 @@ impl App {
                     .cloned()
                     .unwrap_or_else(|| canonical_entry_module_id(&stored)),
                 version_number,
-                page_titles,
+                resolved_version_id: resolved_id,
                 page_count,
                 missing_translation,
                 is_latest: canonical_policy_is_latest(&s(&stored, "policy_json")),
@@ -2151,7 +2148,26 @@ impl App {
                         crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
                     );
                     egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        // Header row (line UE, the original
+                        // entry card's chip order): position
+                        // chip, the missing-translation mark
+                        // riding directly behind it (ruling
+                        // 2026-12-03), the module title — the
+                        // card's activation click, unchanged —
+                        // the version-policy mark, the page
+                        // count, and the resolved version's
+                        // review mark borrowed onto the card
+                        // (ruling 2026-12-04 22:38).
+                        ui.horizontal_wrapped(|ui| {
+                            chip(
+                                ui,
+                                &format!("{}", i + 1),
+                                palette_color(ACCENT_DEEP),
+                                CHIP_BLUE_BG,
+                            );
+                            if card.missing_translation {
+                                chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                            }
                             let title = format!("{} · {}", card.module_name, {
                                 if card.version_number.is_empty() {
                                     "草稿".to_string()
@@ -2167,13 +2183,87 @@ impl App {
                             if ui.selectable_label(is_active_card, title_text).clicked() {
                                 actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
                             }
-                            if card.missing_translation {
-                                chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                            if card.is_latest {
+                                chip(
+                                    ui,
+                                    tr("保持最新"),
+                                    palette_color(CHIP_GREEN_FG),
+                                    CHIP_GREEN_BG,
+                                );
+                            } else {
+                                let lock_label = if card.version_number.is_empty() {
+                                    tr("版本锁定")
+                                } else {
+                                    format!("{} v{}", tr("版本锁定"), card.version_number)
+                                };
+                                chip(
+                                    ui,
+                                    &lock_label,
+                                    palette_color(CHIP_ORANGE_FG),
+                                    CHIP_ORANGE_BG,
+                                );
                             }
-                            ui.label(format!("{} 页", card.page_count));
+                            chip(
+                                ui,
+                                &format!("{} 页", card.page_count),
+                                palette_color(CHIP_GRAY_FG),
+                                CHIP_GRAY_BG,
+                            );
+                            self.paint_review_chip_for(ui, &card.resolved_version_id);
                         });
-                        for title in &card.page_titles {
-                            ui.label(format!("· {title}"));
+                        // Image row (line UE): the whole card
+                        // presents ONE language group — the
+                        // resolved version's group for the
+                        // presentation language (ruling
+                        // 2026-12-05: the big cover and the
+                        // thumbnail column take the same
+                        // presented group; when the chain fell
+                        // back, the mark behind the position
+                        // chip says so — another language's
+                        // pages are never silently passed off
+                        // as the requested one). Left: the
+                        // group's first page, large. Right:
+                        // every page of the group as a small
+                        // tile, in page order. Both ride the
+                        // canonical thumbnail channel (line
+                        // UA): the tiles key on the module
+                        // version id and the page's ordinal in
+                        // the resolved group — the same
+                        // resolution the page count above was
+                        // read through.
+                        if card.resolved_version_id.is_empty() {
+                            ui.label(tr("无可用版本"));
+                        } else if card.page_count == 0 {
+                            ui.label(tr("暂无页面"));
+                        } else {
+                            ui.horizontal_top(|ui| {
+                                let inner_w = ui.available_width();
+                                let cover_w = (inner_w * 0.40).clamp(200.0, 400.0);
+                                self.thumb_ui(ui, &card.resolved_version_id, 0, cover_w);
+                                ui.add_space(10.0);
+                                let tile_w = 88.0;
+                                let tile_gap = 6.0;
+                                let right_w = (inner_w - cover_w - 10.0).max(tile_w);
+                                let cols = ((right_w + tile_gap) / (tile_w + tile_gap))
+                                    .floor()
+                                    .max(1.0)
+                                    as usize;
+                                let ordinals: Vec<usize> = (0..card.page_count).collect();
+                                ui.vertical(|ui| {
+                                    for chunk in ordinals.chunks(cols) {
+                                        ui.horizontal(|ui| {
+                                            for &page in chunk {
+                                                self.thumb_ui(
+                                                    ui,
+                                                    &card.resolved_version_id,
+                                                    page,
+                                                    tile_w,
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                            });
                         }
                         ui.horizontal(|ui| {
                             // The policy toggle: the label is the
