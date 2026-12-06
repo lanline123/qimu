@@ -121,6 +121,14 @@ pub(super) struct IndexState {
     // fields are its whole state — nothing else is cached.
     /// The index open in the canonical surface.
     pub(super) canonical_selected_id: Option<String>,
+    /// The wall's selection, apart from the open index
+    /// above (user ruling 2026-12-06 21:42): a wall
+    /// card's single click selects without opening —
+    /// only a double click sets `canonical_selected_id`
+    /// and drills in. The bottom bar's back clears the
+    /// open index alone, so this selection survives the
+    /// return to the wall.
+    pub(super) canonical_wall_selected_id: Option<String>,
     /// Branch the canonical surface works on.
     pub(super) canonical_branch: String,
     // No face-private presentation language (line L2 / language
@@ -234,6 +242,7 @@ impl Default for IndexState {
     fn default() -> Self {
         Self {
             canonical_selected_id: None,
+            canonical_wall_selected_id: None,
             canonical_branch: "main".to_string(),
             canonical_new_name: String::new(),
             canonical_history: None,

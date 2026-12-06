@@ -466,15 +466,20 @@ impl App {
             || egui::DragAndDrop::payload::<DeckFolderDrag>(ui.ctx())
                 .is_some_and(|p| !p.library && p.ids.iter().any(|t| t == &id))
             || order_armed;
+        // The standard card's gesture signals (user
+        // ruling 2026-12-06 21:42), classified in the
+        // component (cards.rs CardSignals) off the cover
+        // response this card already holds.
+        let signals = CardSignals::classify(response);
         if deck_armed {
             // An armed drag owns this gesture: no open, no
             // select (the folder tree or the housekeeping
             // resolves the release).
-        } else if response.double_clicked()
+        } else if signals.open
             && (self.org_online() || self.sr_bundle_cached(&id))
         {
             self.open_showroom_deck(item);
-        } else if response.clicked() {
+        } else if signals.select {
             // The shared selection model (the content
             // wall's semantics): plain = fresh single,
             // Ctrl/⌘ toggles, Shift ranges.

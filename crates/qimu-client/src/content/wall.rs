@@ -1173,25 +1173,33 @@ impl App {
                                             );
                                             content_rects.push(resp.response.rect);
                                             // The whole card senses click and
-                                            // drag: click selects (the shared
-                                            // selection model — plain moves
-                                            // the anchor and clears the multi
-                                            // set, Ctrl/⌘ toggles, Shift takes
-                                            // the display-order range), double
-                                            // click drills into #31, and a drag
-                                            // carries the module card payload.
-                                            let card_resp = ui.interact(
+                                            // drag through the standard
+                                            // card's gesture signals (user
+                                            // ruling 2026-12-06 21:42, read
+                                            // in the component — cards.rs
+                                            // std_card_signals): a click
+                                            // selects (the shared selection
+                                            // model — plain moves the anchor
+                                            // and clears the multi set,
+                                            // Ctrl/⌘ toggles, Shift takes the
+                                            // display-order range), a double
+                                            // click drills into #31, and a
+                                            // drag carries the module card
+                                            // payload.
+                                            let card_signals = std_card_signals(
+                                                ui,
                                                 resp.response.rect,
                                                 ui.scope_id()
                                                     .with(("canonical-module-card", id.as_str())),
                                                 egui::Sense::click_and_drag(),
                                             );
+                                            let card_resp = &card_signals.response;
                                             if card_resp.drag_started() {
                                                 *ctx.drag_source = Some(id.clone());
                                             }
-                                            if card_resp.double_clicked() {
+                                            if card_signals.open {
                                                 ctx.acts.push(ModuleWallAct::Open(id.clone()));
-                                            } else if card_resp.clicked() {
+                                            } else if card_signals.select {
                                                 let (ctrl, shift) = ui.input(|i| {
                                                     (
                                                         i.modifiers.ctrl || i.modifiers.command,

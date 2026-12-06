@@ -874,6 +874,11 @@ struct CanonicalCardData {
 
 enum CanonicalAction {
     SelectIndex(String),
+    /// A wall card's single click (user ruling
+    /// 2026-12-06 21:42): select the index on the wall
+    /// without opening it — the drill opens on the
+    /// card's double click (SelectIndex) alone.
+    WallSelectIndex(String),
     OpenWorkFace,
     OpenHistoryList,
     OpenPinsFace,
@@ -1238,17 +1243,30 @@ impl App {
         }
 
         let selected_id = self.index.canonical_selected_id.clone();
+        let wall_selected_id = self.index.canonical_wall_selected_id.clone();
         // The drill form (user ruling 2026-12-06, line UG):
         // the original's whole-page drill in place of the
-        // split columns this face opened with — no selection
-        // shows the wall at full width, a selection shows
-        // only the workspace. The selection field and every
-        // action keep their standing semantics (SelectIndex
-        // opens, create auto-opens, delete clears); only the
-        // layout fork moved. The way back is the bottom bar's
-        // back button alone (back convergence, user ruling
+        // split columns this face opened with — no OPEN
+        // index shows the wall at full width, an open index
+        // shows only the workspace. The layout fork keys on
+        // the open field alone: since the card-gesture
+        // ruling (user ruling 2026-12-06 21:42) the wall
+        // carries its own selection (canonical_wall_
+        // selected_id) that a single click sets and the
+        // bottom bar's back leaves standing; only a double
+        // click (SelectIndex), a create, or a deep jump
+        // sets the open field, and a delete clears both.
+        // The way back is the bottom bar's back button
+        // alone (back convergence, user ruling
         // 2026-12-06 17:50).
         if selected_id.is_none() {
+            // The wall's content rects, collected for the
+            // blank-click clear below (the shared wall
+            // model in select.rs): section headers,
+            // placeholder frames and cards are content;
+            // a click landing on none of them clears the
+            // wall selection.
+            let mut wall_content_rects: Vec<egui::Rect> = Vec::new();
             // The wall's content margin (line UM, the UK
             // #30 posture): the folder sections scroll
             // inside a uniform 20px frame, so the group
@@ -1293,6 +1311,7 @@ impl App {
                                     sec.depth,
                                     |_| {},
                                 );
+                                wall_content_rects.push(sec_hdr);
                                 // The click's scroll landing: the
                                 // section whose folder the sidebar
                                 // click named — the folder-less
@@ -1347,6 +1366,7 @@ impl App {
                                         egui::vec2(placeholder_width, placeholder_height),
                                         egui::Sense::hover(),
                                     );
+                                    wall_content_rects.push(rect);
                                     ui.painter().rect_filled(
                                         rect,
                                         6.0,
@@ -1439,7 +1459,7 @@ impl App {
                                         for index in row {
                                             let id = s(index, "id");
                                             let selected =
-                                                selected_id.as_deref() == Some(id.as_str());
+                                                wall_selected_id.as_deref() == Some(id.as_str());
                                             let name = s(index, "name");
                                             let note = s(index, "note");
                                             let fact = wall_facts.get(&id);
@@ -1522,30 +1542,42 @@ impl App {
                                                     });
                                                 },
                                             );
-                                            // The card click is the
-                                            // row click it replaces:
-                                            // the whole card senses it
-                                            // (the product card's
-                                            // posture) and SelectIndex
+                                            wall_content_rects.push(resp.response.rect);
+                                            // The card's gestures are
+                                            // the standard card's
+                                            // (user ruling
+                                            // 2026-12-06 21:42, read
+                                            // in the component —
+                                            // cards.rs std_card_
+                                            // signals): a single
+                                            // click selects the
+                                            // index on the wall and
+                                            // nothing more; a double
+                                            // click raises
+                                            // SelectIndex, which
                                             // opens the index as the
-                                            // whole-page drill (line UG);
-                                            // the right-click menu
-                                            // carries the same four
-                                            // management entries the
-                                            // row's menu offered
+                                            // whole-page drill (line
+                                            // UG). The right-click
+                                            // menu carries the same
+                                            // four management entries
+                                            // the row's menu offered
                                             // (line DF4, gap G4).
-                                            let card_resp = ui.interact(
+                                            let card_signals = std_card_signals(
+                                                ui,
                                                 resp.response.rect,
                                                 ui.scope_id()
                                                     .with(("canonical-index-card", id.as_str())),
                                                 egui::Sense::click(),
                                             );
-                                            if card_resp.clicked() {
-                                                actions.push(CanonicalAction::SelectIndex(
+                                            if card_signals.open {
+                                                actions
+                                                    .push(CanonicalAction::SelectIndex(id.clone()));
+                                            } else if card_signals.select {
+                                                actions.push(CanonicalAction::WallSelectIndex(
                                                     id.clone(),
                                                 ));
                                             }
-                                            card_resp.context_menu(|ui| {
+                                            card_signals.response.context_menu(|ui| {
                                                 ui.set_min_width(140.0);
                                                 if ui.button("重命名").clicked() {
                                                     actions.push(CanonicalAction::OpenIndexManage {
@@ -1580,6 +1612,18 @@ impl App {
                             }
                         });
                 });
+            // The shared wall model (select.rs): a blank
+            // click clears the wall selection. It stands
+            // down while any face dialog is up — those
+            // clicks belong to the dialog, not the wall.
+            if self.index.canonical_index_manage.is_none()
+                && self.index.canonical_publish.is_none()
+                && !self.index.canonical_create_open
+                && !self.index.canonical_pick_open
+                && blank_click_clear(ui, &wall_content_rects)
+            {
+                self.index.canonical_wall_selected_id = None;
+            }
         }
         if let Some(index_id) = selected_id.clone() {
             // No way back at the workspace's head: the drill's
@@ -2986,6 +3030,7 @@ impl App {
             match action {
                 CanonicalAction::SelectIndex(id) => {
                     if self.index.canonical_selected_id.as_deref() != Some(id.as_str()) {
+                        self.index.canonical_wall_selected_id = Some(id.clone());
                         self.index.canonical_selected_id = Some(id);
                         self.page_ref.target.leave_workspace();
                         self.index.canonical_history = None;
@@ -2995,6 +3040,13 @@ impl App {
                         self.index.canonical_replace_for = None;
                         self.index.canonical_version_for = None;
                     }
+                }
+                CanonicalAction::WallSelectIndex(id) => {
+                    // The wall selection alone (user ruling
+                    // 2026-12-06 21:42): no open, no session
+                    // clearing — the drill opens on the
+                    // card's double click (SelectIndex) only.
+                    self.index.canonical_wall_selected_id = Some(id);
                 }
                 CanonicalAction::SetCreateFolder(folder_id) => {
                     self.index.canonical_create_folder = folder_id;
@@ -3089,6 +3141,7 @@ impl App {
                                 self.msg = "索引已创建".to_string();
                                 continue;
                             }
+                            self.index.canonical_wall_selected_id = Some(id.clone());
                             self.index.canonical_selected_id = Some(id.clone());
                             self.page_ref.target.leave_workspace();
                             if rows.is_empty() {
@@ -3169,6 +3222,9 @@ impl App {
                     let Some(manage) = self.index.canonical_index_manage.take() else { continue };
                     match self.call_work("DELETE", &format!("/v1/module-indexes/{}", manage.index_id), None) {
                         Ok(_) => {
+                            if self.index.canonical_wall_selected_id.as_deref() == Some(manage.index_id.as_str()) {
+                                self.index.canonical_wall_selected_id = None;
+                            }
                             if self.index.canonical_selected_id.as_deref() == Some(manage.index_id.as_str()) {
                                 self.index.canonical_selected_id = None;
                                 self.index.canonical_history = None;

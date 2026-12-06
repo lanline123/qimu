@@ -355,21 +355,27 @@ impl App {
                                 );
                             },
                         );
-                        let click = ui.interact(
+                        // The standard card's gesture
+                        // signals (user ruling 2026-12-06
+                        // 21:42, read in the component —
+                        // cards.rs std_card_signals): a
+                        // single click toggles the row's
+                        // check, a double click opens the
+                        // preview.
+                        let signals = std_card_signals(
+                            ui,
                             resp.response.rect,
                             ui.scope_id().with(("trash_card", &tid)),
                             egui::Sense::click(),
                         );
-                        let click = if cover_vid.is_empty() {
-                            click
-                        } else {
-                            click.on_hover_text(tr("双击预览"))
-                        };
-                        if click.double_clicked() {
+                        if !cover_vid.is_empty() {
+                            signals.response.clone().on_hover_text(tr("双击预览"));
+                        }
+                        if signals.open {
                             if !cover_vid.is_empty() {
                                 preview = Some(t.clone());
                             }
-                        } else if click.clicked() {
+                        } else if signals.select {
                             toggle = Some(tid.clone());
                         }
                     }

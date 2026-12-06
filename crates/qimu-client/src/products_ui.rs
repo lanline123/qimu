@@ -977,9 +977,15 @@ impl App {
                 palette_color(ICON_TINT),
             );
         }
-        if resp.response.double_clicked() {
+        // The standard card's gesture signals (user
+        // ruling 2026-12-06 21:42), classified off the
+        // card frame's own response in the component
+        // (cards.rs CardSignals): a single click selects,
+        // a double click opens the detail.
+        let signals = CardSignals::classify(resp.response);
+        if signals.open {
             self.open_product_detail(&id);
-        } else if resp.response.clicked() {
+        } else if signals.select {
             let mods = ui.input(|inp| inp.modifiers);
             apply_wall_select(
                 &mut self.products.selected,
@@ -1107,6 +1113,7 @@ impl App {
     /// canonical index share (line SR3-d).
     pub(super) fn pd_open_canonical_index(&mut self, index_id: &str) {
         if self.index.canonical_selected_id.as_deref() != Some(index_id) {
+            self.index.canonical_wall_selected_id = Some(index_id.to_string());
             self.index.canonical_selected_id = Some(index_id.to_string());
             self.page_ref.target.leave_workspace();
             self.index.canonical_history = None;

@@ -308,8 +308,15 @@ impl App {
             // canonical index is the page's whole object —
             // the subject names the module index and the
             // server forms share it under the canonical
-            // value domain (item_kind "module_index").
-            self.index.canonical_selected_id.as_deref().and_then(|id| {
+            // value domain (item_kind "module_index"). The
+            // selection is the open index while one stands,
+            // else the wall's selected card (the card
+            // gesture split, user ruling 2026-12-06 21:42).
+            self.index
+                .canonical_selected_id
+                .as_deref()
+                .or(self.index.canonical_wall_selected_id.as_deref())
+                .and_then(|id| {
                 let indexes = self
                     .call_work("GET", "/v1/module-indexes", None)
                     .ok()

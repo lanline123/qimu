@@ -139,7 +139,11 @@ impl App {
                             },
                         );
                         // Prototype #3 card form: no visible
-                        // buttons on the card — single click
+                        // buttons on the card — the standard
+                        // card's gesture signals (user ruling
+                        // 2026-12-06 21:42, read in the
+                        // component — cards.rs
+                        // std_card_signals): single click
                         // selects, double click opens the deck
                         // (the plaza card's interaction, reused).
                         // The meta the prototype folds into the
@@ -151,20 +155,20 @@ impl App {
                         } else {
                             format!("{} · {}", folder, fmt_time(i(&e, "added_ms")))
                         };
-                        let response = ui
-                            .interact(
-                                cover_rect,
-                                ui.scope_id().with(("library", &item_id)),
-                                egui::Sense::click(),
-                            )
-                            .on_hover_text(hover);
-                        if response.double_clicked()
+                        let signals = std_card_signals(
+                            ui,
+                            cover_rect,
+                            ui.scope_id().with(("library", &item_id)),
+                            egui::Sense::click(),
+                        );
+                        signals.response.clone().on_hover_text(hover);
+                        if signals.open
                             && app.share_ref_openable(e, &item_id)
                         {
                             let kind = s(&e, "item_kind");
                             let title = s(&e, "title");
                             app.open_shared_ref(&kind, &item_id, &title);
-                        } else if response.clicked() {
+                        } else if signals.select {
                             // The shared selection
                             // model over this group's
                             // own order (the refs list).
@@ -227,16 +231,21 @@ impl App {
                             },
                         );
                         // Prototype #3 card form: no visible
-                        // buttons — double click opens the
-                        // cached deck (the card's primary
-                        // action). Cache removal lives in the
-                        // content cache list, not on this card.
-                        let response = ui.interact(
+                        // buttons — the standard card's OPEN
+                        // signal (cards.rs std_card_signals)
+                        // opens the cached deck (the card's
+                        // primary action). The cache card
+                        // carries no selection model, so the
+                        // SELECT signal has no landing here.
+                        // Cache removal lives in the content
+                        // cache list, not on this card.
+                        let signals = std_card_signals(
+                            ui,
                             cover_rect,
                             ui.scope_id().with(("library-cache", &key)),
                             egui::Sense::click(),
                         );
-                        if response.double_clicked() {
+                        if signals.open {
                             if let Some(item_id) = key.strip_prefix("sr_") {
                                 app.open_deck_for_ref(
                                     "showroom",
@@ -481,13 +490,17 @@ impl App {
         // the card, and the bottom bar's
         // delete resolves it through the
         // same showroom target its own 删除
-        // action uses.
-        let response = ui.interact(
+        // action uses. The gestures are the
+        // standard card's signals (user ruling
+        // 2026-12-06 21:42, read in the
+        // component — cards.rs std_card_signals).
+        let signals = std_card_signals(
+            ui,
             cover_rect,
             ui.scope_id().with(("library-local", &lid)),
             egui::Sense::click(),
         );
-        response.context_menu(|ui| {
+        signals.response.context_menu(|ui| {
             if ui.button(tr("打开详情")).clicked() {
                 self.open_showroom_deck(e);
             }
@@ -510,9 +523,9 @@ impl App {
             // An armed drag owns this gesture: no open, no
             // select (the folder tree or the housekeeping
             // resolves the release).
-        } else if response.double_clicked() {
+        } else if signals.open {
             self.open_showroom_deck(e);
-        } else if response.clicked() {
+        } else if signals.select {
             // The shared selection model: in the 全部
             // zone the range reads the merged wall order;
             // in the library zone this group's own order.

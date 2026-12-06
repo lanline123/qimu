@@ -235,7 +235,11 @@ impl App {
             || egui::DragAndDrop::payload::<InboxFolderDrag>(ui.ctx())
                 .is_some_and(|p| p.ids.iter().any(|t| t == &id))
             || order_armed;
-        let response = ui.interact(
+        // The standard card's gesture signals (user
+        // ruling 2026-12-06 21:42, read in the component
+        // — cards.rs std_card_signals).
+        let signals = std_card_signals(
+            ui,
             cover_response,
             ui.scope_id().with(("share", s(item, "id"))),
             egui::Sense::click(),
@@ -244,15 +248,15 @@ impl App {
             // An armed drag owns this gesture: no open, no
             // select (the folder tree or the housekeeping
             // resolves the release).
-        } else if response.double_clicked() && self.share_ref_openable(item, &id) {
+        } else if signals.open && self.share_ref_openable(item, &id) {
             let kind = s(item, "item_kind");
             self.open_shared_ref(&kind, &id, &title);
-        } else if response.double_clicked()
+        } else if signals.open
             && item["item_kind"] == "product"
             && self.org_online()
         {
             self.open_shared_product(&id);
-        } else if response.clicked() {
+        } else if signals.select {
             // The shared selection model: this card had no
             // click selection at all — a plain click now
             // selects like every other wall (the deck bar's

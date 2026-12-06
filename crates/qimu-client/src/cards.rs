@@ -422,6 +422,63 @@ impl App {
 }
 
 /// ============================================================
+/// 标准卡手势（std card gestures）：卡片是一个标准状态
+/// （用户裁定 2026-12-06 21:42／21:44）——单击只出选中
+/// 信号、双击才出下钻信号，语义收在标准卡组件一处；
+/// 各墙只消费信号，不再各自解读原始点击。
+/// ============================================================
+
+/// The standard card's gesture signals (user rulings
+/// 2026-12-06 21:42 and 21:44): a card is a standard
+/// state — one click raises the SELECT signal and
+/// nothing more, a double click raises the OPEN
+/// (drill-in) signal, and the reading lives here, in
+/// the card component, exactly once. A double click's
+/// second press is also a plain click to egui, so on
+/// the opening frame both signals stand; walls consume
+/// OPEN first (the standing `if open … else if select …`
+/// chain), which is what keeps a drill from landing as
+/// a bare selection change where a wall gives its open
+/// a condition of its own. `response` rides along for
+/// everything the two signals do not carry: drag start,
+/// hover, the context menu.
+pub(super) struct CardSignals {
+    /// 单击：只选中。
+    pub select: bool,
+    /// 双击：进入下钻页。
+    pub open: bool,
+    /// The raw response the signals were read off.
+    pub response: egui::Response,
+}
+
+impl CardSignals {
+    /// Classify a response a card already holds (the
+    /// product wall reads its gestures off the card
+    /// frame's own response instead of a second
+    /// interact).
+    pub(super) fn classify(response: egui::Response) -> CardSignals {
+        CardSignals {
+            select: response.clicked(),
+            open: response.double_clicked(),
+            response,
+        }
+    }
+}
+
+/// Sense a standard card's gestures over `rect`: the
+/// one interact a wall's card click goes through, so
+/// the click / double-click reading exists exactly
+/// once, in the component.
+pub(super) fn std_card_signals(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    sense: egui::Sense,
+) -> CardSignals {
+    CardSignals::classify(ui.interact(rect, id, sense))
+}
+
+/// ============================================================
 /// 标准标题（std_title）：以普通视图（104）标题行为基准的
 /// 全站共用标题行（用户 2026-12-01 定名，与标准卡 std_card
 /// 同例）。几何：行距内容区上方 20（页面 body 的顶边距，本
