@@ -570,8 +570,10 @@ fn media_decode_thumb(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
 }
 
 impl App {
-    /// 设置页入口（92.10「媒体压缩」行）：跳入本页并在需要
-    /// 时起首扫。无本地库时不派工，页面本体给如实空态。
+    /// 设置页入口（「离线缓存」分区的媒体压缩卡；XC
+    /// 2026-12-07 起全员可见，此前在超管专属的 92.10）：
+    /// 跳入本页并在需要时起首扫。无本地库时不派工，
+    /// 页面本体给如实空态。本函数与页面本体均无 role 门。
     pub(super) fn open_media_page(&mut self) {
         self.navigate_to(Page::Media);
         let stale = match &self.local {

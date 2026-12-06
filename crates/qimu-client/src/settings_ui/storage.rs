@@ -275,6 +275,30 @@ impl App {
                 }
             });
         }
+
+        // 媒体压缩入口（XC，用户裁定 2026-12-07 01:35）：
+        // 普通员工也要压自己本地的媒体，这张卡挂在全员
+        // 可见的「离线缓存」分区，不再放在超管专属的
+        // 「高级功能与备份」里；入口仍只有这一处。
+        ui.add_space(12.0);
+        settings_card(ui, |ui| {
+            section_title(
+                ui,
+                "媒体压缩",
+                "查看本机库内全部图片的体积、引用与压缩状态，逐图选择压衍生（供导出使用，原件不变）或压原件。",
+            );
+            ui.horizontal(|ui| {
+                if btn_primary(ui, tr("打开媒体压缩")).clicked() {
+                    self.open_media_page();
+                }
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(tr("在独立页中管理，不离开本机库。"))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            });
+        });
     }
 
     /// 缓存路径（本机设置）、本地库诊断、数据目录搬迁与旧库处置。
@@ -812,26 +836,6 @@ impl App {
                         .shape(OrgShape::Backup),
                 );
             }
-        });
-
-        ui.add_space(12.0);
-        settings_card(ui, |ui| {
-            section_title(
-                ui,
-                "媒体压缩",
-                "查看本机库内全部图片的体积、引用与压缩状态，逐图选择压衍生（供导出使用，原件不变）或压原件。",
-            );
-            ui.horizontal(|ui| {
-                if btn_primary(ui, tr("打开媒体压缩")).clicked() {
-                    self.open_media_page();
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(tr("在独立页中管理，不离开本机库。"))
-                        .size(11.5)
-                        .color(palette_color(TEXT_WEAK)),
-                );
-            });
         });
     }
 
