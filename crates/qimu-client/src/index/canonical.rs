@@ -1242,7 +1242,7 @@ impl App {
         let mut empty_new: Option<(String, String)> = None;
         let mut empty_import: Option<String> = None;
         // The index-level management dialog (line DF4, gap
-        // G4) stands above the two columns: it is face-level
+        // G4) stands above the layout fork: it is face-level
         // state, reachable from both the wall and the detail
         // header whichever sub-face is showing.
         if self.index.canonical_index_manage.is_some() {
@@ -1265,12 +1265,22 @@ impl App {
         }
 
         let selected_id = self.index.canonical_selected_id.clone();
-        ui.columns(2, |cols| {
-            cols[0].set_min_width(240.0);
-            cols[0].heading(format!("索引列表（{}）", listed));
+        // The drill form (user ruling 2026-12-06, line UG):
+        // the original's whole-page drill in place of the
+        // split columns this face opened with — no selection
+        // shows the wall at full width, a selection shows
+        // only the workspace with the way back at its head.
+        // The selection field and every action keep their
+        // standing semantics (SelectIndex opens, create
+        // auto-opens, delete clears); only the layout fork
+        // moved, and the back seat spends through a flag
+        // below like the placeholder intents do.
+        let mut back_to_wall = false;
+        if selected_id.is_none() {
+            ui.heading(format!("索引列表（{}）", listed));
             egui::ScrollArea::vertical()
                 .id_salt("canonical-index-list")
-                .show(&mut cols[0], |ui| {
+                .show(ui, |ui| {
                     // The scroll landing (see the take at
                     // the top): Some(None) rides to the top;
                     // a named folder's section header
@@ -1523,8 +1533,8 @@ impl App {
                                     // the whole card senses it
                                     // (the product card's
                                     // posture) and SelectIndex
-                                    // opens the index in the
-                                    // detail beside the wall;
+                                    // opens the index as the
+                                    // whole-page drill (line UG);
                                     // the right-click menu
                                     // carries the same four
                                     // management entries the
@@ -1575,26 +1585,35 @@ impl App {
                         ui.add_space(4.0);
                     }
                 });
-
-            let right = &mut cols[1];
-            let Some(index_id) = selected_id.clone() else {
-                right.label("从左侧选择一个索引，或在上方新建。");
-                return;
-            };
+        }
+        if let Some(index_id) = selected_id.clone() {
+            // The way back (line UG): the drill's return
+            // seat at the workspace's head, in the face's
+            // own back-link form (the history face's link).
+            // The click only raises the flag; the clearing
+            // spends after the render, mirroring the session
+            // state SelectIndex's landing clears — no new
+            // action, the standing field is the whole move.
+            ui.horizontal(|ui| {
+                if text_action(ui, "‹ 返回索引墙", palette_color(ACCENT_DEEP), 13.0) {
+                    back_to_wall = true;
+                }
+            });
+            ui.separator();
             // Detail header (line DF4, gap G4): the open
             // index's name with its note following as small
             // text, and the four management actions — the
             // detail-side entry to the same dialogs the wall's
             // right-click menu opens.
             if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
-                right.horizontal(|ui| {
+                ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(s(current, "name")).strong());
                     let note = s(current, "note");
                     if !note.is_empty() {
                         ui.label(egui::RichText::new(note).small().weak());
                     }
                 });
-                right.horizontal(|ui| {
+                ui.horizontal(|ui| {
                     if ui.small_button("重命名").clicked() {
                         actions.push(CanonicalAction::OpenIndexManage {
                             index_id: index_id.clone(),
@@ -1620,10 +1639,10 @@ impl App {
                         });
                     }
                 });
-                right.add_space(4.0);
+                ui.add_space(4.0);
             }
             // Face switch: working face / history / pin board.
-            right.horizontal(|ui| {
+            ui.horizontal(|ui| {
                 let on_work = self.index.canonical_history.is_none() && !self.index.canonical_pins_open;
                 if ui
                     .selectable_label(on_work, "工作面")
@@ -1644,15 +1663,31 @@ impl App {
                     actions.push(CanonicalAction::OpenPinsFace);
                 }
             });
-            right.separator();
+            ui.separator();
             if self.index.canonical_pins_open {
-                self.canonical_pins_face(right, &index_id, &module_names, &mut actions);
+                self.canonical_pins_face(ui, &index_id, &module_names, &mut actions);
             } else if self.index.canonical_history.is_some() {
-                self.canonical_history_face(right, &index_id, &module_names, &mut actions);
+                self.canonical_history_face(ui, &index_id, &module_names, &mut actions);
             } else {
-                self.canonical_work_face(right, &index_id, &modules, &module_names, &mut actions);
+                self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions);
             }
-        });
+        }
+
+        // The back seat, spent now that the render is done:
+        // the selection clears and the session state takes
+        // the same clearing SelectIndex's landing applies,
+        // so the wall the drill returns to is the wall as
+        // it was left — no half-open history, pick or pins.
+        if back_to_wall {
+            self.index.canonical_selected_id = None;
+            self.page_ref.target.leave_workspace();
+            self.index.canonical_history = None;
+            self.index.canonical_pins_open = false;
+            self.index.canonical_pick_open = false;
+            self.index.canonical_create_open = false;
+            self.index.canonical_replace_for = None;
+            self.index.canonical_version_for = None;
+        }
 
         // The empty-folder placeholder's buttons, spent now
         // that the render is done. 新建索引 stands the face
