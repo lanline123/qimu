@@ -427,6 +427,17 @@ impl App {
         // deep-jump's return is the bottom bar's back button
         // (back convergence, user ruling 2026-12-06 17:50).
 
+        // The build-an-index session's top bar (line XN-2):
+        // while a session stands, this wall is its picking
+        // face and the bar is the session's head — the name,
+        // the landing folder, the picks in their order, and
+        // the session's two exits. The skeleton
+        // (index/build_session.rs) owns the state it binds;
+        // this workspace only renders it.
+        if self.build_index.is_some() {
+            self.build_index_bar(ui, &modules);
+        }
+
         // The module-merge arm banner (the two-step gesture's
         // standing state, completable from any card's menu or
         // by dropping the source card onto its target).
@@ -481,7 +492,14 @@ impl App {
         // drag start (a later element in this same render
         // already sees it), spent by the drop checks below,
         // cleared once the pointer lifts.
-        let mut drag_source = self.content.module_card_drag.clone();
+        let mut drag_source = if self.build_index.is_some() {
+            // A build session suspends the card drag whole
+            // (line XN-2): no source is taken up, so the
+            // body's drag resolve never runs in a session.
+            None
+        } else {
+            self.content.module_card_drag.clone()
+        };
         let released = ui.input(|i| i.pointer.any_released());
         // The card context menu's data, precomputed here:
         // the menu renders inside nested closures, which
@@ -551,7 +569,13 @@ impl App {
         // drag does.
         self.content.module_card_drag = if released { None } else { drag_source };
 
+        // (In a build session a blank click clears nothing:
+        // the picks are the session's own state, and the
+        // standing selection this clear serves is neither
+        // read nor written while the session stands — line
+        // XN-2, XN plan §3.3.)
         if blank_clear
+            && self.build_index.is_none()
             && acts.is_empty()
             && self.overlays.is_empty()
             && self.content.module_pending_create.is_none()
@@ -600,6 +624,29 @@ impl App {
                     // version management lives there — this
                     // wall keeps no panel state (user ruling
                     // 2026-12-06 22:47).
+                    self.content.module_selected_id = Some(id.clone());
+                    self.open_unit_detail(&id);
+                }
+                ModuleWallAct::BuildToggle(id) => {
+                    if let Some(session) = &mut self.build_index {
+                        session.toggle_module(&id);
+                    }
+                }
+                ModuleWallAct::BuildDrill(id) => {
+                    if let Some(session) = &mut self.build_index {
+                        // 先入选再下钻 (XN plan §3.3): a card
+                        // drilled into before it was ever
+                        // clicked gains the follow-latest
+                        // pick at the drill's door; the
+                        // confirm in #31 is what re-pins it
+                        // (line XN-3), and leaving #31
+                        // unconfirmed keeps this pick exactly
+                        // as it stands here.
+                        if session.pick_for(&id).is_none() {
+                            session.toggle_module(&id);
+                        }
+                        session.drill_module = Some(id.clone());
+                    }
                     self.content.module_selected_id = Some(id.clone());
                     self.open_unit_detail(&id);
                 }
@@ -786,11 +833,242 @@ impl App {
         }
     }
 
+    /// The build-an-index session's top bar (line XN-2,
+    /// XN plan §3.3): the session's head on its picking
+    /// face. Left to right: the name field (the name lives
+    /// here, per ruling point Q1 — validated by the
+    /// skeleton's finish, never by a dialog in front of the
+    /// wall), the landing folder switch (the create
+    /// dialog's own list caliber: index-scope folders by
+    /// chain label, "" as 未分类（根目录）), and the
+    /// session's two exits — 完成 onto the skeleton's
+    /// whole-order create write path, 取消 discarding the
+    /// picks. Both are session exits, not page navigation:
+    /// the page-level back stays the bottom bar's alone
+    /// (back convergence, user ruling 2026-12-06 17:50).
+    ///
+    /// Below the head row, the picks ride as chips IN PICK
+    /// ORDER: module name, its strategy （保持最新 / 固定
+    /// vX), its place number, and the reorder / remove
+    /// seats. Reorder and remove edit the session's picks
+    /// Vec and nothing else — the finish writes the picks
+    /// as the new index's first commit in exactly this
+    /// order (the skeleton's write path reads the Vec as
+    /// it stands), so the bar IS the pre-commit order, not
+    /// a picture of it. A fixed pick's version number
+    /// resolves off the module detail read — the pick
+    /// panel's own source (index/canonical.rs).
+    fn build_index_bar(&mut self, ui: &mut egui::Ui, modules: &[Value]) {
+        let Some(session) = self.build_index.clone() else {
+            return;
+        };
+        // Display data, resolved from the standing reads:
+        // module names off this wall's own list read (its
+        // rows are in hand), a fixed pick's number off the
+        // module detail read.
+        let mut chips: Vec<(String, String)> = Vec::new();
+        for pick in &session.picks {
+            let name = modules
+                .iter()
+                .find(|m| s(m, "id") == pick.module_id)
+                .map(|m| s(m, "name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| pick.module_id.clone());
+            let strategy = match &pick.version_id {
+                None => "保持最新".to_string(),
+                Some(version_id) => {
+                    let detail = self
+                        .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                        .ok();
+                    let number = detail
+                        .as_ref()
+                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|v| s(v, "id") == *version_id)
+                        .map(|v| s(v, "number"))
+                        .filter(|n| !n.is_empty());
+                    match number {
+                        Some(n) => format!("固定 v{n}"),
+                        None => "固定版".to_string(),
+                    }
+                }
+            };
+            chips.push((name, strategy));
+        }
+        let priority = self.lang_priority_codes();
+        let folder_options: Vec<(String, String)> =
+            std::iter::once((String::new(), "未分类（根目录）".to_string()))
+                .chain(self.folders.iter().filter_map(|f| {
+                    if s(f, "scope") != "index" {
+                        return None;
+                    }
+                    let fid = s(f, "id");
+                    if fid.is_empty() {
+                        None
+                    } else {
+                        Some((
+                            fid,
+                            crate::index_controls::folder_chain_label(&self.folders, f, &priority),
+                        ))
+                    }
+                }))
+                .collect();
+        let current_folder_label = folder_options
+            .iter()
+            .find(|(fid, _)| *fid == session.folder)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_else(|| "未分类（根目录）".to_string());
+
+        // The bar renders from the session snapshot and
+        // collects its edits; they land on the session
+        // after the draw, the finish last of all, so the
+        // finish reads the name / folder / picks exactly
+        // as the bar last showed them.
+        let mut name_edit = session.name.clone();
+        let mut folder_edit = session.folder.clone();
+        let mut swap: Option<(usize, usize)> = None;
+        let mut remove: Option<String> = None;
+        let mut finish = false;
+        let mut cancel = false;
+        let last = chips.len().saturating_sub(1);
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 20,
+                right: 20,
+                top: 12,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("新建索引").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut name_edit)
+                            .hint_text("输入索引名称")
+                            .desired_width(220.0),
+                    );
+                    ui.label("建在：");
+                    egui::ComboBox::from_id_salt("build-index-folder")
+                        .selected_text(current_folder_label)
+                        .show_ui(ui, |ui| {
+                            for (fid, label) in &folder_options {
+                                ui.selectable_value(&mut folder_edit, fid.clone(), label.clone());
+                            }
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if btn_primary(ui, "完成").clicked() {
+                            finish = true;
+                        }
+                        if btn_weak(ui, "取消").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if chips.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。",
+                        )
+                        .size(12.0)
+                        .color(palette_color(TEXT_WEAK)),
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (pos, (name, strategy)) in chips.iter().enumerate() {
+                            ui.group(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{}. {} · {}",
+                                            pos + 1,
+                                            name,
+                                            strategy
+                                        ))
+                                        .size(12.0),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            pos > 0,
+                                            egui::Button::new(
+                                                egui::RichText::new("‹").size(11.0),
+                                            ),
+                                        )
+                                        .on_hover_text("前移")
+                                        .clicked()
+                                    {
+                                        swap = Some((pos, pos - 1));
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            pos < last,
+                                            egui::Button::new(
+                                                egui::RichText::new("›").size(11.0),
+                                            ),
+                                        )
+                                        .on_hover_text("后移")
+                                        .clicked()
+                                    {
+                                        swap = Some((pos, pos + 1));
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("×").size(11.0),
+                                            ),
+                                        )
+                                        .on_hover_text("移除")
+                                        .clicked()
+                                    {
+                                        remove =
+                                            Some(session.picks[pos].module_id.clone());
+                                    }
+                                });
+                            });
+                        }
+                    });
+                }
+            });
+        if let Some(session) = &mut self.build_index {
+            if name_edit != session.name {
+                session.name = name_edit;
+            }
+            if folder_edit != session.folder {
+                session.folder = folder_edit;
+            }
+            if let Some(module_id) = remove {
+                session.picks.retain(|p| p.module_id != module_id);
+            }
+            if let Some((a, b)) = swap {
+                if a < session.picks.len() && b < session.picks.len() {
+                    session.picks.swap(a, b);
+                }
+            }
+        }
+        if finish {
+            self.build_index_finish();
+        } else if cancel {
+            self.build_index_cancel();
+        }
+    }
+
     /// Render the #30 module wall's scrollable folder sections
     /// inside a uniform 20px frame, matching the #20 wall's
     /// vertical-flow discipline.
     fn module_wall_body(&mut self, ui: &mut egui::Ui, ctx: &mut ModuleWallRenderCtx<'_>) {
         let mut content_rects: Vec<egui::Rect> = Vec::new();
+        // The build-an-index session branch (line XN-2,
+        // user ruling 2026-12-07 03:32): while a session
+        // stands, this wall is its picking face. The
+        // exception's boundaries (XN plan §3.7): it lives
+        // only while the session stands and only on this
+        // wall; it changes only what a plain click means —
+        // toggling the module's pick, never the standing
+        // selection — while a double click still drills
+        // into #31, now with the session's drill armed;
+        // and the moment the session ends, every gesture
+        // below is the standing one again, byte for byte.
+        let in_session = self.build_index.is_some();
         egui::Frame::new()
             .inner_margin(egui::Margin::same(20))
             .show(ui, |ui| {
@@ -885,10 +1163,16 @@ impl App {
                                 );
                                 content_rects.push(rect);
                                 ctx.empty_rects.push((sec_folder.clone(), rect));
-                                if want_new {
+                                // (In a build session the
+                                // placeholder's create entries
+                                // stand down with the rest of
+                                // the wall's write gestures —
+                                // line XN-2; the placeholder
+                                // card itself still paints.)
+                                if want_new && !in_session {
                                     ctx.acts.push(ModuleWallAct::EmptyNew(sec.key.clone()));
                                 }
-                                if want_import {
+                                if want_import && !in_session {
                                     ctx.acts.push(ModuleWallAct::EmptyImport(sec.key.clone()));
                                 }
                             }
@@ -904,9 +1188,37 @@ impl App {
                                         for module in row {
                                             let id = s(module, "id");
                                             ctx.display_order.push(id.clone());
-                                            let selected = self.content.module_selected_id.as_deref()
-                                                == Some(id.as_str())
-                                                || self.content.module_multi.iter().any(|m| m == &id);
+                                            // In a build session the
+                                            // card's selected face is
+                                            // its pick state (line
+                                            // XN-2): a picked card
+                                            // wears the standard
+                                            // selected stroke, an
+                                            // unpicked one does not,
+                                            // and the standing
+                                            // selection is neither
+                                            // read nor written here.
+                                            let session_pick_pos = self
+                                                .build_index
+                                                .as_ref()
+                                                .and_then(|sess| {
+                                                    sess.picks
+                                                        .iter()
+                                                        .position(|p| p.module_id == id)
+                                                });
+                                            let selected = match session_pick_pos {
+                                                Some(_) => true,
+                                                None if in_session => false,
+                                                None => {
+                                                    self.content.module_selected_id.as_deref()
+                                                        == Some(id.as_str())
+                                                        || self
+                                                            .content
+                                                            .module_multi
+                                                            .iter()
+                                                            .any(|m| m == &id)
+                                                }
+                                            };
                                             let name = s(module, "name");
                                             let description = s(module, "description");
                                             // Card face (line A2 semantics):
@@ -1001,6 +1313,55 @@ impl App {
                                             // ride as usual.
                                             tags.show_draft = false;
                                             tags.show_pages = false;
+                                            // The session pick badge
+                                            // (line XN-2): a picked
+                                            // card names its place in
+                                            // the bar's order and its
+                                            // strategy, so the wall
+                                            // and the bar cannot tell
+                                            // different stories. A
+                                            // fixed pick's number
+                                            // resolves off the module
+                                            // detail read — the pick
+                                            // panel's own source.
+                                            let pick_badge = session_pick_pos.map(|pos| {
+                                                let strategy = match self
+                                                    .build_index
+                                                    .as_ref()
+                                                    .and_then(|sess| sess.pick_for(&id))
+                                                    .and_then(|pick| pick.version_id.clone())
+                                                {
+                                                    None => "保持最新".to_string(),
+                                                    Some(version_id) => {
+                                                        let detail = self
+                                                            .call_work(
+                                                                "GET",
+                                                                &format!("/v1/modules/{id}"),
+                                                                None,
+                                                            )
+                                                            .ok();
+                                                        let number = detail
+                                                            .as_ref()
+                                                            .and_then(|d| {
+                                                                d.get("versions")
+                                                                    .and_then(Value::as_array)
+                                                                    .cloned()
+                                                            })
+                                                            .unwrap_or_default()
+                                                            .iter()
+                                                            .find(|v| {
+                                                                s(v, "id") == version_id
+                                                            })
+                                                            .map(|v| s(v, "number"))
+                                                            .filter(|n| !n.is_empty());
+                                                        match number {
+                                                            Some(n) => format!("固定 v{n}"),
+                                                            None => "固定版".to_string(),
+                                                        }
+                                                    }
+                                                };
+                                                format!("已选 · 第 {} 位 · {}", pos + 1, strategy)
+                                            });
                                             let formal_count = module
                                                 .get("formal_count")
                                                 .and_then(Value::as_u64)
@@ -1023,6 +1384,13 @@ impl App {
                                                     variant: CardVariant::Normal,
                                                 },
                                                 |app, ui| {
+                                                    if let Some(badge) = &pick_badge {
+                                                        ui.label(
+                                                            egui::RichText::new(badge)
+                                                                .size(11.5)
+                                                                .color(palette_color(ACCENT)),
+                                                        );
+                                                    }
                                                     if !summary.is_empty() {
                                                         ui.label(
                                                             egui::RichText::new(summary)
@@ -1088,10 +1456,20 @@ impl App {
                                                 resp.response.rect,
                                                 ui.scope_id()
                                                     .with(("canonical-module-card", id.as_str())),
-                                                egui::Sense::click_and_drag(),
+                                                if in_session {
+                                                    // A picking card is
+                                                    // click-only (line
+                                                    // XN-2): the session
+                                                    // suspends the card
+                                                    // drag, so no drag
+                                                    // can start here.
+                                                    egui::Sense::click()
+                                                } else {
+                                                    egui::Sense::click_and_drag()
+                                                },
                                             );
                                             let card_resp = &card_signals.response;
-                                            if card_resp.drag_started() {
+                                            if !in_session && card_resp.drag_started() {
                                                 // The drag's press
                                                 // record (line WK,
                                                 // the CardPress
@@ -1149,7 +1527,37 @@ impl App {
                                                     size: resp.response.rect.size(),
                                                 });
                                             }
-                                            if card_signals.open {
+                                            if in_session {
+                                                // The session's two
+                                                // gestures (line XN-2,
+                                                // XN plan §3.3): a
+                                                // plain click toggles
+                                                // the module's pick —
+                                                // Ctrl/Shift are not
+                                                // read, the toggle is
+                                                // the whole meaning of
+                                                // a session click —
+                                                // and a double click
+                                                // drills into #31 to
+                                                // pin the version
+                                                // (the drill line
+                                                // XN-3's confirm bar
+                                                // reads). OPEN is
+                                                // consumed first, the
+                                                // standing chain's
+                                                // own order, so a
+                                                // drill never lands
+                                                // as a toggle.
+                                                if card_signals.open {
+                                                    ctx.acts.push(ModuleWallAct::BuildDrill(
+                                                        id.clone(),
+                                                    ));
+                                                } else if card_signals.select {
+                                                    ctx.acts.push(ModuleWallAct::BuildToggle(
+                                                        id.clone(),
+                                                    ));
+                                                }
+                                            } else if card_signals.open {
                                                 ctx.acts.push(ModuleWallAct::Open(id.clone()));
                                             } else if card_signals.select {
                                                 let (ctrl, shift) = ui.input(|i| {
@@ -1296,7 +1704,23 @@ impl App {
                                                 } else if ctx.modules_len > 1 {
                                                     wall_nodes.push(CardMenuNode::item(302, "设为合并来源"));
                                                 }
-                                                match card_context_menu(&card_resp, 160.0, &wall_nodes) {
+                                                match if in_session {
+                                                    // The session suspends
+                                                    // the card menu's
+                                                    // writes (XN plan
+                                                    // §3.3): the nodes
+                                                    // above are data
+                                                    // only, and in a
+                                                    // session the menu
+                                                    // never opens.
+                                                    None
+                                                } else {
+                                                    card_context_menu(
+                                                        &card_resp,
+                                                        160.0,
+                                                        &wall_nodes,
+                                                    )
+                                                } {
                                                     Some(0) => {
                                                         ctx.acts.push(ModuleWallAct::Open(id.clone()));
                                                     }
@@ -1565,6 +1989,14 @@ struct ModuleSection {
 enum ModuleWallAct {
     Select { id: String, ctrl: bool, shift: bool },
     Open(String),
+    /// A build-session card click (line XN-2): toggle the
+    /// module's pick in the standing session.
+    BuildToggle(String),
+    /// A build-session double click (line XN-2): pick the
+    /// module first if it stands unpicked, arm the #31
+    /// drill on it, and open the detail — the pin itself
+    /// is the drill's confirm (line XN-3).
+    BuildDrill(String),
     Rename(String, String, String),
     MoveFolder(String, String),
     ReviseLanguage(String, String),
