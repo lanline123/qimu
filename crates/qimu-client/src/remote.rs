@@ -170,15 +170,9 @@ pub(super) enum RemoteKind {
     /// messages 拉取 second leg: the local mirror merge write.
     MessagesMerge,
     // ---- P1-B: surface first reads (DESIGN §1.4 A class) ----
-    /// Attachment list for a unit / index (content.rs
-    /// `load_attachments`): res_key = the parent id.
-    Attachments,
-    /// #31 open: the unit detail GET (content.rs
-    /// `open_unit_detail_with_stack`): res_key = unit id.
-    UnitOpenDetail,
-    /// #31 reload: the unit detail GET (content.rs
-    /// `reload_unit_detail`): res_key = unit id.
-    UnitReloadDetail,
+    // (The #31 open/reload/attachment kinds retired with
+    // the #31 old body, line R3: #31 opens land canonical
+    // snapshots synchronously and never submit these legs.)
     /// #20.1.1 open: the index detail GET (index/detail.rs
     /// `open_index_detail_as`): res_key = index id.
     IndexOpenDetail,
@@ -307,19 +301,9 @@ pub(super) enum RemoteKind {
     SweepAiStatus,
     SweepIndexMeta,
     SweepIndexCover,
-    /// Content writes (async P2-A): the #31 publish/insert
-    /// chains' legs, one kind per landing shape. Only the
-    /// genuinely remote landing rides here — a server-owned
-    /// block whose detail was read through REST; held blocks
-    /// keep the synchronous local path (see content_detail.rs).
-    /// The seed legs chain: their fill-in submits the second
-    /// leg on the same unit lane.
-    ContentSeedPublish,
-    ContentPublishWorking,
-    ContentPublishDraftHead,
-    ContentSeedInsert,
-    ContentInsertAt,
-    ContentInsertDragged,
+    // (The content-write kinds (async P2-A) retired with
+    // the #31 old body, line R3: their only submitters were
+    // the old face's publish/insert arms.)
     /// Organization / showroom writes (async P2-C): the org
     /// structure, settings, review-adjacent and showroom
     /// surfaces' genuinely remote writes, one generic kind per
@@ -434,27 +418,10 @@ pub(super) enum RemoteKind {
     ServerNameProbe,
 }
 
-/// Whether a kind is one of the content-write legs (P2-A):
-/// their fill-in context rides `App::content_write_ctx`,
-/// keyed by token, and is taken out at the drain's door —
-/// before the generation check, so a voided landing still
-/// cleans its context up.
-pub(super) fn is_content_write_kind(kind: RemoteKind) -> bool {
-    matches!(
-        kind,
-        RemoteKind::ContentSeedPublish
-            | RemoteKind::ContentPublishWorking
-            | RemoteKind::ContentPublishDraftHead
-            | RemoteKind::ContentSeedInsert
-            | RemoteKind::ContentInsertAt
-            | RemoteKind::ContentInsertDragged
-    )
-}
-
 /// Whether a kind is one of the org/showroom writes (P2-C):
 /// their fill-in context rides `App::org_write_ctx`, taken
-/// out at the drain's door under the same rule as the
-/// content writes (see `is_content_write_kind`).
+/// out at the drain's door before the generation check,
+/// under the same rule as the other write channels.
 pub(super) fn is_org_write_kind(kind: RemoteKind) -> bool {
     matches!(kind, RemoteKind::OrgRestWrite | RemoteKind::OrgWorkWrite)
 }
@@ -1737,16 +1704,6 @@ impl App {
     /// feeds it (only for real knocks), then the surface's
     /// fill-in handler runs.
     fn handle_remote_event(&mut self, ev: RemoteEvent) {
-        // A content write's fill-in context (P2-A) is taken
-        // out here, BEFORE the generation check: a landing the
-        // check below voids must still retire its context, or
-        // the unit's controls would stay locked on a write
-        // that will never land.
-        let content_ctx = if is_content_write_kind(ev.kind) {
-            self.content_write_ctx.remove(&ev.token)
-        } else {
-            None
-        };
         // The org/showroom and review writes' contexts (P2-C)
         // retire under the same rule.
         let org_ctx = if is_org_write_kind(ev.kind) {
@@ -1901,9 +1858,6 @@ impl App {
             // identity (frame / state) before applying — the
             // generation check above is the cross-session line,
             // the surface check is the cross-page one.
-            RemoteKind::Attachments => self.on_attachments_landed(ev),
-            RemoteKind::UnitOpenDetail => self.on_unit_open_landed(ev),
-            RemoteKind::UnitReloadDetail => self.on_unit_reload_landed(ev),
             RemoteKind::IndexOpenDetail
             | RemoteKind::IndexLoadDetail
             | RemoteKind::IndexBranchDetail
@@ -1963,15 +1917,6 @@ impl App {
             | RemoteKind::SweepIndexMeta
             | RemoteKind::SweepIndexCover => {
                 self.on_sweep_event(ev.kind, ev.res_key, ev.outcome)
-            }
-            RemoteKind::ContentSeedPublish
-            | RemoteKind::ContentPublishWorking
-            | RemoteKind::ContentPublishDraftHead
-            | RemoteKind::ContentSeedInsert
-            | RemoteKind::ContentInsertAt
-            | RemoteKind::ContentInsertDragged => {
-                self.on_content_write_landed(ev.kind, ev.outcome, content_ctx)
-
             }
             // Org/showroom writes (async P2-C): one fill-in in
             // org_write.rs carries every landing shape; the

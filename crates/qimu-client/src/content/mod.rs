@@ -1,7 +1,6 @@
 //! 模块墙域（#6）：内容墙状态、墙渲染与流式网格、条目打开与元数据编辑（详情面板在 content_detail.rs）。
 
 use super::*;
-use crate::unit_select::UnitReloadAcc;
 
 
 

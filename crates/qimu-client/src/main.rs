@@ -17,11 +17,9 @@ mod unit_header;
 mod unit_notes;
 mod unit_select;
 mod unit_text;
-mod unit_version_history;
 mod content_light;
 mod control;
 mod deck_bar;
-mod detail_act;
 mod direct_show;
 mod drag;
 mod drop_import;
@@ -113,20 +111,16 @@ use version_labels::{
     sort_langs_by_priority, version_owner,
 };
 use content_detail::{
-    display_versions, latest_version, rendition_rows, resolve_unit_bar_version, unit_shown_lang,
-    unit_versions,
-    ContentWriteCtx, RendRow, UnitState, UnitVersion,
+    rendition_rows, resolve_unit_bar_version, unit_shown_lang, RendRow, UnitState, UnitVersion,
 };
-use detail_act::DetailAct;
 use translate_service::{TranslateBatch, TranslateJob, TranslatePlan};
 use unit_notes::{
-    find_version, formalize_bump, load_my_note, my_note_key, seed_unit_notes,
+    find_version, load_my_note, my_note_key, seed_unit_notes,
     set_version_scripts, settle_unit_mine_edit, store_my_note, unit_note_shown,
     unit_notes_payload,
 };
 use unit_select::{
-    unit_page_is_selected, unit_page_note_click, unit_page_targets, UnitDeckView,
-    UnitReloadAcc, UnitVisualSel, VhDrop, vh_drop_at,
+    unit_page_is_selected, unit_page_note_click, unit_page_targets, UnitDeckView, UnitVisualSel,
 };
 use unit_text::{
     desc_line, lang_code_of, lang_display_name, page_desc, page_id_at, page_note, page_title,
@@ -390,7 +384,6 @@ enum Overlay {
     Light(LightState),
     Confirm(ConfirmState),
     DeckInfo(DeckInfoState),
-    DraftPublish(DraftPublishState),
 }
 
 struct ConfirmState {
@@ -694,13 +687,6 @@ struct App {
     /// events are voided by the session-generation bump, so
     /// their fill-ins never run to close the entries.
     sweep_flights: SweepFlights,
-    /// In-flight TM content writes (async P2-A): TM token →
-    /// fill-in context for the #31 publish/insert chains'
-    /// remote landings. An entry naming a unit IS that unit's
-    /// Pending state — its publish/insert controls lock while
-    /// any entry names it; the entry retires when its event
-    /// lands (or is voided at the drain's door).
-    content_write_ctx: std::collections::HashMap<u64, ContentWriteCtx>,
     /// In-flight TM org/showroom writes (async P2-C): TM
     /// token → fill-in context for the organization, settings
     /// and showroom surfaces' remote landings (see
@@ -1017,7 +1003,6 @@ struct App {
     thumb_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
     stage_tx: std::sync::mpsc::Sender<(String, Option<(u32, u32, Vec<u8>)>)>,
     stage_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
-    att_cache: std::collections::HashMap<String, Vec<Value>>,
     pdf_view: Option<PdfView>,
     pdf_tx: std::sync::mpsc::Sender<(
         String,
@@ -1432,7 +1417,6 @@ impl App {
             msg_pull_since: 0,
             msg_pull_state: CallState::Idle,
             sweep_flights: SweepFlights::default(),
-            content_write_ctx: std::collections::HashMap::new(),
             org_write_ctx: std::collections::HashMap::new(),
             review_write_ctx: std::collections::HashMap::new(),
             undo_ctx: std::collections::HashMap::new(),
@@ -1545,7 +1529,6 @@ impl App {
             thumb_rx,
             stage_tx,
             stage_rx,
-            att_cache: std::collections::HashMap::new(),
             pdf_view: None,
             pdf_tx,
             pdf_rx,
@@ -2910,9 +2893,6 @@ impl App {
                 Some(Overlay::DeckInfo(_)) => {
                     self.overlays.pop();
                 }
-                Some(Overlay::DraftPublish(_)) => {
-                    self.overlays.pop();
-                }
                 None => {}
             }
         }
@@ -2994,7 +2974,6 @@ impl App {
                 || (self.page == Page::Showroom && self.deck_light_matches(&light)))
             .then_some(Overlay::Light(light)),
             Overlay::Present(p) => self.present_ui(ui, screen, p),
-            Overlay::DraftPublish(state) => self.draft_publish_ui(ui, state),
         }
     }
 

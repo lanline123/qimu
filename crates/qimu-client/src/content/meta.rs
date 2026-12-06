@@ -118,8 +118,10 @@ impl App {
         };
         let text = text.trim().to_string();
         // Canonical modules (phase-4 line D): the header edit
-        // writes through the canonical module route; the
-        // org-copy gate below serves the old model only.
+        // writes through the canonical module route. (The
+        // old-model org-copy gate below it retired with the
+        // #31 old body, line R3 — every live frame is
+        // canonical, so this branch is the only one.)
         if st.canonical.is_some() {
             let (cur_name, cur_desc) = match &st.canonical {
                 Some(cu) => (s(&cu.module, "name"), s(&cu.module, "description")),
@@ -156,63 +158,6 @@ impl App {
             }
             return;
         }
-        let unit = st.detail.get("unit").cloned().unwrap_or(json!({}));
-        // The shown language (names-by-language): the name
-        // this frame displays — and the slot a rename here
-        // writes — is the shown version's own language's.
-        let shown_lang = crate::content_detail::unit_shown_lang(st, &self.lang_priority_codes());
-        let current = match field {
-            MetaField::Name => self.obj_name(&unit, "name", Some(&shown_lang)),
-            MetaField::Description => s(&unit, "description"),
-        };
-        if text.is_empty() || text == current {
-            return;
-        }
-        let body = match field {
-            MetaField::Name => {
-                let mut b = json!({ "name": text });
-                if !shown_lang.is_empty() {
-                    b["lang"] = json!(shown_lang);
-                }
-                b
-            }
-            MetaField::Description => json!({ "description": text }),
-        };
-        let uid = st.unit_id.clone();
-        // The org-copy gate (the #31 funnels' locality rule,
-        // 2026-12-03): a server-owned block's header edit
-        // lands on its materialized copy, never the server
-        // original. The copy is established through any of
-        // the versions the open detail carries; when none
-        // resolves, the edit fails with the honest reason
-        // and nothing is written anywhere.
-        let mut candidates: Vec<String> = Vec::new();
-        for row in rendition_rows(&st.detail) {
-            for v in &row.versions {
-                candidates.push(s(v, "id"));
-            }
-            if let Some(w) = &row.working {
-                candidates.push(s(w, "id"));
-            }
-            if let Some(l) = &row.latest {
-                candidates.push(s(l, "id"));
-            }
-        }
-        candidates.retain(|x| !x.is_empty());
-        // Async P3: the resolution drives through the TM
-        // pipeline; the PATCH tail runs in
-        // `resolve_complete` (the UnitHeader completion)
-        // with this same failure wording, inline whenever
-        // no build is needed.
-        let job = ResolveJob {
-            unit_id: uid.clone(),
-            mode: ResolveMode::Unit,
-            pending: candidates,
-            map: std::collections::HashMap::new(),
-            last_err: None,
-            then: ResolveThen::UnitHeader { uid, body },
-        };
-        self.drive_resolve(job, None);
     }
 
     pub(crate) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
@@ -228,16 +173,6 @@ impl App {
                 self.commit_unit_notes(st);
                 st.deck_view = UnitDeckView::Detail;
             }
-        }
-        if st.deck_view != UnitDeckView::Detail {
-            // The version seam lives on the detail face
-            // (user ruling 2026-12-02): leaving the face
-            // destroys the pin and its presses, so a stale
-            // pin can never meet a paste aimed at another
-            // face.
-            st.vh_pinned_seam = None;
-            st.vh_seam_press = None;
-            st.vh_blank_press = None;
         }
         let detail = st.detail.clone();
         let unit = detail.get("unit").cloned().unwrap_or(json!({}));
@@ -275,7 +210,27 @@ impl App {
                     // so the pick face keeps the detail body.
                     self.unit_deck_view_body(ui, st);
                 } else {
-                    self.unit_101_body(ui, st);
+                    // The canonical body (phase-4 line D):
+                    // every live Unit frame holds a canonical
+                    // snapshot, and this dispatch — formerly
+                    // the head of the deleted unit_101_body —
+                    // is its only body. (The old-model body
+                    // below that head retired with the #31
+                    // old face, line R3.)
+                    let mut acts = Vec::new();
+                    let mut ref_acts = Vec::new();
+                    self.unit_canonical_body(ui, st, &mut acts, &mut ref_acts);
+                    let unit_id = st.unit_id.clone();
+                    for act in acts {
+                        self.run_canonical_act(&unit_id, st, act);
+                    }
+                    // Page-reference wiring actions (line W)
+                    // run in their own runner: they never
+                    // close the face's dialogs the way the
+                    // act runner does.
+                    for act in ref_acts {
+                        self.run_canonical_ref_act(&unit_id, st, act);
+                    }
                 }
             });
         });

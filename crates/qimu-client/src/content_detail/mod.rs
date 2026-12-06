@@ -1,7 +1,5 @@
 use super::*;
 
-use crate::unit_version_history::{HistAddPress, VH_TAG_H};
-
 // ----------------------------------------------------------------
 // #101 模块详情页 — rebuild2 (user order 2026-11-25 21:09/21:22:
 // 推倒重构 + 发布治理数据模型一起建). Written field-by-field
@@ -27,30 +25,26 @@ use crate::unit_version_history::{HistAddPress, VH_TAG_H};
 
 // ------------------------------------------------------------
 // 拆分（S5b）：本文件原为单一平文件，按业务职责拆为同名目录
-// 模块（纯搬移、零行为改动）。新代码按职责落点：版本只读模型
-// → versions，讲稿 → notes，动作词汇 → actions，远程写 →
-// write，动作分发 → dispatch，页头 → header，粘贴 → paste，
-// 绑定分流 → bind_split，转正/拖拽合并 → formalize，正文 →
-// body，选择 → select，会话状态 → state。
-//   （六阶段 R0 中性安家：notes/actions/header/select/translate/
-//   review_mark 已整文件迁到 crate 根的 unit_notes / detail_act /
-//   unit_header / unit_select / translate_service / review_mark，
-//   不再经本模块转出；余下子模块仍是 #31 旧面本体与共享缝。）
+// 模块（纯搬移、零行为改动）。
+//   （六阶段 R0 中性安家：notes/header/select/translate/
+//   review_mark 已整文件迁到 crate 根的 unit_notes / unit_header /
+//   unit_select / translate_service / review_mark；actions 曾迁
+//   detail_act，已随 R3 与其全部生产者一并退役。）
+//   （六阶段 R3 旧面退役：#31 旧机身 body / dispatch / write /
+//   paste / bind_split / formalize 与 unit_version_history 的
+//   历史墙 UI 已整批删除——#31 打开恒走 canonical 快照，旧机身
+//   自 D 线起不可达；余下 versions 是旧载荷只读模型，借用方
+//   （页头、deck_bar 席位、version_labels、content_light 等）
+//   尚未归零，随其最后借用方退役；state 是 canonical 面共用的
+//   帧状态；canonical 是 #31 本体。）
 // ------------------------------------------------------------
 
 mod versions;
-mod write;
-mod dispatch;
-mod paste;
-mod bind_split;
-mod formalize;
-mod body;
 mod state;
 mod canonical;
 
 // 对外再导出：与拆分前平文件的根可见面逐项相等。
 pub(super) use versions::*;
-pub(super) use write::*;
 pub(super) use state::*;
 pub(super) use canonical::*;
 
@@ -200,46 +194,4 @@ mod tests {
         let using = row_using_version(&row, &uk_order()).expect("published row");
         assert_eq!(s(&using, "id"), "zh1");
     }
-
-    // ---- module-global in-use (user ruling 2026-12-05
-    // 16:06): the pick is ONE version for the whole
-    // module, however many rendition rows it spans ----
-
-    // Key ① across rows: a higher foreign number on
-    // another row never displaces the priority language.
-    #[test]
-    fn unit_using_is_global_across_rows() {
-        let rows = vec![
-            uk_row(vec![uk_ver("zh1", "1.0.0", "normal", "zh")], None),
-            uk_row(vec![uk_ver("en9", "9.0.0", "normal", "en")], None),
-        ];
-        let using = unit_using_version(&rows, &uk_order()).expect("published module");
-        assert_eq!(s(&using, "id"), "zh1");
-    }
-
-    // Key ② across rows: a use marker stored on ANOTHER
-    // row, naming a published version of the top
-    // language, governs the module's one pick.
-    #[test]
-    fn unit_using_marker_in_another_row_governs() {
-        let rows = vec![
-            uk_row(vec![uk_ver("zh2", "2.0.0", "normal", "zh")], None),
-            uk_row(vec![uk_ver("zh1", "1.0.0", "normal", "zh")], Some("zh1")),
-        ];
-        let using = unit_using_version(&rows, &uk_order()).expect("published module");
-        assert_eq!(s(&using, "id"), "zh1");
-    }
-
-    // Key ③ across rows: with no marker, the highest
-    // number of the top language wins across rows.
-    #[test]
-    fn unit_using_highest_number_across_rows() {
-        let rows = vec![
-            uk_row(vec![uk_ver("zh1", "1.0.0", "normal", "zh")], None),
-            uk_row(vec![uk_ver("zh3", "3.0.0", "normal", "zh")], None),
-        ];
-        let using = unit_using_version(&rows, &uk_order()).expect("published module");
-        assert_eq!(s(&using, "id"), "zh3");
-    }
 }
-

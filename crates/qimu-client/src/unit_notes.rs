@@ -1,8 +1,9 @@
 //! 逐页讲稿与「我的备注」（中性安家，六阶段 R0）：原住
 //! content_detail/notes.rs，被 content_light、present、showroom
-//! 等多面借用，现整文件迁此；本体逐字不变（find_version /
-//! formalize_bump 的可见性由 pub(super) 放宽为 pub(crate)，
-//! 与本文件其余条目一致）。
+//! 等多面借用，现整文件迁此；本体逐字不变（find_version 的
+//! 可见性由 pub(super) 放宽为 pub(crate)，与本文件其余条目
+//! 一致）。（formalize_bump 已随 #31 旧机身退役删除，线 R3：
+//! 其唯一调用方 formalize.rs 一并退役。）
 
 use super::*;
 
@@ -127,36 +128,6 @@ pub(crate) fn settle_unit_mine_edit(st: &mut UnitState, slot: usize) {
     }
 }
 
-/// The formalize bump for a draft of the detail's unit,
-/// shared by both draft forms' formalize paths (drafts
-/// are unnumbered since 2026-12-03, so one rule serves
-/// both): "major" when the rendition line holding the
-/// version carries no numbered (published) version yet —
-/// the publish then bases on 0.0.0 and lands at 1.0.0,
-/// the receiving-birth precedent — else "minor", the
-/// publish dialog's default. (The working form's finder
-/// used to read the row's version list for emptiness;
-/// with drafts unnumbered, "no published row on the
-/// line" is the same statement in the new model.)
-pub(crate) fn formalize_bump(detail: &Value, version_id: &str) -> &'static str {
-    rendition_rows(detail)
-        .iter()
-        .find(|r| {
-            r.working
-                .as_ref()
-                .is_some_and(|w| s(w, "id") == version_id)
-                || r.versions.iter().any(|v| s(v, "id") == version_id)
-        })
-        .map(|r| {
-            if r.versions.iter().any(|v| s(v, "status") == "normal") {
-                "minor"
-            } else {
-                "major"
-            }
-        })
-        .unwrap_or("minor")
-}
-
 /// One version object inside a detail payload, wherever it
 /// rides: a rendition's numbered versions, its working
 /// draft, or its latest pointer (the same version can ride
@@ -238,4 +209,3 @@ pub(crate) fn store_my_note(version_id: &str, slot: usize, text: &str) {
     );
     save_client_settings(Value::Object(patch));
 }
-

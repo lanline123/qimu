@@ -862,16 +862,6 @@ impl App {
                     return;
                 }
             }
-            PasteLanding::Unit => {
-                if let Some(cut) = self.pending_cut_validate() {
-                    // Ctrl+V carries the per-page form
-                    // (the standing Ctrl+V rule; on the
-                    // version face it births one version
-                    // per page at a pinned seam).
-                    self.move_cut_into_unit_detail(cut, true);
-                    return;
-                }
-            }
             _ => {}
         }
         // The internal take never captures (dual-channel
@@ -887,7 +877,12 @@ impl App {
                     // seat and scrolls via scroll_to_unit.
                     self.paste_into_content_wall(&bytes);
                 }
-                PasteLanding::Unit => self.paste_into_unit_detail_form(&bytes, true),
+                // The #31 old-face landing retired with its
+                // face (line R3): every live Unit frame is
+                // canonical, and the canonical face takes
+                // Ctrl+V through its own page-ref channel
+                // (deck_bar/keys.rs) — this arm is inert.
+                PasteLanding::Unit => {}
                 PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
                 PasteLanding::LocalWall { from_all } => {
                     self.paste_create_local_deck(&bytes, from_all)
@@ -968,7 +963,7 @@ impl App {
                 PasteLanding::Wall => {
                     self.paste_into_content_wall(&bytes);
                 }
-                PasteLanding::Unit => self.paste_into_unit_detail_form(&bytes, true),
+                PasteLanding::Unit => {}
                 PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
                 PasteLanding::LocalWall { from_all } => {
                     self.paste_create_local_deck(&bytes, from_all)

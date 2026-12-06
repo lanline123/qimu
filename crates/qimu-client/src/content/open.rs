@@ -1,7 +1,7 @@
 use super::*;
 use crate::content_detail::{canonical_detail_payload, CanonicalUnit};
 
-// 条目打开与重读：详情栈、远程落地回填、附件与 PDF 打开。
+// 条目打开与重读：详情栈（恒走 canonical 快照）与 PDF 打开。
 
 impl App {
     pub(crate) fn open_unit_detail(&mut self, unit_id: &str) {
@@ -71,115 +71,6 @@ impl App {
             }
             return;
         }
-        // Async P1-B (DESIGN §1.4 A class): the open's reads
-        // ride the TaskManager — the frame is pushed at once
-        // over an empty detail (the detail page's own empty
-        // state is the loading face) and the fill-ins in
-        // `on_unit_open_landed` land the payload. A failed
-        // detail read pops the frame back off and reports
-        // exactly as the synchronous open did; the outcome set
-        // (frame + data, or no frame + 打开失败） is unchanged.
-        let mut st = UnitState::new(unit_id, json!({}));
-        st.open_in_flight = true;
-        if !push {
-            self.content.stack.pop_to(0);
-        }
-        self.content.stack.push(ContentFrame::Unit(st));
-        self.load_attachments(unit_id);
-        match self.remote_submit_work_get(
-            RemoteKind::UnitOpenDetail,
-            unit_id,
-            format!("/v1/units/{unit_id}"),
-        ) {
-            SubmitResult::Flight(_) => {}
-            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
-                self.on_unit_open_landed(RemoteEvent {
-                    token: 0,
-                    kind: RemoteKind::UnitOpenDetail,
-                    res_key: unit_id.to_string(),
-                    session_gen: self.session_gen,
-                    knocked: false,
-                    outcome: Err(fail),
-                });
-                return;
-            }
-        }
-    }
-
-    /// Fill-in for the #31 open's detail read (async P1-B):
-    /// the leg completes the frame the open pushed (or
-    /// retires it, on failure). A frame that has since closed
-    /// or been replaced makes the leg a no-op — the
-    /// synchronous open had no such window, the checks are
-    /// what keep the asynchronous one honest.
-    pub(crate) fn on_unit_open_landed(&mut self, ev: RemoteEvent) {
-        let unit_id = ev.res_key.clone();
-        match ev.kind {
-            RemoteKind::UnitOpenDetail => match ev.outcome {
-                Ok(v) => {
-                    let mut landed = false;
-                    for frame in self.content.stack.iter_mut() {
-                        if let ContentFrame::Unit(st) = frame {
-                            if st.unit_id == unit_id && st.open_in_flight {
-                                st.detail = v.clone();
-                                // default the publish target to
-                                // the unit's first rendition
-                                if let Some(first) = v
-                                    .get("renditions")
-                                    .and_then(|r| r.as_array())
-                                    .and_then(|a| a.first())
-                                    .and_then(|r| r.get("rendition"))
-                                {
-                                    st.publish_form = s(first, "form");
-                                    st.publish_lang = s(first, "lang");
-                                }
-                                st.open_in_flight = false;
-                                landed = true;
-                            }
-                        }
-                    }
-                    if landed {
-                        if let Some(u) = v.get("unit") {
-                            let rev = i(u, "current_revision");
-                            let ver = if rev > 0 {
-                                format!("r{rev}")
-                            } else {
-                                String::new()
-                            };
-                            self.note_recent("unit", &unit_id, &s(u, "name"), &ver);
-                        }
-                    }
-                }
-                Err(e) => {
-                    // Retire the pending frame and report,
-                    // exactly the synchronous open's failure
-                    // shape. The frame is popped when it is the
-                    // stack top; a pending frame somehow covered
-                    // by a later push is marked dead instead
-                    // (its empty detail never fills, and the
-                    // user's current page is not yanked away).
-                    let mut retired = false;
-                    if matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id && st.open_in_flight)
-                    {
-                        self.content.stack.pop();
-                        retired = true;
-                    } else {
-                        for frame in self.content.stack.iter_mut() {
-                            if let ContentFrame::Unit(st) = frame {
-                                if st.unit_id == unit_id && st.open_in_flight {
-                                    st.open_in_flight = false;
-                                    retired = true;
-                                }
-                            }
-                        }
-                    }
-                    if retired {
-                        self.msg = format!("打开失败：{}", e.into_string());
-                    }
-                }
-            },
-            _ => {}
-        }
     }
 
     pub(crate) fn reload_unit_detail(&mut self, unit_id: &str) {
@@ -194,89 +85,12 @@ impl App {
             self.reload_canonical_frame(unit_id);
             return;
         }
-        let same_unit = matches!(self.content.stack.top(), ContentFrame::Unit(st) if st.unit_id == unit_id);
-        if !same_unit {
-            self.open_unit_detail(unit_id);
-            return;
-        }
-        // Async P1-B: the detail read rides the TM; it is
-        // applied by `on_unit_reload_landed` when it lands —
-        // the synchronous version applied nothing unless the
-        // read succeeded, and the asynchronous one keeps
-        // that all-or-nothing shape (a failed leg reports
-        // and discards the read).
-        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-            st.reload_acc = Some(UnitReloadAcc { detail: None });
-        }
-        match self.remote_submit_work_get(
-            RemoteKind::UnitReloadDetail,
-            unit_id,
-            format!("/v1/units/{unit_id}"),
-        ) {
-            SubmitResult::Flight(_) => {}
-            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
-                self.on_unit_reload_landed(RemoteEvent {
-                    token: 0,
-                    kind: RemoteKind::UnitReloadDetail,
-                    res_key: unit_id.to_string(),
-                    session_gen: self.session_gen,
-                    knocked: false,
-                    outcome: Err(fail),
-                });
-                return;
-            }
-        }
-    }
-
-    /// Fill-in for the #31 reload's detail read (async
-    /// P1-B): the leg stages in the frame's `reload_acc`;
-    /// on landing it applies, or the failure reports with
-    /// the synchronous version's own wording and discards
-    /// the read. A leg that arrives after the frame has
-    /// closed or changed is dropped.
-    pub(crate) fn on_unit_reload_landed(&mut self, ev: RemoteEvent) {
-        let unit_id = ev.res_key.clone();
-        // Stage the leg into the accumulator.
-        let mut failed: Option<String> = None;
-        let mut ready: Option<Value> = None;
-        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-            if st.unit_id != unit_id {
-                return;
-            }
-            if st.reload_acc.is_none() {
-                return;
-            }
-            match ev.outcome {
-                Ok(v) => {
-                    let acc = st.reload_acc.as_mut().unwrap();
-                    acc.detail = Some(v);
-                    let acc = st.reload_acc.take().unwrap();
-                    ready = acc.detail;
-                }
-                Err(e) => {
-                    st.reload_acc = None;
-                    failed = Some(format!("刷新失败：{}", e.into_string()));
-                }
-            }
-        } else {
-            return;
-        }
-        if let Some(msg) = failed {
-            self.msg = msg;
-            return;
-        }
-        if let Some(detail) = ready {
-            if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                st.detail = detail.clone();
-            }
-            for overlay in &mut self.overlays {
-                if let Overlay::Light(light) = overlay {
-                    if light.unit_id == unit_id {
-                        light.targets = binding_targets(&detail, &s(&light.version, "id"));
-                    }
-                }
-            }
-        }
+        // Every live Unit frame is canonical (the open
+        // lands nothing else), so a same-unit frame was
+        // reloaded by the canonical branch above; anything
+        // else reopens. (The old-model TM reload leg retired
+        // with the #31 old body, line R3.)
+        self.open_unit_detail(unit_id);
     }
 
     /// reload_unit_detail for callers whose unit frame may not
@@ -310,33 +124,6 @@ impl App {
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
             w.selected = None;
             w.empty_selected = None;
-        }
-    }
-
-
-    pub(crate) fn load_attachments(&mut self, parent_id: &str) {
-        // Async P1-B: a pure cache fill — the synchronous
-        // version's failure shape was silence (the cache
-        // simply stayed unfilled), so the TM flight is
-        // fire-and-forget and `on_attachments_landed` keeps
-        // the same silence. Repeated opens of the same parent
-        // merge into the one in-flight GET (TM dedup).
-        let _ = self.remote_submit_work_get(
-            RemoteKind::Attachments,
-            parent_id,
-            format!("/v1/attachments?parent_id={parent_id}"),
-        );
-    }
-
-    /// Fill-in for the attachment list read (async P1-B).
-    pub(crate) fn on_attachments_landed(&mut self, ev: RemoteEvent) {
-        if let Ok(v) = ev.outcome {
-            let arr = v
-                .get("attachments")
-                .and_then(|a| a.as_array())
-                .cloned()
-                .unwrap_or_default();
-            self.att_cache.insert(ev.res_key.clone(), arr);
         }
     }
 

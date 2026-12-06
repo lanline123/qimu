@@ -417,7 +417,6 @@ impl App {
                     id.path.push(view.to_string());
                 }
                 Overlay::DeckInfo(_) => id.dialog("425", "演示稿信息"),
-                Overlay::DraftPublish(_) => id.dialog("401", "发布草稿"),
                 Overlay::Confirm(st) => id.dialog("427", &st.title),
             }
         } else if self.pull_dialog.is_some() {

@@ -61,68 +61,13 @@ impl App {
             self.canonical_service_paste();
             return;
         }
-        // Deferred cut (stage 3): on the block detail the
-        // buttons take the same move landing Ctrl+V takes
-        // (move_cut_into_unit_detail resolves the version
-        // seam itself, exactly like paste_into_unit_detail's
-        // head hook does for the copy flow).
-        if self.page == Page::Content {
-            let unit_landing = match self.content.stack.top() {
-                ContentFrame::Unit(st) => {
-                    st.deck_view == crate::unit_select::UnitDeckView::Detail
-                }
-                _ => false,
-            };
-            if unit_landing {
-                if let Some(cut) = self.pending_cut_validate() {
-                    // The buttons' own form rides along
-                    // (split = per-page, group = whole):
-                    // at a pinned version seam it decides
-                    // whether the move births one version
-                    // per page or a single version.
-                    self.move_cut_into_unit_detail(cut, split_into_blocks);
-                    return;
-                }
-            }
-        }
-        // On the block detail (#31) with a pinned VERSION
-        // seam, the buttons take the seam landing (user
-        // ruling 2026-12-02): the captured pages birth a new
-        // version at the seam — the same landing Ctrl+V
-        // takes through paste_into_unit_detail's head hook,
-        // which resolves and consumes the pin. A file-only
-        // clipboard cannot birth a version (a whole deck is
-        // not a page set): it is refused with the direction
-        // the index seams give for the same case.
-        if self.page == Page::Content {
-            let seam_armed = match self.content.stack.top() {
-                ContentFrame::Unit(st) => {
-                    st.deck_view
-                        == crate::unit_select::UnitDeckView::Detail
-                        && st.vh_pinned_seam.is_some()
-                }
-                _ => false,
-            };
-            if seam_armed {
-                match self.clip_take() {
-                    ClipTake::Bytes(bytes) => {
-                        self.paste_into_unit_detail_form(&bytes, split_into_blocks)
-                    }
-                    ClipTake::Failed => {}
-                    ClipTake::Pending => {}
-                    ClipTake::Empty(miss) => {
-                        let files = qimu_bridge::platform_bridge()
-                            .read_clipboard_files();
-                        if files.is_empty() {
-                            self.say_clip_miss(&miss);
-                        } else {
-                            self.say("整份 PPT 请到页面或索引页粘贴");
-                        }
-                    }
-                }
-                return;
-            }
-        }
+        // (The block detail's deferred-cut move landing and
+        // the pinned version-seam landing retired with the
+        // #31 old body, line R3: every live Unit frame is
+        // canonical and takes paste through its own page-ref
+        // channel. A standing PendingCut aimed at a Unit
+        // frame simply stands, as it did while those
+        // landings resolved empty on canonical payloads.)
         // On the content wall (#30) the buttons take the
         // keyboard route's landing (user ruling 2026-12-02):
         // wall_paste_seat decides the home folder and the

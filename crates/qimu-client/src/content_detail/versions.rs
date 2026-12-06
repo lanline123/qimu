@@ -132,75 +132,6 @@ pub(crate) fn row_using_version(row: &RendRow, order_codes: &[String]) -> Option
     row_lang_group_rep(row, &top_code)
 }
 
-/// The version of a whole MODULE that is IN USE (user
-/// ruling 2026-12-05 16:06): the three-key derivation of
-/// row_using_version, lifted from the rendition row to
-/// the module — in-use is module-global and unique,
-/// however many language lines the module holds:
-/// ① the highest-priority language present among ALL
-/// rows' published versions; ② any row's use marker
-/// naming a published version of that language (the
-/// marker is per-row storage, but the pick it names is
-/// the module's one in-use version); ③ the highest
-/// number among that language's published versions
-/// across the rows (payload order is per-row, so the
-/// number decides, the newer row on a tie). None when
-/// the module has nothing published.
-pub(crate) fn unit_using_version(rows: &[RendRow], order_codes: &[String]) -> Option<Value> {
-    let rank = |code: &str| {
-        order_codes
-            .iter()
-            .position(|c| c == code)
-            .unwrap_or(usize::MAX)
-    };
-    let mut top: Option<(usize, String)> = None;
-    for row in rows {
-        for v in row.versions.iter().filter(|v| s(v, "status") == "normal") {
-            let code = lang_code_of(&version_own_lang(v, &row.lang));
-            let r = rank(&code);
-            if top.as_ref().is_none_or(|(tr, _)| r < *tr) {
-                top = Some((r, code));
-            }
-        }
-    }
-    let (_, top_code) = top?;
-    for row in rows {
-        if let Some(sel) = &row.use_sel {
-            if let Some(v) = row.versions.iter().find(|v| {
-                s(v, "id") == *sel
-                    && s(v, "status") == "normal"
-                    && lang_code_of(&version_own_lang(v, &row.lang)) == top_code
-            }) {
-                return Some(v.clone());
-            }
-        }
-    }
-    let parse = |v: &Value| {
-        qimu_core::semver::SemVer::parse(&s(v, "semver"))
-            .unwrap_or(qimu_core::semver::SemVer::new(0, 0, 0))
-    };
-    let mut best: Option<&Value> = None;
-    for row in rows {
-        for v in row.versions.iter().filter(|v| {
-            s(v, "status") == "normal"
-                && lang_code_of(&version_own_lang(v, &row.lang)) == top_code
-        }) {
-            let wins = match best {
-                None => true,
-                Some(b) => {
-                    parse(v).cmp(&parse(b)).then_with(|| {
-                        i(v, "created_ms").cmp(&i(b, "created_ms"))
-                    }) == std::cmp::Ordering::Greater
-                }
-            };
-            if wins {
-                best = Some(v);
-            }
-        }
-    }
-    best.cloned()
-}
-
 /// The version the #101 page wall shows for one rendition
 /// row (user ruling 2026-12-01: the wall follows the
 /// version IN USE in the version line, not the newest):
@@ -217,6 +148,11 @@ pub(crate) fn row_shown_version(row: &RendRow, order_codes: &[String]) -> Option
         .or_else(|| row.latest.clone())
 }
 
+
+/// The version the #101 page wall shows: the selected
+/// rendition's row_shown_version — the old detail body's
+/// derivation, shared with the paste landing so the two can
+/// never disagree about which sequence a paste enters.
 /// row_shown_version under a language-group pin (the
 /// segctl landing, see UnitState::wall_lang_pin): the
 /// pinned version when it belongs to the row — except that
@@ -257,10 +193,6 @@ pub(super) fn wall_lang_pin_of(st: &UnitState) -> Option<&str> {
     st.wall_lang_pin.as_deref()
 }
 
-/// The version the #101 page wall shows: the selected
-/// rendition's row_shown_version — unit_101_body's
-/// derivation, shared with the paste landing so the two can
-/// never disagree about which sequence a paste enters.
 pub(crate) fn unit_wall_shown_version(st: &UnitState, order_codes: &[String]) -> Option<Value> {
     let rows = rendition_rows(&st.detail);
     let row = st
@@ -295,69 +227,6 @@ pub(crate) fn unit_shown_lang(st: &UnitState, order_codes: &[String]) -> String 
     }
 }
 
-/// The history line's display order for one rendition. When
-/// the user has arranged the line (any version carries a
-/// line_pos), the payload's `line_order` rules as-is. Otherwise
-/// the standing ruling applies: drafts first (stable), then
-/// the payload's semver order.
-pub(crate) fn display_versions(row: &RendRow) -> Vec<Value> {
-    let arranged = row
-        .versions
-        .iter()
-        .any(|v| v.get("line_pos").is_some_and(|x| !x.is_null()));
-    if arranged {
-        let mut out: Vec<Value> = row
-            .line_order
-            .iter()
-            .filter_map(|id| row.versions.iter().find(|v| s(v, "id") == *id).cloned())
-            .collect();
-        for v in &row.versions {
-            if !out.iter().any(|o| s(o, "id") == s(v, "id")) {
-                out.push(v.clone());
-            }
-        }
-        out
-    } else {
-        let mut out: Vec<Value> = row
-            .versions
-            .iter()
-            .filter(|v| s(v, "status") == "draft")
-            .cloned()
-            .collect();
-        out.extend(
-            row.versions
-                .iter()
-                .filter(|v| s(v, "status") != "draft")
-                .cloned(),
-        );
-        out
-    }
-}
-
-pub(crate) fn unit_versions(detail: &Value) -> Vec<UnitVersion> {
-    rendition_rows(detail)
-        .into_iter()
-        .flat_map(|row| {
-            row.versions
-                .into_iter()
-                .map(|version| {
-                    // The version's OWN language (per-version
-                    // model, user ruling 2026-12-03); the
-                    // row's birth language stands in while the
-                    // version's stamp is empty.
-                    let lang = version_own_lang(&version, &row.lang);
-                    UnitVersion {
-                        rendition_id: row.rendition_id.clone(),
-                        form: row.form.clone(),
-                        lang,
-                        version,
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
 /// A version's own language in raw stored form: the
 /// version's stamped `lang` (language lives on the version,
 /// user ruling 2026-12-03), the owning row's birth language
@@ -371,36 +240,6 @@ pub(super) fn version_own_lang(version: &Value, row_lang: &str) -> String {
     } else {
         own
     }
-}
-
-/// The language (code form) of one version in a unit detail
-/// payload — the version's OWN language: every page of that
-/// version carries it (language marking lives on the
-/// version, user ruling 2026-12-03). An unset language is
-/// Chinese by the standing default. None when the payload
-/// does not carry the version at all: the merge-by-language
-/// split (user ruling 2026-12-02) is only ever decided on a
-/// positively-known language, so an unresolved version
-/// falls through to the standing merge path, which speaks
-/// for itself.
-pub(crate) fn detail_version_lang(detail: &Value, version_id: &str) -> Option<String> {
-    let rows = rendition_rows(detail);
-    for row in &rows {
-        let hit = row
-            .working
-            .iter()
-            .chain(row.versions.iter())
-            .find(|v| s(v, "id") == version_id);
-        if let Some(version) = hit {
-            let code = lang_code_of(&version_own_lang(version, &row.lang));
-            return Some(if code.is_empty() {
-                "zh".to_string()
-            } else {
-                code
-            });
-        }
-    }
-    None
 }
 
 /// The representative version of one language group inside
@@ -431,56 +270,6 @@ pub(super) fn row_lang_group_rep(row: &RendRow, code: &str) -> Option<Value> {
         .cloned()
 }
 
-/// Whether a row holds any version — the working draft
-/// included — of a language (per-version language model).
-pub(super) fn row_has_lang(row: &RendRow, code: &str) -> bool {
-    row.working
-        .iter()
-        .chain(row.versions.iter())
-        .any(|v| lang_code_of(&version_own_lang(v, &row.lang)) == code)
-}
-
-/// The page entity ids of one version in a unit detail
-/// payload, in sequence order; None when the payload does
-/// not carry the version.
-pub(crate) fn detail_version_page_ids(detail: &Value, version_id: &str) -> Option<Vec<String>> {
-    let rows = rendition_rows(detail);
-    for row in &rows {
-        if let Some(w) = &row.working {
-            if s(w, "id") == version_id {
-                return Some(version_page_ids(w));
-            }
-        }
-        for v in &row.versions {
-            if s(v, "id") == version_id {
-                return Some(version_page_ids(v));
-            }
-        }
-    }
-    None
-}
-
-/// The version a version seam's bindings anchor to (the
-/// merge-by-language split at a seam): the seam birth's own
-/// base resolution (paste_into_unit_version_seam, kept in
-/// step) — the version displayed at the seat; at the tail
-/// seat, where the birth's base is None, the line's last
-/// displayed version is the seam's neighbour and anchors.
-pub(crate) fn seam_anchor_version(
-    detail: &Value,
-    rendition_id: &str,
-    seat: usize,
-) -> Option<(String, Vec<String>)> {
-    let rows = rendition_rows(detail);
-    let row = rows.iter().find(|r| r.rendition_id == rendition_id)?;
-    let versions = display_versions(row);
-    if versions.is_empty() {
-        return None;
-    }
-    let seat = seat.min(versions.len());
-    let base = versions.get(seat).or_else(|| versions.last())?;
-    Some((s(base, "id"), version_page_ids(base)))
-}
 
 /// Resolve which rendition version is active for the bottom-bar play /
 /// view actions when #101 is open:
@@ -546,7 +335,7 @@ pub(crate) fn resolve_unit_bar_version(
 /// The #101 share resolution (user ruling 2026-11-30):
 /// a selected page shares that page of the wall's SHOWN
 /// version — the selected rendition's row_shown_version,
-/// the version st.selected_page indexes (unit_101_body's
+/// the version st.selected_page indexes (the old body's
 /// shown version; a version-card pick clears the page
 /// selection, so the two never disagree) — and with no
 /// page selected the share takes the bar version whole:
@@ -602,21 +391,4 @@ pub(crate) fn selected_version_delete_target(st: &UnitState) -> Option<(String, 
         format!("v{}", s(ver, "semver"))
     };
     Some((vid.clone(), label))
-}
-
-/// The rendition's working head as the payload assembly
-/// resolved it (core latest_version): the first version that
-/// is neither recalled, rejected nor the working draft.
-pub(crate) fn latest_version(row: &Value) -> Option<Value> {
-    row.get("versions")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|version| {
-            !matches!(
-                s(version, "status").as_str(),
-                "recalled" | "rejected" | "working"
-            )
-        })
-        .or_else(|| row.get("versions").and_then(Value::as_array)?.first())
-        .cloned()
 }

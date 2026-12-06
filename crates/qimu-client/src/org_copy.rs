@@ -762,17 +762,12 @@ pub(super) enum ResolveMode {
 /// the waiting entrance's tail with the drive's verdict,
 /// surfaced through that entrance's own failure wording.
 pub(super) enum ResolveThen {
-    /// content_detail.rs `run_detail_act`: Ok carries the
-    /// strict/lenient map into `localize_finish` + dispatch;
-    /// Err lands bare in `self.msg` (the sync seat).
-    DetailAct {
-        unit_id: String,
-        act: DetailAct,
-    },
-    /// content.rs `commit_meta_edit`: Ok carries the resolved
-    /// unit id into the PATCH; both failure shapes surface as
-    /// 保存失败：{e}.
-    UnitHeader { uid: String, body: Value },
+    /// Stand-in used only as a `mem::replace` placeholder
+    /// while a job is parked inside a materialization
+    /// submission (line R3): the real continuation moves
+    /// into the parked job and is restored before any
+    /// completion can run, so this variant never completes.
+    Parked,
     /// The notes driver's version stage: Ok proceeds to the
     /// merged save's body; Err surfaces as the save's failure.
     Notes(Box<NotesCont>),
@@ -1297,13 +1292,8 @@ impl App {
                     self.resolve_complete(then, r.map(ResolveOut::Map));
                 }
                 ResolveDrive::NeedsMat(item) => {
-                    let then = std::mem::replace(
-                        &mut job.then,
-                        ResolveThen::UnitHeader {
-                            uid: String::new(),
-                            body: Value::Null,
-                        },
-                    );
+                    let then =
+                        std::mem::replace(&mut job.then, ResolveThen::Parked);
                     let parked = ResolveJob { then, ..job };
                     match self.org_mat_submit(
                         &item,
@@ -1328,10 +1318,7 @@ impl App {
                     CopyDrive::NeedsMat(item) => {
                         let then = std::mem::replace(
                             &mut job.then,
-                            ResolveThen::UnitHeader {
-                                uid: String::new(),
-                                body: Value::Null,
-                            },
+                            ResolveThen::Parked,
                         );
                         let parked = ResolveJob { then, ..job };
                         match self.org_mat_submit(
@@ -1368,10 +1355,7 @@ impl App {
                         ResolveDrive::NeedsMat(item) => {
                             let then = std::mem::replace(
                                 &mut job.then,
-                                ResolveThen::UnitHeader {
-                                    uid: String::new(),
-                                    body: Value::Null,
-                                },
+                                ResolveThen::Parked,
                             );
                             let parked = ResolveJob {
                                 unit_id: job.unit_id.clone(),
@@ -1449,33 +1433,7 @@ impl App {
         out: Result<ResolveOut, String>,
     ) {
         match then {
-            ResolveThen::DetailAct { unit_id, act } => match out {
-                Ok(ResolveOut::Map(map)) => {
-                    match self.localize_finish(&unit_id, act, &map) {
-                        Ok((uid2, act2)) => self.dispatch_detail_act(&uid2, act2),
-                        Err(e) => self.msg = e,
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => self.msg = e,
-            },
-            ResolveThen::UnitHeader { body, .. } => match out {
-                Ok(ResolveOut::Unit(uid2)) => {
-                    match self.call_work(
-                        "PATCH",
-                        &format!("/v1/units/{uid2}"),
-                        Some(body),
-                    ) {
-                        Ok(_) => {
-                            self.reload_unit_detail(&uid2);
-                            self.changed(Change::Units);
-                        }
-                        Err(e) => self.msg = format!("保存失败：{e}"),
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => self.msg = format!("保存失败：{e}"),
-            },
+            ResolveThen::Parked => {}
             ResolveThen::Notes(cont) => match out {
                 Ok(_) => {
                     let mut cont = *cont;

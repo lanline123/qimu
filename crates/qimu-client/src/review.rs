@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// Is this review-chain state word a waiting state? The
 /// two-gate chain (relay-model DESIGN §2.3) waits at
 /// `pending_dept` or `pending_admin`; the bare `pending`
@@ -108,31 +107,6 @@ impl ReviewState {
     }
 }
 
-pub(crate) enum DraftPublishKind {
-    Working {
-        working_id: Option<String>,
-        rendition_id: String,
-        head_id: String,
-        head_is_draft: bool,
-        added: usize,
-    },
-    // A parked draft (unnumbered since the 2026-12-03
-    // ruling — the variant's old "Numbered" name described
-    // the preallocated-number model that no longer exists).
-    Draft {
-        version_id: String,
-        added: usize,
-    },
-}
-
-pub(crate) struct DraftPublishState {
-    pub(super) unit_id: String,
-    pub(super) kind: DraftPublishKind,
-    pub(super) base_semver: String,
-    pub(super) bump: usize,
-    pub(super) note: String,
-    pub(super) focus: bool,
-}
 /// What a review write's success settles beyond its
 /// verdict line (async P2-C): the synchronous acts returned
 /// a bool and each caller settled its own surface — the
@@ -1950,149 +1924,6 @@ impl App {
         if go_back {
             self.review.stack.pop();
         }
-    }
-
-    pub(super) fn draft_publish_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        mut state: DraftPublishState,
-    ) -> Option<Overlay> {
-        let mut open = true;
-        let mut confirmed = false;
-        let mut close = false;
-        // Async P2-A: while a TM content write for this
-        // dialog's unit is in flight, the confirm stands
-        // locked (the tri-state's disabled face) — the
-        // in-flight write's landing speaks for the gesture.
-        let write_pending = self.content_write_pending(&state.unit_id);
-        let preview = qimu_core::SemVer::parse(&state.base_semver)
-            .ok()
-            .map(|base| {
-                let inc = match state.bump {
-                    0 => qimu_core::Increment::Major,
-                    1 => qimu_core::Increment::Minor,
-                    _ => qimu_core::Increment::Patch,
-                };
-                base.bumped(inc).to_string()
-            })
-            .unwrap_or_else(|| "发布时自动分配".to_string());
-        egui::Window::new("发布草稿")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(400.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("发布草稿")
-                            .strong()
-                            .size(19.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("选择发布类型")
-                        .size(13.5)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(6.0);
-                if let Some(selected) = segmented(
-                    ui,
-                    &["大版本", "中版本", "小版本"],
-                    state.bump,
-                    SegStyle::Soft,
-                ) {
-                    state.bump = selected;
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!("发布后版本：v{preview}"))
-                        .strong()
-                        .size(13.5)
-                        .color(palette_color(ACCENT_DEEP)),
-                );
-                ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new("修订说明")
-                        .size(13.5)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(6.0);
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut state.note)
-                        .hint_text("填写本次修订内容（可留空）")
-                        .desired_rows(3)
-                        .desired_width(400.0),
-                );
-                if state.focus {
-                    response.request_focus();
-                    state.focus = false;
-                }
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add_enabled_ui(!write_pending, |ui| btn_primary(ui, "确认发布"))
-                            .inner
-                            .clicked()
-                        {
-                            confirmed = true;
-                        }
-                        if btn_weak(ui, "取消").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-        if confirmed {
-            let bump = match state.bump {
-                0 => "major",
-                1 => "minor",
-                _ => "patch",
-            };
-            let note = state.note.trim().to_string();
-            let act = match state.kind {
-                DraftPublishKind::Working {
-                    working_id,
-                    rendition_id,
-                    head_id,
-                    head_is_draft,
-                    added,
-                } => DetailAct::PublishWorking {
-                    working_id,
-                    rendition_id,
-                    head_id,
-                    head_is_draft,
-                    note,
-                    added,
-                    bump: bump.to_string(),
-                },
-                DraftPublishKind::Draft { version_id, added } => DetailAct::PublishDraft {
-                    version_id,
-                    note,
-                    added,
-                    semver: state.base_semver,
-                    bump: bump.to_string(),
-                },
-            };
-            self.run_detail_act(&state.unit_id, act);
-            return None;
-        }
-        if !open || close {
-            return None;
-        }
-        Some(Overlay::DraftPublish(state))
     }
 
 }

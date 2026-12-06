@@ -895,19 +895,12 @@ impl App {
         // here too until both retired with the binding
         // model, line R1.)
         if let ContentFrame::Unit(st) = self.content.stack.top() {
-            if st.page_press.is_some()
-                || st.page_drag.is_some()
-                || st.wp_press.is_some()
-                || st.wp_drag.is_some()
-                || st.hist_add_press.is_some()
-                || st.hist_add_drag.is_some()
-                || st.vh_press.is_some()
-                || st.vh_drag.is_some()
-                || st.renum_edit.is_some()
-                || st.meta_edit.is_some()
-                || st.pinned_seam.is_some()
-                || st.vh_pinned_seam.is_some()
-            {
+            // (The old face's page/version-wall presses, drags
+            // and seam pins owned Esc here too until they
+            // retired with the #31 old body, line R3; the
+            // canonical face's interactions live in the
+            // page-ref state layer, not this frame.)
+            if st.meta_edit.is_some() {
                 return true;
             }
         }

@@ -1256,13 +1256,6 @@ impl App {
         // flights are voided by the generation bump above,
         // so no fill-in will ever close their entries.
         self.sweep_flights.clear();
-        // Async P2-A: content-write fill-in contexts belong
-        // to the old identity too. Queued writes of the old
-        // generation are dropped unexecuted by the lane pump
-        // and in-flight landings are voided by the generation
-        // check — clearing the table here is what retires
-        // their Pending locks with the context.
-        self.content_write_ctx.clear();
         // Async P2-C: org/showroom and review write contexts
         // belong to the old identity under the same rule.
         self.org_write_ctx.clear();
@@ -1452,7 +1445,6 @@ impl App {
         // Derived caches (refetched / rebuilt on next refresh).
         self.index_covers.clear();
         self.index_search_tags.clear();
-        self.att_cache.clear();
         // Navigation hygiene for the index and workspace faces
         // (view state only — the data itself is local, below).
         self.workspace_controls = WorkspaceControls::default();
