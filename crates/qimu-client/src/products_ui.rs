@@ -905,30 +905,34 @@ impl App {
                         .size(11.5)
                         .color(palette_color(TEXT_WEAK)),
                 );
-                card_tag_row(ui, None, |ui| {
-                    if origin == "admin" {
-                        pd_cloud_tag(ui);
-                    }
-                    if !folder_name.is_empty() {
-                        chip(ui, &folder_name, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
-                    }
-                    // Review mark on the version the
-                    // card face presents (its cover
-                    // version, as resolved above): the
-                    // version-level reminder propagated
-                    // up to the product card (user
-                    // ruling 2026-12-04 22:38).
-                    app.paint_review_chip_for(ui, &cover);
-                    // Fallback presentation (the
-                    // preference has no counterpart;
-                    // the cover stands in the first
-                    // language): the wall 缺译 mark,
-                    // the index wall's own chip (user
-                    // ruling 2026-12-04).
-                    if cover_pair.fell_back && !cover.is_empty() {
-                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                    }
-                });
+                card_tag_row(
+                    ui,
+                    // The merged tags (user ruling
+                    // 2026-12-06 23:08): the product card's
+                    // only one of the four is 缺译, on a
+                    // fell-back cover presentation.
+                    &CardTags {
+                        missing: cover_pair.fell_back && !cover.is_empty(),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if origin == "admin" {
+                            pd_cloud_tag(ui);
+                        }
+                        if !folder_name.is_empty() {
+                            chip(ui, &folder_name, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+                        }
+                        // Review mark on the version the
+                        // card face presents (its cover
+                        // version, as resolved above): the
+                        // version-level reminder propagated
+                        // up to the product card (user
+                        // ruling 2026-12-04 22:38). The
+                        // 缺译 mark rides the merged tags
+                        // now (the tags' `missing` field).
+                        app.paint_review_chip_for(ui, &cover);
+                    },
+                );
                 if origin == "admin" {
                     // The cache row, in the showroom plaza
                     // card's posture: the download tool slot

@@ -218,6 +218,15 @@ impl App {
                     );
                 }
                 let pages = showroom_card_pages(item);
+                // The merged tags (user ruling 2026-12-06
+                // 23:08): 页数 and 缺译 ride the tag set;
+                // the zone / review / status chips stay the
+                // caller's own, after the four.
+                let tags = CardTags {
+                    pages,
+                    missing: cover_fb && !cover.is_empty(),
+                    ..Default::default()
+                };
                 if !app.org_online() && !app.sr_bundle_cached(&id) {
                     // Offline with no complete local bundle (T3
                     // ruling): the tag row carries the status
@@ -225,17 +234,14 @@ impl App {
                     // here would land on an empty deck or a
                     // failed request. The cover and title stay
                     // as they are.
-                    card_tag_row(ui, pages, |ui| {
+                    card_tag_row(ui, &tags, |ui| {
                         src_zone_chip(ui, item);
-                        // Fallback presentation: the
-                        // wall 缺译 mark (user ruling
-                        // 2026-12-04).
-                        if cover_fb && !cover.is_empty() {
-                            chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                        }
                         // Review mark on the cover
                         // version (user ruling
-                        // 2026-12-04 22:38).
+                        // 2026-12-04 22:38). The wall
+                        // 缺译 mark rides the merged
+                        // tags now (the tags' `missing`
+                        // field).
                         app.paint_review_chip_for(ui, &cover);
                         chip(
                             ui,
@@ -246,13 +252,8 @@ impl App {
                     });
                     return;
                 }
-                card_tag_row(ui, pages, |ui| {
+                card_tag_row(ui, &tags, |ui| {
                     src_zone_chip(ui, item);
-                    // Fallback presentation: the wall
-                    // 缺译 mark (user ruling 2026-12-04).
-                    if cover_fb && !cover.is_empty() {
-                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                    }
                     // Review mark on the cover version
                     // (user ruling 2026-12-04 22:38).
                     app.paint_review_chip_for(ui, &cover);

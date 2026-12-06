@@ -801,7 +801,16 @@ impl App {
                                                 .get("latest_resolution")
                                                 .cloned()
                                                 .unwrap_or(Value::Null);
-                                            let (cover, summary, fell_back) = if res.is_object() {
+                                            // The card's tag data rides
+                                            // beside the summary (user
+                                            // ruling 2026-12-06 23:08):
+                                            // 语言 / 页数 / 草稿 left the
+                                            // summary text line for the
+                                            // standard card's merged tag
+                                            // row; the summary keeps only
+                                            // the version descriptor that
+                                            // is none of the four tags.
+                                            let (cover, summary, fell_back, tag_draft, tag_language, tag_pages) = if res.is_object() {
                                                 let number = res
                                                     .get("number")
                                                     .and_then(Value::as_str)
@@ -817,10 +826,11 @@ impl App {
                                                     .unwrap_or(false);
                                                 (
                                                     s(&res, "version_id"),
-                                                    format!(
-                                                        "最新正式版 v{number} · {language} · {pages} 页"
-                                                    ),
+                                                    format!("最新正式版 v{number}"),
                                                     fell,
+                                                    false,
+                                                    language,
+                                                    Some(pages as i64),
                                                 )
                                             } else if let Some(dc) = module
                                                 .get("draft_cover")
@@ -837,8 +847,11 @@ impl App {
                                                     .unwrap_or(false);
                                                 (
                                                     s(dc, "version_id"),
-                                                    format!("草稿 · {language} · {pages} 页"),
+                                                    String::new(),
                                                     fell,
+                                                    true,
+                                                    language,
+                                                    Some(pages as i64),
                                                 )
                                             } else {
                                                 let drafts = module
@@ -847,14 +860,27 @@ impl App {
                                                     .unwrap_or(0);
                                                 (
                                                     String::new(),
-                                                    if drafts > 0 {
-                                                        format!("暂无正式版 · 草稿 {drafts}")
-                                                    } else {
-                                                        "暂无正式版".to_string()
-                                                    },
+                                                    "暂无正式版".to_string(),
                                                     false,
+                                                    drafts > 0,
+                                                    String::new(),
+                                                    None,
                                                 )
                                             };
+                                            let mut tags = CardTags {
+                                                draft: tag_draft,
+                                                language: tag_language,
+                                                pages: tag_pages,
+                                                missing: fell_back && !cover.is_empty(),
+                                                ..Default::default()
+                                            };
+                                            // The #30 caliber (user ruling
+                                            // 2026-12-06 23:08): the module
+                                            // wall shows no 页数 and no
+                                            // 草稿 tag; 语言 and 缺译
+                                            // ride as usual.
+                                            tags.show_draft = false;
+                                            tags.show_pages = false;
                                             let formal_count = module
                                                 .get("formal_count")
                                                 .and_then(Value::as_u64)
@@ -877,25 +903,22 @@ impl App {
                                                     variant: CardVariant::Normal,
                                                 },
                                                 |app, ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(summary)
-                                                            .size(11.5)
-                                                            .color(palette_color(TEXT_WEAK)),
-                                                    );
-                                                    card_tag_row(ui, None, |ui| {
+                                                    if !summary.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(summary)
+                                                                .size(11.5)
+                                                                .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    }
+                                                    card_tag_row(ui, &tags, |ui| {
                                                         // The resolved version's
                                                         // review mark propagates
                                                         // up to the card (ruling
-                                                        // 2026-12-04 22:38).
+                                                        // 2026-12-04 22:38). The
+                                                        // 缺译 mark rides the
+                                                        // merged tags now (the
+                                                        // tags' `missing` field).
                                                         app.paint_review_chip_for(ui, &cover);
-                                                        if fell_back && !cover.is_empty() {
-                                                            chip(
-                                                                ui,
-                                                                tr("缺译"),
-                                                                egui::Color32::WHITE,
-                                                                CHIP_RED_BG,
-                                                            );
-                                                        }
                                                     });
                                                     std_list_card_meta(ui, |ui| {
                                                         ui.label(

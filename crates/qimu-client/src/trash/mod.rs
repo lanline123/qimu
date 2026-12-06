@@ -333,14 +333,26 @@ impl App {
                                 variant: CardVariant::Normal,
                             },
                             |_app, ui| {
-                                card_tag_row(ui, Some(page_count), |ui| {
-                                    chip(
-                                        ui,
-                                        kind_label,
-                                        palette_color(TEXT_WEAK),
-                                        palette_color(CHIP_GRAY_BG),
-                                    );
-                                });
+                                // The merged tags (user ruling
+                                // 2026-12-06 23:08): the trash
+                                // card's only one of the four is
+                                // 页数; the kind chip stays the
+                                // caller's own, after it.
+                                card_tag_row(
+                                    ui,
+                                    &CardTags {
+                                        pages: Some(page_count),
+                                        ..Default::default()
+                                    },
+                                    |ui| {
+                                        chip(
+                                            ui,
+                                            kind_label,
+                                            palette_color(TEXT_WEAK),
+                                            palette_color(CHIP_GRAY_BG),
+                                        );
+                                    },
+                                );
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "{}「{}」 · {} {} · {}",

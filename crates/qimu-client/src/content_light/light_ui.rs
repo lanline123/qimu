@@ -1595,7 +1595,14 @@ impl App {
                                                     },
                                                     |_app, ui| {
                                                         if !cand_desc.is_empty() {
-                                                            card_tag_row(ui, None, |ui| {
+                                                            // None of the four
+                                                            // merged tags (user
+                                                            // ruling 2026-12-06
+                                                            // 23:08) rides this
+                                                            // page card — the
+                                                            // description chip is
+                                                            // the caller's own.
+                                                            card_tag_row(ui, &CardTags::default(), |ui| {
                                                                 chip(
                                                                     ui,
                                                                     &desc_line(

@@ -1478,6 +1478,14 @@ impl App {
                                             let fell_back =
                                                 fact.map(|f| f.cover_fell_back).unwrap_or(false);
                                             let created = fmt_time(i(index, "created_ms"));
+                                            // The merged tags (user ruling
+                                            // 2026-12-06 23:08): the index
+                                            // card's only one of the four is
+                                            // 缺译, on a fell-back cover.
+                                            let tags = CardTags {
+                                                missing: fell_back && !cover.is_empty(),
+                                                ..Default::default()
+                                            };
                                             let resp = self.std_card(
                                                 ui,
                                                 StdCard {
@@ -1506,29 +1514,22 @@ impl App {
                                                                 .color(palette_color(TEXT_WEAK)),
                                                         );
                                                     }
-                                                    card_tag_row(ui, None, |ui| {
+                                                    card_tag_row(ui, &tags, |ui| {
                                                         // The cover
                                                         // version's review
                                                         // mark propagates
                                                         // up to the card
                                                         // (ruling
                                                         // 2026-12-04
-                                                        // 22:38); a
-                                                        // fell-back cover
-                                                        // presentation
-                                                        // wears the wall's
-                                                        // 缺译 mark — the
-                                                        // product card's
-                                                        // exact pair.
+                                                        // 22:38); the
+                                                        // fell-back cover's
+                                                        // 缺译 mark rides
+                                                        // the merged tags
+                                                        // now (the tags'
+                                                        // `missing` field)
+                                                        // — the product
+                                                        // card's exact pair.
                                                         app.paint_review_chip_for(ui, cover);
-                                                        if fell_back && !cover.is_empty() {
-                                                            chip(
-                                                                ui,
-                                                                tr("缺译"),
-                                                                egui::Color32::WHITE,
-                                                                CHIP_RED_BG,
-                                                            );
-                                                        }
                                                     });
                                                     std_list_card_meta(ui, |ui| {
                                                         ui.label(

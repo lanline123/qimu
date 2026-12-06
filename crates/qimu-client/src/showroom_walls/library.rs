@@ -91,27 +91,24 @@ impl App {
                                     .find(|it| s(it, "id") == item_id)
                                     .and_then(|it| showroom_card_pages(it))
                                     .filter(|n| *n > 0);
-                                card_tag_row(ui, pages, |ui| {
-                                    // Fallback
-                                    // presentation:
-                                    // the wall 缺译
-                                    // mark (user
-                                    // ruling
-                                    // 2026-12-04).
-                                    if cover_fb && !cover.is_empty() {
-                                        chip(
-                                            ui,
-                                            tr("缺译"),
-                                            egui::Color32::WHITE,
-                                            CHIP_RED_BG,
-                                        );
-                                    }
+                                // The merged tags (user
+                                // ruling 2026-12-06 23:08):
+                                // 页数 and 缺译 ride the
+                                // tag set.
+                                let tags = CardTags {
+                                    pages,
+                                    missing: cover_fb && !cover.is_empty(),
+                                    ..Default::default()
+                                };
+                                card_tag_row(ui, &tags, |ui| {
                                     // Review mark on
                                     // the cover
                                     // version (user
                                     // ruling
                                     // 2026-12-04
-                                    // 22:38).
+                                    // 22:38). The wall
+                                    // 缺译 mark rides
+                                    // the merged tags now.
                                     app.paint_review_chip_for(ui, &cover);
                                     if s(&e, "item_kind") == "showroom"
                                         && !app.org_online()
@@ -202,7 +199,11 @@ impl App {
                             false,
                             CardVariant::Normal,
                             |app, ui| {
-                                card_tag_row(ui, Some(i(&e, "page_count")), |ui| {
+                                let tags = CardTags {
+                                    pages: Some(i(&e, "page_count")),
+                                    ..Default::default()
+                                };
+                                card_tag_row(ui, &tags, |ui| {
                                     if e.get("stale").and_then(|v| v.as_bool())
                                         == Some(true)
                                     {
@@ -318,23 +319,24 @@ impl App {
             self.card_mine(&s(e, "submitted_by")),
             |app, ui| {
                 let pages = showroom_card_pages(e);
-                card_tag_row(ui, pages.filter(|n| *n > 0), |ui| {
+                // The merged tags (user ruling 2026-12-06
+                // 23:08): 页数 and 缺译 ride the tag set;
+                // the zone / review / state chips stay the
+                // caller's own, after the four.
+                let tags = CardTags {
+                    pages: pages.filter(|n| *n > 0),
+                    missing: cover_fb && !cover.is_empty(),
+                    ..Default::default()
+                };
+                card_tag_row(ui, &tags, |ui| {
                     src_zone_chip(ui, e);
-                    // Fallback presentation (the
-                    // preference has no counterpart
-                    // on this deck's pinned line):
-                    // the wall 缺译 mark, the detail
-                    // faces' own chip (user ruling
-                    // 2026-12-04).
-                    if cover_fb && !cover.is_empty() {
-                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                    }
                     // Review mark on the version the
                     // card face presents (its cover
                     // version): the version-level
                     // reminder propagated up to the
                     // deck card (user ruling
-                    // 2026-12-04 22:38).
+                    // 2026-12-04 22:38). The wall 缺译
+                    // mark rides the merged tags now.
                     app.paint_review_chip_for(ui, &cover);
                     match s(e, "state").as_str() {
                         "pending" => chip(

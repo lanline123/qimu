@@ -207,16 +207,81 @@ pub(super) fn chip_h(
     );
 }
 
-/// The tag row of the unified picture card (user ruling
-/// 2026-11-28: the three walls' cards are one card — thumbnail
-/// on top, the name in the middle, tags at the bottom). The
-/// page-count chip leads, the caller's status chips follow, in
-/// the one shared construction and the chip vocabulary the
-/// content wall and the index overview already use — no wall
-/// improvises its own bottom row any more.
-pub(super) fn card_tag_row(ui: &mut egui::Ui, pages: Option<i64>, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal_wrapped(|ui| {
-        if let Some(n) = pages {
+/// The standard card's four merged tags (user ruling
+/// 2026-12-06 23:08): the card's bottom text runs in four
+/// fixed segments — title, the tag row, the dashed rule,
+/// the info row — and 草稿 / 语言 / 页数 / 缺译 live
+/// TOGETHER in the tag row, in this order, as chips. They
+/// are never again scattered over a face's summary text
+/// line, its title or its info row: a face fills the fields
+/// it has data for and an unfilled field draws nothing.
+/// The two switches are the component's own and default
+/// ON; a face whose caliber hides a tag turns its switch
+/// off (the #30 module wall: no 页数 and no 草稿 tag —
+/// its 语言 and 缺译 tags ride as usual).
+#[derive(Clone)]
+pub(super) struct CardTags {
+    /// 草稿: the version the card presents is a draft (on
+    /// the #30 wall: the cover stands on the draft cover,
+    /// or the module holds drafts with no formal at all).
+    pub draft: bool,
+    /// 语言: the presented language's label, spelled as
+    /// the face's data already spells it (the wall
+    /// resolutions carry the language code, and the old
+    /// summary line printed it raw — the chip carries the
+    /// same string; only the form changes).
+    pub language: String,
+    /// 页数: the presented page count; drawn only when
+    /// > 0, as the row has always drawn it.
+    pub pages: Option<i64>,
+    /// 缺译: the presentation fell back from the
+    /// requested language (the one shared fallback mark).
+    pub missing: bool,
+    /// Component switch for the 草稿 tag (default on;
+    /// the #30 wall turns it off).
+    pub show_draft: bool,
+    /// Component switch for the 页数 tag (default on;
+    /// the #30 wall turns it off).
+    pub show_pages: bool,
+}
+
+impl Default for CardTags {
+    fn default() -> Self {
+        CardTags {
+            draft: false,
+            language: String::new(),
+            pages: None,
+            missing: false,
+            show_draft: true,
+            show_pages: true,
+        }
+    }
+}
+
+/// Paint the four merged tags, in the ruling's order
+/// （草稿 → 语言 → 页数 → 缺译）, in the tag row's chip
+/// vocabulary: the state tag 草稿 wears the orange status
+/// pair, the fact tags 语言 / 页数 the neutral gray pair,
+/// and 缺译 keeps its established white-on-red.
+pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
+    if tags.draft && tags.show_draft {
+        chip(
+            ui,
+            tr("草稿"),
+            palette_color(CHIP_ORANGE_FG),
+            CHIP_ORANGE_BG,
+        );
+    }
+    if !tags.language.is_empty() {
+        chip(
+            ui,
+            &tags.language,
+            palette_color(CHIP_GRAY_FG),
+            CHIP_GRAY_BG,
+        );
+    }
+    if tags.show_pages {
+        if let Some(n) = tags.pages {
             if n > 0 {
                 chip(
                     ui,
@@ -226,6 +291,23 @@ pub(super) fn card_tag_row(ui: &mut egui::Ui, pages: Option<i64>, add: impl FnOn
                 );
             }
         }
+    }
+    if tags.missing {
+        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+    }
+}
+
+/// The tag row of the unified picture card (user ruling
+/// 2026-11-28: the three walls' cards are one card — thumbnail
+/// on top, the name in the middle, tags at the bottom; the
+/// four-tag merge of user ruling 2026-12-06 23:08 above).
+/// The four merged tags lead in their fixed order, the
+/// caller's own chips （复核标， zone, folder, status…)
+/// follow, in the one shared construction — no wall
+/// improvises its own bottom row any more.
+pub(super) fn card_tag_row(ui: &mut egui::Ui, tags: &CardTags, add: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal_wrapped(|ui| {
+        card_tags(ui, tags);
         add(ui);
     });
 }

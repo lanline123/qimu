@@ -67,13 +67,17 @@ impl App {
                     && !app.org_online()
                     && !app.sr_bundle_cached(&id);
                 let pages = showroom_card_pages(item);
-                card_tag_row(ui, pages.filter(|n| *n > 0), |ui| {
+                // The merged tags (user ruling 2026-12-06
+                // 23:08): 页数 and 缺译 ride the tag set;
+                // the zone / review / status chips stay the
+                // caller's own, after the four.
+                let tags = CardTags {
+                    pages: pages.filter(|n| *n > 0),
+                    missing: cover_fb && !cover.is_empty(),
+                    ..Default::default()
+                };
+                card_tag_row(ui, &tags, |ui| {
                     src_zone_chip(ui, item);
-                    // Fallback presentation: the wall
-                    // 缺译 mark (user ruling 2026-12-04).
-                    if cover_fb && !cover.is_empty() {
-                        chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                    }
                     // Review mark on the version the
                     // card face presents (its cover
                     // version): the version-level
