@@ -368,6 +368,13 @@ pub(crate) struct CanonicalUnit {
     /// read through the content route when the editor opened
     /// (None until that read lands).
     pub edit_content_size: Option<usize>,
+    /// The page editor panel owes the viewport a scroll
+    /// (line XA): armed by the editor-open act, carried
+    /// over the act's snapshot reload, and spent by the
+    /// panel's first render. The panel stands below the
+    /// version wall, so an opening that lands off-screen
+    /// reads as no opening at all.
+    pub edit_panel_scroll_pending: bool,
 }
 
 impl CanonicalUnit {
@@ -400,6 +407,7 @@ impl CanonicalUnit {
             edit_desc: String::new(),
             edit_notes: String::new(),
             edit_content_size: None,
+            edit_panel_scroll_pending: false,
         }
     }
 
@@ -429,6 +437,7 @@ impl CanonicalUnit {
                     self.edit_desc = old.edit_desc.clone();
                     self.edit_notes = old.edit_notes.clone();
                     self.edit_content_size = old.edit_content_size;
+                    self.edit_panel_scroll_pending = old.edit_panel_scroll_pending;
                     Some(CanonicalDialog::EditPage {
                         page_id: page_id.clone(),
                     })
@@ -503,6 +512,7 @@ impl CanonicalUnit {
         self.edit_desc.clear();
         self.edit_notes.clear();
         self.edit_content_size = None;
+        self.edit_panel_scroll_pending = false;
     }
 
     /// The shown language group's id: the (version,
@@ -857,6 +867,7 @@ impl App {
             edit_desc: String::new(),
             edit_notes: String::new(),
             edit_content_size: None,
+            edit_panel_scroll_pending: false,
         };
         if let Some(old) = keep {
             cu.preserve_session_from(old);
@@ -1407,6 +1418,7 @@ impl App {
                             cu.edit_notes = page.notes_text.clone();
                             cu.edit_content_size = Some(size);
                             cu.dialog = Some(CanonicalDialog::EditPage { page_id });
+                            cu.edit_panel_scroll_pending = true;
                         }
                     }
                     Ok(None)
@@ -2651,9 +2663,17 @@ impl App {
                             });
                         },
                     );
+                    // The gesture unit is the whole card
+                    // (line XA): the signals read over the
+                    // card frame's full rect, as the #30
+                    // wall and the #20.1.1 entries read
+                    // theirs — over the cover rect alone,
+                    // clicks on the card body (title, tag
+                    // row) sensed nothing, and a double
+                    // click there never drilled.
                     let signals = std_card_signals(
                         ui,
-                        resp.inner,
+                        resp.response.rect,
                         ui.id().with((
                             "canonical-page-card",
                             page.reference_id.as_str(),
@@ -2785,7 +2805,7 @@ impl App {
                         CardMenuNode::item(105, tr("新建页面…")),
                         CardMenuNode::item(106, tr("引用已有页面…")),
                     ];
-                    match card_context_menu(&resp.response, 160.0, &page_nodes) {
+                    match card_context_menu(&signals.response, 160.0, &page_nodes) {
                         Some(n) if n < 100 => {
                             let lang = &mark_languages[n];
                             ref_acts.push(
@@ -3171,9 +3191,12 @@ impl App {
                         CARD_STROKE_W,
                     );
                 }
+                // The whole card is the gesture unit
+                // here too (line XA, the page cards'
+                // note above).
                 let signals = std_card_signals(
                     ui,
-                    resp.inner,
+                    resp.response.rect,
                     ui.id().with(("canonical-version-card", vid.as_str())),
                     egui::Sense::click_and_drag(),
                 );
@@ -3439,7 +3462,7 @@ impl App {
                         &drop_lang_label,
                     ));
                 }
-                match card_context_menu(&resp.response, 160.0, &version_nodes) {
+                match card_context_menu(&signals.response, 160.0, &version_nodes) {
                     Some(0) => {
                         if let Some(pos) = mark_pos {
                             cu.clip_version_selection.remove(pos);
@@ -3779,7 +3802,7 @@ impl App {
         if let Some(pid) = edit_page_id {
             let page = cu.pages.iter().find(|p| p.id == pid).cloned();
             ui.add_space(6.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
+            let panel = egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.label(panel_title_text(tr("编辑页面（全局共享实体）")));
                 if let Some(page) = &page {
                     if page.reference_count > 1 {
@@ -3869,6 +3892,11 @@ impl App {
                     }
                 }
             });
+            let panel_rect = panel.response.rect;
+            if cu.edit_panel_scroll_pending {
+                cu.edit_panel_scroll_pending = false;
+                ui.scroll_to_rect(panel_rect, Some(egui::Align::Min));
+            }
         }
 
         if dialog_clear {
