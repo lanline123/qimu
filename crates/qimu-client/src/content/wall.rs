@@ -407,64 +407,52 @@ impl App {
             .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
             .unwrap_or_default();
 
-        ui.horizontal(|ui| {
-            // No back link at the head: the home deep-jump's
-            // return is the bottom bar's back button, whose
-            // Content arm takes the jump's landing at the
-            // wall root (back convergence, user ruling
-            // 2026-12-06 17:50).
-            ui.heading("模块");
-            ui.label(format!("（{}）", modules.len()));
-        });
-        ui.separator();
-
-        // The wall toolbar: name search over the grid, the
-        // create field, and the deck import — the original
-        // wall's three top entries, on canonical landings
-        // (create files into the tree's selected folder; the
-        // import is the standing act_import_ppt funnel, whose
-        // landing is that same selection).
-        let mut create_module = false;
-        let mut import_ppt = false;
-        ui.horizontal(|ui| {
-            ui.label("搜索");
-            ui.add(egui::TextEdit::singleline(&mut self.content.module_search)
-                .hint_text("按模块名搜索").desired_width(180.0));
-            ui.add_space(12.0);
-            ui.label("新模块");
-            let name_resp = ui.add(egui::TextEdit::singleline(&mut self.content.module_new_name)
-                .hint_text("输入模块名称").desired_width(220.0));
-            if self.content.module_name_focus {
-                name_resp.request_focus();
-                self.content.module_name_focus = false;
-            }
-            create_module = ui.button("创建模块").clicked();
-            ui.add_space(12.0);
-            import_ppt = ui.button("导入 PPT").clicked();
-        });
-        if create_module {
-            let name = self.content.module_new_name.trim().to_string();
-            if name.is_empty() {
-                self.msg = "请先填写模块名称".to_string();
+        // The double-click filter's standing state, with
+        // its exit (diagnosis DIAG-30-ONEFOLDER): while the
+        // sidebar tree's filter anchor stands, the wall
+        // narrows to that folder's subtree — the banner says
+        // so and clears it in place. It renders before the
+        // anchor is read below, so a clear lands this frame;
+        // no anchor, no banner. It is a status line, not an
+        // entry — the head-block removal below does not
+        // reach it.
+        if let Some(anchor) = self.content.folder_anchor.clone() {
+            let chain = if anchor.is_empty() {
+                "未分类".to_string()
             } else {
-                match self.call_work("POST", "/v1/modules", Some(json!({
-                    "name": name, "description": "",
-                    "group_id": self.content.import_group,
-                    "folder_id": self.content.folder_filter.clone().unwrap_or_default()
-                }))) {
-                    Ok(v) => {
-                        let id = v.get("module").map(|m| s(m, "id")).unwrap_or_default();
-                        self.content.module_new_name.clear();
-                        if !id.is_empty() { self.content.module_selected_id = Some(id); }
-                        self.msg = "模块已创建".to_string();
-                    }
-                    Err(e) => self.msg = format!("创建模块失败：{e}"),
+                let anchor_folder = self.folders.iter().find(|f| s(f, "id") == anchor);
+                anchor_folder
+                    .map(|f| {
+                        crate::index_controls::folder_chain_label(
+                            &self.folders,
+                            f,
+                            &self.lang_priority_codes(),
+                        )
+                    })
+                    .unwrap_or_else(|| anchor.clone())
+            };
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                ui.add_space(20.0);
+                ui.label(format!("正在筛选：{chain}，只显示该文件夹及子文件夹"));
+                if ui.button("清除筛选").clicked() {
+                    self.content.folder_anchor = None;
                 }
-            }
+            });
         }
-        if import_ppt {
-            self.act_import_ppt();
-        }
+
+        // No head block on this wall (user ruling 2026-12-06
+        // 18:07): the title-with-count, the name search, the
+        // create-module form and the import button that the
+        // shell swap (line UF) restored at the top are all
+        // removed — the wall opens straight on its sections.
+        // The core create/import capabilities stay; their
+        // entries live elsewhere (module creation in the
+        // empty-folder placeholder, import on the standing
+        // funnels: file drop, Ctrl+V paste, the #20 box).
+        // No back link at the head either: the home
+        // deep-jump's return is the bottom bar's back button
+        // (back convergence, user ruling 2026-12-06 17:50).
 
         // The module-merge arm banner (the two-step gesture's
         // standing state, completable from any card's menu or
@@ -492,21 +480,12 @@ impl App {
         let folder_set = wall_anchor
             .as_ref()
             .map(|anchor| module_folder_subtree(&self.folders, anchor));
-        let searching = !self.content.module_search.trim().is_empty();
-        let needle = self.content.module_search.trim().to_lowercase();
-        let visible_modules: Vec<Value> = if searching {
-            modules.iter()
-                .filter(|m| s(m, "name").to_lowercase().contains(&needle))
-                .cloned().collect()
-        } else {
-            modules.clone()
-        };
         let sections = module_wall_sections(
-            &visible_modules,
+            &modules,
             &self.folders,
             &self.lang_priority_codes(),
             folder_set.as_ref(),
-            !searching,
+            true,
         );
         let listed = sections.iter().map(|sec| sec.rows.len()).sum::<usize>();
 
@@ -562,17 +541,24 @@ impl App {
                 avail.x
             };
             ui.allocate_ui(egui::vec2(wall_w, avail.y), |ui| {
+            // The wall body keeps a uniform 20px margin on
+            // all four sides (user ruling 2026-12-06 18:07):
+            // the group-header rules and the card grid inset
+            // with the scroll content instead of touching the
+            // body's edges. The wall branch carried no margin
+            // of its own before this frame (0px).
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
             egui::ScrollArea::vertical().id_salt("canonical-module-wall").show(ui, |ui| {
                 if matches!(wall_scroll, Some(None)) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
                 if listed == 0 {
-                    ui.label(egui::RichText::new(if searching {
-                        "没有匹配的模块"
-                    } else if wall_anchor.is_some() {
+                    ui.label(egui::RichText::new(if wall_anchor.is_some() {
                         "当前筛选下没有模块"
                     } else {
-                        "暂无模块，用上方输入框创建或导入 PPT"
+                        "暂无模块"
                     }).color(palette_color(TEXT_WEAK)));
                 }
                 for (at, sec) in sections.iter().enumerate() {
@@ -624,10 +610,9 @@ impl App {
                     // bordered frame under the group header with
                     // the two create entries for THIS folder.
                     // Only the standing grouped list shows it:
-                    // never under a filter anchor, never while
-                    // searching, never for the pseudo sections
-                    // (note None marks them).
-                    if wall_anchor.is_none() && !searching
+                    // never under a filter anchor, never for
+                    // the pseudo sections (note None marks them).
+                    if wall_anchor.is_none()
                         && sec.note.is_some() && sec.rows.is_empty()
                     {
                         // Match the shared StdCard geometry (#20 / #30):
@@ -923,6 +908,7 @@ impl App {
                 }
             });
             });
+            });
             if let Some(module_id) = &panel_module {
                 ui.allocate_ui(egui::vec2(400.0, avail.y), |ui| {
                     self.module_version_panel(ui, module_id);
@@ -1000,8 +986,8 @@ impl App {
                     }
                 }
                 ModuleWallAct::EmptyNew(folder) => {
-                    self.content.folder_filter = Some(folder);
-                    self.content.module_name_focus = true;
+                    self.content.folder_filter = Some(folder.clone());
+                    self.content.module_pending_create = Some(folder);
                 }
                 ModuleWallAct::EmptyImport(folder) => {
                     self.act_import_ppt_into(Some(folder));
@@ -1035,6 +1021,64 @@ impl App {
                 self.content.module_pending_merge_drop = None;
             } else if cancel {
                 self.content.module_pending_merge_drop = None;
+            }
+        }
+
+        // The empty-folder placeholder's create dialog: the
+        // wall-top create form is gone (user ruling
+        // 2026-12-06 18:07), so the placeholder's entry
+        // takes the name here, in the rename dialog's
+        // posture. The write is the removed form's own POST,
+        // filed into the folder the placeholder stands for.
+        if self.content.module_pending_create.is_some() {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("新建模块")
+                .collapsible(false)
+                .resizable(false)
+                .show(ui.ctx(), |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.content.module_new_name)
+                            .hint_text("输入模块名称")
+                            .desired_width(260.0),
+                    );
+                    ui.horizontal(|ui| {
+                        confirm = ui.button("创建模块").clicked();
+                        cancel = ui.button("取消").clicked();
+                    });
+                });
+            if confirm {
+                let name = self.content.module_new_name.trim().to_string();
+                if name.is_empty() {
+                    self.msg = "请先填写模块名称".to_string();
+                } else if let Some(folder) = self.content.module_pending_create.take() {
+                    let folder_id = if folder == "__root__" {
+                        String::new()
+                    } else {
+                        folder
+                    };
+                    match self.call_work(
+                        "POST",
+                        "/v1/modules",
+                        Some(json!({
+                            "name": name, "description": "",
+                            "group_id": self.content.import_group,
+                            "folder_id": folder_id
+                        })),
+                    ) {
+                        Ok(v) => {
+                            let id = v.get("module").map(|m| s(m, "id")).unwrap_or_default();
+                            self.content.module_new_name.clear();
+                            if !id.is_empty() {
+                                self.content.module_selected_id = Some(id);
+                            }
+                            self.msg = "模块已创建".to_string();
+                        }
+                        Err(e) => self.msg = format!("创建模块失败：{e}"),
+                    }
+                }
+            } else if cancel {
+                self.content.module_pending_create = None;
             }
         }
 
@@ -1258,8 +1302,7 @@ fn module_folder_rank(folders: &[Value]) -> std::collections::HashMap<String, us
 /// bucket last. An admitted real folder with no module under
 /// it still heads a section — empty folders show their
 /// group header (user ruling 2026-12-05, the #30 caliber) —
-/// when `admit_empty` stands (it falls while searching: a
-/// search result is a flat answer, not the standing wall).
+/// when `admit_empty` stands (the wall passes it standing).
 /// Within a section the list read's order stands.
 fn module_wall_sections(
     modules: &[Value],

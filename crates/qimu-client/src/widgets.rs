@@ -268,12 +268,26 @@ pub(super) fn group_header(
         }
         extra(ui);
     });
-    ui.add_space(4.0);
-    let (line, _) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    // The rule is pinned to the name row (user ruling
+    // 2026-12-06 18:09: the rule belongs under the title,
+    // 4px below the name): the sequential add_space +
+    // allocate path left the rule's slot to the layout's
+    // spacing arithmetic — this function itself pins item
+    // spacing to (12, 12) above — and the rendered rule
+    // drifted up onto the title row instead of sitting
+    // under it. The 5px slot (4 gap + 1 rule) is still
+    // allocated so what follows clears the rule; the paint
+    // is anchored at the row's bottom + 4.
+    let row_rect = row.response.rect;
+    let width = ui.available_width();
+    let _ = ui.allocate_exact_size(egui::vec2(width, 5.0), egui::Sense::hover());
+    let line = egui::Rect::from_min_size(
+        egui::pos2(row_rect.min.x, row_rect.bottom() + 4.0),
+        egui::vec2(width, 1.0),
+    );
     ui.painter().rect_filled(line, 0.0, palette_color(SEPARATOR));
     ui.spacing_mut().item_spacing = saved_spacing;
-    row.response.rect.union(line)
+    row_rect.union(line)
 }
 
 /// Ghost text action — the boards draw secondary actions as plain text

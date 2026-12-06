@@ -46,6 +46,14 @@ pub(crate) struct ContentState {
     pub(crate) module_new_name: String,
     pub(crate) module_increment: String,
     pub(crate) module_pending_formalize: Option<String>,
+    /// The empty-folder placeholder's create dialog (line
+    /// UK): the folder id a new module will be filed into
+    /// while the dialog stands; the name rides in
+    /// `module_new_name`. The wall-top create form that
+    /// used to take the name was removed (user ruling
+    /// 2026-12-06 18:07); the placeholder's entry now
+    /// opens this dialog instead.
+    pub(crate) module_pending_create: Option<String>,
     pub(crate) module_pending_move: Option<(String, String, Vec<String>)>,
     pub(crate) module_merge_source: Option<String>,
     /// Module-level merge source on the canonical wall (line Q):
@@ -95,6 +103,7 @@ impl Default for ContentState {
             module_new_name: String::new(),
             module_increment: "patch".to_string(),
             module_pending_formalize: None,
+            module_pending_create: None,
             module_pending_move: None,
             module_merge_source: None,
             module_merge_module_source: None,
