@@ -585,10 +585,12 @@ pub(super) fn btn_danger(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 /// The bold form of the danger button, for the prototype
-/// .del-pop .danger (font-weight 800): used ONLY by
-/// confirm_pop. The shared btn_danger stays unbolded —
-/// its other 19 call sites (trash purge, review reject,
-/// product delete, ...) keep the regular weight.
+/// .del-pop .danger (font-weight 800): used by confirm_pop
+/// and by the standard confirm dialog's danger variant
+/// (modal_kit::confirm, line UY). The shared btn_danger
+/// stays unbolded — its other 19 call sites (trash purge,
+/// review reject, product delete, ...) keep the regular
+/// weight.
 pub(super) fn btn_danger_strong(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(

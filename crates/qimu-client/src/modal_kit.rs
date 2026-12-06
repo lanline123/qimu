@@ -337,24 +337,24 @@ pub(super) fn confirm(ctx: &egui::Context, id: egui::Id, spec: ConfirmSpec<'_>) 
         ui.add_space(10.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            let confirm_button = ui.add_sized(
-                [104.0, 32.0],
-                egui::Button::new(
-                    egui::RichText::new(spec.confirm_label)
-                        .strong()
-                        .size(12.5)
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(if spec.danger { DANGER_BG } else { ACCENT })
-                .corner_radius(7),
-            );
+            // C07 (line UY): the dialog button row is the
+            // standard .btn / .btn.primary pair — h28,
+            // radius 6, 12.5px — so the confirm dialog must
+            // not self-draw fixed-size buttons (the old
+            // 104x32 / 76x32, radius 7 form is gone).
+            // danger takes the .del-pop .danger form (rose
+            // fill, white, 800); the plain form is the
+            // standard primary; cancel is the weak form, as
+            // the old confirm_ui had it.
+            let confirm_button = if spec.danger {
+                btn_danger_strong(ui, spec.confirm_label)
+            } else {
+                btn_primary(ui, spec.confirm_label)
+            };
             if confirm_button.clicked() {
                 outcome = ConfirmOutcome::Confirmed;
             }
-            if ui
-                .add_sized([76.0, 32.0], egui::Button::new(tr("取消")).corner_radius(7))
-                .clicked()
-            {
+            if btn_weak(ui, tr("取消")).clicked() {
                 ui.close();
             }
             if let Some(alt_label) = spec.alt_label {
