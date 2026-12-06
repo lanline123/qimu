@@ -420,6 +420,11 @@ impl App {
                 Overlay::DraftPublish(_) => id.dialog("401", "发布草稿"),
                 Overlay::Confirm(st) => id.dialog("427", &st.title),
             }
+        } else if self.push_dialog.is_some() {
+            // 申请公开 — the prototype's applyDlg (#411); its
+            // self-recommend variant (#410 submitDlg) has no
+            // separate client dialog and rides this number.
+            id.dialog("411", "申请公开");
         } else if self.pull_dialog.is_some() {
             // 收进我的 — the prototype's pullDlg (#408).
             id.dialog("408", "收进我的");

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 mod bindings;
 mod draft_pages;
 mod lang;
+mod lang_settings;
 mod lifecycle;
 mod pages;
 mod publish;

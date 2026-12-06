@@ -53,7 +53,7 @@ impl App {
                     .as_ref()
                     .map(|v| i(v, "page_count").max(0) as usize)
                     .unwrap_or(0);
-                let targets = crate::content_detail::unit_page_targets(st, pc);
+                let targets = crate::unit_select::unit_page_targets(st, pc);
                 let editable = shown
                     .as_ref()
                     .map(|v| {

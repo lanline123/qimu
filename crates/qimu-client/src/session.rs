@@ -1263,6 +1263,11 @@ impl App {
         // check — clearing the table here is what retires
         // their Pending locks with the context.
         self.content_write_ctx.clear();
+        // Async P2-B: index-submission fill-in contexts
+        // belong to the old identity too — same retirement
+        // as the content writes above (their Pending locks
+        // must not outlive the context that armed them).
+        self.index_submit_ctx.clear();
         // Async P2-C: org/showroom and review write contexts
         // belong to the old identity under the same rule.
         self.org_write_ctx.clear();
@@ -1355,6 +1360,7 @@ impl App {
         // Dialogs and previews carrying org content.
         self.share_dialog = None;
         self.pull_dialog = None;
+        self.push_dialog = None;
         self.share_code_dialog = None;
         self.share_sent_dialog = None;
         self.pdf_view = None;

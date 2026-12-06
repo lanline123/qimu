@@ -1244,7 +1244,7 @@ impl LocalStore {
         } else {
             version.lang.clone()
         };
-        let code = crate::content_detail::lang_code_of(&raw);
+        let code = crate::unit_text::lang_code_of(&raw);
         Some(if code.is_empty() {
             "zh".to_string()
         } else {

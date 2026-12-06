@@ -14,10 +14,16 @@ mod content;
 mod content_bind;
 mod content_detail;
 mod content_drawer;
+mod unit_create;
+mod unit_header;
+mod unit_notes;
+mod unit_select;
+mod unit_text;
 mod unit_version_history;
 mod content_light;
 mod control;
 mod deck_bar;
+mod detail_act;
 mod direct_show;
 mod drag;
 mod drop_import;
@@ -47,6 +53,7 @@ mod share_dialogs;
 mod refresh;
 mod remote;
 mod review;
+mod review_mark;
 mod select;
 mod seq_thumbs;
 mod server_menu;
@@ -61,6 +68,7 @@ mod stats_hello;
 mod temp_cache;
 mod thumbs;
 mod toolbar;
+mod translate_service;
 mod trash;
 mod update_check;
 mod view_slots;
@@ -112,13 +120,23 @@ use content_drawer::{
     DrawerActions, DrawerPageRef,
 };
 use content_detail::{
-    desc_line, display_versions, lang_code_of, lang_display_name, latest_version, load_my_note,
-    my_note_key, page_desc, page_note, page_title, rendition_rows, resolve_priority_lang,
-    resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
-    store_my_note, unit_note_shown, unit_notes_payload, unit_page_is_selected,
-    unit_page_note_click, unit_page_targets, unit_versions, ContentWriteCtx, DetailAct,
-    RendRow, TranslateBatch, TranslateJob, TranslatePlan, UnitDeckView, UnitState,
-    UnitVersion, UnitVisualSel,
+    display_versions, latest_version, rendition_rows, resolve_unit_bar_version, unit_versions,
+    ContentWriteCtx, RendRow, UnitState, UnitVersion,
+};
+use detail_act::DetailAct;
+use translate_service::{TranslateBatch, TranslateJob, TranslatePlan};
+use unit_notes::{
+    find_version, formalize_bump, load_my_note, my_note_key, seed_unit_notes,
+    set_version_scripts, settle_unit_mine_edit, store_my_note, unit_note_shown,
+    unit_notes_payload,
+};
+use unit_select::{
+    unit_page_is_selected, unit_page_note_click, unit_page_targets, UnitDeckView,
+    UnitReloadAcc, UnitVisualSel, VhDrop, vh_drop_at,
+};
+use unit_text::{
+    desc_line, lang_code_of, lang_display_name, page_desc, page_id_at, page_note, page_title,
+    resolve_priority_lang,
 };
 use content_light::{light_pages_of, BindCardHit, LightCtx, LightPage, LightState};
 use deck_bar::*;

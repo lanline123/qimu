@@ -1,3 +1,9 @@
+//! 逐页讲稿与「我的备注」（中性安家，六阶段 R0）：原住
+//! content_detail/notes.rs，被 content_light、present、showroom
+//! 等多面借用，现整文件迁此；本体逐字不变（find_version /
+//! formalize_bump 的可见性由 pub(super) 放宽为 pub(crate)，
+//! 与本文件其余条目一致）。
+
 use super::*;
 
 // 逐页讲稿（notes/scripts）与「我的备注」本地存储。
@@ -132,7 +138,7 @@ pub(crate) fn settle_unit_mine_edit(st: &mut UnitState, slot: usize) {
 /// used to read the row's version list for emptiness;
 /// with drafts unnumbered, "no published row on the
 /// line" is the same statement in the new model.)
-pub(super) fn formalize_bump(detail: &Value, version_id: &str) -> &'static str {
+pub(crate) fn formalize_bump(detail: &Value, version_id: &str) -> &'static str {
     rendition_rows(detail)
         .iter()
         .find(|r| {
@@ -155,7 +161,7 @@ pub(super) fn formalize_bump(detail: &Value, version_id: &str) -> &'static str {
 /// rides: a rendition's numbered versions, its working
 /// draft, or its latest pointer (the same version can ride
 /// several of these at once).
-pub(super) fn find_version<'a>(detail: &'a Value, vid: &str) -> Option<&'a Value> {
+pub(crate) fn find_version<'a>(detail: &'a Value, vid: &str) -> Option<&'a Value> {
     let rows = detail.get("renditions")?.as_array()?;
     for row in rows {
         if let Some(versions) = row.get("versions").and_then(Value::as_array) {

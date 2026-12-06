@@ -69,7 +69,7 @@ impl App {
         if self.page == Page::Content {
             let unit_landing = match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
-                    st.deck_view == crate::content_detail::UnitDeckView::Detail
+                    st.deck_view == crate::unit_select::UnitDeckView::Detail
                 }
                 _ => false,
             };
@@ -98,7 +98,7 @@ impl App {
             let seam_armed = match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
                     st.deck_view
-                        == crate::content_detail::UnitDeckView::Detail
+                        == crate::unit_select::UnitDeckView::Detail
                         && st.vh_pinned_seam.is_some()
                 }
                 _ => false,

@@ -105,7 +105,7 @@ pub(crate) fn lang_code_of(raw: &str) -> String {
     // The preset names carry real codes (language module D2,
     // user ruling 2026-12-01); a custom name is its own code.
     // The client's mirror of this table lives in
-    // qimu-client content_detail.rs — keep the two in step.
+    // qimu-client unit_text.rs — keep the two in step.
     match raw.trim() {
         "中文" | "简体中文" => "zh".to_string(),
         "英语" | "英文" => "en".to_string(),

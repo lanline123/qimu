@@ -622,7 +622,7 @@ impl App {
                     // The block's own in-page deck views (its
                     // #211 / #212 faces) take no paste — only
                     // the detail's page wall does.
-                    if st.deck_view != crate::content_detail::UnitDeckView::Detail {
+                    if st.deck_view != crate::unit_select::UnitDeckView::Detail {
                         return None;
                     }
                     Some(PasteLanding::Unit)

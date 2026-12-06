@@ -1,3 +1,8 @@
+//! #101 页头 unit_header_ui 与标题行横向规格常量（中性安家，
+//! 六阶段 R0）：原住 content_detail/header.rs，被 cards、
+//! content/meta、content_light 等多面借用，现整文件迁此；
+//! 本体逐字不变。
+
 use super::*;
 
 // #101 页头（unit_header_ui）与标题行横向规格常量。

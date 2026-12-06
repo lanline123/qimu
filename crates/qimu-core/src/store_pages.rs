@@ -1,15 +1,14 @@
 //! Page-side storage, split out of `store.rs` along its section
-//! banners (structure audit 2026-12-01): the content-hash file
-//! store, page entities and fingerprint page merges. Every
-//! item is an `impl Store` block; the move
-//! is byte-equivalent and no call site changes.
+//! banners (structure audit 2026-12-01): page entities and
+//! fingerprint page merges. Every item is an `impl Store` block;
+//! the move is byte-equivalent and no call site changes. (The
+//! content-hash file store moved to `store_files.rs` in phase-6
+//! line R0 — it is shared infrastructure, not page-model code.)
 
 use crate::auth::{new_id, now_ms};
 use crate::pptx::Package;
 use crate::store::*;
 use rusqlite::{params, OptionalExtension};
-use sha2::{Digest, Sha256};
-use std::path::PathBuf;
 
 /// How far apart two thumbnail perceptual hashes may be and
 /// still count as the same picture (fingerprint dedup,
@@ -21,36 +20,6 @@ use std::path::PathBuf;
 const PHASH_MAX_DISTANCE: u32 = 6;
 
 impl Store {
-    // ---------- file store ----------
-
-    pub fn file_put(&self, bytes: &[u8]) -> SResult<String> {
-        let mut h = Sha256::new();
-        h.update(bytes);
-        let hash = format!("{:x}", h.finalize());
-        // The write itself goes through the instance's blob
-        // backend (object-storage design, 2026-12-04); under
-        // the local backend this is the pre-abstraction
-        // behavior byte-for-byte — exists short-circuit,
-        // then the crash-safe write inside the backend.
-        let blob = self.blob();
-        if !blob.exists(&hash)? {
-            blob.put(&hash, bytes)?;
-        }
-        Ok(hash)
-    }
-
-    pub fn file_get(&self, hash: &str) -> SResult<Vec<u8>> {
-        self.blob().get(hash)
-    }
-
-    pub fn file_path(&self, hash: &str) -> PathBuf {
-        let sub = if hash.len() >= 2 { &hash[..2] } else { "00" };
-        self.root
-            .join("files")
-            .join(sub)
-            .join(format!("{hash}.bin"))
-    }
-
     // ---------- page entities ----------
 
     /// Register a page entity from its single-page package bytes.

@@ -530,7 +530,7 @@ impl App {
                                     .map(|v| i(v, "page_count").max(0) as usize)
                                     .unwrap_or(0);
                                 let targets =
-                                    crate::content_detail::unit_page_targets(st, pc);
+                                    crate::unit_select::unit_page_targets(st, pc);
                                 if targets.is_empty() {
                                     None
                                 } else {

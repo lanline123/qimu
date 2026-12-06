@@ -366,6 +366,15 @@ pub(super) enum RemoteKind {
     ContentSeedInsert,
     ContentInsertAt,
     ContentInsertDragged,
+    /// Index submission (async P2-B): the index domain's one
+    /// genuinely remote write — `push_index_to_showroom`'s
+    /// POST /v1/submissions (real-byte package) or POST
+    /// /v1/showroom (reference submission). Both shapes share
+    /// one landing: the verdict line in `App::msg`. Rides the
+    /// `index:{id}` write lane — submissions for one index
+    /// serialize in submission order, other indexes proceed
+    /// concurrently.
+    IndexSubmit,
     /// Organization / showroom writes (async P2-C): the org
     /// structure, settings, review-adjacent and showroom
     /// surfaces' genuinely remote writes, one generic kind per
@@ -391,6 +400,12 @@ pub(super) enum RemoteKind {
     /// `App::ai_status` — unlike the 「刷新状态」 button's
     /// read (`SettingsAiStatus`), its landing never speaks.
     SettingsAiStatusSilent,
+    /// The push dialog's folder-list re-read after a folder
+    /// creation landed (async P2-C): the creation is an
+    /// `OrgWorkWrite`; this work GET refreshes the open
+    /// dialog's folder rows, its failure swallowed exactly as
+    /// the synchronous chain's `if let Ok` swallowed it.
+    OrgPushFolders,
     // ---- Pipelines and semantically sensitive chains
     // (async P3, DESIGN §5-P3) ----
     /// Language-switch application, index face
@@ -463,6 +478,10 @@ pub(super) enum RemoteKind {
     /// `reload_contacts` leg): a plain REST GET whose landing
     /// rewrites the open dialog's contact rows.
     ContactsReread,
+    /// Push dialog open (share_dialogs.rs
+    /// `open_push_dialog`'s push-preview GET): the dialog
+    /// construction rides `App::dialog_ctx`.
+    PushOpen,
     /// Showroom view constructors (showroom.rs): the index
     /// detail GET behind `build_index_normal`; res_key = the
     /// source index id, the deck item rides the frame state.
@@ -504,6 +523,14 @@ pub(super) fn is_content_write_kind(kind: RemoteKind) -> bool {
             | RemoteKind::ContentInsertAt
             | RemoteKind::ContentInsertDragged
     )
+}
+
+/// Whether a kind is the index submission write (P2-B): its
+/// fill-in context rides `App::index_submit_ctx`, taken out
+/// at the drain's door under the same rule as the content
+/// writes (see `is_content_write_kind`).
+pub(super) fn is_index_submit_kind(kind: RemoteKind) -> bool {
+    matches!(kind, RemoteKind::IndexSubmit)
 }
 
 /// Whether a kind is one of the org/showroom writes (P2-C):
@@ -567,7 +594,7 @@ pub(super) fn is_produce_kind(kind: RemoteKind) -> bool {
 pub(super) fn is_dialog_kind(kind: RemoteKind) -> bool {
     matches!(
         kind,
-        RemoteKind::ShareResolve | RemoteKind::ServerNameProbe
+        RemoteKind::ShareResolve | RemoteKind::PushOpen | RemoteKind::ServerNameProbe
     )
 }
 
@@ -1923,6 +1950,13 @@ impl App {
         } else {
             None
         };
+        // The index submission's context (P2-B) retires under
+        // the same rule.
+        let index_ctx = if is_index_submit_kind(ev.kind) {
+            self.index_submit_ctx.remove(&ev.token)
+        } else {
+            None
+        };
         // The org/showroom and review writes' contexts (P2-C)
         // retire under the same rule.
         let org_ctx = if is_org_write_kind(ev.kind) {
@@ -2166,6 +2200,9 @@ impl App {
                 self.on_content_write_landed(ev.kind, ev.outcome, content_ctx)
 
             }
+            RemoteKind::IndexSubmit => {
+                self.on_index_submit_landed(ev.outcome, index_ctx)
+            }
             // Org/showroom writes (async P2-C): one fill-in in
             // org_write.rs carries every landing shape; the
             // two silent read-backs land beside it.
@@ -2175,6 +2212,7 @@ impl App {
             RemoteKind::SettingsAiStatusSilent => {
                 self.on_ai_status_silent_landed(ev.outcome)
             }
+            RemoteKind::OrgPushFolders => self.on_push_folders_landed(ev.outcome),
             // Review writes (async P2-C): the fill-in lives in
             // review.rs beside the acts it completes.
             RemoteKind::ReviewShowroomAct
@@ -2203,7 +2241,7 @@ impl App {
             | RemoteKind::LinkClaim => {
                 self.on_produce_landed(ev.kind, ev.outcome, produce_ctx)
             }
-            RemoteKind::ShareResolve | RemoteKind::ServerNameProbe => {
+            RemoteKind::ShareResolve | RemoteKind::PushOpen | RemoteKind::ServerNameProbe => {
                 self.on_dialog_landed(ev.kind, ev.outcome, dialog_ctx)
             }
             RemoteKind::ContactsReread => self.on_contacts_reread_landed(ev),

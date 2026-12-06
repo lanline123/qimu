@@ -1,3 +1,8 @@
+//! 页选择与视图状态（中性安家，六阶段 R0）：UnitDeckView /
+//! UnitVisualSel / VhDrop / 页目标与选中助手。原住 content_detail/
+//! select.rs，被 shell、deck_bar、clipboard、content_light、视图槽
+//! 等多面共用，故整文件抽出；本体逐字不变。
+
 use super::*;
 
 // 页选择与视图状态：UnitDeckView / VhDrop / 页目标与选中助手。

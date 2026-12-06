@@ -23,6 +23,7 @@ pub mod propose;
 pub mod section_link;
 pub mod semver;
 pub mod store;
+pub mod store_files;
 pub mod store_gc;
 pub mod store_media;
 pub mod store_misc;

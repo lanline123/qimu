@@ -1807,7 +1807,7 @@ impl LocalStore {
                 // server session is attached). Same payload
                 // shape as the server's routes_auth::languages;
                 // codes are derived from the names with the
-                // shared table (content_detail::lang_code_of),
+                // shared table (unit_text::lang_code_of),
                 // never stored.
                 ("GET", ["v1", "settings", "languages"]) => {
                     let store = self.lock_timed("GET /v1/settings/languages");

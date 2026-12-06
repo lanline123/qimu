@@ -10,7 +10,7 @@
 //! `payload`, and the deck/entry-set builders in `deck`.
 //! New code lands in the submodule of its domain, not here.
 
-use crate::content_detail::lang_code_of;
+use crate::unit_text::lang_code_of;
 use crate::local_store::{values_of, LocalStore};
 use crate::tr;
 use qimu_core::manifest::{Binding, Manifest, SourceRef};

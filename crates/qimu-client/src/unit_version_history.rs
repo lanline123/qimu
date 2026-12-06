@@ -5,7 +5,7 @@
 // ----------------------------------------------------------------
 use super::*;
 use crate::content_bind::cross_bound_lang_codes;
-use crate::content_detail::page_id_at;
+use crate::unit_text::page_id_at;
 use crate::content_detail::row_using_version;
 use crate::content_detail::unit_using_version;
 

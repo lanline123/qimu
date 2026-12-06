@@ -1,3 +1,8 @@
+//! DetailAct 详情页动作词汇的中性安家（六阶段 R0）：本体仍是
+//! #31 旧面的动作枚举，但 canonical 适配、review、org_copy 等
+//! 多面共用此词汇，故自 content_detail/actions.rs 整文件抽出；
+//! 分发仍在 content_detail/dispatch.rs。枚举本体逐字不变。
+
 use super::*;
 
 // DetailAct：详情页动作词汇（分发在 dispatch.rs）。

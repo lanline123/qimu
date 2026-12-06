@@ -591,6 +591,11 @@ impl App {
                     self.start_present_from_deck(ui);
                 }
             }
+            let src = s(e, "source_index_id");
+            if !src.is_empty() && ui.button("申请公开").clicked() {
+                let title = s(e, "title");
+                self.open_push_dialog(&src, &title);
+            }
             if ui.button(tr("删除")).clicked() {
                 self.trash_add("showroom", &s(e, "id"));
             }

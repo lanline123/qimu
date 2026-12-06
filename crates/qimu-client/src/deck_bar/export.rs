@@ -102,7 +102,7 @@ impl App {
                         &self.lang_priority_codes(),
                     )
                     .map(|v| {
-                            !crate::content_detail::unit_page_targets(
+                            !crate::unit_select::unit_page_targets(
                                 st,
                                 i(&v, "page_count").max(0) as usize,
                             )
@@ -180,7 +180,7 @@ impl App {
                         &self.lang_priority_codes(),
                     ) {
                         if s(&shown, "id") == stage_version_id {
-                            let targets = crate::content_detail::unit_page_targets(
+                            let targets = crate::unit_select::unit_page_targets(
                                 st,
                                 i(&shown, "page_count").max(0) as usize,
                             );
@@ -272,7 +272,7 @@ impl App {
         for code in self.lang_priority_codes() {
             if let Some(row) = rows
                 .iter()
-                .find(|r| crate::content_detail::lang_code_of(&r.lang) == code)
+                .find(|r| crate::unit_text::lang_code_of(&r.lang) == code)
             {
                 return Some(row);
             }
@@ -293,7 +293,7 @@ impl App {
         if let Some(shown) =
             crate::content_detail::unit_wall_shown_version(st, &self.lang_priority_codes())
         {
-            let targets = crate::content_detail::unit_page_targets(
+            let targets = crate::unit_select::unit_page_targets(
                 st,
                 i(&shown, "page_count").max(0) as usize,
             );

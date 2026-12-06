@@ -1,3 +1,8 @@
+//! 人工复核标记（中性安家，六阶段 R0）：工具栏复核座位与版本
+//! 复核 chip 的绘制。原住 content_detail/review_mark.rs，被
+//! products / showroom 多墙与工具栏共用，现整文件迁此；本体
+//! 逐字不变。
+
 use super::*;
 
 // ------------------------------------------------------------
@@ -7,7 +12,7 @@ use super::*;
 // The mark itself lives in core (one flag per version, two
 // source wordings): a version born from AI translation
 // carries the machine mark (「机翻」) from birth — set at
-// the translation landing in translate.rs — and this seat
+// the translation landing in translate_service.rs — and this seat
 // is the human side of the same flag. ONE icon button in
 // the top toolbar, standing next to the Swap seat and the
 // AI-translation seat on every page the toolbar renders.
@@ -38,7 +43,7 @@ use super::*;
 // ------------------------------------------------------------
 
 /// The selection, in container terms, as the click collected
-/// it — the twin of translate.rs's `TranslateAsk` minus the
+/// it — the twin of translate_service.rs's `TranslateAsk` minus the
 /// display names (a flip needs no names): direct module
 /// versions are already resolved (the shown / in-use picks
 /// only the UI can see), deck references ride as the version

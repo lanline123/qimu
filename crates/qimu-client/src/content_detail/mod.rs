@@ -32,33 +32,27 @@ use crate::unit_version_history::{HistAddPress, VH_TAG_H};
 // write，动作分发 → dispatch，页头 → header，粘贴 → paste，
 // 绑定分流 → bind_split，转正/拖拽合并 → formalize，正文 →
 // body，选择 → select，会话状态 → state。
+//   （六阶段 R0 中性安家：notes/actions/header/select/translate/
+//   review_mark 已整文件迁到 crate 根的 unit_notes / detail_act /
+//   unit_header / unit_select / translate_service / review_mark，
+//   不再经本模块转出；余下子模块仍是 #31 旧面本体与共享缝。）
 // ------------------------------------------------------------
 
 mod versions;
-mod notes;
-mod actions;
 mod write;
 mod dispatch;
-mod header;
 mod paste;
 mod bind_split;
 mod formalize;
 mod body;
-mod select;
 mod state;
-mod translate;
-mod review_mark;
 mod canonical;
 
 // 对外再导出：与拆分前平文件的根可见面逐项相等。
 pub(super) use versions::*;
-pub(super) use notes::*;
-pub(super) use actions::*;
 pub(super) use write::*;
-pub(super) use select::*;
 pub(super) use state::*;
 pub(super) use canonical::*;
-pub(super) use translate::{TranslateBatch, TranslateJob, TranslatePlan};
 
 #[cfg(test)]
 mod tests {
