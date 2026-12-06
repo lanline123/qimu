@@ -206,7 +206,6 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "indexes", _, "folder"])
             | ("POST", ["v1", "indexes", "reorder"])
             | ("POST", ["v1", "indexes", _, "lifecycle"])
-            | ("POST", ["v1", "lang-resolve"])
             | ("POST", ["v1", "attachments"])
             | ("POST", ["v1", "indexes", _, "export"])
             | ("POST", ["v1", "local-messages", "system"])

@@ -2406,57 +2406,6 @@ impl LocalStore {
                     )?;
                     Ok(json!({ "ok": true }))
                 }
-                ("POST", ["v1", "lang-resolve"]) => {
-                    // Whole-index / whole-showroom language
-                    // switching (langswitch line A, user
-                    // ruling 2026-12-03): the batch
-                    // counterpart resolution is a pure local
-                    // library read. Indexes never touch the
-                    // server and the server implements no
-                    // such route, so the arm lives here only
-                    // — the switch's landing versions are
-                    // resolved from this library or not at
-                    // all. When NO item's source version
-                    // stands in this library (an organization
-                    // showroom's pages, whose content is not
-                    // local), the call is not ours to answer
-                    // and falls through, honestly unresolvable
-                    // in this phase.
-                    let store = self.store.lock().unwrap();
-                    let lang = str_field(&body, "lang").unwrap_or_default();
-                    let items: Vec<qimu_core::store::LangSwitchItem> =
-                        serde_json::from_value(
-                            body.get("items").cloned().unwrap_or(Value::Null),
-                        )
-                        .unwrap_or_default();
-                    if !items.is_empty()
-                        && !items
-                            .iter()
-                            .any(|it| store.get_version(&it.version_id).is_ok())
-                    {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let outcome = if body.get("mode").and_then(|v| v.as_str())
-                        == Some("published")
-                    {
-                        // Published-face resolution (user
-                        // model 2026-12-04): a LIVE showroom
-                        // deck re-presents its publish set
-                        // through the target language's own
-                        // line — anchor number, else closest,
-                        // else the priority-first language as
-                        // a marked substitute. Only deck
-                        // submissions of live items ask for
-                        // it; every other caller keeps the
-                        // standing working resolution below.
-                        let priority =
-                            str_field(&body, "priority_lang").unwrap_or_default();
-                        store.lang_switch_resolve_published(&items, &lang, &priority)
-                    } else {
-                        store.lang_switch_resolve(&items, &lang)
-                    };
-                    Ok(serde_json::to_value(&outcome).unwrap_or(Value::Null))
-                }
                 // ---- attachments (P4) ----
                 ("POST", ["v1", "attachments"]) => {
                     // Attachments hang off units and indexes — this

@@ -106,32 +106,6 @@ pub(super) enum CallReq {
     WorkChain {
         steps: Vec<ChainStep>,
     },
-    /// The language-switch application pipeline (async P3):
-    /// one Work POST of the whole batch to /v1/lang-resolve,
-    /// then one Work GET per distinct bound home unit the
-    /// resolution names. The report is
-    /// `{"resolve": v, "units": {unit_id: payload}}` — a unit
-    /// whose GET failed is simply absent from the map (the
-    /// index fill-in reads absence as its synchronous
-    /// `unwrap_or(Null)`, the deck fill-in as its skip). A
-    /// failed resolve leg fails the whole task, exactly as
-    /// the synchronous seat's first `?` did.
-    LangApply {
-        target: String,
-        items: Value,
-        /// Published-face mode (showroom line, user model
-        /// 2026-12-04 01:01/01:04): a LIVE showroom deck's
-        /// submission asks the lang-resolve route for the
-        /// published selection (anchor number, else closest,
-        /// else the priority-first language as a marked
-        /// substitute) and names that priority language for
-        /// the fallback step. The index submission and
-        /// working-face decks leave both at their defaults
-        /// and the route answers with the standing working
-        /// resolution, byte for byte.
-        published: bool,
-        priority_lang: String,
-    },
     /// The materialization pipeline (async P3): the
     /// org-copy chain's remote legs (fetch + import/open +
     /// import/group), executed by `org_copy`'s own worker
@@ -223,17 +197,10 @@ pub(super) enum RemoteKind {
     /// #20.1.1 related load: the exports list GET:
     /// res_key = index id.
     IndexExports,
-    /// #20.1.1 language probe: one language's lang-resolve
-    /// harvest POST (`refresh_lang_switch`): res_key =
-    /// "{probe_seq}:{lang_code}".
-    LangProbe,
     /// Showroom deck open: the source index GET that backs a
     /// deck whose item payload carries no pages
     /// (`push_showroom_deck`): res_key = the item id.
     DeckPages,
-    /// Showroom deck language probe: the lang-resolve
-    /// harvest POST (`probe_deck_lang`): res_key = item id.
-    DeckLangProbe,
     /// Products wall: the local product list GET
     /// (`reread_products` first leg).
     ProductsList,
@@ -380,15 +347,6 @@ pub(super) enum RemoteKind {
     SettingsAiStatusSilent,
     // ---- Pipelines and semantically sensitive chains
     // (async P3, DESIGN §5-P3) ----
-    /// Language-switch application, index face
-    /// (`apply_lang_switch`): res_key = index id; the flight
-    /// token and the application sequence ride the detail
-    /// frame's own slot fields.
-    LangApplyIndex,
-    /// Language-switch application, deck face
-    /// (`deck_lang_switch`): res_key = the deck item id; the
-    /// flight token and sequence ride the deck state.
-    LangApplyDeck,
     /// Undo/redo replay chain (trash/undo.rs): one
     /// `CallReq::WorkChain` per replayed arm; the continuation
     /// rides `App::undo_ctx`.
@@ -882,74 +840,6 @@ async fn exec_on_worker(
                 }
             }
             (knocked, Ok(json!({ "steps": done })))
-        }
-        CallReq::LangApply {
-            target,
-            items,
-            published,
-            priority_lang,
-        } => {
-            let mut body = json!({ "lang": target, "items": items });
-            if published {
-                body["mode"] = json!("published");
-                body["priority_lang"] = json!(priority_lang);
-            }
-            let (mut knocked, r) = exec_work_once(
-                &client,
-                &snap,
-                "POST",
-                "/v1/lang-resolve",
-                Some(&body),
-            )
-            .await;
-            let resolve = match r {
-                Ok(v) => v,
-                Err(e) => return (knocked, Err(e)),
-            };
-            // One GET per distinct bound home unit, in
-            // resolution order; a failed GET leaves the unit
-            // out of the map (see the variant's contract).
-            let mut seen: Vec<String> = Vec::new();
-            let mut units = serde_json::Map::new();
-            if let Some(results) = resolve.get("entries").and_then(|x| x.as_array()) {
-                for entry in results {
-                    // Bound entries name a home unit the
-                    // fill-ins fetch (both synchronous seats
-                    // GET exactly those, no others) — and so
-                    // do base-fallback "missing" entries
-                    // (user ruling 2026-12-05 01:37): their
-                    // home names the binding set's base
-                    // version, which the fill-in presents
-                    // under its 缺译 mark.
-                    let state = entry.get("state").and_then(|x| x.as_str()).unwrap_or("");
-                    let fetch = state == "bound"
-                        || (state == "missing" && !s(&entry["home"], "unit_id").is_empty());
-                    if !fetch {
-                        continue;
-                    }
-                    let uid = s(&entry["home"], "unit_id");
-                    if uid.is_empty() || seen.contains(&uid) {
-                        continue;
-                    }
-                    seen.push(uid.clone());
-                    let (k, r) = exec_work_once(
-                        &client,
-                        &snap,
-                        "GET",
-                        &format!("/v1/units/{uid}"),
-                        None,
-                    )
-                    .await;
-                    knocked |= k;
-                    if let Ok(payload) = r {
-                        units.insert(uid, payload);
-                    }
-                }
-            }
-            (
-                knocked,
-                Ok(json!({ "resolve": resolve, "units": Value::Object(units) })),
-            )
         }
         CallReq::MatPipeline(job) => {
             crate::org_copy::exec_mat_pipeline(client, snap, *job).await
@@ -1614,68 +1504,16 @@ impl App {
         SubmitResult::Flight(token)
     }
 
-    /// Submit a read-only work QUERY (a POST-shaped probe —
-    /// the lang-resolve harvests) through the TM. Queries are
-    /// not writes: nothing is created or mutated, the answer
-    /// is a computed view — so they take neither the write
-    /// lane (a probe must not queue behind an unrelated write
-    /// on the same resource) nor the GET dedup (two probes to
-    /// the same path carry different bodies and are different
-    /// questions). Staleness is the surface's own business
-    /// (probe sequence + session generation, both checked at
-    /// the fill-in). Guards mirror `remote_submit_work_get`:
-    /// the local route answers these with no connection at
-    /// all, so refusal needs both stores absent; POSTs are
-    /// not backoff-gated, exactly as `call_work` never gates
-    /// them.
-    pub(super) fn remote_submit_work_query(
-        &mut self,
-        kind: RemoteKind,
-        res_key: &str,
-        path: String,
-        body: Value,
-    ) -> SubmitResult {
-        if self.local.is_none() && self.active.is_none() {
-            return both_absent_refused();
-        }
-        let snap = self.route_snap();
-        let token = self.remote.alloc_token();
-        perf_log(&format!(
-            "remote submit token={token} kind={kind:?} gen={} POST(work-query) {path}",
-            snap.session_gen
-        ));
-        self.remote.flights.insert(
-            token,
-            Flight {
-                session_gen: snap.session_gen,
-                res_key: res_key.to_string(),
-                is_write: false,
-                get_key: None,
-                waiters: vec![(kind, res_key.to_string())],
-            },
-        );
-        self.remote.spawn_flight(
-            token,
-            snap,
-            CallReq::Work {
-                method: "POST".to_string(),
-                path,
-                body: Some(body),
-            },
-        );
-        SubmitResult::Flight(token)
-    }
-
     /// Submit a P3 chain/pipeline request (async P3): a
     /// multi-leg job the hub treats as one flight — no GET
     /// dedup (its legs are data-dependent), no write lane
     /// (the job's own legs are already strictly ordered, and
     /// its surface owns the re-entry discipline), no backoff
     /// gate (its seats were `call_work` / user-action calls,
-    /// whose writes and queries are never gated). The refusal
-    /// mirrors `remote_submit_work_query`'s: a chain whose
-    /// legs are Work calls is lawfully answered by the local
-    /// library alone, so refusal requires both stores absent.
+    /// whose writes and queries are never gated). The refusal rule:
+    /// a chain whose legs are Work calls is lawfully
+    /// answered by the local library alone, so refusal
+    /// requires both stores absent.
     /// (The cache pull's entrance carries its own stricter
     /// org-online gate, so the both-absent corner never
     /// reaches this door for it.)
@@ -1692,7 +1530,6 @@ impl App {
         // Chains never carry the backoff gate (P3 discipline):
         // the knock-point gate in exec_work_once reads the
         // snapshot flag, so it is cleared here — the
-        // language-switch application road (LangApply), the
         // produce pipelines and the cache pull must not be
         // stopped by a cooldown their legs were never gated
         // by (gate relocation 2026-12-04: the gate's move to
@@ -2072,9 +1909,8 @@ impl App {
             | RemoteKind::IndexBranchDetail
             | RemoteKind::IndexRelatedUnit
             | RemoteKind::IndexCommits
-            | RemoteKind::IndexExports
-            | RemoteKind::LangProbe => {}
-            RemoteKind::DeckPages | RemoteKind::DeckLangProbe => {
+            | RemoteKind::IndexExports => {}
+            RemoteKind::DeckPages => {
                 self.on_deck_read_landed(ev)
             }
             RemoteKind::ProductsList
@@ -2154,8 +1990,6 @@ impl App {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
             // ---- async P3: pipelines and sensitive chains ----
-            RemoteKind::LangApplyIndex => {}
-            RemoteKind::LangApplyDeck => self.on_lang_apply_deck_landed(ev),
             RemoteKind::UndoChain => self.on_undo_chain_landed(ev.outcome, undo_ctx),
             RemoteKind::MatPipeline => self.on_mat_landed(ev.outcome, mat_ctx),
             RemoteKind::CachePull => self.on_cache_pull_landed(ev),

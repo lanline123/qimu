@@ -517,10 +517,6 @@ pub(super) struct DeckState {
     /// then the offline cache) and only then runs the
     /// language probe, as the synchronous open sequenced it.
     pub(super) pages_pending: bool,
-    /// Async P1-B: the language probe's inputs, stashed at
-    /// submission — the fill-in sets lang_src / lang_spans /
-    /// lang_avail together, as the synchronous probe did.
-    pub(super) lang_probe_stash: Option<(Vec<Value>, Vec<(usize, usize)>)>,
     /// Async P3: the language-switch APPLICATION in flight
     /// for this deck (the resolve + home-unit GETs pipeline)
     /// as (TM token, target language); the landing checks
@@ -861,68 +857,6 @@ pub(super) fn deck_own_lang(item: &Value) -> String {
         }
     }
     "zh".to_string()
-}
-
-/// Build the language-switch resolve inputs from a deck
-/// payload (line C, the lang-resolve contract's C-side
-/// assembly): one item per resolved entry — its pinned
-/// version id and the entry's page entity ids in view
-/// order — plus the (start, len) segment each entry's
-/// pages occupy in the flattened sequence. Returns None
-/// when the items cannot address the pages exactly: an
-/// entry whose page entity ids the payload does not carry,
-/// or a flattened sequence that does not reproduce
-/// `pages` — the pages then came from a fallback payload,
-/// not this item, and the deck is not switchable.
-pub(super) fn deck_lang_src(
-    item: &Value,
-    pages: &[ShowroomPage],
-) -> Option<(Vec<Value>, Vec<(usize, usize)>)> {
-    let mut items = Vec::new();
-    let mut spans = Vec::new();
-    let mut flat: Vec<(String, usize)> = Vec::new();
-    for entry in item["resolved_entries"].as_array().into_iter().flatten() {
-        let version = &entry["resolved"];
-        let version_id = s(version, "id");
-        if version_id.is_empty() {
-            continue;
-        }
-        let total = i(version, "page_count").max(0) as usize;
-        let slots = match entry["entry"]["excerpt_slots"].as_array() {
-            Some(slots) => excerpt_positions_json(version, slots),
-            None => (0..total).collect(),
-        };
-        let start = flat.len();
-        let mut ids = Vec::new();
-        for &slot in &slots {
-            let pid = version["pages"].get(slot).map(|p| s(p, "id")).unwrap_or_default();
-            if pid.is_empty() {
-                return None;
-            }
-            ids.push(pid);
-            flat.push((version_id.clone(), slot));
-        }
-        spans.push((start, slots.len()));
-        let mut item = json!({ "version_id": version_id, "pages": ids });
-        // A follow-latest entry flags itself, as the
-        // index face's items do (pin-by-number model,
-        // user ruling 2026-12-05 13:51): its presentation
-        // in any language is that language's own line
-        // head of the module, not a bound counterpart.
-        if entry["entry"]["policy"].as_str() == Some("follow_latest") {
-            item["follow_latest"] = json!(true);
-        }
-        items.push(item);
-    }
-    if flat.len() != pages.len()
-        || flat
-            .iter()
-            .zip(pages.iter())
-            .any(|((v, slot), p)| v != &p.version_id || slot != &p.slot)
-    {
-        return None;
-    }
-    Some((items, spans))
 }
 
 /// Whether the page at `index` stayed in the deck's
@@ -1328,7 +1262,6 @@ impl App {
                 canon_entries_orig: None,
                 lang_auto_pref: false,
                 pages_pending: false,
-                lang_probe_stash: None,
                 lang_apply_flight: None,
                 lang_apply_seq: 0,
                 lang_kept: Vec::new(),
@@ -1401,7 +1334,6 @@ impl App {
             canon_entries_orig: None,
             lang_auto_pref: false,
             pages_pending: false,
-            lang_probe_stash: None,
             lang_apply_flight: None,
             lang_apply_seq: 0,
             lang_kept: Vec::new(),
@@ -1529,134 +1461,27 @@ impl App {
                 }
                 self.settle_deck_pages();
             }
-            RemoteKind::DeckLangProbe => {
-                let item_id = ev.res_key.clone();
-                let stash = match self.showroom.stack.top_mut() {
-                    SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
-                        d.lang_probe_stash.take()
-                    }
-                    _ => None,
-                };
-                let Some((items, spans)) = stash else {
-                    return;
-                };
-                let avail = ev.outcome.ok().map(|out| {
-                    let mut codes: Vec<String> = Vec::new();
-                    for c in out["available_langs"].as_array().into_iter().flatten() {
-                        let code = lang_code_of(c.as_str().unwrap_or_default());
-                        if !code.is_empty() && !codes.contains(&code) {
-                            codes.push(code);
-                        }
-                    }
-                    codes
-                });
-                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                    if s(&d.item, "id") == item_id {
-                        d.lang_src = Some(items);
-                        d.lang_spans = spans;
-                        d.lang_avail = avail;
-                    }
-                }
-                // Preference-driven first presentation
-                // (user ruling 2026-12-04): a freshly
-                // opened deck whose own language is not the
-                // global preference opens IN the preference
-                // language when the probe found it among
-                // the deck's available languages — the same
-                // application a manual Swap pick submits,
-                // fired once per open (the flag rides the
-                // frame; the probe lands once per open).
-                let pref = self.lang_priority_codes().into_iter().next();
-                let own = match self.showroom.stack.top() {
-                    SrFrame::Deck(d) => deck_own_lang(&d.item),
-                    _ => String::new(),
-                };
-                let mut pref_pick: Option<String> = None;
-                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                    if s(&d.item, "id") == item_id && !d.lang_auto_pref {
-                        d.lang_auto_pref = true;
-                        if let (Some(p), Some(avail)) = (&pref, &d.lang_avail) {
-                            if *p != own && avail.iter().any(|c| c == p) {
-                                pref_pick = Some(p.clone());
-                            }
-                        }
-                    }
-                }
-                if let Some(p) = pref_pick {
-                    self.deck_lang_switch(Some(p));
-                }
-            }
             _ => {}
         }
     }
 
-    /// Probe the top deck frame's switchable languages
-    /// (lang-switch line C): build the resolve inputs from
-    /// the item payload, then one lang-resolve call with no
-    /// target language — the contract's harvest call. The
-    /// outcome rides the frame (lang_src / lang_spans /
-    /// lang_avail); a deck whose pages did not come from its
-    /// item payload keeps lang_src None, and a probe the
-    /// local route does not answer (the deck's pages are not
-    /// in this library — an organization deck) keeps
-    /// lang_avail None. The toolbar renders the two states
-    /// as their own disabled wordings.
+    /// Probe the top deck frame's switchable languages:
+    /// canonical decks resolve through the canonical
+    /// channel (`probe_deck_lang_canon`). Legacy decks are
+    /// not probed — the lang-resolve harvest retired with
+    /// line R8, so a legacy deck's `lang_avail` stays None
+    /// and the toolbar's Swap seat renders its standing
+    /// not-switchable wording: a legacy deck presents in
+    /// its own language only.
     pub(super) fn probe_deck_lang(&mut self) {
-        let (item, pages) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
+        let item = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => d.item.clone(),
             _ => return,
         };
-        // Canonical decks (line SR1-e): the probe runs the
-        // canonical channel, never the lang-resolve
-        // harvest below — a canon item has no legacy
-        // resolved rows to build resolve items from, and
-        // the language spec retires that chain as a
-        // resolution basis.
         if showroom_is_canon(&item) {
             self.probe_deck_lang_canon(&item);
-            return;
-        }
-        let Some((items, spans)) = deck_lang_src(&item, &pages) else {
-            return;
-        };
-        if items.is_empty() {
-            if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                d.lang_src = Some(items);
-                d.lang_spans = spans;
-                d.lang_avail = Some(Vec::new());
-            }
-            return;
-        }
-        // Async P1-B: the harvest rides the TM as a read-only
-        // work query; the inputs ride the frame's stash and
-        // the fill-in (`on_deck_read_landed`) sets the trio
-        // together when the answer lands — an unanswered
-        // probe still ends with lang_avail None, exactly the
-        // synchronous outcome.
-        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-            d.lang_probe_stash = Some((items.clone(), spans));
-        }
-        let item_id = s(&item, "id");
-        match self.remote_submit_work_query(
-            RemoteKind::DeckLangProbe,
-            &item_id,
-            "/v1/lang-resolve".to_string(),
-            json!({ "items": items }),
-        ) {
-            SubmitResult::Flight(_) => {}
-            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
-                self.on_deck_read_landed(RemoteEvent {
-                    token: 0,
-                    kind: RemoteKind::DeckLangProbe,
-                    res_key: item_id,
-                    session_gen: self.session_gen,
-                    knocked: false,
-                    outcome: Err(fail),
-                });
-            }
         }
     }
-
     /// The canonical deck's language probe (line SR1-e):
     /// the frame is marked as a canonical-channel deck and
     /// its own language is captured from the presentation
@@ -1714,131 +1539,24 @@ impl App {
         }
     }
 
-    /// Apply (or, with None, clear) the top deck's whole-deck
-    /// language switch (lang-switch line C): the pages are
-    /// rebuilt per the lang-resolve outcome — a bound entry
-    /// lands on its counterpart's home version, a kept entry
-    /// stays verbatim — always over the ORIGINAL sequence
-    /// (lang_src / lang_spans address the pre-switch pages,
-    /// so switching between two foreign languages resolves
-    /// from the same source). Nothing is written: the item,
-    /// its pins and the store are untouched, and clearing
-    /// restores pages_orig exactly.
+    /// Apply (or, with None, clear) the top deck's
+    /// whole-deck language switch: canonical decks re-read
+    /// the anchored index's presentation at the target
+    /// language through the canonical channel
+    /// (`deck_lang_switch_canon`). Legacy decks have no
+    /// switch: their application rode the lang-resolve
+    /// chain, retired with line R8 — the call simply does
+    /// not land, the posture the legacy probe outcome
+    /// (lang_avail None) already renders at the seat.
     pub(super) fn deck_lang_switch(&mut self, target: Option<String>) {
-        let deck_id = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => s(&d.item, "id"),
-            _ => return,
-        };
-        // Canonical decks (line SR1-e): the switch re-reads
-        // the anchored index's presentation at the target
-        // language through the canonical channel; the
-        // legacy application below (lang-resolve
-        // counterparts over the deck's pages) never runs
-        // for them.
         let is_canon = match self.showroom.stack.top() {
             SrFrame::Deck(d) => showroom_is_canon(&d.item),
             _ => false,
         };
         if is_canon {
             self.deck_lang_switch_canon(target);
-            return;
-        }
-        // Published-face mode (user model 2026-12-04
-        // 01:01/01:04): a LIVE showroom item is a
-        // publication — its switch re-presents the publish
-        // set through the target language's own line
-        // (anchor number, else closest, else the
-        // priority-first language as a marked substitute).
-        // A local row that is not live (a submission still
-        // in review, a rejected one) is a working object
-        // and keeps the standing working resolution with
-        // its binding-driven counterparts, untouched. The
-        // priority language is the global list's first
-        // code — the same list the toolbar's pick promotes
-        // into — read fresh at every switch.
-        let (published, priority_lang) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => (
-                s(&d.item, "state") == "live",
-                self.lang_priority_codes()
-                    .into_iter()
-                    .next()
-                    .unwrap_or_default(),
-            ),
-            _ => (false, String::new()),
-        };
-        // An open notes view over this deck is NOT retired
-        // by the switch (view projection, user ruling
-        // 2026-12-04: views follow their host — the designed
-        // close-on-switch is abolished). The notes slot
-        // re-derives its pages from this frame on its next
-        // body frame; an in-flight note edit reconciles by
-        // page identity there (commits first when its page
-        // leaves the switched sequence, the refresh's
-        // discipline), so nothing it wrote is lost.
-        let Some(target) = target else {
-            if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                // Async P3: switching back voids any
-                // application still in flight for this deck.
-                d.lang_apply_seq += 1;
-                d.lang_apply_flight = None;
-                if let Some(orig) = d.pages_orig.take() {
-                    d.pages = orig;
-                }
-                d.view_lang = None;
-                d.lang_kept = Vec::new();
-                d.lang_scattered = Vec::new();
-                d.lang_unavail = Vec::new();
-                d.lang_scripts = std::collections::HashMap::new();
-                d.lang_titles = Vec::new();
-                d.reorder = None;
-                d.page_press = None;
-                d.page_drag = None;
-                if let Some(sel) = d.selected_page {
-                    d.selected_page = Some(sel.min(d.pages.len().saturating_sub(1)));
-                }
-            }
-            self.say("已切回原文");
-            return;
-        };
-        let items = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => d.lang_src.clone(),
-            _ => return,
-        };
-        let Some(items) = items else { return };
-        // Async P3: the resolve + the bound segments' home
-        // unit GETs run as ONE TM pipeline; the pages rebuild
-        // atomically when it lands, in
-        // `on_lang_apply_deck_landed`. The submission bumps
-        // the deck's apply sequence and parks the flight
-        // token on the deck state; a superseded landing
-        // (another switch, a switch back) recognizes itself
-        // by the token and never lands (DESIGN §5.2).
-        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-            d.lang_apply_seq += 1;
-        }
-        match self.remote_submit_chain(
-            RemoteKind::LangApplyDeck,
-            &deck_id,
-            CallReq::LangApply {
-                target: target.clone(),
-                items: Value::Array(items),
-                published,
-                priority_lang,
-            },
-        ) {
-            SubmitResult::Flight(token) => {
-                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-                    if s(&d.item, "id") == deck_id {
-                        d.lang_apply_flight = Some((token, target));
-                    }
-                }
-            }
-            SubmitResult::Refused(e) | SubmitResult::Gated(e) => {
-                self.msg = format!("语言切换失败：{}", e.into_string());
-            }
         }
     }
-
     /// Apply (or, with None, clear) a canonical deck's
     /// language switch (line SR1-e): the frame's
     /// `canon_entries` are replaced by the anchored
@@ -1904,219 +1622,6 @@ impl App {
         }
     }
 
-    /// The deck language-switch application's landing
-    /// (async P3): the synchronous seat's post-resolve
-    /// rebuild, verbatim — the pages, titles and marks are
-    /// rebuilt over the deck's standing spans and applied in
-    /// one write, exactly as the blocking chain applied them
-    /// after its last GET.
-    pub(super) fn on_lang_apply_deck_landed(&mut self, ev: RemoteEvent) {
-        let target = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => match &d.lang_apply_flight {
-                Some((token, target)) if *token == ev.token => target.clone(),
-                _ => return,
-            },
-            _ => return,
-        };
-        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-            if s(&d.item, "id") != ev.res_key {
-                return;
-            }
-            d.lang_apply_flight = None;
-        }
-        let (out, units) = match ev.outcome {
-            Ok(report) => (
-                report.get("resolve").cloned().unwrap_or(Value::Null),
-                report.get("units").cloned().unwrap_or(Value::Null),
-            ),
-            Err(e) => {
-                self.msg = format!("语言切换失败：{}", e.into_string());
-                return;
-            }
-        };
-        let (item, items, spans, base) = match self.showroom.stack.top() {
-            SrFrame::Deck(d) => (
-                d.item.clone(),
-                d.lang_src.clone(),
-                d.lang_spans.clone(),
-                d.pages_orig.clone().unwrap_or_else(|| d.pages.clone()),
-            ),
-            _ => return,
-        };
-        let Some(items) = items else { return };
-        let results = out["entries"].as_array().cloned().unwrap_or_default();
-        if results.len() != spans.len() {
-            self.msg = "语言切换失败：解析结果不完整".into();
-            return;
-        }
-        // The counterpart versions' scripts and page titles —
-        // the note base and the captions the deck's views
-        // read — fetched per home unit through the unit
-        // detail the rest of the client reads. A home that
-        // cannot be fetched leaves its pages' notes empty
-        // rather than blocking the switch.
-        let mut wanted: Vec<String> = Vec::new();
-        let mut home_units: Vec<String> = Vec::new();
-        for res in &results {
-            if res["state"].as_str() == Some("bound") {
-                let hv = s(&res["home"], "version_id");
-                if !hv.is_empty() && !wanted.contains(&hv) {
-                    wanted.push(hv);
-                }
-                let hu = s(&res["home"], "unit_id");
-                if !hu.is_empty() && !home_units.contains(&hu) {
-                    home_units.push(hu);
-                }
-            }
-        }
-        let mut scripts: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        let mut home_titles: std::collections::HashMap<String, Vec<String>> =
-            std::collections::HashMap::new();
-        for uid in &home_units {
-            // The pipeline fetched each distinct bound home
-            // unit once; an absent entry is a failed GET,
-            // which the synchronous seat skipped the same way.
-            let Some(detail) = units.get(uid.as_str()) else {
-                continue;
-            };
-            for row in rendition_rows(detail) {
-                let versions = row
-                    .working
-                    .iter()
-                    .chain(row.latest.iter())
-                    .chain(row.versions.iter());
-                for v in versions {
-                    let vid = s(v, "id");
-                    if !wanted.contains(&vid) || scripts.contains_key(&vid) {
-                        continue;
-                    }
-                    let total = i(v, "page_count").max(0) as usize;
-                    let mut arr: Vec<String> = v["scripts"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .map(|x| x.as_str().unwrap_or_default().to_owned())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    arr.resize(total, String::new());
-                    scripts.insert(vid.clone(), arr);
-                    let mut titles: Vec<String> = (0..total)
-                        .map(|slot| {
-                            v["pages"]
-                                .get(slot)
-                                .map(|p| s(p, "title"))
-                                .unwrap_or_default()
-                        })
-                        .collect();
-                    titles.resize(total, String::new());
-                    home_titles.insert(vid, titles);
-                }
-            }
-        }
-        let orig_titles = showroom_page_titles(&item);
-        let mut new_pages: Vec<ShowroomPage> = Vec::with_capacity(base.len());
-        let mut new_titles: Vec<String> = Vec::with_capacity(base.len());
-        let mut kept: Vec<bool> = Vec::new();
-        let mut scattered: Vec<bool> = Vec::new();
-        let mut unavail: Vec<bool> = Vec::new();
-        for (idx, (start, len)) in spans.iter().enumerate() {
-            let seg = &base[*start..start + len];
-            let res = &results[idx];
-            let state = res["state"].as_str().unwrap_or_default();
-            if state == "bound" {
-                let hv = s(&res["home"], "version_id");
-                let hscripts = scripts.get(&hv);
-                let htitles = home_titles.get(&hv);
-                for (j, page) in seg.iter().enumerate() {
-                    let src_id = items[idx]["pages"][j].as_str().unwrap_or_default();
-                    let pair = res["pairs"]
-                        .as_array()
-                        .and_then(|ps| ps.iter().find(|p| s(p, "from_page_id") == src_id));
-                    let to_slot = pair.map(|p| i(p, "to_slot")).unwrap_or(-1);
-                    if hv.is_empty() || to_slot < 0 {
-                        // The contract gives a bound entry a
-                        // pair per page; a gap keeps the
-                        // original page rather than inventing
-                        // a landing.
-                        new_pages.push(page.clone());
-                        new_titles
-                            .push(orig_titles.get(start + j).cloned().unwrap_or_default());
-                    } else {
-                        let to_slot = to_slot as usize;
-                        new_pages.push(ShowroomPage {
-                            version_id: hv.clone(),
-                            slot: to_slot,
-                            note: hscripts
-                                .and_then(|a| a.get(to_slot))
-                                .cloned()
-                                .unwrap_or_default(),
-                        });
-                        new_titles.push(
-                            htitles
-                                .and_then(|a| a.get(to_slot))
-                                .cloned()
-                                .unwrap_or_default(),
-                        );
-                    }
-                }
-                // A bound entry whose landed version wears
-                // a language OTHER than the target is the
-                // published face's substitute presentation
-                // (user ruling 2026-12-04 01:09): the
-                // published resolution fell back to the
-                // priority-first language because the block
-                // holds no published version in the target
-                // language, and the substitute is marked
-                // 缺译 exactly like a kept entry — the pages
-                // still rebuild onto the landed version
-                // above, only the mark differs. Working-face
-                // bound results always wear the target
-                // language itself, so nothing changes there.
-                let landed_lang = s(&res["entry"], "lang");
-                kept.push(!landed_lang.is_empty() && landed_lang != target);
-                scattered.push(false);
-                unavail.push(false);
-            } else {
-                new_pages.extend(seg.iter().cloned());
-                for j in 0..*len {
-                    new_titles.push(orig_titles.get(start + j).cloned().unwrap_or_default());
-                }
-                // kept = the entry already wears the target
-                // language (no chip); missing stays in a
-                // foreign-to-target language and takes the
-                // 缺译 mark. unavailable never got as far as
-                // looking for a counterpart — its own version
-                // is not in this library — and splits out to
-                // the grey 不在本地库 mark instead (unified
-                // with the index side 2026-12-03).
-                kept.push(state != "kept" && state != "unavailable");
-                scattered.push(res["scattered"].as_bool().unwrap_or(false));
-                unavail.push(state == "unavailable");
-            }
-        }
-        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-            if d.pages_orig.is_none() {
-                d.pages_orig = Some(base);
-            }
-            d.pages = new_pages;
-            d.view_lang = Some(target.clone());
-            d.lang_kept = kept;
-            d.lang_scattered = scattered;
-            d.lang_unavail = unavail;
-            d.lang_scripts = scripts;
-            d.lang_titles = new_titles;
-            d.reorder = None;
-            d.page_press = None;
-            d.page_drag = None;
-            if let Some(sel) = d.selected_page {
-                d.selected_page = Some(sel.min(d.pages.len().saturating_sub(1)));
-            }
-        }
-        self.say(format!("已切换为{}视图（只读）", self.lang_list_name(&target)));
-    }
-
     /// The switched view's display pages as an explicit
     /// entry set (langswitch follow-up, user ruling
     /// 2026-12-03): what an export of the open deck must
@@ -2128,7 +1633,7 @@ impl App {
     /// all. None when the top frame is not a switched
     /// deck. The unit id rides each segment's SOURCE entry
     /// (lang_spans' alignment over the item's resolved
-    /// entries, deck_lang_src's skip of version-less rows
+    /// entries, the resolve-input assembly's skip of version-less rows
     /// mirrored) as the client's best knowledge — the
     /// export channel derives the owning unit from each
     /// version record, so a bound segment's home unit is
@@ -5152,22 +4657,6 @@ mod canon_presentation_tests {
         // The deck's own language is the first canonical
         // entry's landed language.
         assert_eq!(deck_own_lang(&item), "en");
-    }
-
-    #[test]
-    fn canon_items_build_no_legacy_resolve_items() {
-        let item = canon_item();
-        // The legacy switch's input builder reads
-        // resolved_entries only: a canon item yields no
-        // resolve items at all, so a fall-through to the
-        // legacy probe could only ever report an empty
-        // language set. The canon branch in
-        // probe_deck_lang (line SR1-e) is what gives the
-        // deck its real languages — this pins the
-        // structural fact the branch stands on.
-        let (items, spans) = deck_lang_src(&item, &[]).expect("empty pages reproduce");
-        assert!(items.is_empty());
-        assert!(spans.is_empty());
     }
 
     #[test]
