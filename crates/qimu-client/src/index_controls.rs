@@ -303,7 +303,17 @@ impl App {
         let deck_switched = deck_view_lang.is_some();
         let deck_own = if deck_detail {
             match self.showroom.stack.top() {
-                SrFrame::Deck(d) => deck_own_lang(&d.item),
+                // A canonical deck (line SR1-e) reports the
+                // own language its probe captured: a switch
+                // replaces the frame's canon_entries, so the
+                // item itself no longer names the language
+                // the way back returns to. Legacy decks
+                // never set `lang_own` and read their own
+                // language off the item as before.
+                SrFrame::Deck(d) => d
+                    .lang_own
+                    .clone()
+                    .unwrap_or_else(|| deck_own_lang(&d.item)),
                 _ => String::new(),
             }
         } else {
@@ -311,7 +321,7 @@ impl App {
         };
         let deck_cur_lang = deck_view_lang.clone().unwrap_or_else(|| deck_own.clone());
         let deck_src_ok = deck_detail
-            && matches!(self.showroom.stack.top(), SrFrame::Deck(d) if d.lang_src.is_some());
+            && matches!(self.showroom.stack.top(), SrFrame::Deck(d) if d.lang_src.is_some() || d.lang_canon);
         let deck_avail = if deck_detail {
             match self.showroom.stack.top() {
                 SrFrame::Deck(d) => d.lang_avail.clone(),

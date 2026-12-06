@@ -474,6 +474,35 @@ pub(super) struct DeckState {
     /// unanswered (the deck's pages are not in this library —
     /// an organization deck): the Swap slot renders disabled.
     pub(super) lang_avail: Option<Vec<String>>,
+    /// Canonical language switch (line SR1-e): this deck
+    /// is anchored on a canonical module index, so its
+    /// probe and its switch run the canonical channel —
+    /// the anchored index's presentation re-read through
+    /// the unified resolution chain
+    /// (`LocalStore::showroom_canon_entries_at`, core's
+    /// `read_showroom_canon_entries`, the #20.1.3 published
+    /// face's own read) — and never the legacy lang-resolve
+    /// chain. Set by the probe for every canon-anchored
+    /// deck, answered or not: an unanswered probe (the
+    /// index is not in this library) keeps `lang_avail`
+    /// None and the Swap seat renders its standing
+    /// not-in-this-library wording. `lang_src` stays None
+    /// for such decks — it names the LEGACY resolve inputs
+    /// and a canon deck has none.
+    pub(super) lang_canon: bool,
+    /// A canon deck's own language, captured by the probe
+    /// from the pre-switch presentation: once a switch
+    /// replaces the frame's `canon_entries`, the item no
+    /// longer reports it, but the toolbar's way-back row
+    /// still names it (the legacy deck reads its own
+    /// language off its never-rewritten resolved rows;
+    /// this is the canon deck's equivalent record).
+    pub(super) lang_own: Option<String>,
+    /// A canon deck's pre-switch `canon_entries`, kept
+    /// verbatim for the switch back — the canon twin of
+    /// `pages_orig`: clearing the switch restores exactly
+    /// what the open presented, never a re-resolution.
+    pub(super) canon_entries_orig: Option<Vec<Value>>,
     /// Preference auto-presentation (user ruling
     /// 2026-12-04): the open-time default has fired for
     /// this deck frame — the probe landing applies the
@@ -1294,6 +1323,9 @@ impl App {
                 lang_src: None,
                 lang_spans: Vec::new(),
                 lang_avail: None,
+                lang_canon: false,
+                lang_own: None,
+                canon_entries_orig: None,
                 lang_auto_pref: false,
                 pages_pending: false,
                 lang_probe_stash: None,
@@ -1364,6 +1396,9 @@ impl App {
             lang_src: None,
             lang_spans: Vec::new(),
             lang_avail: None,
+            lang_canon: false,
+            lang_own: None,
+            canon_entries_orig: None,
             lang_auto_pref: false,
             pages_pending: false,
             lang_probe_stash: None,
@@ -1571,6 +1606,16 @@ impl App {
             SrFrame::Deck(d) => (d.item.clone(), d.pages.clone()),
             _ => return,
         };
+        // Canonical decks (line SR1-e): the probe runs the
+        // canonical channel, never the lang-resolve
+        // harvest below — a canon item has no legacy
+        // resolved rows to build resolve items from, and
+        // the language spec retires that chain as a
+        // resolution basis.
+        if showroom_is_canon(&item) {
+            self.probe_deck_lang_canon(&item);
+            return;
+        }
         let Some((items, spans)) = deck_lang_src(&item, &pages) else {
             return;
         };
@@ -1612,6 +1657,63 @@ impl App {
         }
     }
 
+    /// The canonical deck's language probe (line SR1-e):
+    /// the frame is marked as a canonical-channel deck and
+    /// its own language is captured from the presentation
+    /// it opened with; the available languages come from
+    /// the local library's canonical read of the anchored
+    /// index (`LocalStore::showroom_canon_languages`) — no
+    /// lang-resolve harvest is submitted, in either
+    /// direction. A deck whose index this library does not
+    /// hold (an organization deck) keeps `lang_avail`
+    /// None: the Swap seat renders its standing
+    /// not-in-this-library wording, exactly the gate the
+    /// legacy probe applied to organization decks. The
+    /// read is local and synchronous, so the probe settles
+    /// here at open; the preference auto-presentation then
+    /// fires under the same once-per-open discipline as
+    /// the legacy probe's landing.
+    fn probe_deck_lang_canon(&mut self, item: &Value) {
+        let index_id = s(item, "canon_index_id");
+        let commit_id = s(item, "canon_commit_id");
+        let avail = self.local.as_ref().and_then(|local| {
+            local.showroom_canon_languages(
+                &index_id,
+                (!commit_id.is_empty()).then_some(commit_id.as_str()),
+            )
+        });
+        let own = deck_own_lang(item);
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            if s(&d.item, "id") == s(item, "id") {
+                d.lang_canon = true;
+                d.lang_own = Some(own.clone());
+                d.lang_avail = avail.clone();
+            }
+        }
+        // Preference auto-presentation (user ruling
+        // 2026-12-04), the legacy probe landing's rule
+        // verbatim: a freshly opened deck whose own
+        // language is not the priority head opens IN that
+        // language when the probe found it among the
+        // available languages — at most once per open (the
+        // flag rides the frame; this probe settles once).
+        let pref = self.lang_priority_codes().into_iter().next();
+        let mut pref_pick: Option<String> = None;
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            if s(&d.item, "id") == s(item, "id") && !d.lang_auto_pref {
+                d.lang_auto_pref = true;
+                if let (Some(p), Some(avail)) = (&pref, &avail) {
+                    if *p != own && avail.iter().any(|c| c == p) {
+                        pref_pick = Some(p.clone());
+                    }
+                }
+            }
+        }
+        if let Some(p) = pref_pick {
+            self.deck_lang_switch(Some(p));
+        }
+    }
+
     /// Apply (or, with None, clear) the top deck's whole-deck
     /// language switch (lang-switch line C): the pages are
     /// rebuilt per the lang-resolve outcome — a bound entry
@@ -1627,6 +1729,20 @@ impl App {
             SrFrame::Deck(d) => s(&d.item, "id"),
             _ => return,
         };
+        // Canonical decks (line SR1-e): the switch re-reads
+        // the anchored index's presentation at the target
+        // language through the canonical channel; the
+        // legacy application below (lang-resolve
+        // counterparts over the deck's pages) never runs
+        // for them.
+        let is_canon = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => showroom_is_canon(&d.item),
+            _ => false,
+        };
+        if is_canon {
+            self.deck_lang_switch_canon(target);
+            return;
+        }
         // Published-face mode (user model 2026-12-04
         // 01:01/01:04): a LIVE showroom item is a
         // publication — its switch re-presents the publish
@@ -1719,6 +1835,71 @@ impl App {
             }
             SubmitResult::Refused(e) | SubmitResult::Gated(e) => {
                 self.msg = format!("语言切换失败：{}", e.into_string());
+            }
+        }
+    }
+
+    /// Apply (or, with None, clear) a canonical deck's
+    /// language switch (line SR1-e): the frame's
+    /// `canon_entries` are replaced by the anchored
+    /// index's presentation re-read at the target language
+    /// through the unified resolution chain
+    /// (`LocalStore::showroom_canon_entries_at` — core's
+    /// `read_showroom_canon_entries`, the #20.1.3
+    /// published face's own read, so the switched deck
+    /// presents exactly what the published face presents
+    /// in that language). There is no published/working
+    /// split to reproduce: the canonical chain is the one
+    /// chain both faces share (ruling 2026-12-06 00:16).
+    /// A VIEW state only, like the legacy switch: nothing
+    /// is written, and clearing restores the pre-switch
+    /// entries verbatim from `canon_entries_orig`. A deck
+    /// whose index this library does not hold cannot
+    /// switch — its probe never answered, so the seat
+    /// never offers a pick; a stale call lands here and
+    /// gets the honest failure instead.
+    fn deck_lang_switch_canon(&mut self, target: Option<String>) {
+        let Some(target) = target else {
+            if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                if let Some(orig) = d.canon_entries_orig.take() {
+                    d.item["canon_entries"] = json!(orig);
+                }
+                d.view_lang = None;
+            }
+            self.say("已切回原文");
+            return;
+        };
+        let (index_id, commit_id) = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => (
+                s(&d.item, "canon_index_id"),
+                s(&d.item, "canon_commit_id"),
+            ),
+            _ => return,
+        };
+        let Some(local) = self.local.clone() else {
+            self.msg = "语言切换失败：本地库不可用".into();
+            return;
+        };
+        match local.showroom_canon_entries_at(
+            &index_id,
+            (!commit_id.is_empty()).then_some(commit_id.as_str()),
+            &target,
+        ) {
+            Some(entries) => {
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    if d.canon_entries_orig.is_none() {
+                        d.canon_entries_orig = Some(showroom_canon_entries(&d.item));
+                    }
+                    d.item["canon_entries"] = json!(entries);
+                    d.view_lang = Some(target.clone());
+                }
+                self.say(format!(
+                    "已切换为{}视图（只读）",
+                    self.lang_list_name(&target)
+                ));
+            }
+            None => {
+                self.msg = "语言切换失败：该演示的索引不在本地库".into();
             }
         }
     }
@@ -1959,6 +2140,20 @@ impl App {
             SrFrame::Deck(d) if d.view_lang.is_some() => d,
             _ => return None,
         };
+        // Canonical decks (line SR1-e): there is no
+        // switched page sequence to name — a canon deck's
+        // pages never stood in this frame (its presentation
+        // is the anchored index's resolved entries), and
+        // its export assembles through the canonical
+        // channel (line SR1-c) at the publish freeze's own
+        // landing, switched view or not. Returning the
+        // frame's (empty) page list here would export an
+        // empty deck under the switched seat, so the
+        // switched set declines and the caller takes the
+        // standing assembly.
+        if showroom_is_canon(&st.item) {
+            return None;
+        }
         let mut seg_units: Vec<String> = Vec::new();
         if let Some(entries) = st.item.get("resolved_entries").and_then(|r| r.as_array()) {
             for row in entries {
@@ -5104,6 +5299,22 @@ mod canon_presentation_tests {
         // The deck's own language is the first canonical
         // entry's landed language.
         assert_eq!(deck_own_lang(&item), "en");
+    }
+
+    #[test]
+    fn canon_items_build_no_legacy_resolve_items() {
+        let item = canon_item();
+        // The legacy switch's input builder reads
+        // resolved_entries only: a canon item yields no
+        // resolve items at all, so a fall-through to the
+        // legacy probe could only ever report an empty
+        // language set. The canon branch in
+        // probe_deck_lang (line SR1-e) is what gives the
+        // deck its real languages — this pins the
+        // structural fact the branch stands on.
+        let (items, spans) = deck_lang_src(&item, &[]).expect("empty pages reproduce");
+        assert!(items.is_empty());
+        assert!(spans.is_empty());
     }
 
     #[test]

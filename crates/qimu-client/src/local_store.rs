@@ -47,6 +47,26 @@ use crate::local_dispatch::{
 };
 use crate::tr;
 
+/// Whether a canonical entry policy is follow-latest: the
+/// client's mirror of core's `entry_policy_is_latest` (a
+/// bare `latest` or `{"mode":"latest"}`), read off the
+/// stored policy_json the pin board and the commit entries
+/// carry.
+fn canon_policy_is_latest(policy_json: &str) -> bool {
+    if policy_json.trim() == "latest" {
+        return true;
+    }
+    serde_json::from_str::<Value>(policy_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("mode")
+                .and_then(|mode| mode.as_str())
+                .map(|mode| mode.trim().eq_ignore_ascii_case("latest"))
+        })
+        .unwrap_or(false)
+}
+
 /// Serialize a record list into the `Vec<Value>` shape the UI consumes
 /// (the REST list endpoints serialize the same core records).
 pub(crate) fn values_of<T: serde::Serialize>(recs: Vec<T>) -> Vec<Value> {
@@ -418,6 +438,117 @@ impl LocalStore {
                 value
             })
             .collect()
+    }
+
+    /// The canonical presentation of one canon-anchored
+    /// showroom item at ONE requested language (line SR1-e):
+    /// core's `read_showroom_canon_entries` — the pin board
+    /// through the unified resolution chain, literally the
+    /// read the #20.1.3 published face serves — serialized
+    /// into the `canon_entries` shape the list payload
+    /// carries. This is the deck face's language-switch
+    /// channel for canonical items: a switch re-reads the
+    /// presentation at the target language here instead of
+    /// asking the legacy lang-resolve chain for counterpart
+    /// versions (the language spec retires that chain as a
+    /// resolution basis). `None` when this library does not
+    /// hold the index at all — the caller keeps the switch
+    /// disabled, the same honest gate the legacy probe
+    /// applied to organization decks.
+    pub fn showroom_canon_entries_at(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        lang: &str,
+    ) -> Option<Vec<Value>> {
+        let store = self.store.lock().unwrap();
+        if store.get_module_index(index_id).ok().flatten().is_none() {
+            return None;
+        }
+        let entries = store
+            .read_showroom_canon_entries(index_id, commit_id, Some(lang))
+            .ok()?;
+        Some(values_of(entries))
+    }
+
+    /// The languages a canon-anchored showroom item's
+    /// presentation can actually land in (line SR1-e): the
+    /// canonical counterpart of the legacy probe's
+    /// `available_langs` harvest. A follow-latest entry can
+    /// land in any language some active formal version of
+    /// its module carries; a fixed entry only in the
+    /// languages its pinned version itself carries (the
+    /// unified chain resolves a fixed entry within its
+    /// version's own groups). The union over the anchored
+    /// entry set — the pin board when one stands, else the
+    /// anchored commit's stored entries, mirroring the
+    /// presentation read's own preference — in discovery
+    /// order. `None` when this library does not hold the
+    /// index (the probe stays unanswered, as the legacy
+    /// probe's did for organization decks).
+    pub fn showroom_canon_languages(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let store = self.store.lock().unwrap();
+        if store.get_module_index(index_id).ok().flatten().is_none() {
+            return None;
+        }
+        // (stored version id, follow-latest?) per anchored
+        // entry position.
+        let mut slots: Vec<(String, bool)> = Vec::new();
+        if let Ok(Some(board)) = store.list_module_index_pins(index_id) {
+            for pin in &board.pins {
+                slots.push((pin.version_id.clone(), canon_policy_is_latest(&pin.policy_json)));
+            }
+        } else if let Some(cid) = commit_id {
+            if let Ok(entries) = store.read_module_index_entries(cid) {
+                for entry in &entries {
+                    slots.push((
+                        entry.version_id.clone(),
+                        canon_policy_is_latest(&entry.policy_json),
+                    ));
+                }
+            }
+        }
+        let mut langs: Vec<String> = Vec::new();
+        let mut push_lang = |raw: &str| {
+            let code = raw.trim().to_ascii_lowercase();
+            if !code.is_empty() && !langs.contains(&code) {
+                langs.push(code);
+            }
+        };
+        for (version_id, latest) in &slots {
+            if *latest {
+                let module_id = store
+                    .get_module_version(version_id)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.module_id);
+                let Some(module_id) = module_id else { continue };
+                let Ok(versions) = store.list_module_versions(&module_id) else {
+                    continue;
+                };
+                for version in versions.iter().filter(|v| {
+                    v.kind == qimu_core::module_model::VersionKind::Formal
+                        && v.trashed_ms.is_none()
+                }) {
+                    if let Ok(contents) = store.list_module_languages(&version.id) {
+                        for content in &contents {
+                            push_lang(&content.language);
+                        }
+                    }
+                }
+            } else if let Ok(Some(version)) = store.get_resolved_module_version(version_id) {
+                if let Ok(contents) = store.list_module_languages(&version.id) {
+                    for content in &contents {
+                        push_lang(&content.language);
+                    }
+                }
+            }
+        }
+        Some(langs)
     }
 
     /// Single-row locality probe: does THIS library's
@@ -2848,6 +2979,146 @@ mod tests {
                 Some(&json!({"title":"外","canon_index_id":"midx-missing"})),
             )
             .is_none());
+    }
+
+    /// Line SR1-e acceptance: the canonical language
+    /// channel the deck face's switch runs on. A two-
+    /// language module behind one latest entry and one
+    /// fixed entry: the available languages are the union
+    /// the entries can land in (the latest entry reaches
+    /// both languages, the fixed entry only its own
+    /// version's), and the per-language presentation is
+    /// core's unified-chain read itself — after the pin
+    /// board is frozen it is the #20.1.3 published face's
+    /// read, value for value. An index this library does
+    /// not hold answers None on both doors.
+    #[test]
+    fn canon_language_channel_reads_the_unified_chain() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let call = |method: &str, path: &str, body: Value| -> Value {
+            local
+                .dispatch(method, path, Some(&body))
+                .expect("route answered")
+                .expect("route ok")
+        };
+        let module = call(
+            "POST",
+            "/v1/modules",
+            json!({"name":"M","description":"","group_id":local.default_group_id,"folder_id":""}),
+        )["module"]
+            .clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let formalize_with_page = |lang: &str, hash: &str| -> String {
+            let draft = call(
+                "POST",
+                &format!("/v1/modules/{module_id}/versions"),
+                json!({"kind":"draft"}),
+            )["version"]
+                .clone();
+            let draft_id = draft["id"].as_str().unwrap().to_string();
+            call(
+                "POST",
+                &format!("/v1/module-versions/{draft_id}/pages"),
+                json!({"language":lang,"content_hash":hash,"title":"页","description":""}),
+            );
+            let formal = call(
+                "POST",
+                &format!("/v1/module-versions/{draft_id}/formalize"),
+                json!({"increment":"patch"}),
+            )["version"]
+                .clone();
+            formal["id"].as_str().unwrap().to_string()
+        };
+        let v_zh = formalize_with_page("zh", "h-zh");
+        let v_en = formalize_with_page("en", "h-en");
+        let index = call(
+            "POST",
+            "/v1/module-indexes",
+            json!({"name":"双语索引","group_id":local.default_group_id,"folder_id":""}),
+        )["index"]
+            .clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        let entry = |entry_id: &str, mode: &str| {
+            json!({
+                "version_id": v_zh,
+                "language": "zh",
+                "policy_json": format!("{{\"mode\":\"{mode}\"}}"),
+                "entry_json": serde_json::json!({
+                    "entry_id": entry_id,
+                    "module_id": module_id,
+                    "version_id": v_zh,
+                })
+                .to_string(),
+            })
+        };
+        let commit = call(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/main/commits"),
+            json!({"message":"c1","entries":[entry("e-latest", "latest"), entry("e-fixed", "fixed")]}),
+        )["commit"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Available languages: the latest entry reaches
+        // every formal version's languages, the fixed
+        // entry only its pinned version's — the union, in
+        // discovery order.
+        assert_eq!(
+            local.showroom_canon_languages(&index_id, Some(&commit)),
+            Some(vec!["zh".to_string(), "en".to_string()])
+        );
+
+        // The English presentation: the latest entry lands
+        // on the English version in English; the fixed
+        // entry stays on its pinned version and reports
+        // the language it actually lands in.
+        let at_en = local
+            .showroom_canon_entries_at(&index_id, Some(&commit), "en")
+            .expect("held index answers");
+        assert_eq!(at_en.len(), 2);
+        assert_eq!(at_en[0]["version_id"], v_en.as_str());
+        assert_eq!(at_en[0]["language"], "en");
+        assert_eq!(at_en[1]["version_id"], v_zh.as_str());
+        assert_eq!(at_en[1]["language"], "zh");
+        // The Chinese presentation lands both on the
+        // Chinese version.
+        let at_zh = local
+            .showroom_canon_entries_at(&index_id, Some(&commit), "zh")
+            .expect("held index answers");
+        assert!(at_zh
+            .iter()
+            .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
+
+        // Sameness with the published face: freeze the
+        // pin board, and the channel's read IS the pin
+        // board's resolved read, value for value — the
+        // same function SR1-a pinned the two faces to.
+        {
+            let mut store = local.store.lock().unwrap();
+            store
+                .set_module_index_pins(&index_id, &commit)
+                .expect("freeze the board");
+            let face = store
+                .read_module_index_pins_resolved_for_language(&index_id, Some("en"))
+                .expect("published face read");
+            assert_eq!(at_en, values_of(face));
+        }
+        // The pin-board path reports the same languages.
+        assert_eq!(
+            local.showroom_canon_languages(&index_id, Some(&commit)),
+            Some(vec!["zh".to_string(), "en".to_string()])
+        );
+
+        // An index this library does not hold: both
+        // doors answer None (the probe stays unanswered
+        // and the switch stays disabled).
+        assert_eq!(local.showroom_canon_languages("midx-missing", None), None);
+        assert_eq!(
+            local.showroom_canon_entries_at("midx-missing", None, "en"),
+            None
+        );
     }
 
     /// A stored-zip single-page package with the full part
