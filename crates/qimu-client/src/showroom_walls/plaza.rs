@@ -82,15 +82,11 @@ impl App {
         // No zone-name heading here: content areas never display
         // board/zone names (user ruling 2026-11-24); the sidebar
         // segmented control already says which zone this is.
-        if self.deep_source == Some(Page::Home) {
-            ui.horizontal(|ui| {
-                if text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0) {
-                    self.deep_source = None;
-                    self.page = Page::Home;
-                }
-            });
-            ui.add_space(4.0);
-        }
+        // No back link at the head: the home deep-jump's
+        // return is the bottom bar's back button, whose
+        // Showroom arm takes the jump's landing at the wall
+        // root (back convergence, user ruling 2026-12-06
+        // 17:50).
         if self.anon_active() && self.showroom.zone == "org" {
             ui.label(
                 egui::RichText::new(tr("匿名连接：仅显示公开内容，发布与审批需实名登录"))

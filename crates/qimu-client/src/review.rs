@@ -816,17 +816,12 @@ impl App {
             self.submission_detail_body(ui);
             return;
         }
-        // Cross-page deep jump (nav ruler 3): this stack was entered
-        // from the showroom review bar; at its root, offer the way
-        // back to the source frame.
-        if self.review.jump_source.is_some() {
-            ui.horizontal(|ui| {
-                if text_action(ui, "‹ 返回演示厅", palette_color(ACCENT_DEEP), 13.0) {
-                    self.page = self.review.jump_source.take().unwrap_or(Page::Showroom);
-                }
-            });
-            ui.add_space(6.0);
-        }
+        // Cross-page deep jump (nav ruler 3): this stack was
+        // entered from the showroom review bar. No back link
+        // at the root: the jump's return is the bottom bar's
+        // back button, whose Settings arm takes the jump's
+        // landing at the queue root (back convergence, user
+        // ruling 2026-12-06 17:50).
         let tab = match self.review.stack.top() {
             ReviewFrame::Queue(q) => q.tab,
             _ => 0,
@@ -1213,7 +1208,6 @@ impl App {
             ReviewFrame::Detail(d) => (d.deck.clone(), d.canon_rows.clone(), d.reject_open),
             _ => (None, None, false),
         };
-        let mut go_back = false;
         let mut approve = false;
         let mut open_reject = false;
         let mut cancel_reject = false;
@@ -1238,11 +1232,7 @@ impl App {
                 .as_ref()
                 .map(|it| s(it, "title"))
                 .unwrap_or_else(|| item_id.clone());
-            if let Some(d) = crumb_bar(ui, &[tr("审批队列"), &title]) {
-                if d == 0 {
-                    go_back = true;
-                }
-            }
+            crumb_bar(ui, &[tr("审批队列"), &title]);
             ui.add_space(10.0);
             let Some(it) = &item else {
                 ui.label(
@@ -1484,9 +1474,6 @@ impl App {
                 self.review_act(&item_id, "rejected", &note, ReviewAfter::PopDetail);
             }
         }
-        if go_back {
-            self.review.stack.pop();
-        }
     }
 
     /// F1: the submission-package preview (approval-queue detail
@@ -1547,7 +1534,6 @@ impl App {
             }
             _ => (None, String::new(), false),
         };
-        let mut go_back = false;
         let mut approve = false;
         let mut open_reject = false;
         let mut cancel_reject = false;
@@ -1581,11 +1567,7 @@ impl App {
                     t
                 }
             };
-            if let Some(d) = crumb_bar(ui, &[tr("审批队列"), &title]) {
-                if d == 0 {
-                    go_back = true;
-                }
-            }
+            crumb_bar(ui, &[tr("审批队列"), &title]);
             ui.add_space(10.0);
             if !load_error.is_empty() {
                 ui.label(
@@ -1920,9 +1902,6 @@ impl App {
                     ReviewAfter::PopSubmission,
                 );
             }
-        }
-        if go_back {
-            self.review.stack.pop();
         }
     }
 

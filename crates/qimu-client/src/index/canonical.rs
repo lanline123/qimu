@@ -922,7 +922,6 @@ enum CanonicalAction {
     },
     ClosePickers,
     OpenHistory(String),
-    CloseHistory,
     PublishPins(String),
     ClearPins,
     /// Push the index to the showroom through SR1-a's
@@ -1269,13 +1268,12 @@ impl App {
         // the original's whole-page drill in place of the
         // split columns this face opened with — no selection
         // shows the wall at full width, a selection shows
-        // only the workspace with the way back at its head.
-        // The selection field and every action keep their
-        // standing semantics (SelectIndex opens, create
-        // auto-opens, delete clears); only the layout fork
-        // moved, and the back seat spends through a flag
-        // below like the placeholder intents do.
-        let mut back_to_wall = false;
+        // only the workspace. The selection field and every
+        // action keep their standing semantics (SelectIndex
+        // opens, create auto-opens, delete clears); only the
+        // layout fork moved. The way back is the bottom bar's
+        // back button alone (back convergence, user ruling
+        // 2026-12-06 17:50).
         if selected_id.is_none() {
             ui.heading(format!("索引列表（{}）", listed));
             egui::ScrollArea::vertical()
@@ -1602,19 +1600,11 @@ impl App {
                 });
         }
         if let Some(index_id) = selected_id.clone() {
-            // The way back (line UG): the drill's return
-            // seat at the workspace's head, in the face's
-            // own back-link form (the history face's link).
-            // The click only raises the flag; the clearing
-            // spends after the render, mirroring the session
-            // state SelectIndex's landing clears — no new
-            // action, the standing field is the whole move.
-            ui.horizontal(|ui| {
-                if text_action(ui, "‹ 返回索引墙", palette_color(ACCENT_DEEP), 13.0) {
-                    back_to_wall = true;
-                }
-            });
-            ui.separator();
+            // No way back at the workspace's head: the drill's
+            // return is the bottom bar's back button, whose
+            // Index arm clears this selection with the same
+            // session clearing (back convergence, user ruling
+            // 2026-12-06 17:50).
             // Detail header (line DF4, gap G4): the open
             // index's name with its note following as small
             // text, and the four management actions — the
@@ -1688,21 +1678,6 @@ impl App {
             }
         }
 
-        // The back seat, spent now that the render is done:
-        // the selection clears and the session state takes
-        // the same clearing SelectIndex's landing applies,
-        // so the wall the drill returns to is the wall as
-        // it was left — no half-open history, pick or pins.
-        if back_to_wall {
-            self.index.canonical_selected_id = None;
-            self.page_ref.target.leave_workspace();
-            self.index.canonical_history = None;
-            self.index.canonical_pins_open = false;
-            self.index.canonical_pick_open = false;
-            self.index.canonical_create_open = false;
-            self.index.canonical_replace_for = None;
-            self.index.canonical_version_for = None;
-        }
 
         // The empty-folder placeholder's buttons, spent now
         // that the render is done. 新建索引 stands the face
@@ -2784,9 +2759,9 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            if text_action(ui, "‹ 返回历史列表", palette_color(ACCENT_DEEP), 13.0) {
-                actions.push(CanonicalAction::CloseHistory);
-            }
+            // No back link here: the fold back to the list
+            // is the bottom bar's back button (back
+            // convergence, user ruling 2026-12-06 17:50).
             if ui.button("发布此提交到钉板").clicked() {
                 actions.push(CanonicalAction::PublishPins(open.clone()));
             }
@@ -3604,9 +3579,6 @@ impl App {
                 }
                 CanonicalAction::OpenHistory(commit_id) => {
                     self.index.canonical_history = Some(commit_id);
-                }
-                CanonicalAction::CloseHistory => {
-                    self.index.canonical_history = Some(String::new());
                 }
                 CanonicalAction::PublishPins(commit_id) => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };

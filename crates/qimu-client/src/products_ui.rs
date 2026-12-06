@@ -1537,7 +1537,7 @@ impl App {
         // folder chips, the material delete / set-cover
         // actions, the add-material section and the
         // danger zone all stand down while a switched
-        // view stands; 打开 and 返回 stay live.
+        // view stands; 打开 stays live.
         let editable = self.pd_detail_editable(st) && st.view_lang.is_none();
         let pid = st.product_id.clone();
         let mut close = false;
@@ -1546,11 +1546,13 @@ impl App {
         // four detail pages' titles are the one std_title
         // form — 18px strong on the page's left line, no
         // framed bar): the name leads at the left edge in
-        // the component's own text shape, and the back
-        // button moves to the row's right cluster with the
-        // updated stamp, so the name carries no indent from
-        // either the bar or the button. The gap below is
-        // the B segment (standing item_spacing 5 + 15).
+        // the component's own text shape, and the right
+        // cluster carries only the updated stamp — no back
+        // button in the row: the fold back to the wall is
+        // the bottom bar's back button, whose Products arm
+        // pops this frame (back convergence, user ruling
+        // 2026-12-06 17:50). The gap below is the B
+        // segment (standing item_spacing 5 + 15).
         ui.horizontal(|ui| {
             ui.label(std_title_text(&s(&product, "name")));
             if s(&product, "origin") == "admin" {
@@ -1564,9 +1566,6 @@ impl App {
                             .size(11.5)
                             .color(palette_color(TEXT_WEAK)),
                     );
-                }
-                if btn_default(ui, tr("‹ 返回")).clicked() {
-                    close = true;
                 }
             });
         });

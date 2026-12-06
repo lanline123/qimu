@@ -476,7 +476,6 @@ impl App {
             .iter()
             .find(|t| s(t, "id") == trash_id)
             .cloned();
-        let mut go_back = false;
         let mut new_page: Option<usize> = None;
         let mut do_restore = false;
         let mut do_purge = false;
@@ -485,11 +484,7 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| {
             ui.add_space(10.0);
-            if let Some(d) = crumb_bar(ui, &[&title]) {
-                if d == 0 {
-                    go_back = true;
-                }
-            }
+            crumb_bar(ui, &[&title]);
             ui.add_space(10.0);
             ui.vertical_centered(|ui| {
                 self.thumb_ui(ui, &version_id, page, 820.0);
@@ -571,9 +566,6 @@ impl App {
                 danger: true,
                 action: ConfirmAction::PurgeTrash(trash_id.clone()),
             }));
-        }
-        if go_back {
-            self.trash.stack.pop();
         }
     }
 }

@@ -715,10 +715,13 @@ pub(super) fn q_seg_pills(ui: &mut egui::Ui, labels: &[&str], selected: usize) -
 }
 
 
-/// Breadcrumb bar: renders the whole stack; returns the depth of a
-/// clicked crumb (the top crumb is current and not clickable).
-pub(super) fn crumb_bar(ui: &mut egui::Ui, crumbs: &[&str]) -> Option<usize> {
-    let mut clicked = None;
+/// Breadcrumb bar: renders the whole stack as a location
+/// display — no crumb is clickable. The fold back to a
+/// crumb's level is the bottom bar's back button alone
+/// (back convergence, user ruling 2026-12-06 17:50); the
+/// bar only says where the face stands, the last crumb
+/// strong as the current level.
+pub(super) fn crumb_bar(ui: &mut egui::Ui, crumbs: &[&str]) {
     ui.horizontal(|ui| {
         for (idx, label) in crumbs.iter().enumerate() {
             if idx > 0 {
@@ -731,12 +734,15 @@ pub(super) fn crumb_bar(ui: &mut egui::Ui, crumbs: &[&str]) -> Option<usize> {
                         .color(palette_color(TEXT_MAIN))
                         .strong(),
                 );
-            } else if text_action(ui, label, palette_color(ACCENT_DEEP), 12.5) {
-                clicked = Some(idx);
+            } else {
+                ui.label(
+                    egui::RichText::new(*label)
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
             }
         }
     });
-    clicked
 }
 impl App {
     /// Icon-only action button: an IconPark glyph (20px) inside a 30px

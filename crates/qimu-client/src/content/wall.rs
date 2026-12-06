@@ -408,18 +408,11 @@ impl App {
             .unwrap_or_default();
 
         ui.horizontal(|ui| {
-            // The home deep-jump's back link (the showroom
-            // plaza's pattern): shown only when this face was
-            // arrived at from Home.
-            if self.deep_source == Some(Page::Home)
-                && text_action(ui, "‹ 返回主页", palette_color(ACCENT_DEEP), 13.0)
-            {
-                self.deep_source = None;
-                self.page = Page::Home;
-            }
-            if self.deep_source == Some(Page::Home) {
-                ui.add_space(12.0);
-            }
+            // No back link at the head: the home deep-jump's
+            // return is the bottom bar's back button, whose
+            // Content arm takes the jump's landing at the
+            // wall root (back convergence, user ruling
+            // 2026-12-06 17:50).
             ui.heading("模块");
             ui.label(format!("（{}）", modules.len()));
         });

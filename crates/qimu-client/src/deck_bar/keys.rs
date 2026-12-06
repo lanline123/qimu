@@ -93,7 +93,16 @@ impl App {
                     Some("关闭当前整页视图")
                 }
                 SrFrame::Deck(_) => Some("关闭条目详情"),
-                SrFrame::Wall => None,
+                SrFrame::Wall => {
+                    // The home deep-jump's return, as on the
+                    // content wall (the back convergence,
+                    // user ruling 2026-12-06 17:50).
+                    if self.deep_source == Some(Page::Home) {
+                        Some("返回主页")
+                    } else {
+                        None
+                    }
+                }
             },
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(_) => Some(if self.content_light_open() {
@@ -114,9 +123,46 @@ impl App {
                 } else {
                     "退回内容长卷"
                 }),
-                ContentFrame::Wall(_) => None,
+                ContentFrame::Wall(_) => {
+                    // The home deep-jump's return (the wall's
+                    // own ‹ 返回主页 link until the back
+                    // convergence, user ruling 2026-12-06
+                    // 17:50): at the wall root with the jump
+                    // marker standing, the bar's back takes
+                    // the jump's landing home. The cache
+                    // face replaces the wall in its frame —
+                    // the link never stood there, and its
+                    // exit stays the sidebar toggle.
+                    if self.deep_source == Some(Page::Home) && !self.content.cache_open {
+                        Some("返回主页")
+                    } else {
+                        None
+                    }
+                }
             },
-            Page::Index => None,
+            Page::Index => {
+                // The canonical face's own ladder (the back
+                // convergence, user ruling 2026-12-06 17:50 —
+                // the face's two back links, ‹ 返回历史列表
+                // and ‹ 返回索引墙, retired into this one
+                // button): a history detail folds to its
+                // list first, an open index folds to the
+                // wall, and the wall itself takes the home
+                // deep-jump's return when its marker stands,
+                // as on the other two walls.
+                if matches!(
+                    self.index.canonical_history.as_deref(),
+                    Some(h) if !h.is_empty()
+                ) {
+                    Some("返回历史列表")
+                } else if self.index.canonical_selected_id.is_some() {
+                    Some("返回索引墙")
+                } else if self.deep_source == Some(Page::Home) {
+                    Some("返回主页")
+                } else {
+                    None
+                }
+            }
             Page::Trash => match self.trash.stack.top() {
                 TrashFrame::Preview(_) => Some("返回上一层"),
                 TrashFrame::List(_) => None,
@@ -129,6 +175,18 @@ impl App {
                     )
                 {
                     Some("返回上一层")
+                } else if self.settings_sections().get(self.settings.section).copied()
+                    == Some("审批队列")
+                    && self.review.jump_source.is_some()
+                {
+                    // The cross-page deep jump's return (the
+                    // queue root's own ‹ 返回演示厅 link
+                    // until the back convergence, user
+                    // ruling 2026-12-06 17:50): the queue
+                    // was entered from the showroom review
+                    // bar, and at its root the bar's back
+                    // takes the jump's landing.
+                    Some("返回演示厅")
                 } else {
                     None
                 }
@@ -209,6 +267,15 @@ impl App {
                     } else {
                         self.back_from_showroom_detail();
                     }
+                } else if self.deep_source == Some(Page::Home) {
+                    // The wall root with the home deep-jump
+                    // marker standing: the jump's return
+                    // (the wall's own ‹ 返回主页 link until
+                    // the back convergence, user ruling
+                    // 2026-12-06 17:50) — the link's landing
+                    // verbatim, marker cleared, page home.
+                    self.deep_source = None;
+                    self.page = Page::Home;
                 } else {
                     // The wall: a first-level page — the
                     // chain stops here.
@@ -247,6 +314,17 @@ impl App {
                     // real-machine report: the full sweep goes,
                     // the dirty-set consumption stays.
                     st.closed = true;
+                } else if self.deep_source == Some(Page::Home) && !self.content.cache_open {
+                    // The wall root with the home deep-jump
+                    // marker standing: the jump's return
+                    // (the wall's own ‹ 返回主页 link until
+                    // the back convergence, user ruling
+                    // 2026-12-06 17:50) — the link's landing
+                    // verbatim, marker cleared, page home.
+                    // The cache face in this frame is gated
+                    // out, as in the label above.
+                    self.deep_source = None;
+                    self.page = Page::Home;
                 } else {
                     // The wall: a first-level page — the
                     // chain stops here.
@@ -285,6 +363,36 @@ impl App {
                     // back closes the slot with its close-out,
                     // one level, before the frame itself moves.
                     self.close_normal_slot();
+                } else if matches!(
+                    self.index.canonical_history.as_deref(),
+                    Some(h) if !h.is_empty()
+                ) {
+                    // A history detail folds to its list —
+                    // the landing its own ‹ 返回历史列表
+                    // link spent until the back convergence
+                    // (user ruling 2026-12-06 17:50).
+                    self.index.canonical_history = Some(String::new());
+                } else if self.index.canonical_selected_id.is_some() {
+                    // The whole-page drill folds to the wall:
+                    // the selection clears with the same
+                    // session clearing SelectIndex's landing
+                    // applies (line UG's back seat, converged
+                    // into this button by the same ruling) —
+                    // no half-open history, pick or pins.
+                    self.index.canonical_selected_id = None;
+                    self.page_ref.target.leave_workspace();
+                    self.index.canonical_history = None;
+                    self.index.canonical_pins_open = false;
+                    self.index.canonical_pick_open = false;
+                    self.index.canonical_create_open = false;
+                    self.index.canonical_replace_for = None;
+                    self.index.canonical_version_for = None;
+                } else if self.deep_source == Some(Page::Home) {
+                    // The wall root with the home deep-jump
+                    // marker standing: the jump's return, as
+                    // on the other two walls.
+                    self.deep_source = None;
+                    self.page = Page::Home;
                 }
             }
             Page::Trash => {
@@ -303,6 +411,16 @@ impl App {
                     )
                 {
                     self.review.stack.pop();
+                } else if self.settings_sections().get(self.settings.section).copied()
+                    == Some("审批队列")
+                    && self.review.jump_source.is_some()
+                {
+                    // The queue root with the cross-page jump
+                    // marker standing: the jump's return —
+                    // the landing its own ‹ 返回演示厅 link
+                    // spent until the back convergence (user
+                    // ruling 2026-12-06 17:50).
+                    self.page = self.review.jump_source.take().unwrap_or(Page::Showroom);
                 } else {
                     // The settings page itself: a first-level
                     // page — the chain stops here.
