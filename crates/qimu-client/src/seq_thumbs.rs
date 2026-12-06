@@ -253,6 +253,7 @@ impl App {
         name: &str,
     ) {
         if let Some(st) = self.build_index_thumbs(index_id, branch, name) {
+            self.close_group_a_siblings(st.home);
             self.view_slots.thumbnails = Some(st);
         }
     }
@@ -292,6 +293,7 @@ impl App {
     /// unified bar opener's legacy arms still call.
     pub(super) fn open_pages_thumbs(&mut self, title: &str, pages: &[ShowroomPage]) {
         let st = self.build_pages_thumbs(title, pages);
+        self.close_group_a_siblings(st.home);
         self.view_slots.thumbnails = Some(st);
     }
 
@@ -353,6 +355,7 @@ impl App {
         from: usize,
     ) {
         let st = self.build_unit_thumbs(unit_id, title, version, single_page, from);
+        self.close_group_a_siblings(st.home);
         self.view_slots.thumbnails = Some(st);
     }
 

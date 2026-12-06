@@ -309,6 +309,20 @@ impl App {
                 } else if self.close_notes_view() {
                     // The notes view (#212) over the wall
                     // folds back to the wall it covered.
+                } else if self.normal_here() {
+                    // The normal view (#216) over this page
+                    // — a Pages target homed here (the #31
+                    // canonical seat, a wall sequence): back
+                    // closes the slot with its close-out, one
+                    // level, before the frame beneath moves —
+                    // the Showroom / Index arms' order. This
+                    // arm carried no normal close, so back
+                    // fell through to the frame pop below and
+                    // left the view standing over whatever
+                    // the pop revealed (line WN, user ruling
+                    // 2026-12-07: back from a view returns
+                    // to the page it was entered from).
+                    self.close_normal_slot();
                 } else if self.close_top_unit_deck_view() {
                     // A native deck view (缩略 / 备注) is open
                     // in the detail body: back folds it to the
@@ -1012,6 +1026,26 @@ impl App {
         // (B line — the content wall's rule above, carried to
         // the entry wall's pin).
         if let SrFrame::Deck(st) = self.showroom.stack.top() {
+            if st.page_press.is_some() || st.page_drag.is_some() {
+                return true;
+            }
+        }
+        // The view slots' own press / drag states (the
+        // normal view's rail drag, the notes view's row
+        // drag): each view body cancels them with this
+        // same press in the render pass (showroom_normal's
+        // and the present renderer's own Escape reads) —
+        // the deck frame's rule above, carried to the two
+        // slots. The back key runs before the workspace
+        // draws, so without the stand-down one press would
+        // close the whole view instead of cancelling the
+        // drag under it (line WN).
+        if let Some(st) = &self.view_slots.normal {
+            if st.page_press.is_some() || st.page_drag.is_some() {
+                return true;
+            }
+        }
+        if let Some(st) = &self.view_slots.notes {
             if st.page_press.is_some() || st.page_drag.is_some() {
                 return true;
             }

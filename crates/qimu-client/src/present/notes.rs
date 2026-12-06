@@ -537,6 +537,24 @@ impl App {
         {
             self.view_slots.thumbnails = None;
         }
+        // The normal slot on the same home folds away too
+        // (group-A exclusivity — the mirror of
+        // install_normal_slot dropping this slot): only
+        // the showroom door closed it ahead of the build,
+        // because its fold-back has to land before the
+        // notes read the deck; the index / sequence /
+        // canonical doors land here with a normal view
+        // still open underneath, and back from the notes
+        // would peel to it instead of the entering page
+        // (line WN, user ruling 2026-12-07).
+        if self
+            .view_slots
+            .normal
+            .as_ref()
+            .is_some_and(|n| n.home == st.home)
+        {
+            self.close_normal_slot();
+        }
         let mut st = st;
         self.restore_notes_recovery(&mut st);
         self.view_slots.notes = Some(st);

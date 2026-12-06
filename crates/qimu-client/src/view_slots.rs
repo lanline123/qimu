@@ -411,6 +411,40 @@ impl App {
         }
     }
 
+    /// Close the group-A sibling slots homed on `home`
+    /// (the notes and normal views), each by its standing
+    /// close discipline — the exclusivity
+    /// install_normal_slot already enforces for its own
+    /// installs (user ruling 2026-12-01 14:12: 缩略 /
+    /// 备注 / 普通 are mutually exclusive peers). A view
+    /// switch must leave exactly one group-A view standing
+    /// on a page: a sibling left open underneath
+    /// resurfaces when the covering view folds, so back
+    /// from the switched-to view would land on the
+    /// previous view instead of the page both were
+    /// entered from (line WN, user ruling 2026-12-07:
+    /// back from any of the three views returns to the
+    /// one entering page). Slots homed on other pages are
+    /// not this page's to close and stay alive.
+    pub(super) fn close_group_a_siblings(&mut self, home: Page) {
+        if self
+            .view_slots
+            .notes
+            .as_ref()
+            .is_some_and(|n| n.home == home)
+        {
+            self.drop_notes_slot();
+        }
+        if self
+            .view_slots
+            .normal
+            .as_ref()
+            .is_some_and(|n| n.home == home)
+        {
+            self.close_normal_slot();
+        }
+    }
+
     /// Open the thumbnails view (100) for a bar target —
     /// the phase-1 slot path. Sequence targets (Index /
     /// Pages / Unit) build their payload to completion
@@ -475,11 +509,13 @@ impl App {
                 ..
             } => {
                 if let Some(st) = self.build_index_thumbs(index_id, branch, name) {
+                    self.close_group_a_siblings(st.home);
                     self.view_slots.thumbnails = Some(st);
                 }
             }
             BarViewTarget::Pages { title, pages } => {
                 let st = self.build_pages_thumbs(title, pages);
+                self.close_group_a_siblings(st.home);
                 self.view_slots.thumbnails = Some(st);
             }
             BarViewTarget::Unit {
@@ -490,6 +526,7 @@ impl App {
                 single_page,
             } => {
                 let st = self.build_unit_thumbs(unit_id, title, version, *single_page, *from);
+                self.close_group_a_siblings(st.home);
                 self.view_slots.thumbnails = Some(st);
             }
         }
