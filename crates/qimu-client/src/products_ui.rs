@@ -1488,14 +1488,27 @@ impl App {
     }
 
     /// Resolve one product's cover at the current
-    /// preference through the standing cover machinery
-    /// (the local store's single-item working
-    /// resolution, the index wall's own): bound lands
-    /// on the counterpart's home version, kept stands,
-    /// missing stands marked fallen-back. A cover the
-    /// machinery cannot answer (not in this library)
-    /// stands raw and unmarked — the index wall's
-    /// payload fallback posture.
+    /// preference through the canonical thumbnail
+    /// channel (line UA; VG item 25): a product's
+    /// cover_ref names a canonical module version — a
+    /// multi-language bundle whose id never moves with
+    /// language — so the id itself stands as the cover,
+    /// and the channel's resolution half
+    /// (`LocalStore::module_version_page` at the
+    /// preference: the unified chain, the base order
+    /// walked on a miss) answers the language the cover
+    /// page actually lands in. A landing outside the
+    /// preference is the fell-back presentation the
+    /// card's 缺译 tag rides (the one mark both
+    /// fallback kinds share, ruling 2026-12-06 00:19).
+    /// A cover the channel cannot answer (not a
+    /// canonical module version in this library) stands
+    /// raw and unmarked — the payload fallback posture.
+    /// (The cover once resolved through the legacy
+    /// lang-resolve counterpart machinery,
+    /// `index_cover_at_lang`; the language spec retires
+    /// that chain as a resolution basis, and this face
+    /// no longer rides it.)
     fn pd_cover_resolve(&self, p: &Value) -> IndexCover {
         let cover_ref = s(p, "cover_ref");
         if cover_ref.is_empty() {
@@ -1508,16 +1521,19 @@ impl App {
                 fell_back: false,
             };
         }
-        match self
+        if let Some((_, landed, _)) = self
             .local
             .as_ref()
-            .and_then(|l| l.index_cover_at_lang(&cover_ref, None, &pref, false))
+            .and_then(|l| l.module_version_page(&cover_ref, 0, Some(&pref)))
         {
-            Some((vid, fell_back)) => IndexCover { vid, fell_back },
-            None => IndexCover {
+            return IndexCover {
                 vid: cover_ref,
-                fell_back: false,
-            },
+                fell_back: !landed.is_empty() && lang_code_of(&landed) != pref,
+            };
+        }
+        IndexCover {
+            vid: cover_ref,
+            fell_back: false,
         }
     }
 
