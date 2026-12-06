@@ -2000,11 +2000,48 @@ Err(error) => {
         }
     }
 
+    /// A canonical product material's deck bytes (line
+    /// SR2-b): the LocalStore assembly from core's
+    /// canonical export snapshot when this library holds
+    /// the target, else the server's material export of
+    /// the same snapshot — one byte source
+    /// (canon_export_material) whichever seat assembles
+    /// it. The twin seat (produce.rs) carries the same
+    /// leg.
+    fn share_canonical_material_bytes(
+        &mut self,
+        product_id: &str,
+        material_id: &str,
+        ref_kind: &str,
+        ref_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(local) = &self.local {
+            match local.assemble_product_material_deck(ref_kind, ref_id) {
+                Some(Ok((bytes, _))) => return Ok(bytes),
+                Some(Err(e)) => {
+                    eprintln!("[qimu] 本地组装 canonical 材料失败，回退服务端导出：{e}");
+                }
+                None => {}
+            }
+        }
+        let v = self.call(
+            "POST",
+            &format!("/v1/products/{product_id}/materials/{material_id}/export"),
+            Some(json!({})),
+        )?;
+        let data = v
+            .get("data_base64")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
+        b64d(data)
+    }
+
     /// The bytes behind the link form (and the
     /// external-open doors) for a product subject: every PPT
     /// material of the product, in material order, acquired
     /// the way its own kind's link form acquires it (deck ->
-    /// share_link_bytes, index -> share_index_bytes), split
+    /// share_link_bytes, index -> share_index_bytes,
+    /// canonical -> share_canonical_material_bytes), split
     /// into single pages and assembled into one deck — the
     /// share_pages_bytes craft applied across materials. PDF
     /// and link materials do not enter the artifact (the link
@@ -2022,6 +2059,17 @@ Err(error) => {
             let bytes = match s(m, "ref_kind").as_str() {
                 "deck" => self.share_link_bytes(&s(m, "ref_id"))?,
                 "index" => self.share_index_bytes(&s(m, "ref_id"), "main")?,
+                // Canonical materials (line SR2-b): their
+                // pages enter the product deck from the
+                // canonical export snapshot — before this
+                // leg they were silently skipped and the
+                // product shared short.
+                "module_index" | "module_version" => self.share_canonical_material_bytes(
+                    product_id,
+                    &s(m, "id"),
+                    &s(m, "ref_kind"),
+                    &s(m, "ref_id"),
+                )?,
                 _ => continue,
             };
             let pkg = qimu_core::pptx::Package::load(&bytes)

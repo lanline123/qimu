@@ -31,6 +31,28 @@ pub struct ProductMaterialPage {
     pub page_id: String,
 }
 
+/// One canonical material's presentation facts at one
+/// requested language (line SR2-b): the cover version —
+/// the first page's version in the resolved sequence,
+/// the "解析首项" every upper face presents by — the
+/// language that first page actually landed in, whether
+/// EVERY page landed in the requested language (a false
+/// here is the fallback case the faces mark 缺译), the
+/// review mark standing on the cover version (the mark
+/// lives on the version alone; this face only borrows
+/// its display, user ruling 2026-12-04 22:38), and the
+/// languages the material can present at all (the set
+/// the product face's language probe unions in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductMaterialPresentation {
+    pub cover_version_id: String,
+    pub landed_language: String,
+    pub page_count: usize,
+    pub all_in_language: bool,
+    pub mark_source: Option<String>,
+    pub languages: Vec<String>,
+}
+
 impl Store {
     // ---------------- products (product module phase 1) ----------------
 
@@ -489,6 +511,180 @@ impl Store {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The resolved entries a canonical ppt material
+    /// presents and exports by (line SR2-b): exactly the
+    /// entries whose flattening `product_material_pages`
+    /// returns, in the same order — a module_index
+    /// material's are its index head's resolved entries;
+    /// a module_version material's are the one entry its
+    /// pinned version forms (the pinned id rides along
+    /// and the export materialization re-resolves it
+    /// through the same consumption / recycle-bin chain,
+    /// in the language the resolved version landed in).
+    /// None for the legacy forms, as with the page read.
+    pub fn product_material_canon_entries(
+        &self,
+        material: &ProductMaterialRec,
+        language: Option<&str>,
+    ) -> SResult<Option<Vec<crate::module_model::ModuleIndexEntry>>> {
+        match material.ref_kind.as_str() {
+            PRODUCT_REF_MODULE_INDEX => {
+                let Some(head) =
+                    self.get_module_index_branch_head(&material.ref_id, "main")?
+                else {
+                    return Ok(Some(Vec::new()));
+                };
+                let entries =
+                    self.read_module_index_entries_resolved_for_language(&head, language)?;
+                Ok(Some(entries))
+            }
+            PRODUCT_REF_MODULE_VERSION => {
+                let Some(version) = self.get_resolved_module_version(&material.ref_id)? else {
+                    return Ok(Some(Vec::new()));
+                };
+                let Some(content) = self.resolve_module_language_with_fallback(
+                    &version.id,
+                    language.unwrap_or(""),
+                    None,
+                )?
+                else {
+                    return Ok(Some(Vec::new()));
+                };
+                Ok(Some(vec![crate::module_model::ModuleIndexEntry {
+                    version_id: material.ref_id.clone(),
+                    language: content.language,
+                    policy_json: String::new(),
+                    entry_json: String::new(),
+                }]))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// The export material of a canonical ppt material
+    /// (line SR2-b): the very snapshot the canonical
+    /// showroom export assembles from — this line's
+    /// `canon_export_material` over the material's
+    /// resolved entries — so a product assembly and a
+    /// showroom export of the same content take their
+    /// page bytes from one source and cannot disagree.
+    /// None for the legacy forms: their bytes keep their
+    /// standing acquisition paths.
+    pub fn product_material_export(
+        &self,
+        material: &ProductMaterialRec,
+        language: Option<&str>,
+    ) -> SResult<
+        Option<(
+            Vec<crate::pptx::Package>,
+            Vec<crate::manifest::Binding>,
+            Vec<Vec<String>>,
+        )>,
+    > {
+        let Some(entries) = self.product_material_canon_entries(material, language)? else {
+            return Ok(None);
+        };
+        let materialized = self.canon_export_material(&entries)?;
+        Ok(Some(materialized))
+    }
+
+    /// One canonical material's presentation facts at
+    /// `language` (line SR2-b), built on the resolved
+    /// page sequence: the cover is the sequence's first
+    /// page and the review mark is that page's version's
+    /// own — read from the one mark table, never copied
+    /// onto the material or the product. None for the
+    /// legacy forms.
+    pub fn product_material_presentation(
+        &self,
+        material: &ProductMaterialRec,
+        language: Option<&str>,
+    ) -> SResult<Option<ProductMaterialPresentation>> {
+        let Some(pages) = self.product_material_pages(material, language)? else {
+            return Ok(None);
+        };
+        let requested = language
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty());
+        let cover = pages.first();
+        let mark_source = match cover {
+            Some(first) => self
+                .get_review_mark(&first.version_id)?
+                .map(|m| m.source),
+            None => None,
+        };
+        Ok(Some(ProductMaterialPresentation {
+            cover_version_id: cover.map(|p| p.version_id.clone()).unwrap_or_default(),
+            landed_language: cover.map(|p| p.language.clone()).unwrap_or_default(),
+            page_count: pages.len(),
+            all_in_language: requested.is_some()
+                && !pages.is_empty()
+                && pages
+                    .iter()
+                    .all(|p| p.language.eq_ignore_ascii_case(requested.as_deref().unwrap_or(""))),
+            mark_source,
+            languages: self.product_material_presentable_languages(material)?,
+        }))
+    }
+
+    /// The languages a canonical material can present
+    /// (the probe set of `ProductMaterialPresentation`):
+    /// a module_version material presents its resolved
+    /// version's own group languages; a module_index
+    /// material presents, per resolved entry, every
+    /// language its module holds an active formal
+    /// version in — a follow-latest entry lands per
+    /// language, and a fixed entry whose module holds
+    /// the language elsewhere still presents (by
+    /// fallback, wearing the 缺译 mark), so the set is
+    /// the module's, not the pinned version's alone.
+    fn product_material_presentable_languages(
+        &self,
+        material: &ProductMaterialRec,
+    ) -> SResult<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |out: &mut Vec<String>, raw: &str| {
+            let code = raw.trim().to_ascii_lowercase();
+            if !code.is_empty() && !out.contains(&code) {
+                out.push(code);
+            }
+        };
+        match material.ref_kind.as_str() {
+            PRODUCT_REF_MODULE_VERSION => {
+                if let Some(version) = self.get_resolved_module_version(&material.ref_id)? {
+                    for content in self.list_module_languages(&version.id)? {
+                        push(&mut out, &content.language);
+                    }
+                }
+            }
+            PRODUCT_REF_MODULE_INDEX => {
+                if let Some(head) =
+                    self.get_module_index_branch_head(&material.ref_id, "main")?
+                {
+                    let entries =
+                        self.read_module_index_entries_resolved_for_language(&head, None)?;
+                    for entry in &entries {
+                        let Some(version) = self.get_module_version(&entry.version_id)? else {
+                            continue;
+                        };
+                        for candidate in self.list_module_versions(&version.module_id)? {
+                            if candidate.kind != crate::module_model::VersionKind::Formal
+                                || candidate.trashed_ms.is_some()
+                            {
+                                continue;
+                            }
+                            for content in self.list_module_languages(&candidate.id)? {
+                                push(&mut out, &content.language);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
     }
 
     pub fn get_product_material(&self, id: &str) -> SResult<ProductMaterialRec> {

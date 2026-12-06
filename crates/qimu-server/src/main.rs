@@ -1229,6 +1229,14 @@ async fn main() {
             post(delete_product_material_h),
         )
         .route(
+            "/v1/products/:id/materials/:mid/presentation",
+            get(get_product_material_presentation_h),
+        )
+        .route(
+            "/v1/products/:id/materials/:mid/export",
+            post(export_product_material_h),
+        )
+        .route(
             "/v1/product-folders",
             get(list_product_folders_h).post(create_product_folder_h),
         )

@@ -1625,6 +1625,77 @@ impl LocalStore {
         Some(out)
     }
 
+    /// Assemble ONE canonical product material's deck from
+    /// this library (line SR2-b): the product share
+    /// family's material deck for the canonical ref forms
+    /// (module_index / module_version) — the resolved
+    /// entries' page packages out of core's
+    /// `product_material_export`, the very snapshot the
+    /// canonical showroom export assembles from, with the
+    /// entries' speaker scripts written back as notes.
+    /// An intermediate deck, like the seats' other
+    /// material decks: no manifest is embedded and no
+    /// personalization runs (the callers split it into
+    /// singles and re-assemble the product deck).
+    ///
+    /// `None` when the material's target is not in this
+    /// library at all — the caller keeps the server path.
+    /// `Some(Err)` is a local verdict on local data.
+    pub fn assemble_product_material_deck(
+        &self,
+        ref_kind: &str,
+        ref_id: &str,
+    ) -> Option<Result<(Vec<u8>, i64), String>> {
+        let store = self.store.lock().unwrap();
+        let held = match ref_kind {
+            "module_index" => {
+                matches!(store.get_module_index(ref_id), Ok(Some(_)))
+            }
+            "module_version" => {
+                matches!(store.get_module_version(ref_id), Ok(Some(_)))
+            }
+            _ => return None,
+        };
+        if !held {
+            return None;
+        }
+        let material = qimu_core::store::ProductMaterialRec {
+            id: String::new(),
+            product_id: String::new(),
+            kind: "ppt".to_string(),
+            title: String::new(),
+            ref_kind: ref_kind.to_string(),
+            ref_id: ref_id.to_string(),
+            path: String::new(),
+            url: String::new(),
+            sort: 0,
+            created_ms: 0,
+        };
+        let run = || -> Result<(Vec<u8>, i64), String> {
+            let (pkgs, _bindings, binding_scripts) =
+                store.product_material_export(&material, None)?.ok_or_else(|| {
+                    "该材料不是 canonical 引用".to_string()
+                })?;
+            if pkgs.is_empty() {
+                return Err(tr("没有可导出的页面").into());
+            }
+            let page_count = pkgs.len() as i64;
+            let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
+            let mut cursor = 0usize;
+            for scripts in &binding_scripts {
+                for script in scripts {
+                    if !script.is_empty() {
+                        qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
+                    }
+                    cursor += 1;
+                }
+            }
+            let bytes = assembled.to_bytes()?;
+            Ok((bytes, page_count))
+        };
+        Some(run())
+    }
+
     /// Assemble ONE content-block version's deck from this library
     /// (views unification, user ruling 2026-11-25): a version is a
     /// frozen page sequence — an index of one block — so opening it
@@ -3356,4 +3427,108 @@ mod tests {
             "the exported deck must carry the page's speaker notes"
         );
     }
+
+    #[test]
+    fn assemble_product_material_deck_builds_a_canonical_materials_deck() {
+        use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+        use qimu_core::semver::Increment;
+
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let (index_id, version_id) = {
+            let mut store = local.store.lock().unwrap();
+            let module = store.create_module_record("模块甲", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR2B-A1"),
+                    "fp-a1",
+                    "SR2B-A1",
+                    "",
+                    "讲稿甲一",
+                )
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR2B-A2"),
+                    "fp-a2",
+                    "SR2B-A2",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Patch)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("产品索引", "g1", "")
+                .unwrap();
+            let entry = ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"latest\"}".to_string(),
+                entry_json: serde_json::json!({
+                    "entry_id": "e-a",
+                    "module_id": module.id,
+                    "version_id": formal.id,
+                })
+                .to_string(),
+            };
+            store
+                .commit_module_index_entries(&index.id, "main", "tester", "c1", &[entry])
+                .unwrap();
+            (index.id, formal.id)
+        };
+
+        // The index form: both resolved pages, in order,
+        // with the first page's script written back.
+        let (bytes, page_count) = local
+            .assemble_product_material_deck("module_index", &index_id)
+            .expect("an index held by this library is local")
+            .unwrap();
+        assert_eq!(page_count, 2);
+        let deck = Package::load(&bytes).unwrap();
+        let slides = qimu_core::pptx::slides(&deck).unwrap();
+        assert_eq!(slides.len(), 2);
+        let texts: Vec<String> = slides
+            .iter()
+            .map(|slide| deck.get_text(&slide.part).unwrap())
+            .collect();
+        assert!(texts[0].contains("SR2B-A1"), "texts: {texts:?}");
+        assert!(texts[1].contains("SR2B-A2"), "texts: {texts:?}");
+        assert!(
+            deck.parts.iter().any(|(name, data)| {
+                name.contains("notesSlide") && String::from_utf8_lossy(data).contains("讲稿甲一")
+            }),
+            "the material deck must carry the page's speaker notes"
+        );
+
+        // The version form assembles the same pages.
+        let (bytes, page_count) = local
+            .assemble_product_material_deck("module_version", &version_id)
+            .expect("a version held by this library is local")
+            .unwrap();
+        assert_eq!(page_count, 2);
+        let deck = Package::load(&bytes).unwrap();
+        assert_eq!(qimu_core::pptx::slides(&deck).unwrap().len(), 2);
+
+        // Targets this library does not hold — and the
+        // legacy forms — are not this assembly's business.
+        assert!(local
+            .assemble_product_material_deck("module_index", "idx-missing")
+            .is_none());
+        assert!(local
+            .assemble_product_material_deck("module_version", "mv-missing")
+            .is_none());
+        assert!(local
+            .assemble_product_material_deck("deck", "deck-1")
+            .is_none());
+    }
+
 }

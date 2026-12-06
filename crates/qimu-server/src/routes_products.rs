@@ -105,6 +105,110 @@ pub(crate) async fn get_product_h(
     })))
 }
 
+/// One product material under the caller's access (the
+/// detail read's posture: someone else's product reads
+/// as not found).
+fn product_material_for_access(
+    store: &Store,
+    user: &UserRec,
+    product_id: &str,
+    material_id: &str,
+) -> Result<qimu_core::store::ProductMaterialRec, (StatusCode, Json<Value>)> {
+    let p = match store.get_product(product_id) {
+        Ok(p) => p,
+        Err(_) => return Err(not_found()),
+    };
+    if !store.product_access(user, &p).map_err(bad)? {
+        return Err(not_found());
+    }
+    match store.get_product_material(material_id) {
+        Ok(m) if m.product_id == product_id => Ok(m),
+        _ => Err(not_found()),
+    }
+}
+
+/// One canonical material's presentation facts at a
+/// language (line SR2-b) — the server twin of the local
+/// dispatch arm of the same path: the cover version its
+/// resolved sequence leads with, whether the whole
+/// sequence landed in the requested language, the
+/// review mark the cover version carries, and the
+/// languages the material can present. Legacy materials
+/// answer `canonical: false` and keep their standing
+/// presentation paths.
+pub(crate) async fn get_product_material_presentation_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let m = product_material_for_access(&store, &user, &id, &mid)?;
+    let language = query
+        .get("language")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    match store
+        .product_material_presentation(&m, language.as_deref())
+        .map_err(bad)?
+    {
+        Some(pres) => Ok(Json(json!({
+            "canonical": true,
+            "cover_vid": pres.cover_version_id,
+            "landed_language": pres.landed_language,
+            "page_count": pres.page_count,
+            "all_in_language": pres.all_in_language,
+            "mark": pres.mark_source,
+            "languages": pres.languages,
+        }))),
+        None => Ok(Json(json!({ "canonical": false }))),
+    }
+}
+
+/// The deck bytes of one canonical product material
+/// (line SR2-b): core's `product_material_export` — the
+/// canonical export snapshot itself — assembled with the
+/// entries' speaker scripts written back, the same
+/// intermediate deck the local assembly produces, so a
+/// product share takes the material's pages from one
+/// source whichever seat assembles them. Legacy
+/// materials keep their standing acquisition paths and
+/// are refused here.
+pub(crate) async fn export_product_material_h(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, mid)): Path<(String, String)>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let m = product_material_for_access(&store, &user, &id, &mid)?;
+    let Some((pkgs, _bindings, binding_scripts)) =
+        store.product_material_export(&m, None).map_err(bad)?
+    else {
+        return Err(bad("该材料不是 canonical 引用"));
+    };
+    if pkgs.is_empty() {
+        return Err(bad("没有可导出的页面"));
+    }
+    let page_count = pkgs.len();
+    let mut assembled = qimu_core::assemble::assemble(&pkgs).map_err(bad)?;
+    let mut cursor = 0usize;
+    for scripts in &binding_scripts {
+        for script in scripts {
+            if !script.is_empty() {
+                qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
+            }
+            cursor += 1;
+        }
+    }
+    let deck = assembled.to_bytes().map_err(bad)?;
+    Ok(Json(json!({
+        "data_base64": b64e(&deck),
+        "page_count": page_count,
+    })))
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ProductPatchReq {
     name: Option<String>,

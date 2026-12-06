@@ -1228,6 +1228,49 @@ async fn share_index_bytes_w(
     }
 }
 
+/// A canonical product material's deck bytes (line
+/// SR2-b): the LocalStore assembly from core's canonical
+/// export snapshot when this library holds the target,
+/// else the server's material export of the same
+/// snapshot — one byte source (canon_export_material)
+/// whichever seat assembles it. The twin seat
+/// (share_dialogs.rs) carries the same leg.
+async fn share_canonical_material_bytes(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    product_id: &str,
+    material_id: &str,
+    ref_kind: &str,
+    ref_id: &str,
+    knocked: &mut bool,
+) -> Result<Vec<u8>, String> {
+    if let Some(local) = &snap.local {
+        match local.assemble_product_material_deck(ref_kind, ref_id) {
+            Some(Ok((bytes, _))) => return Ok(bytes),
+            Some(Err(e)) => {
+                eprintln!("[qimu] 本地组装 canonical 材料失败，回退服务端导出：{e}");
+            }
+            None => {}
+        }
+    }
+    let v = client
+        .call(
+            &snap.server,
+            snap.token.as_deref(),
+            "POST",
+            &format!("/v1/products/{product_id}/materials/{material_id}/export"),
+            Some(json!({})),
+        )
+        .await
+        .map_err(|f| f.into_string())?;
+    *knocked = true;
+    let data = v
+        .get("data_base64")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
+    b64d(data)
+}
+
 /// The share family's acquisition, ported subject by
 /// subject (the sync acquirers' bodies, leg for leg).
 /// Returns the bytes and the subject's display title (the
@@ -1364,6 +1407,23 @@ async fn acquire_subject_unchecked(
                             snap,
                             &s(m, "ref_id"),
                             "main",
+                            knocked,
+                        )
+                        .await?
+                    }
+                    // Canonical materials (line SR2-b):
+                    // their pages enter the product deck
+                    // from the canonical export snapshot —
+                    // before this leg they were silently
+                    // skipped and the product shared short.
+                    "module_index" | "module_version" => {
+                        share_canonical_material_bytes(
+                            client,
+                            snap,
+                            product_id,
+                            &s(m, "id"),
+                            &s(m, "ref_kind"),
+                            &s(m, "ref_id"),
                             knocked,
                         )
                         .await?

@@ -3292,6 +3292,48 @@ impl LocalStore {
                         "local": true,
                     }))
                 }
+                // One canonical material's presentation facts
+                // at a language (line SR2-b): the cover
+                // version its resolved sequence leads with,
+                // whether the whole sequence landed in the
+                // requested language, the review mark the
+                // cover version carries, and the languages
+                // the material can present — the product
+                // face's standing read and language switch
+                // both consume this, so the face never rides
+                // the legacy lang-resolve for canonical
+                // materials. A product this library does not
+                // hold falls through to REST like the detail
+                // read above.
+                ("GET", ["v1", "products", id, "materials", mid, "presentation"]) => {
+                    let store = self.store.lock().unwrap();
+                    if store.get_product(id).is_err() {
+                        return Err(UNHANDLED.to_string());
+                    }
+                    let m = store
+                        .get_product_material(mid)
+                        .map_err(|_| NOT_FOUND.to_string())?;
+                    if m.product_id != *id {
+                        return Err(NOT_FOUND.to_string());
+                    }
+                    let language = q
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("language="))
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty());
+                    match store.product_material_presentation(&m, language.as_deref())? {
+                        Some(pres) => Ok(json!({
+                            "canonical": true,
+                            "cover_vid": pres.cover_version_id,
+                            "landed_language": pres.landed_language,
+                            "page_count": pres.page_count,
+                            "all_in_language": pres.all_in_language,
+                            "mark": pres.mark_source,
+                            "languages": pres.languages,
+                        })),
+                        None => Ok(json!({ "canonical": false })),
+                    }
+                }
                 ("PATCH", ["v1", "products", id]) => {
                     let store = self.store.lock().unwrap();
                     if store.get_product(id).is_err() {
