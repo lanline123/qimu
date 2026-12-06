@@ -209,148 +209,70 @@ impl App {
             }
         }
     }
-
-    pub(crate) fn trash_restore(&mut self, trash_id: &str) {
+    /// Restore one canonical trashed version from the bin
+    /// page: the standing module-version route — the same
+    /// one the #31 face's RestoreVersion arm rides. The
+    /// outcome carries the renumber verdict (rulings
+    /// 2026-12-05 23:47-23:48: the original number if it is
+    /// still free, else the standing generation rule
+    /// produces a new one) and the user is told when a
+    /// renumber happened — the wording mirrors that arm's.
+    pub(crate) fn trash_canon_restore(&mut self, row: &CanonTrashRow) {
         match self.call_work(
             "POST",
-            &format!("/v1/trash/{trash_id}/restore"),
-            Some(json!({})),
+            &format!("/v1/module-versions/{}/restore", row.version_id),
+            None,
         ) {
-            Ok(_) => {
-                self.msg = "已恢复".into();
-                self.trash.loaded = false;
-                // The restored object re-enters exactly one
-                // list (delete-freeze round 2's kind precision,
-                // phase-1 §3.1 point 19's event form): the row's
-                // kind is known from the loaded trash items —
-                // unknown kinds conservatively mark both working
-                // lists.
-                let kind = self
-                    .trash
-                    .items
-                    .iter()
-                    .find(|t| s(t, "id") == trash_id)
-                    .map(|t| s(t, "kind"))
-                    .unwrap_or_default();
-                match kind.as_str() {
-                    "unit" => self.changed(Change::Units),
-                    "index" => self.changed(Change::Indexes),
-                    "showroom" => self.changed(Change::ShowroomLive),
-                    _ => {
-                        self.changed(Change::Units);
-                        self.changed(Change::Indexes);
-                    }
+            Ok(resp) => {
+                let renumbered = resp
+                    .get("renumbered")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if renumbered {
+                    let original = resp
+                        .get("original_number")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let new_number = resp
+                        .get("version")
+                        .map(|v| s(v, "number"))
+                        .unwrap_or_default();
+                    self.msg = format!(
+                        "{} v{original} {} v{new_number}",
+                        tr("已恢复；原版本号"),
+                        tr("已被占用，自动改号为")
+                    );
+                } else {
+                    self.msg = tr("已从回收站恢复").to_string();
                 }
+                self.trash.loaded = false;
+                // The version is active stock again: the
+                // module walls re-read, and the bin marks
+                // itself (its page reloads on the marks when
+                // it is up, and on entry otherwise).
+                self.changed(Change::Units);
                 self.changed(Change::Trash);
             }
             Err(e) => self.msg = format!("恢复失败：{e}"),
         }
     }
 
-    /// The loaded title of one trash row, for failure
-    /// reports that name the rows they kept.
-    pub(crate) fn trash_row_title(&self, trash_id: &str) -> String {
-        self.trash
-            .items
-            .iter()
-            .find(|t| s(t, "id") == trash_id)
-            .map(|t| s(t, "title"))
-            .unwrap_or_default()
-    }
-
-    /// Classify one failed purge's error text for the
-    /// batch / empty-bin reports, which name reason
-    /// categories instead of raw errors (trash-delete
-    /// diagnosis 2026-12-03). The texts matched are the
-    /// stable verdicts of the layers below: core's
-    /// pin-guard wording, the server's permission body,
-    /// and the humanized transport sentence. A permission
-    /// refusal must never be bucketed as a connection
-    /// problem — that misreport is half of what made kept
-    /// rows look undeletable. Two more verdicts earn their
-    /// own buckets (purge-orphan diagnosis 2026-12-03): an
-    /// object that is already gone has a known cause and a
-    /// known remedy, and a busy database is a transient
-    /// lock wait the user can simply retry — neither
-    /// belongs in the unexplained "other" pile.
-    pub(crate) fn purge_fail_kind(error: &str) -> &'static str {
-        if error.contains("钉为正式版") {
-            "pinned"
-        } else if error.contains("没有权限") {
-            "permission"
-        } else if error.contains("服务器不可达") {
-            "connection"
-        } else if error.contains("不存在") {
-            "gone"
-        } else if error.contains("数据库忙") {
-            "busy"
-        } else {
-            "other"
-        }
-    }
-
-    /// The category counts of a set of failed purges,
-    /// rendered for the status line:
-    /// "2 项被演示钉版、1 项无权限" style.
-    pub(crate) fn purge_fail_summary(fails: &[(String, String)]) -> String {
-        let (mut pinned, mut permission, mut connection, mut gone, mut busy, mut other) =
-            (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        for (_, e) in fails {
-            match Self::purge_fail_kind(e) {
-                "pinned" => pinned += 1,
-                "permission" => permission += 1,
-                "connection" => connection += 1,
-                "gone" => gone += 1,
-                "busy" => busy += 1,
-                _ => other += 1,
-            }
-        }
-        let mut parts: Vec<String> = Vec::new();
-        if pinned > 0 {
-            parts.push(format!("{pinned} 项被演示钉版"));
-        }
-        if permission > 0 {
-            parts.push(format!("{permission} 项无权限"));
-        }
-        if connection > 0 {
-            parts.push(format!("{connection} 项连接失败"));
-        }
-        if gone > 0 {
-            parts.push(format!("{gone} 项对象已不存在"));
-        }
-        if busy > 0 {
-            parts.push(format!("{busy} 项数据库忙"));
-        }
-        if other > 0 {
-            parts.push(format!("{other} 项其他原因"));
-        }
-        parts.join("、")
-    }
-
-    pub(crate) fn trash_purge(&mut self, trash_id: &str) {
+    /// Purge one canonical trashed version for good: the
+    /// standing module-version purge route, the same one
+    /// the #31 face's PurgeVersion arm rides. A purge only
+    /// ever touches the bin itself — the version was
+    /// already absent from every wall — so no wall refresh
+    /// rides along (the delete-freeze caliber).
+    pub(crate) fn trash_canon_purge(&mut self, row: &CanonTrashRow) {
         match self.call_work(
             "POST",
-            &format!("/v1/trash/{trash_id}/purge"),
-            Some(json!({})),
+            &format!("/v1/module-versions/{}/purge", row.version_id),
+            None,
         ) {
             Ok(_) => {
                 self.msg = "已彻底删除".into();
                 self.trash.loaded = false;
-                // If the preview frame shows the purged item, leave it.
-                let showing = match self.trash.stack.top() {
-                    TrashFrame::Preview(p) => p.trash_id == trash_id,
-                    _ => false,
-                };
-                if showing {
-                    self.trash.stack.pop();
-                }
-                // Phase-1 (design §3.1 point 20): a purge only
-                // ever touches the bin itself — no wall refresh
-                // (the purged object was already absent from
-                // every list; delete-freeze round 2 deleted the
-                // old refresh_all here as pure cost). The Trash
-                // mark is the bin's bookkeeping; the page itself
-                // also re-reads via trash.loaded above.
                 self.changed(Change::Trash);
             }
             Err(e) => self.msg = format!("彻底删除失败：{e}"),

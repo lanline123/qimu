@@ -284,31 +284,10 @@ impl App {
                 self.open_share_fetch_dialog();
             }
         }
-        if page == Page::Trash {
-            // Aligned with the 本地缓存 sidebar action above (user
-            // ruling 2026-11-24): same accent-filled form, white
-            // label, radius 6, full-width 32px — not the neutral
-            // btn_default form. The empty-trash gate keeps its old
-            // semantics, just carried by add_enabled_ui instead of
-            // btn_default_enabled.
-            let button = egui::Button::new(
-                egui::RichText::new(tr("清空回收站")).color(egui::Color32::WHITE),
-            )
-            .fill(ACCENT)
-            .corner_radius(6);
-            let resp = ui
-                .add_enabled_ui(!self.trash.items.is_empty(), |ui| {
-                    ui.add_sized([ui.available_width(), 32.0], button)
-                })
-                .inner;
-            if resp.clicked() {
-                self.confirm_empty_trash();
-            }
-        }
         if page == Page::Messages {
             // 清除消息 (user ruling 2026-11-25): the same
-            // accent-filled sidebar action form as 清空回收站
-            // above; it opens the three-mode clear dialog
+            // accent-filled sidebar action form as the
+            // share-fetch action above; it opens the three-mode clear dialog
             // (App::msg_clear_window). Greyed when there is
             // nothing to clear, by the same add_enabled_ui gate.
             let button = egui::Button::new(

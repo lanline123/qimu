@@ -163,10 +163,7 @@ impl App {
                     None
                 }
             }
-            Page::Trash => match self.trash.stack.top() {
-                TrashFrame::Preview(_) => Some("返回上一层"),
-                TrashFrame::List(_) => None,
-            },
+            Page::Trash => None,
             Page::Settings => {
                 if self.settings_sections().get(self.settings.section).copied() == Some("审批队列")
                     && matches!(
@@ -396,12 +393,8 @@ impl App {
                 }
             }
             Page::Trash => {
-                if matches!(self.trash.stack.top(), TrashFrame::Preview(_)) {
-                    self.trash.stack.pop();
-                } else {
-                    // The list: a first-level page — the
-                    // chain stops here.
-                }
+                // The bin is a first-level page — the
+                // chain stops here.
             }
             Page::Settings => {
                 if self.settings_sections().get(self.settings.section).copied() == Some("审批队列")

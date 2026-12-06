@@ -312,9 +312,6 @@ impl App {
                 self.products.create_open = false;
                 self.products.stack.pop_to(0);
             }
-            Page::Trash => {
-                self.trash.stack.pop_to(0);
-            }
             _ => {}
         }
     }
@@ -752,18 +749,12 @@ impl App {
                     PageIdentity::new(Some("40"), "产品".into(), vec!["产品".into()])
                 }
             },
-            Page::Trash => match self.trash.stack.top() {
-                // 回收站预览 91.1 (renumber 2026-12-01): the
-                // preview frame dots under the trash page 91.
-                TrashFrame::Preview(st) => PageIdentity::new(
-                    Some("91.1"),
-                    "回收站预览".into(),
-                    vec!["回收站".into(), st.title.clone()],
-                ),
-                TrashFrame::List(_) => {
-                    PageIdentity::new(Some("91"), "回收站".into(), vec!["回收站".into()])
-                }
-            },
+            Page::Trash => {
+                // The rebuilt bin (rulings 2026-12-06 23:18 /
+                // 23:20) is a single list of trashed module
+                // versions — no preview frame dots under 91.
+                PageIdentity::new(Some("91"), "回收站".into(), vec!["回收站".into()])
+            }
             Page::Settings => {
                 let sections = self.settings_sections();
                 let section = sections

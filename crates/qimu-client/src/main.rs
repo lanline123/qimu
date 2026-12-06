@@ -397,9 +397,6 @@ struct ConfirmState {
 }
 
 enum ConfirmAction {
-    PurgeTrash(String), // trash row id
-    PurgeTrashMany(Vec<String>),
-    EmptyTrash,
     DiscardPageEdit,
     /// Drill-align S6 (user ruling 2026-11-30): the deck
     /// frame's unsaved page reorder is about to be dropped by
@@ -2938,115 +2935,8 @@ impl App {
                 } => {
                     self.open_page_editor(&unit, &version, page);
                 }
-                ConfirmAction::PurgeTrash(id) => self.trash_purge(&id),
-                ConfirmAction::PurgeTrashMany(ids) => {
-                    let mut ok = 0usize;
-                    let mut failed: Vec<(String, String)> = Vec::new();
-                    for id in &ids {
-                        // Failures are collected, not
-                        // swallowed: the report below names
-                        // the kept rows and their reason
-                        // categories (trash-delete diagnosis
-                        // 2026-12-03 — a bare success count
-                        // made pin-guard and permission
-                        // refusals read as "deleted, then
-                        // back again").
-                        match self.call_work(
-                            "POST",
-                            &format!("/v1/trash/{id}/purge"),
-                            Some(json!({})),
-                        ) {
-                            Ok(_) => ok += 1,
-                            Err(e) => failed.push((self.trash_row_title(id), e)),
-                        }
-                    }
-                    self.msg = format!("{} {} {}", tr("已彻底删除"), ok, tr("项"));
-                    if !failed.is_empty() {
-                        let names: Vec<String> = failed
-                            .iter()
-                            .map(|(t, _)| t.clone())
-                            .filter(|t| !t.is_empty())
-                            .collect();
-                        if names.len() == failed.len() && failed.len() <= 3 {
-                            let quoted: Vec<String> =
-                                names.iter().map(|t| format!("《{t}》")).collect();
-                            self.msg += &format!(
-                                "；{} 项未能删除，仍保留在回收站中：{}（{}）",
-                                failed.len(),
-                                quoted.join("、"),
-                                Self::purge_fail_summary(&failed)
-                            );
-                        } else {
-                            self.msg += &format!(
-                                "；{} 项未能删除，仍保留在回收站中（{}）",
-                                failed.len(),
-                                Self::purge_fail_summary(&failed)
-                            );
-                        }
-                    }
-                    if let TrashFrame::List(ls) = self.trash.stack.top_mut() {
-                        ls.selected.clear();
-                    }
-                    self.trash.loaded = false;
-                    // Phase-1 (design §3.1 point 22): no wall
-                    // refresh — purged rows were already absent
-                    // from every wall (same reasoning as
-                    // trash_purge, delete-freeze round 2); the
-                    // Trash mark is the bin's own bookkeeping.
-                    self.changed(Change::Trash);
-                }
                 ConfirmAction::ShutdownServer(i) => {
                     self.do_shutdown_server(i);
-                }
-                ConfirmAction::EmptyTrash => {
-                    match self.call_work("POST", "/v1/trash/purge-all", Some(json!({}))) {
-                        Ok(v) => {
-                            // Read back what purge-all actually
-                            // did: the face returns the rows it
-                            // kept, by name and reason (pin guard
-                            // locally, permission gate on the
-                            // server). The bin is announced empty
-                            // only when nothing stayed
-                            // (trash-delete diagnosis 2026-12-03
-                            // — the old code took Ok for an empty
-                            // bin and the kept rows silently
-                            // reappeared on the next load).
-                            let purged = v
-                                .get("purged")
-                                .and_then(|x| x.as_u64())
-                                .unwrap_or(0) as usize;
-                            let failed: Vec<(String, String)> = v
-                                .get("failed")
-                                .and_then(|x| x.as_array())
-                                .map(|arr| {
-                                    arr.iter()
-                                        .map(|f| (s(f, "title"), s(f, "error")))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            self.msg = if failed.is_empty() {
-                                "已清空回收站".into()
-                            } else {
-                                format!(
-                                    "已彻底删除 {purged} 项；{} 项未能删除，仍保留在回收站中（{}）",
-                                    failed.len(),
-                                    Self::purge_fail_summary(&failed)
-                                )
-                            };
-                            self.trash.stack = NavStack::new(TrashFrame::List(TrashListState {
-                                filter: 0,
-                                selected: Default::default(),
-                            }));
-                            self.trash.loaded = false;
-                            // Phase-1 (design §3.1 point 23):
-                            // only the trailing refresh is
-                            // replaced (no wall refresh — every
-                            // purged row was already absent from
-                            // the walls, delete-freeze round 2).
-                            self.changed(Change::Trash);
-                        }
-                        Err(e) => self.msg = format!("清空失败：{e}"),
-                    }
                 }
                 ConfirmAction::AcceptRescue(path) => {
                     // Registration only (see the variant): the

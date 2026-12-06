@@ -1134,6 +1134,10 @@ impl App {
                         None,
                     )
                     .map_err(|e| e.to_string())?;
+                    // The bin page's freshness is the
+                    // standing loaded flag: a version
+                    // trashed here invalidates its list.
+                    self.trash.loaded = false;
                     Ok(Some(tr("版本已移入回收站").to_string()))
                 }
                 CanonicalAct::RestoreVersion(version_id) => {
