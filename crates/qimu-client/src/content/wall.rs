@@ -158,6 +158,15 @@ impl App {
         if !resolved.is_empty() {
             return Some((resolved, name));
         }
+        self.canonical_module_draft_preview_version(module_id)
+            .map(|version_id| (version_id, name))
+    }
+
+    /// Resolve the same default version that #31 opens when a
+    /// module has no follow-latest formal presentation. #30 uses
+    /// this only as a card-cover source: it does not formalize,
+    /// mutate, or otherwise change the draft.
+    fn canonical_module_draft_preview_version(&self, module_id: &str) -> Option<String> {
         let detail = self
             .call_work("GET", &format!("/v1/modules/{module_id}"), None)
             .ok()?;
@@ -171,7 +180,6 @@ impl App {
             })
             .unwrap_or_default();
         crate::content_detail::canonical_default_version(&versions)
-            .map(|vid| (vid, name))
     }
 
     /// The selected module's version management (the canonical
@@ -732,10 +740,20 @@ impl App {
                                     )
                                 } else {
                                     let drafts = module.get("draft_count").and_then(Value::as_u64).unwrap_or(0);
+                                    // A draft-only module still has a canonical
+                                    // default version (#31's first-version fallback).
+                                    // Reuse that version for the cover thumbnail;
+                                    // publishing state remains untouched.
+                                    let draft_cover = if drafts > 0 {
+                                        self.canonical_module_draft_preview_version(&id)
+                                            .unwrap_or_default()
+                                    } else {
+                                        String::new()
+                                    };
                                     (
-                                        String::new(),
+                                        draft_cover,
                                         if drafts > 0 {
-                                            format!("暂无正式版 · 草稿 {drafts}")
+                                            format!("暂无正式版 · 草稿 {drafts} · 显示默认草稿预览")
                                         } else {
                                             "暂无正式版".to_string()
                                         },
