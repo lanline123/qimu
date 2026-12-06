@@ -1,4 +1,5 @@
 /target
+/Cargo.lock
 vendor/*
 # DeckCraft is a git submodule (pointer tracked in this repo, PLAN §4
 # form 1); its contents belong to the submodule's own repository.
