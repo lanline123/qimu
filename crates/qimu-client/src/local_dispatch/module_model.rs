@@ -1630,8 +1630,13 @@ mod tests {
         assert_eq!(saved["added"], 2);
         assert_eq!(saved["kept"], 0);
 
-        // The editor lock claims under the version's key; the
-        // row the claim echoes is this process's own lease.
+        // The editor lock claims under the version's key. A
+        // successful claim echoes no holder row: core's
+        // claim_edit_lock returns the holder only on
+        // contention (the legacy arm answers the identical
+        // shape, and the editor's open job reads `holder`
+        // only on its contention branch). The standing row
+        // is read back from the store instead.
         let claim = call(
             &local,
             "POST",
@@ -1640,7 +1645,17 @@ mod tests {
             json!({"lock_key": format!("mver:{version_id}")}),
         );
         assert_eq!(claim["claimed"], true);
-        assert_eq!(claim["holder"]["lock_key"], format!("mver:{version_id}"));
+        assert!(claim["holder"].is_null());
+        let lock_key = format!("mver:{version_id}");
+        let holder = local
+            .store
+            .lock()
+            .unwrap()
+            .edit_lock_holder(&lock_key)
+            .unwrap()
+            .expect("the claimed lock row stands");
+        assert_eq!(holder.lock_key, lock_key);
+        assert_eq!(holder.version_id, version_id);
 
         // A base that does not match the live group refuses
         // the whole save — nothing is written.
