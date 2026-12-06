@@ -690,6 +690,14 @@ impl App {
             self.showroom.org_tree_sel = pick;
             self.showroom.folder = None;
             self.showroom.folder_anchor = None;
+            // A structure pick lands on the wall like every
+            // other sidebar pick in this rail — the folder
+            // trees' outlet, the source rows and the group
+            // rows all pop the drill — so from a deck detail
+            // the click returns to the wall it filters;
+            // without the pop the filter changed behind the
+            // detail and the user never came back (line WM).
+            self.showroom.stack.pop_to(0);
         }
     }
 

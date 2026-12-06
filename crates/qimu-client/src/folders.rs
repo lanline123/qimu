@@ -115,6 +115,26 @@ impl App {
         selected: Option<String>,
     ) {
         let gestured = gestures.clicked.is_some() || gestures.double_clicked.is_some();
+        // The one exception to the any-depth landing (user
+        // ruling 2026-12-05, kept when the linkage was
+        // restored by line WM): while a pick session stands
+        // on the index face — the insert picker, a module
+        // replacement, a version change — a tree click is
+        // inert. Folding the workspace back to the wall
+        // mid-session would discard the session's picks,
+        // which is exactly what the exception protects.
+        // The guard sits at this one outlet so every
+        // index-tree caller inherits it; the moment the
+        // session ends, the same clicks land as everywhere
+        // else.
+        if gestured
+            && domain == TreeDomain::Index
+            && (self.index.canonical_pick_open
+                || self.index.canonical_replace_for.is_some()
+                || self.index.canonical_version_for.is_some())
+        {
+            return;
+        }
         if let Some(dbl) = &gestures.double_clicked {
             let dbl = dbl.clone();
             match domain {
@@ -181,6 +201,25 @@ impl App {
                     self.products.stack.pop_to(0);
                 }
             }
+        }
+        // The index face's return (line WM): its drill is
+        // not a stack — the open index IS the depth — so
+        // the landing folds it explicitly, with the same
+        // write set the bottom bar's back seat spends on
+        // the same step (deck_bar/keys.rs): the open field
+        // clears, the activation target leaves the
+        // workspace, and no half-open history, pins or
+        // create dialog rides into the wall. Without this,
+        // a gesture from the detail wrote a scroll intent
+        // the detail branch takes and drops, and the user
+        // stayed in the detail — the any-depth return this
+        // outlet promises was lost on this one face.
+        if gestured && domain == TreeDomain::Index && self.index.canonical_selected_id.is_some() {
+            self.index.canonical_selected_id = None;
+            self.page_ref.target.leave_workspace();
+            self.index.canonical_history = None;
+            self.index.canonical_pins_open = false;
+            self.index.canonical_create_open = false;
         }
         match domain {
             TreeDomain::Content => self.content.folder_filter = selected,
