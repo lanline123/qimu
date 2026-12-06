@@ -1148,45 +1148,6 @@ impl Store {
         Ok(rows)
     }
 
-    /// Mark a version not-passed （未通过） with its reason.
-    /// The state arrives from the review flow outside #101;
-    /// the page only renders it. A working draft has no number
-    /// to fail and is refused.
-    pub fn reject_version(&self, id: &str, reason: &str, by: &str) -> SResult<()> {
-        let ver = self.get_version(id)?;
-        if ver.status == "working" {
-            return Err("未定号草稿不能标记未通过".into());
-        }
-        let n = self
-            .conn
-            .execute(
-                "UPDATE versions SET status='rejected', pub_reason=?2, pub_by=?3, pub_at=?4 WHERE id=?1",
-                params![id, reason, by, now_ms()],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("版本不存在".into());
-        }
-        Ok(())
-    }
-
-    /// Undo a not-passed mark: back to normal, record cleared.
-    pub fn restore_version(&self, id: &str) -> SResult<()> {
-        let ver = self.get_version(id)?;
-        if ver.status != "rejected" {
-            return Err("只有未通过版本可以恢复".into());
-        }
-        // A version published before its rejection keeps its
-        // original publish stamp; one that was never published
-        // is stamped now — the restore IS its publish.
-        self.conn
-            .execute(
-                "UPDATE versions SET status='normal', pub_reason='', pub_by='', pub_at=0, published_ms=CASE WHEN published_ms=0 THEN ?2 ELSE published_ms END WHERE id=?1",
-                params![id, now_ms()],
-            )
-            .map_err(db_err)?;
-        Ok(())
-    }
 }
 
 

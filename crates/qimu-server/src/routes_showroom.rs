@@ -864,7 +864,6 @@ mod publish_scope_route_tests {
         let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
         let st: St = std::sync::Arc::new(AppState {
             store: crate::lock_timing::TimedMutex::new(store, "store"),
-            translate_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
             data_dir: root,
             standalone: false,
             login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),

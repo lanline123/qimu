@@ -23,41 +23,10 @@ impl Store {
     // wholesale, no conversion, no read-only retention).
     // Canonical items publish through the module-index pin
     // board (`set_module_index_pins`); nothing writes or
-    // resolves legacy pins anymore. The two read-only
-    // accessors below remain as probes over the
-    // `showroom_pins` table — the canonical test suites
-    // assert through them that canonical paths write NO
-    // legacy pins; the table itself is dropped by line R14.
-
-    /// An item's pins, ordered by entry position (legacy
-    /// probe — see the retirement note above).
-    pub fn showroom_pins(&self, item_id: &str) -> SResult<Vec<String>> {
-        Ok(self
-            .showroom_pin_rows(item_id)?
-            .into_iter()
-            .map(|(vid, _)| vid)
-            .collect())
-    }
-
-    /// An item's pin rows as (version id, recorded commit id)
-    /// pairs, ordered by entry position (legacy probe — see
-    /// the retirement note above).
-    pub fn showroom_pin_rows(&self, item_id: &str) -> SResult<Vec<(String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT version_id, commit_id FROM showroom_pins WHERE showroom_id=?1 ORDER BY pos",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![item_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
+    // resolves legacy pins anymore. The read-only probe
+    // accessors were removed by line R10 (2026-12-06);
+    // the `showroom_pins` table itself is dropped by
+    // line R14.
 
     // ---------- exports / attachments / showroom ----------
 

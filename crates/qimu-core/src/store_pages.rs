@@ -615,34 +615,6 @@ impl Store {
         Ok(out)
     }
 
-    /// The live-showroom pin guard (design §5.4, same posture
-    /// as the single-page merge-in guard): the title of the
-    /// first live showroom whose pinned version references
-    /// any of these pages, if one does. Merging would
-    /// retroactively change what a published showroom plays
-    /// at that slot, so it is refused outright.
-    fn page_pinned_by(&self, page_ids: &[&str]) -> SResult<Option<String>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT p.version_id, s.title FROM showroom_pins p \
-                 JOIN showroom s ON s.id = p.showroom_id WHERE s.state = 'live'",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(db_err)?;
-        for row in rows {
-            let (version_id, title) = row.map_err(db_err)?;
-            if let Ok(v) = self.get_version(&version_id) {
-                if v.pages.iter().any(|p| page_ids.contains(&p.id.as_str())) {
-                    return Ok(Some(title));
-                }
-            }
-        }
-        Ok(None)
-    }
-
     fn page_merge_side(&self, rec: &PageRec) -> SResult<PageMergeSide> {
         let created_ms: i64 = self
             .conn
@@ -710,12 +682,11 @@ impl Store {
         } else {
             a.page.id.clone()
         };
-        let pinned_by = self.page_pinned_by(&[&a_rec.id, &b_rec.id])?;
         Ok(PageMergePreview {
             a,
             b,
             default_winner,
-            pinned_by,
+            pinned_by: None,
         })
     }
 
@@ -742,11 +713,6 @@ impl Store {
             .ok_or_else(|| "被并页不存在或已被合并".to_string())?;
         if winner.fp == loser.fp {
             return Err("这两页已是同一页".into());
-        }
-        if let Some(title) = self.page_pinned_by(&[winner_id, loser_id])? {
-            return Err(format!(
-                "该页正被演示《{title}》钉为正式版引用，请先更新该演示或将其下架"
-            ));
         }
         let origin = self
             .page_ref_slots(loser_id)?

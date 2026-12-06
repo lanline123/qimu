@@ -608,16 +608,10 @@ impl App {
                     if xid.is_empty() {
                         continue;
                     }
-                    // The pass runs for an index whose tags
-                    // are not remembered yet OR whose cover
-                    // is stale under the current preference
-                    // (wall language-follow: a promotion must
-                    // be able to re-resolve covers without
-                    // waiting for a fresh tag memo).
-                    let tags_known = self.index_search_tags.contains_key(&xid);
-                    if tags_known && self.cover_fresh(&xid) {
-                        continue;
-                    }
+                    // The pass runs for every index (wall
+                    // language-follow: a promotion must be able
+                    // to re-resolve covers without waiting for
+                    // a fresh sweep).
                     if let Some(d) = local.index_detail(&xid, "main") {
                         if !self.cover_fresh(&xid) {
                             if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
@@ -780,10 +774,6 @@ impl App {
         for x in self.indexes.clone() {
             let xid = s(&x, "id");
             if xid.is_empty() {
-                continue;
-            }
-            let tags_known = self.index_search_tags.contains_key(&xid);
-            if tags_known && self.cover_fresh(&xid) {
                 continue;
             }
             if let Some(ids) = only {
@@ -1343,9 +1333,6 @@ impl App {
         for x in self.indexes.clone() {
             let xid = s(&x, "id");
             if xid.is_empty() {
-                continue;
-            }
-            if self.index_search_tags.contains_key(&xid) && self.cover_fresh(&xid) {
                 continue;
             }
             self.submit_sweep_get(

@@ -1436,7 +1436,6 @@ impl App {
         self.showroom.inbox_anchor = None;
         // Derived caches (refetched / rebuilt on next refresh).
         self.index_covers.clear();
-        self.index_search_tags.clear();
         // Navigation hygiene for the index and workspace faces
         // (view state only — the data itself is local, below).
         self.workspace_controls = WorkspaceControls::default();

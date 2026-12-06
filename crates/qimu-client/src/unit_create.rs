@@ -8,42 +8,6 @@
 use super::*;
 
 impl App {
-    pub(crate) fn create_blank_unit(&mut self) {
-        if !self.need_identity_local("新建模块") {
-            return;
-        }
-        let r = self.call_work(
-            "POST",
-            "/v1/units",
-            Some(json!({
-                "name": "未命名模块",
-                "group_id": self.content.import_group,
-                // The uncategorized sidebar row carries the
-                // Some("") sentinel; normalize it to None here
-                // (same rule as the import funnel) so no
-                // empty-string folder id ever goes down.
-                "folder_id": self.content.folder_filter.clone().filter(|f| !f.is_empty()),
-            })),
-        );
-        match r {
-            Ok(v) => {
-                let id = if !s(&v, "id").is_empty() {
-                    s(&v, "id")
-                } else {
-                    s(&v.get("unit").cloned().unwrap_or(json!({})), "id")
-                };
-                // Phase-1 (design §3.1 point 7): read-after-
-                // write — the detail open below navigates from
-                // the refreshed list, so consume at once.
-                self.changed_now(Change::Units);
-                if !id.is_empty() {
-                    self.open_unit_detail(&id);
-                }
-            }
-            Err(e) => self.msg = format!("新建失败：{e}"),
-        }
-    }
-
     /// Paste path: capture the slides copied in PowerPoint or WPS
     /// through the bridge, create a block and publish the fragment
     /// as its first version. QIMU_PASTE_FRAGMENT points at a prepared

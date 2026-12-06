@@ -1022,9 +1022,8 @@ impl Store {
                     // still carry the legacy anchor of a pre-SR3-a
                     // landing, or a deleted index's canonical
                     // anchor; either way it leaves with exactly
-                    // one anchor kind -- the canonical one -- and
-                    // its legacy pin rows are dropped, the pin
-                    // board above being their successor). State
+                    // one anchor kind -- the canonical one).
+                    // State
                     // is NOT unconditionally revived (F3): a
                     // rejected entry stays rejected -- a
                     // submission approval refreshes content, it
@@ -1036,12 +1035,6 @@ impl Store {
                         .execute(
                             "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
                             params![entry.id, sub.title, sub.intro, index_id, commit_id],
-                        )
-                        .map_err(db_err)?;
-                    self.conn
-                        .execute(
-                            "DELETE FROM showroom_pins WHERE showroom_id=?1",
-                            params![entry.id],
                         )
                         .map_err(db_err)?;
                     // A trashed entry comes back as the source's
@@ -1140,9 +1133,7 @@ impl Store {
     /// a different unit whose lead working version holds exactly
     /// one already-split, entity-backed page; the target's
     /// working version must be fully entity-backed; and the
-    /// source passes `delete_unit_permanent`'s publish-pin guard
-    /// up front, so a merge can never half-land (page appended,
-    /// source stuck) on a pinned source.
+    /// source is dissolved by the merge itself.
     pub fn merge_unit_page_into(
         &self,
         target_id: &str,
@@ -1177,24 +1168,6 @@ impl Store {
         let src_page = src_ver.pages[0].clone();
         if src_page.id.is_empty() || self.get_page(&src_page.id)?.is_none() {
             return Err("源页面尚未实体化，不能并入".into());
-        }
-        // Publish-pin guard, up front (`delete_unit_permanent`
-        // re-checks it at the dissolve step; the store's callers
-        // are serialized, so the verdict cannot move between the
-        // two reads).
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![source_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
         }
         // --- target: resolve the landing row by the page-move
         // endpoint discipline (shared with
@@ -1428,9 +1401,7 @@ impl Store {
     /// to every line: each merged version must be fully
     /// split and every page entity-backed, all of it
     /// validated (and every fragment assembled) before
-    /// the first birth, and the publish-pin guard runs up
-    /// front, so the merge can never half-land (drafts
-    /// born, source stuck). A page-less version (an empty
+    /// the first birth. A page-less version (an empty
     /// receiving working draft) carries no pages to lose
     /// and is the one thing skipped.
     /// References standing on the merged lines are
@@ -1544,21 +1515,6 @@ impl Store {
         }
         if lines.is_empty() {
             return Err("源内容块暂无版本".into());
-        }
-        // Publish-pin guard, up front, verbatim.
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![source_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
         }
         // --- target: the lead rendition, the merge's own
         // resolution. No landing row is resolved — the
@@ -1790,10 +1746,7 @@ impl Store {
     /// it — no settle pass, no re-anchor: binding the
     /// draft to a published version later changes only
     /// the binding SET, and presentation walks the set
-    /// (user ruling 2026-12-05 01:37). Showroom pins name
-    /// version ids and follow by construction; a LIVE pin
-    /// on any source version refuses the whole merge up
-    /// front.
+    /// (user ruling 2026-12-05 01:37).
     ///
     /// The follow conversion is total (the
     /// merge-entry-loss fix): a follow whose anchor
@@ -1825,24 +1778,6 @@ impl Store {
             return Err("不能把内容块并入它自己".into());
         }
         let _src_unit = self.get_unit(source_id)?;
-        // Publish-pin guard, up front, verbatim: a live
-        // showroom entry pinning any source version
-        // refuses the whole merge (the pin names the row,
-        // and the row's published form would not survive).
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![source_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
-        }
         // The source's full pre-image (raw rows, trash
         // overlay included — the snapshot discipline, NOT
         // the trash-filtered list_versions view).
@@ -2938,25 +2873,6 @@ impl Store {
     }
 
     pub fn delete_unit_permanent(&self, unit_id: &str) -> SResult<()> {
-        // Same publish-pin guard as delete_version (pin audit
-        // N1): permanently deleting a unit whose version a live
-        // showroom item pins would silently re-resolve the item
-        // onto a substitute. The staged import's wrapper units
-        // are never published, so they never trip this.
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![unit_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能彻底删除；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
-        }
         if self.conn.is_autocommit() {
             let tx = self.conn.unchecked_transaction().map_err(db_err)?;
             Self::delete_unit_rows(&tx, unit_id)?;
@@ -3024,31 +2940,6 @@ impl Store {
     ) -> SResult<TrashRec> {
         if let Some(existing) = self.trash_find(kind, object_id)? {
             return Ok(existing);
-        }
-        if kind == "version" {
-            // The delete-time face of delete_version's publish-pin
-            // guard (pin audit N1, user ruling 2026-11-25): a
-            // version a live showroom item pins as its formal
-            // version is refused at the trash door itself, with
-            // the guard's own wording — hiding it would leave the
-            // item pinned to a version its owner believes deleted.
-            // The guard lives here so both faces (local dispatch
-            // and the server handler) inherit it from the one call
-            // they share; delete_version's own check is untouched.
-            let pinned_live: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
-                    params![object_id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            if pinned_live > 0 {
-                return Err(
-                    "该版本正被演示厅条目钉为正式版，不能删除；请先更新该条目的演示推送或将其下架"
-                        .into(),
-                );
-            }
         }
         let rec = TrashRec {
             id: new_id("trs"),
@@ -3140,41 +3031,16 @@ impl Store {
         let oid = rec.object_id.as_str();
         // One transaction for the whole cascade (audit M3): a
         // failure midway used to leave the object half-deleted
-        // but still listed. Pin bookkeeping (pin audit N1) is
-        // part of the cascade: a unit whose version a live item
-        // pins is refused (the same guard delete_unit_permanent
-        // carries — the baseline purge reached it through that
-        // call; the row-level split must not lose the guard),
-        // and a dying showroom item's pin rows die with it
-        // (whole pin sets of a removed item have no positional
-        // side effects on other items).
+        // but still listed.
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         match rec.kind.as_str() {
             "unit" => {
-                let pinned_live: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                        params![oid],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_err)?;
-                if pinned_live > 0 {
-                    return Err(
-                        "该内容块的版本正被演示厅条目钉为正式版，不能彻底删除；请先更新该条目的演示推送或将其下架"
-                            .into(),
-                    );
-                }
                 Self::delete_unit_rows(&tx, oid)?;
             }
             "index" => {
                 // Showroom items sourced from this index can
                 // never resolve again; they die with it, along
                 // with their library / share rows.
-                tx.execute(
-                    "DELETE FROM showroom_pins WHERE showroom_id IN (SELECT id FROM showroom WHERE source_index_id = ?1)",
-                    params![oid],
-                )
-                .map_err(db_err)?;
                 tx.execute(
                     "DELETE FROM library_entries WHERE item_kind = 'showroom' AND item_id IN (SELECT id FROM showroom WHERE source_index_id = ?1)",
                     params![oid],
@@ -3223,11 +3089,6 @@ impl Store {
             }
             "showroom" => {
                 tx.execute(
-                    "DELETE FROM showroom_pins WHERE showroom_id = ?1",
-                    params![oid],
-                )
-                .map_err(db_err)?;
-                tx.execute(
                     "DELETE FROM library_entries WHERE item_kind = 'showroom' AND item_id = ?1",
                     params![oid],
                 )
@@ -3242,24 +3103,7 @@ impl Store {
             }
             "version" => {
                 // delete_version's cascade, inside this purge's
-                // transaction, with its publish-pin guard first
-                // (same query, same refusal): a version that went
-                // to the trash unpinned can still have been pinned
-                // since — by another item's re-push — and purging
-                // it would silently re-resolve that item.
-                let pinned_live: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
-                        params![oid],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_err)?;
-                if pinned_live > 0 {
-                    return Err(
-                        "该版本正被演示厅条目钉为正式版，不能彻底删除；请先更新该条目的演示推送或将其下架"
-                            .into(),
-                    );
-                }
+                // transaction.
                 tx.execute(
                     "DELETE FROM version_tags WHERE version_id=?1",
                     params![oid],

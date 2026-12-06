@@ -4111,40 +4111,6 @@ impl App {
     }
 
 
-    /// The page-entity ids of a deck's display pages, in
-    /// order — the duplicate guard's view of the working
-    /// order. Version payloads resolve the way the deck
-    /// light resolves them (the item's own rows first, the
-    /// cached source index next); a page whose version
-    /// payload cannot be had contributes "" and can never
-    /// be part of a verified duplicate run.
-    pub(crate) fn deck_pages_entity_ids(
-        &mut self,
-        item: &Value,
-        pages: &[ShowroomPage],
-    ) -> Vec<String> {
-        let mut values = version_value_map(item);
-        if pages.iter().any(|p| !values.contains_key(&p.version_id)) {
-            if let Some(cached) = self.cached_index_detail(&s(item, "id")) {
-                for (vid, v) in version_value_map(&cached) {
-                    values.entry(vid).or_insert(v);
-                }
-            }
-        }
-        pages
-            .iter()
-            .map(|p| {
-                values
-                    .get(&p.version_id)
-                    .and_then(|v| v.get("pages"))
-                    .and_then(|a| a.as_array())
-                    .and_then(|arr| arr.get(p.slot))
-                    .map(|pg| s(pg, "id"))
-                    .unwrap_or_default()
-            })
-            .collect()
-    }
-
     /// N4 save-as (user ruling 2026-11-25): materialize the
     /// deck frame's working page order as a NEW item of the
     /// local library （本地演示） — "调整只动自己": the source

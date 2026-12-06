@@ -3043,26 +3043,6 @@ impl Store {
         })
     }
 
-    pub fn set_index_lifecycle(&self, id: &str, lifecycle: &str) -> SResult<()> {
-        // Lifecycle is a closed vocabulary (audit L2): anything
-        // else would strand the index outside the state machine
-        // its readers match on.
-        if !matches!(lifecycle, "active" | "history" | "void") {
-            return Err(format!("未知的索引生命周期：{lifecycle}"));
-        }
-        let n = self
-            .conn
-            .execute(
-                "UPDATE indexes_tbl SET lifecycle=?2 WHERE id=?1",
-                params![id, lifecycle],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("索引不存在".into());
-        }
-        Ok(())
-    }
-
     pub fn branch_head(&self, index_id: &str, branch: &str) -> SResult<Option<String>> {
         // A missing branch row is a legitimate None (the branch
         // has no commits yet — or does not exist; callers that

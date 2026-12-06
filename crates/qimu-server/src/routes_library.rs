@@ -265,22 +265,6 @@ pub(crate) async fn rename_showroom(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// POST /v1/indexes/:id/note — set the index's note （备注）,
-/// edited in place in the index detail page's backbar.
-pub(crate) async fn set_index_note(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<NoteReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
-    let store = st.store.lock().unwrap();
-    store.set_index_note(&id, &req.note).map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 /// POST /v1/folders/:id/note — set the folder's note （备注）,
 /// edited in place on the content page's folder-flow header.
 pub(crate) async fn set_folder_note(
@@ -332,54 +316,9 @@ pub(crate) struct MoveUnitsReq {
     before_id: Option<String>,
 }
 
-/// POST /v1/units/move — content-wall card drag-and-drop:
-/// rehome a batch of units into `folder_id` (null = the
-/// folder-less tail group) and seat it in front of `before_id`
-/// there (null = last). Order persists in the store's
-/// units.sort renumber (the folders' caliber).
-pub(crate) async fn move_units(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Json(req): Json<MoveUnitsReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
-    let store = st.store.lock().unwrap();
-    store
-        .move_units(&req.ids, req.folder_id.as_deref(), req.before_id.as_deref())
-        .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct MergePageReq {
     source_id: String,
-}
-
-/// POST /v1/units/:id/merge-page — card drag onto a card:
-/// append the source single-page unit's page to this unit's
-/// draft (born as a new draft when the working version is
-/// published) and dissolve the source unit. The store runs
-/// every guard (single split page, entity-backed target,
-/// publish-pin) before any write.
-pub(crate) async fn merge_unit_page(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<MergePageReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let (ver, rebinds) = store
-        .merge_unit_page_into(&id, &req.source_id, &user.display_name)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver, "rebinds": rebinds })))
 }
 
 #[derive(Deserialize)]
@@ -496,23 +435,6 @@ pub(crate) async fn page_suspected_pairs(State(st): State<St>, headers: HeaderMa
     Ok(Json(
         json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }),
     ))
-}
-
-/// POST /v1/pages/thumb-phash — record a page's thumbnail
-/// perceptual hash (fingerprint dedup, suspected
-/// duplicates). The client computes it from the page's own
-/// render during its thumbnail warm-up and reports it; the
-/// store keeps the first hash it sees. Signal data only —
-/// it can only ever feed the suspected-pairs hint list.
-pub(crate) async fn page_thumb_phash(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Json(req): Json<PageThumbPhashReq>,
-) -> Api<Value> {
-    let _user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let filled = store.fill_page_thumb_phash(&req.page_id, &req.phash).map_err(bad)?;
-    Ok(Json(json!({ "filled": filled })))
 }
 
 /// GET /v1/pages/:id/variants — a page's historical
@@ -1043,27 +965,6 @@ pub(crate) struct UnitReq {
     description: Option<String>,
 }
 
-pub(crate) async fn create_unit(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Json(req): Json<UnitReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    need_cap(&st, &user, &req.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let u = store
-        .create_unit(
-            &req.name,
-            req.folder_id.as_deref(),
-            &req.group_id,
-            req.maintainer.as_deref().unwrap_or(&user.display_name),
-            req.lead_lang.as_deref().unwrap_or("zh"),
-            req.description.as_deref().unwrap_or(""),
-        )
-        .map_err(bad)?;
-    Ok(Json(payload_with_names(&store, "unit", &u.id, json!(u))))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct PatchUnitReq {
     name: Option<String>,
@@ -1193,23 +1094,6 @@ pub(crate) async fn publish(
     Ok(Json(json!(ver)))
 }
 
-pub(crate) async fn recall_version(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let ver = store.get_version(&id).map_err(|_| not_found())?;
-    let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-    let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-    drop(store);
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    store.set_version_status(&id, "recalled").map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct PublishDraftReq {
     note: Option<String>,
@@ -1217,54 +1101,6 @@ pub(crate) struct PublishDraftReq {
     // Binding same-number: the binding counterpart whose
     // number this draft takes verbatim at publish.
     match_version_id: Option<String>,
-}
-
-/// POST /v1/versions/:id/publish-draft — publish a draft,
-/// assigning its number at publish time (drafts are
-/// unnumbered since 2026-12-03): the selected segment
-/// above the current normal head, or the binding
-/// counterpart's number when match_version_id is carried.
-pub(crate) async fn publish_draft_version(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Option<Json<PublishDraftReq>>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let ver = store.get_version(&id).map_err(|_| not_found())?;
-    if ver.status != "draft" {
-        return Err(bad("只有草稿版本可以发布".to_string()));
-    }
-    let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-    let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-    drop(store);
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let (note, bump, match_version_id) = body
-        .map(|Json(req)| (req.note, req.bump, req.match_version_id))
-        .unwrap_or((None, None, None));
-    let note = note.filter(|n| !n.trim().is_empty());
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .publish_draft(
-            &id,
-            note.as_deref(),
-            &user.display_name,
-            bump.as_deref(),
-            match_version_id.as_deref(),
-        )
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
-}
-
-/// Resolve a version's owning unit (for capability checks).
-pub(crate) fn version_unit(
-    store: &qimu_core::store::Store,
-    version_id: &str,
-) -> Result<qimu_core::store::UnitRec, (StatusCode, Json<Value>)> {
-    let ver = store.get_version(version_id).map_err(|_| not_found())?;
-    let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-    store.get_unit(&rend.unit_id).map_err(bad)
 }
 
 #[derive(Deserialize)]
@@ -1298,66 +1134,9 @@ pub(crate) async fn seed_working(
     Ok(Json(json!({ "version": ver })))
 }
 
-/// POST /v1/versions/:id/publish-working — publish the
-/// unnumbered working draft with the selected version segment.
-pub(crate) async fn publish_working(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: Option<Json<PublishNoteReq>>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let (note, bump, match_version_id) = body
-        .map(|Json(req)| (req.note, req.bump, req.match_version_id))
-        .unwrap_or((None, None, None));
-    let note = note.unwrap_or_default();
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .publish_working_draft(
-            &id,
-            &note,
-            &user.display_name,
-            bump.as_deref(),
-            match_version_id.as_deref(),
-        )
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct InsertAtReq {
     base_version_id: String,
-}
-
-/// POST /v1/versions/:id/insert-at — 定号插入： number the
-/// working draft into the line right after the base version,
-/// cascade-shifting newer numbers (each shift is ledgered).
-pub(crate) async fn insert_working_at(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<InsertAtReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let (ver, shifts) = store
-        .insert_working_at(&id, &req.base_version_id, &user.display_name)
-        .map_err(bad)?;
-    let shifts: Vec<Value> = shifts
-        .iter()
-        .map(|(from, to)| json!({ "from": from, "to": to }))
-        .collect();
-    Ok(Json(json!({ "version": ver, "shifts": shifts })))
 }
 
 #[derive(Deserialize)]
@@ -1366,65 +1145,9 @@ pub(crate) struct InsertVersionAtReq {
     data_base64: String,
 }
 
-/// POST /v1/renditions/:id/insert-version-at — 缝位新建版本
-/// (user ruling 2026-12-02): birth a version holding only the
-/// pasted fragment's pages, numbered into the line at the
-/// seam named by the base version (null = the tail seam
-/// behind the oldest version), cascade-shifting newer
-/// numbers (each shift is ledgered).
-pub(crate) async fn insert_version_at(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<InsertVersionAtReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        let rend = store.get_rendition(&id).map_err(|_| not_found())?;
-        store.get_unit(&rend.unit_id).map_err(bad)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let bytes = b64d(&req.data_base64)?;
-    let store = st.store.lock().unwrap();
-    let (ver, shifts) = store
-        .insert_version_at_seam(
-            &id,
-            req.base_version_id.as_deref(),
-            &bytes,
-            &user.display_name,
-        )
-        .map_err(bad)?;
-    let shifts: Vec<Value> = shifts
-        .iter()
-        .map(|(from, to)| json!({ "from": from, "to": to }))
-        .collect();
-    Ok(Json(json!({ "version": ver, "shifts": shifts })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct RenumberReq {
     semver: String,
-}
-
-/// POST /v1/versions/:id/renumber — super-admin manual
-/// renumber, ledgered （版本身份不变，编号变更留痕）.
-pub(crate) async fn renumber_version_h(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<RenumberReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    if user.role != "super" {
-        return Err(forbidden());
-    }
-    let semver = SemVer::parse(&req.semver).map_err(bad)?;
-    let store = st.store.lock().unwrap();
-    store
-        .renumber_version_recorded(&id, semver, &user.display_name, "超级管理员手动改号")
-        .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1432,70 +1155,10 @@ pub(crate) struct RejectReq {
     reason: String,
 }
 
-/// POST /v1/versions/:id/reject — mark a version not-passed
-/// （未通过） with its reason. The state is written by the
-/// review flow; #101 only renders it.
-pub(crate) async fn reject_version_h(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<RejectReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    store
-        .reject_version(&id, &req.reason, &user.display_name)
-        .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
-/// POST /v1/versions/:id/restore — undo a not-passed mark.
-pub(crate) async fn restore_version_h(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    store.restore_version(&id).map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct UseSelReq {
     rendition_id: String,
     version_id: Option<String>,
-}
-
-/// POST /v1/units/:id/use-sel — set (or clear, with no
-/// version_id) the rendition line's version-use marker.
-pub(crate) async fn set_use_sel(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<UseSelReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    store
-        .set_use_sel(&id, &req.rendition_id, req.version_id.as_deref())
-        .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(Deserialize)]
@@ -1505,63 +1168,9 @@ pub(crate) struct LangMountReq {
     state: String,
 }
 
-/// POST /v1/units/:id/lang-mount — record an explicit history
-/// language mount state for one version.
-pub(crate) async fn set_lang_mount(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<LangMountReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    store
-        .set_lang_mount(&id, &req.version_id, &req.lang, &req.state)
-        .map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct VersionLanguageReq {
     lang: String,
-}
-
-/// POST /v1/versions/:id/language — language marking,
-/// per-version form (user ruling 2026-12-03, superseding
-/// the 2026-12-01 whole-line form): relabel ONE version's
-/// language (core `Store::set_version_language`). Every
-/// language derivation in the system reads the version's
-/// own field, so the relabel moves exactly that version;
-/// a target outside the configured list refuses in core,
-/// and there is no same-form collision refusal anymore.
-/// Same capability shape as use-sel.
-pub(crate) async fn set_version_language(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<VersionLanguageReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        let ver = store.get_version(&id).map_err(|_| not_found())?;
-        let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-        store.get_unit(&rend.unit_id).map_err(bad)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .set_version_language(&id, &req.lang)
-        .map_err(bad)?;
-    Ok(Json(json!({
-        "ok": true,
-        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-    })))
 }
 
 #[derive(Deserialize)]
@@ -1571,79 +1180,10 @@ pub(crate) struct MovePagesToLanguageReq {
     lang: String,
 }
 
-/// POST /v1/units/:id/move-pages-to-language — language
-/// marking, subset form (user ruling 2026-12-01, 16:34):
-/// move (draft / working source) or copy (published source)
-/// some pages of one version into the unit's target-language
-/// line's working draft (core
-/// `Store::move_pages_to_language`). Same capability shape
-/// as remove-pages.
-pub(crate) async fn move_pages_to_language(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<MovePagesToLanguageReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let outcome = store
-        .move_pages_to_language(
-            &id,
-            &req.from_version_id,
-            &req.page_ids,
-            &req.lang,
-            &user.display_name,
-        )
-        .map_err(bad)?;
-    Ok(Json(json!({
-        "ok": true,
-        "rendition_id": outcome.rendition_id,
-        "version_id": outcome.version_id,
-        "copied": outcome.copied,
-        "moved": outcome.moved,
-    })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct LineOrderReq {
     rendition_id: String,
     version_ids: Vec<String>,
-}
-
-/// POST /v1/units/:id/line-order — reorder the rendition line and
-/// reassign its version numbers to match the new positions.
-pub(crate) async fn set_line_order(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<LineOrderReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let rendition = store.get_rendition(&req.rendition_id).map_err(bad)?;
-    if rendition.unit_id != id {
-        return Err(bad("版本线不属于当前内容块"));
-    }
-    let shifts = store
-        .reorder_versions_recorded(&req.rendition_id, &req.version_ids, &user.display_name)
-        .map_err(bad)?;
-    Ok(Json(json!({
-        "ok": true,
-        "shifts": shifts
-            .into_iter()
-            .map(|(id, from, to)| json!({ "id": id, "from": from, "to": to }))
-            .collect::<Vec<_>>(),
-    })))
 }
 
 #[derive(Deserialize)]
@@ -1651,109 +1191,10 @@ pub(crate) struct ReorderPagesReq {
     page_ids: Vec<String>,
 }
 
-/// POST /v1/versions/:id/reorder-pages — the #101 wall's drag
-/// reorder, governed (core `Store::reorder_version_pages`):
-/// drafts and the unnumbered working draft reorder in place;
-/// a PUBLISHED version's drag seeds the working draft and
-/// lands the order there — published history is never
-/// rewritten, the drag's result is a new (unnumbered) version.
-/// The response's version is the one that now holds the order.
-/// Same capability shape as publish-draft / scripts.
-pub(crate) async fn reorder_version_pages(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<ReorderPagesReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .reorder_version_pages(&id, &req.page_ids, &user.display_name)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct InsertPagesReq {
     at: usize,
     data_base64: String,
-}
-
-/// POST /v1/versions/:id/insert-pages — the #101 paste
-/// landing (core `Store::insert_version_pages`): the
-/// fragment's pages are inserted into the version's page
-/// sequence at `at`; drafts and the working draft insert in
-/// place, a published version seeds the working draft and
-/// lands the pages there — published history is never
-/// rewritten. The response's version is the one that now
-/// holds the pages. Same capability shape as reorder-pages.
-pub(crate) async fn insert_version_pages(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<InsertPagesReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let bytes = b64d(&req.data_base64)?;
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .insert_version_pages(&id, req.at, &bytes, &user.display_name)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
-}
-
-/// POST /v1/versions/:id/remove-pages — the #31 working-page
-/// cut (core `Store::remove_draft_pages`): the named pages
-/// leave a DRAFT or WORKING version in place; published
-/// versions refuse — their pages leave only through a draft,
-/// so published history is never rewritten. The response's
-/// version is the draft that now holds the surviving pages.
-/// Same capability shape as reorder-pages; the request body
-/// is reorder's (the page ids to remove).
-pub(crate) async fn remove_version_pages(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<ReorderPagesReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .remove_draft_pages(&id, &req.page_ids)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
-}
-
-pub(crate) async fn delete_version(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let ver = store.get_version(&id).map_err(|_| not_found())?;
-    let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-    let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-    drop(store);
-    need_cap(&st, &user, &unit.group_id, "manage")?;
-    let store = st.store.lock().unwrap();
-    store.delete_version(&id).map_err(bad)?;
-    Ok(Json(json!({ "ok": true })))
 }
 
 pub(crate) async fn version_fragment(
@@ -1898,101 +1339,6 @@ pub(crate) struct VersionSetBindReq {
     anchor_version_id: String,
 }
 
-/// POST /v1/units/:id/versions/:vid/bind — version-set
-/// bind (version-set model, user ruling 2026-12-05
-/// 15:56): the named version joins the anchor version's
-/// set WHOLE, taking the anchor's number; no page
-/// pairing is written. The response is the version as
-/// it now stands (its new number on it).
-pub(crate) async fn bind_version_into_set(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path((id, vid)): Path<(String, String)>,
-    Json(req): Json<VersionSetBindReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let v = store
-        .bind_version_into_set(&id, &vid, &req.anchor_version_id)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": v })))
-}
-
-/// POST /v1/units/:id/versions/:vid/unbind — version-set
-/// unbind: the named version leaves its set by taking a
-/// fresh module-unique number; the set keeps the old
-/// one. The response is the version as it now stands.
-pub(crate) async fn unbind_version_from_set(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path((id, vid)): Path<(String, String)>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        store.get_unit(&id).map_err(|_| not_found())?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let v = store
-        .unbind_version_from_set(&id, &vid)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": v })))
-}
-
-/// POST /v1/versions/:id/reorder-member-pages — the
-/// #105 rail drag (version-set model): the dragged
-/// order persists as the member version's OWN page
-/// order (core `Store::reorder_member_pages`), so the
-/// set's presentation follows at once. The request body
-/// is reorder's (the version's page ids in the new
-/// order); the response's version holds the new order.
-pub(crate) async fn reorder_member_pages(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<ReorderPagesReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let unit = {
-        let store = st.store.lock().unwrap();
-        version_unit(&store, &id)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let ver = store
-        .reorder_member_pages(&id, &req.page_ids)
-        .map_err(bad)?;
-    Ok(Json(json!({ "version": ver })))
-}
-
-pub(crate) async fn get_version(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let auth_res = auth(&st, &headers);
-    let (v, group_id, unit_id) = {
-        let store = st.store.lock().unwrap();
-        let v = store.get_version(&id).map_err(|_| not_found())?;
-        let rend = store.get_rendition(&v.rendition_id).map_err(bad)?;
-        let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-        (v, unit.group_id, unit.id)
-    };
-    if !version_read_allowed(&st, &headers, &auth_res, &id, &group_id, &unit_id, None)? {
-        return Err(match auth_res {
-            Ok(_) => not_found(),
-            Err(e) => e,
-        });
-    }
-    Ok(Json(json!({ "version": v })))
-}
-
 #[derive(Deserialize)]
 pub(crate) struct ScriptsReq {
     scripts: Vec<String>,
@@ -2017,56 +1363,6 @@ pub(crate) async fn put_version_scripts(
     let store = st.store.lock().unwrap();
     store.set_version_scripts(&id, &req.scripts).map_err(bad)?;
     Ok(Json(json!({ "ok": true })))
-}
-
-pub(crate) async fn add_version_tag(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(req): Json<VerTagReq>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    // Tag writes take publish standing on the version's group
-    // (audit M6) — tags steer search and recommendation, they
-    // are not free graffiti on other groups' versions.
-    let unit = {
-        let store = st.store.lock().unwrap();
-        let ver = store.get_version(&id).map_err(|_| not_found())?;
-        let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-        store.get_unit(&rend.unit_id).map_err(bad)?
-    };
-    need_cap(&st, &user, &unit.group_id, "publish")?;
-    let store = st.store.lock().unwrap();
-    let t = store
-        .add_version_tag(
-            &id,
-            &req.dim,
-            &req.value,
-            req.strength.as_deref().unwrap_or("fits"),
-            &user.display_name,
-        )
-        .map_err(bad)?;
-    Ok(Json(json!(t)))
-}
-
-pub(crate) async fn list_version_tags(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    // Tag reads take visibility of the version's group (audit
-    // M6), the same bar as reading the version itself.
-    let ver = store.get_version(&id).map_err(|_| not_found())?;
-    let rend = store.get_rendition(&ver.rendition_id).map_err(bad)?;
-    let unit = store.get_unit(&rend.unit_id).map_err(bad)?;
-    if !store.can_see_group(&user, &unit.group_id).map_err(bad)? {
-        return Err(not_found());
-    }
-    Ok(Json(
-        json!({ "tags": store.list_version_tags(&id).map_err(bad)? }),
-    ))
 }
 
 #[derive(Deserialize)]

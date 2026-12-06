@@ -262,14 +262,6 @@ fn cross_unit_home_resolves_but_never_switches() {
         .add_cross_page_binding("u1", "v-zh4", 0, "v-e-old", 0, "pg_f_en", "tester")
         .unwrap();
 
-    // The generalized public resolver itself is
-    // unchanged by the set model: pg_f_en lives only in
-    // the historical 1.0.0 of ITS module — that version
-    // is its home, never the block's latest.
-    let home = store.resolve_page_home("pg_f_en", &[]).unwrap();
-    assert_eq!(home.version_id, "v-e-old");
-    assert_eq!(home.unit_id, "u3");
-
     // But a switch never crosses modules: the English
     // versions belong to u3, not to this entry's module,
     // so they are no set members and the entry stays

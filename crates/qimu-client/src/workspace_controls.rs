@@ -157,7 +157,6 @@ impl App {
             }
             if menu_item(ui, "刷新") {
                 if self.user.is_some() {
-                    self.index_search_tags.clear();
                     self.refresh_all();
                 } else {
                     self.refresh_guest();
@@ -653,12 +652,7 @@ impl App {
         let mut hits = Vec::new();
         for item in &self.indexes {
             let id = s(item, "id");
-            if has_field(item, &["name", "maintainer", "id"])
-                || self.index_search_tags.get(&id).is_some_and(|tags| {
-                    tags.iter()
-                        .any(|tag| matches(tag) || matches(&format!("v{tag}")))
-                })
-            {
+            if has_field(item, &["name", "maintainer", "id"]) {
                 hits.push((s(item, "name"), SearchTarget::Index(id)));
             }
         }

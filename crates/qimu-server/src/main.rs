@@ -28,7 +28,6 @@ struct AppState {
     store: lock_timing::TimedMutex<Store>,
     /// Background AI-translation jobs by id (long decks: clients start
     /// a job and poll progress instead of blocking on one request).
-    translate_jobs: Mutex<HashMap<String, TranslateJobRec>>,
     data_dir: std::path::PathBuf,
     /// Standalone local-server mode (org-model standalone gap):
     /// tokenless loopback requests act as the seed owner. On only
@@ -455,44 +454,6 @@ fn need_cap(
     }
 }
 
-/// Entry-reference validation (audit H3/H4): an index commit or
-/// a personal assembly may only reference content the caller can
-/// see. Every entry's unit must sit in a group visible to the
-/// caller, the rendition must belong to that unit, and a locked
-/// policy must name a version of that rendition. Without this,
-/// knowing an id would be enough to embed — and then export —
-/// another group's private content.
-fn validate_entries_visible(
-    st: &St,
-    user: &UserRec,
-    entries: &[IndexEntry],
-) -> Result<(), (StatusCode, Json<Value>)> {
-    let store = st.store.lock().unwrap();
-    for e in entries {
-        let unit = store
-            .get_unit(&e.unit_id.0)
-            .map_err(|_| bad("条目引用的内容块不存在"))?;
-        if !store.can_see_group(user, &unit.group_id).map_err(bad)? {
-            return Err(forbidden());
-        }
-        let rend = store
-            .get_rendition(&e.rendition_id.0)
-            .map_err(|_| bad("条目引用的版本形态不存在"))?;
-        if rend.unit_id != unit.id {
-            return Err(bad("条目的版本形态不属于该内容块"));
-        }
-        if let EntryPolicy::Locked { version_id } = &e.policy {
-            let v = store
-                .get_version(&version_id.0)
-                .map_err(|_| bad("条目锁定的版本不存在"))?;
-            if v.rendition_id != rend.id {
-                return Err(bad("条目锁定的版本不属于该形态"));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Source-index visibility for the update-check doors (audit
 /// H5): a client-presented manifest only earns a diff — and the
 /// fragment bytes that follow it — when the caller can see the
@@ -865,7 +826,6 @@ async fn main() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let state: St = Arc::new(AppState {
         store: lock_timing::TimedMutex::new(store, "store"),
-        translate_jobs: Mutex::new(HashMap::new()),
         data_dir: data_dir.clone(),
         standalone,
         login_guard: Mutex::new(HashMap::new()),
@@ -1013,9 +973,6 @@ async fn main() {
         .route("/v1/module-imports/:pending_id/fail", post(fail_module_lazy_import_v2))
         .route("/v1/module-imports/:pending_id/dismiss", post(dismiss_module_lazy_import_v2))
         .route("/v1/module-imports/:pending_id", axum::routing::delete(dismiss_module_lazy_import_v2))
-        .route("/v1/units/:id/translate", post(translate_unit))
-        .route("/v1/units/:id/translate-jobs", post(start_translate_job))
-        .route("/v1/translate-jobs/:job_id", get(get_translate_job))
         .route("/v1/ai/status", get(get_ai_status))
         .route("/v1/enterprise/status", get(get_enterprise_status))
         .route("/v1/migration/sessions", post(mig_create_session))
@@ -1038,123 +995,30 @@ async fn main() {
         .route("/v1/folders/:id/delete", post(delete_folder_mode))
         .route("/v1/folders/:id/color", post(set_folder_color))
         .route("/v1/folders/:id/main-index", post(set_folder_main_index))
-        .route("/v1/units", get(list_units).post(create_unit))
-        .route("/v1/units/move", post(move_units))
+        .route("/v1/units", get(list_units))
         .route("/v1/units/:id", get(get_unit).patch(patch_unit))
-        .route(
-            "/v1/units/:id/bump-revision",
-            post(
-                |State(st): State<St>, headers: HeaderMap, Path(id): Path<String>| async move {
-                    let user = auth(&st, &headers)?;
-                    let store = st.store.lock().unwrap();
-                    let unit = store.get_unit(&id).map_err(|_| not_found())?;
-                    drop(store);
-                    need_cap(&st, &user, &unit.group_id, "publish")?;
-                    let store = st.store.lock().unwrap();
-                    let r = store.bump_unit_revision(&id).map_err(bad)?;
-                    Ok::<_, (StatusCode, Json<Value>)>(Json(json!({ "current_revision": r })))
-                },
-            ),
-        )
         .route("/v1/units/:id/publish", post(publish))
-        .route("/v1/units/:id/merge-page", post(merge_unit_page))
         .route("/v1/pages/merge-preview", post(page_merge_preview))
         .route("/v1/pages/merge", post(page_merge))
         .route("/v1/pages/unmerge", post(page_unmerge))
         .route("/v1/pages/suspected-pairs", get(page_suspected_pairs))
-        .route("/v1/pages/thumb-phash", post(page_thumb_phash))
         .route("/v1/pages/:id/variants", get(page_variants))
-        .route("/v1/versions/:id/recall", post(recall_version))
-        .route(
-            "/v1/versions/:id/publish-draft",
-            post(publish_draft_version),
-        )
-        .route(
-            "/v1/versions/:id/publish-working",
-            post(publish_working),
-        )
-        .route("/v1/versions/:id/insert-at", post(insert_working_at))
-        .route("/v1/versions/:id/renumber", post(renumber_version_h))
-        .route("/v1/versions/:id/reject", post(reject_version_h))
-        .route("/v1/versions/:id/restore", post(restore_version_h))
         .route(
             "/v1/renditions/:id/seed-working",
             post(seed_working),
         )
-        .route(
-            "/v1/renditions/:id/insert-version-at",
-            post(insert_version_at),
-        )
-        .route("/v1/units/:id/use-sel", post(set_use_sel))
-        .route(
-            "/v1/versions/:id/language",
-            post(set_version_language),
-        )
-        .route(
-            "/v1/units/:id/move-pages-to-language",
-            post(move_pages_to_language),
-        )
-        .route("/v1/units/:id/lang-mount", post(set_lang_mount))
-        .route("/v1/units/:id/line-order", post(set_line_order))
-        .route(
-            "/v1/versions/:id/reorder-pages",
-            post(reorder_version_pages),
-        )
-        .route(
-            "/v1/versions/:id/insert-pages",
-            post(insert_version_pages),
-        )
-        .route(
-            "/v1/versions/:id/remove-pages",
-            post(remove_version_pages),
-        )
-        .route("/v1/versions/:id/delete", post(delete_version))
         .route("/v1/versions/:id/fragment", get(version_fragment))
         .route("/v1/versions/:id/thumb/:page", get(version_thumb))
-        .route(
-            "/v1/versions/:id/tags",
-            get(list_version_tags).post(add_version_tag),
-        )
-        .route("/v1/versions/:id", get(get_version))
         .route(
             "/v1/versions/:id/scripts",
             axum::routing::put(put_version_scripts),
         )
-        .route(
-            "/v1/units/:id/versions/:vid/bind",
-            post(bind_version_into_set),
-        )
-        .route(
-            "/v1/units/:id/versions/:vid/unbind",
-            post(unbind_version_from_set),
-        )
-        .route(
-            "/v1/versions/:id/reorder-member-pages",
-            post(reorder_member_pages),
-        )
         .route("/v1/search", get(search))
-        .route("/v1/indexes", get(list_indexes).post(create_index))
-        .route("/v1/index-graphs", get(index_graphs))
+        .route("/v1/indexes", get(list_indexes))
         .route("/v1/indexes/:id/rename", post(rename_index))
-        .route("/v1/indexes/:id/note", post(set_index_note))
-        .route("/v1/indexes/:id/folder", post(move_index_to_folder))
         .route("/v1/indexes/:id", get(get_index))
-        .route("/v1/indexes/:id/push-preview", get(index_push_preview))
-        .route(
-            "/v1/indexes/:id/commits",
-            get(list_commits).post(post_commit),
-        )
-        .route("/v1/indexes/:id/snapshot", get(index_snapshot))
-        .route("/v1/indexes/:id/branches", post(create_branch))
-        .route("/v1/indexes/:id/merge/preview", post(merge_preview))
-        .route("/v1/indexes/:id/merge", post(merge_execute))
-        .route("/v1/indexes/:id/merge/batch/preview", post(merge_batch_preview))
-        .route("/v1/indexes/:id/merge/batch", post(merge_batch_execute))
-        .route("/v1/indexes/:id/tags", post(create_tag))
-        .route("/v1/indexes/:id/lifecycle", post(set_lifecycle))
         .route("/v1/indexes/:id/export", post(export_index))
         .route("/v1/decks/:deck_id/manifest", get(deck_manifest_by_id))
-        .route("/v1/exports", get(list_exports))
         .route("/v1/check-updates", post(check_updates))
         .route("/v1/deck/update-package", post(update_package))
         .route(
@@ -1176,8 +1040,6 @@ async fn main() {
         .route("/v1/trash/purge-all", post(purge_all_trash))
         .route("/v1/trash/:id/restore", post(restore_trash))
         .route("/v1/trash/:id/purge", post(purge_trash))
-        .route("/v1/versions/:id/page-text", get(version_page_text))
-        .route("/v1/versions/:id/edit-pages", post(edit_version_pages))
         .route("/v1/versions/:id/replace-content", post(replace_version_content))
         .route("/v1/showroom/:id/export", post(export_showroom))
         .route("/v1/showroom/:id/export-pdf", post(export_showroom_pdf))
@@ -1452,7 +1314,6 @@ mod derived_funnel_tests {
         let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
         let st: St = Arc::new(AppState {
             store: lock_timing::TimedMutex::new(store, "store"),
-            translate_jobs: Mutex::new(HashMap::new()),
             data_dir: root,
             standalone: false,
             login_guard: Mutex::new(HashMap::new()),

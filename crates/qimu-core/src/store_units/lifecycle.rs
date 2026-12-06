@@ -418,31 +418,9 @@ impl Store {
     }
 
     fn delete_version_inner(&self, id: &str) -> SResult<()> {
-        // Publish-pin guard (pin audit N1): a version a live
-        // showroom item pins as its formal version is not
-        // deletable — deleting it would silently re-resolve the
-        // item onto a substitute. The caller must re-push the
-        // item or take it down first. Pins of non-live items do
-        // not block: their items are not publishing anything.
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
-                params![id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该版本正被演示厅条目钉为正式版，不能删除；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
-        }
         // Cascade (audit L8): the version's tags and the page
         // bindings addressed at it die with it, instead of
-        // lingering as orphans consumers trip over. (Whether a
-        // version pinned by a live showroom item may be deleted
-        // at all is the pin line's guard, applied separately.)
+        // lingering as orphans consumers trip over.
         self.conn
             .execute("DELETE FROM version_tags WHERE version_id=?1", params![id])
             .map_err(db_err)?;

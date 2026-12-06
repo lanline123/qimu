@@ -2327,7 +2327,6 @@ mod tests {
             assert_eq!(rows[0].canon_commit_id.as_deref(), Some(commit1.as_str()));
             assert!(rows[0].source_index_id.is_none());
             assert!(rows[0].commit_id.is_none());
-            assert!(store.showroom_pins(&row_id).unwrap().is_empty());
             let board = store
                 .list_module_index_pins(&index_id)
                 .unwrap()
@@ -2365,7 +2364,6 @@ mod tests {
         {
             let store = local.store.lock().unwrap();
             assert_eq!(store.list_showroom(None).unwrap().len(), 1);
-            assert!(store.showroom_pins(&row_id).unwrap().is_empty());
             let board = store
                 .list_module_index_pins(&index_id)
                 .unwrap()
@@ -2823,7 +2821,6 @@ mod tests {
         {
             let store = local.store.lock().unwrap();
             for rec in store.list_showroom(None).unwrap() {
-                assert!(store.showroom_pins(&rec.id).unwrap().is_empty());
             }
         }
         assert_eq!(
@@ -3406,10 +3403,6 @@ mod tests {
         );
         let copy_id = copy["id"].as_str().unwrap().to_string();
         let store = local.store.lock().unwrap();
-        assert!(
-            store.showroom_pins(&copy_id).unwrap().is_empty(),
-            "the local copy must not write legacy pins"
-        );
         assert!(
             store.list_indexes(None).unwrap().is_empty(),
             "the local copy must not create legacy indexes"

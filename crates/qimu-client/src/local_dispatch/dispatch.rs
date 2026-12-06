@@ -5,10 +5,7 @@ use super::deck::{
     trash_origin, unit_detail_extras,
 };
 use super::lease::{edit_lock_gate, edit_lock_row_live};
-use super::payload::{
-    b64_field, bool_field, index_entry_from_json, merge_queue_field,
-    opt_str_field, slide_ops_from_json, str_field, NOT_FOUND,
-};
+use super::payload::{b64_field, bool_field, opt_str_field, str_field, NOT_FOUND};
 
 /// The nine heavy dispatch arms of the phase-1 measurement plan
 /// (design §4.1 M2): routes that hold the store lock through
@@ -32,9 +29,7 @@ fn heavy_arm(method: &str, path: &str) -> bool {
             ("POST", "/v1/attachments") | ("GET", "/v1/trash")
     ) || (method == "POST"
         && p.starts_with("/v1/versions/")
-        && (p.ends_with("/edit-pages")
-            || p.ends_with("/reorder-pages")
-            || p.ends_with("/reorder-member-pages")
+        && (p.ends_with("/reorder-pages")
             || p.ends_with("/remove-pages")
             || p.ends_with("/insert-pages")))
         || (method == "POST"
@@ -257,47 +252,6 @@ impl LocalStore {
         // of letting it masquerade as a network failure.
         let r = (|| -> Result<Value, String> {
             match (method, seg.as_slice()) {
-                // ---- units ----
-                ("POST", ["v1", "units"]) => {
-                    let store = self.store.lock().unwrap();
-                    let u = store.create_unit(
-                        &str_field(&body, "name").unwrap_or_default(),
-                        opt_str_field(&body, "folder_id"),
-                        &str_field(&body, "group_id").unwrap_or_default(),
-                        &str_field(&body, "maintainer")
-                            .unwrap_or_else(|| self.owner.display_name.clone()),
-                        &str_field(&body, "lead_lang").unwrap_or_else(|| "zh".to_string()),
-                        &str_field(&body, "description").unwrap_or_default(),
-                    )?;
-                    Ok(payload_with_names(
-                        &store,
-                        "unit",
-                        &u.id,
-                        serde_json::to_value(&u).unwrap_or(Value::Null),
-                    ))
-                }
-                ("POST", ["v1", "units", "move"]) => {
-                    // Content-wall card drag-and-drop (server
-                    // `move_units` handler): rehome + reseat a
-                    // batch of units; order persists in the
-                    // units.sort renumber inside the store.
-                    let store = self.store.lock().unwrap();
-                    let ids: Vec<String> = body
-                        .get("ids")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    store.move_units(
-                        &ids,
-                        opt_str_field(&body, "folder_id"),
-                        opt_str_field(&body, "before_id"),
-                    )?;
-                    Ok(json!({ "ok": true }))
-                }
                 ("GET", ["v1", "units", id]) => {
                     // A unit this library does not hold may be an
                     // organization unit (merged search hits, F7,
@@ -349,137 +303,6 @@ impl LocalStore {
                         &u.id,
                         serde_json::to_value(&u).unwrap_or(Value::Null),
                     ))
-                }
-                ("POST", ["v1", "units", id, "merge-page"]) => {
-                    // Card drag onto a card (server
-                    // `merge_unit_page` handler): append the
-                    // source single-page unit's page to this
-                    // unit's draft and dissolve the source. The
-                    // store runs every guard before any write.
-                    let store = self.store.lock().unwrap();
-                    let (ver, rebinds) = store.merge_unit_page_into(
-                        id,
-                        &str_field(&body, "source_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                        // The draft-route reference
-                        // re-anchors (entries that stood on
-                        // the source now follow this unit,
-                        // marked with the landing draft), for
-                        // the undo capture.
-                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
-                    }))
-                }
-                ("POST", ["v1", "units", id, "merge-new-draft"]) => {
-                    // Card drag onto a card (user ruling
-                    // 2026-12-02): the source unit's pages are
-                    // born as NEW numbered drafts of this
-                    // unit — one per source language line
-                    // (user ruling 2026-12-03, option A),
-                    // each stamped with its own line's
-                    // language — nothing it already holds is
-                    // touched — and the source dissolves. The
-                    // store runs every guard before any write.
-                    // Local-dispatch only, like the
-                    // move-pages-split arm: the gesture is
-                    // gated on a local identity, so no server
-                    // route carries it.
-                    let store = self.store.lock().unwrap();
-                    let (vers, rebinds) = store.merge_unit_into_new_draft(
-                        id,
-                        &str_field(&body, "source_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
-                        // The draft-route reference
-                        // re-anchors (entries that stood on
-                        // the source now follow this unit,
-                        // marked with the drafts they wait
-                        // for), for the undo capture.
-                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
-                    }))
-                }
-                ("POST", ["v1", "units", id, "merge-into-target"]) => {
-                    // Card drag onto a card (merge model,
-                    // user ruling 2026-12-05): the source's
-                    // version rows MOVE into this unit as
-                    // drafts — every shape takes the same
-                    // road, and the merge writes no page
-                    // bindings (binding is a separate
-                    // explicit step) — and the source
-                    // dissolves. The response carries the
-                    // moved versions, the renditions created
-                    // in this unit, and the rebind image,
-                    // for the undo capture. Local-dispatch
-                    // only, like the merge-new-draft arm.
-                    let store = self.store.lock().unwrap();
-                    let (vers, rends, rebinds) = store.merge_unit_into_target(
-                        id,
-                        &str_field(&body, "source_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
-                        "renditions": serde_json::to_value(&rends).unwrap_or(Value::Null),
-                        // The merge's reference rebinds
-                        // (index / assembly entries migrated
-                        // by identity onto the surviving
-                        // module), for the undo capture.
-                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null)
-                    }))
-                }
-                ("POST", ["v1", "units", id, "simple-bind-check"]) => {
-                    // 「简单绑定」 eligibility probe (user
-                    // ruling 2026-12-05 17:55): the #30
-                    // merge drop probes the pair on
-                    // release and branches on the answer —
-                    // an eligible pair runs the combo at
-                    // once, every other pair the plain
-                    // merge; there is no confirmation.
-                    // Read-only; the combo itself
-                    // re-checks inside its own
-                    // transaction.
-                    let store = self.store.lock().unwrap();
-                    let info = store.simple_bind_check(
-                        id,
-                        &str_field(&body, "source_id").unwrap_or_default(),
-                    );
-                    Ok(json!({
-                        "eligible": info.is_some(),
-                        "info": serde_json::to_value(&info).unwrap_or(Value::Null)
-                    }))
-                }
-                ("POST", ["v1", "units", id, "merge-simple-bind"]) => {
-                    // 「简单绑定」 combo (user ruling
-                    // 2026-12-05 16:19): merge + formalize
-                    // + set-join in one explicit action —
-                    // the source's single version moves in
-                    // as a draft, formalizes straight onto
-                    // the target set's number and joins the
-                    // set, under one transaction in the
-                    // store. The response mirrors the
-                    // merge arm's (versions / renditions /
-                    // rebinds, for the undo capture) plus
-                    // the published row and the anchor it
-                    // joined through, which the composite
-                    // undo entry also carries. Local-
-                    // dispatch only, like the merge arms.
-                    let store = self.store.lock().unwrap();
-                    let (info, vers, rends, rebinds, published) = store.merge_simple_bind(
-                        id,
-                        &str_field(&body, "source_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "versions": serde_json::to_value(&vers).unwrap_or(Value::Null),
-                        "renditions": serde_json::to_value(&rends).unwrap_or(Value::Null),
-                        "rebinds": serde_json::to_value(&rebinds).unwrap_or(Value::Null),
-                        "published": serde_json::to_value(&published).unwrap_or(Value::Null),
-                        "info": serde_json::to_value(&info).unwrap_or(Value::Null)
-                    }))
                 }
                 ("POST", ["v1", "units", id, "split-out-line"]) => {
                     // Split one language line out of this
@@ -559,21 +382,6 @@ impl LocalStore {
                     let store = self.store.lock().unwrap();
                     let pairs = store.suspected_duplicate_pairs()?;
                     Ok(json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }))
-                }
-                ("POST", ["v1", "pages", "thumb-phash"]) => {
-                    // Thumbnail perceptual-hash backfill
-                    // (fingerprint dedup, suspected
-                    // duplicates): the client renders the
-                    // page for its thumbnail warm-up, hashes
-                    // the render and reports it; the store
-                    // keeps the first hash it sees. Signal
-                    // data only — never content.
-                    let store = self.store.lock().unwrap();
-                    let filled = store.fill_page_thumb_phash(
-                        &str_field(&body, "page_id").unwrap_or_default(),
-                        &str_field(&body, "phash").unwrap_or_default(),
-                    )?;
-                    Ok(json!({ "filled": filled }))
                 }
                 ("GET", ["v1", "pages", id, "variants"]) => {
                     // A page's historical variants (design
@@ -655,34 +463,6 @@ impl LocalStore {
                     };
                     Ok(serde_json::to_value(&ver).unwrap_or(Value::Null))
                 }
-                ("POST", ["v1", "units", id, "versions", vid, "bind"]) => {
-                    // Version-set bind (server
-                    // bind_version_into_set twin, version-set
-                    // model 2026-12-05): the named version
-                    // joins the anchor version's set WHOLE,
-                    // taking the anchor's number; no page
-                    // pairing is written.
-                    let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let anchor =
-                        str_field(&body, "anchor_version_id").unwrap_or_default();
-                    let v = store.bind_version_into_set(id, vid, &anchor)?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&v).unwrap_or(Value::Null),
-                    }))
-                }
-                ("POST", ["v1", "units", id, "versions", vid, "unbind"]) => {
-                    // Version-set unbind (server
-                    // unbind_version_from_set twin): the
-                    // named version leaves its set by taking
-                    // a fresh module-unique number.
-                    let store = self.store.lock().unwrap();
-                    store.get_unit(id).map_err(|_| NOT_FOUND.to_string())?;
-                    let v = store.unbind_version_from_set(id, vid)?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&v).unwrap_or(Value::Null),
-                    }))
-                }
                 // ---- versions (working-data reads/writes) ----
                 ("GET", ["v1", "versions", id, "fragment"]) => {
                     let store = self.store.lock().unwrap();
@@ -692,152 +472,6 @@ impl LocalStore {
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                         "data_base64": crate::b64e(&bytes),
                     }))
-                }
-                ("POST", ["v1", "versions", id, "recall"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.get_version(id).map_err(|_| NOT_FOUND.to_string())?;
-                    store.set_version_status(id, "recalled")?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "versions", id, "publish-draft"]) => {
-                    // #101 history card 「发布为最新版本」 (server
-                    // publish_draft_version): drafts only; the
-                    // card's inline publish input may carry a
-                    // note that replaces the draft's stored one.
-                    // The number is assigned HERE (drafts are
-                    // unnumbered since 2026-12-03): the bump
-                    // segment, or the binding counterpart's
-                    // number when the body carries
-                    // match_version_id (binding same-number,
-                    // the formalize-on-involvement path).
-                    // A version this library does not hold
-                    // falls through to REST (the publish-working
-                    // arm's discipline below): the admin
-                    // in-place path (relay model, 2026-12-04)
-                    // publishes server drafts through here.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let note = body
-                        .get("note")
-                        .and_then(|v| v.as_str())
-                        .filter(|n| !n.trim().is_empty());
-                    let bump = body.get("bump").and_then(|v| v.as_str());
-                    let match_version_id =
-                        body.get("match_version_id").and_then(|v| v.as_str());
-                    let ver = store.publish_draft(
-                        id,
-                        note,
-                        &self.owner.display_name,
-                        bump,
-                        match_version_id,
-                    )?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                    }))
-                }
-                ("POST", ["v1", "versions", id, "publish-working"]) => {
-                    // Publish governance (server publish_working):
-                    // the unnumbered working draft's own row
-                    // takes the next minor number in place.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let note = body
-                        .get("note")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let bump = body.get("bump").and_then(|v| v.as_str());
-                    // Binding same-number (user ruling
-                    // 2026-12-03): a binding gesture's
-                    // formalization may carry the counterpart
-                    // version whose number this draft takes.
-                    let match_version_id =
-                        body.get("match_version_id").and_then(|v| v.as_str());
-                    let ver = store.publish_working_draft(
-                        id,
-                        note,
-                        &self.owner.display_name,
-                        bump,
-                        match_version_id,
-                    )?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                    }))
-                }
-                ("POST", ["v1", "versions", id, "insert-at"]) => {
-                    // 定号插入 (server insert_working_at): number
-                    // the working draft into the line after the
-                    // base version, cascade-shifting newer
-                    // numbers with ledger records.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let base_id = body
-                        .get("base_version_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let (ver, shifts) = store.insert_working_at(
-                        id,
-                        base_id,
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                        "shifts": shifts
-                            .iter()
-                            .map(|(from, to)| json!({ "from": from, "to": to }))
-                            .collect::<Vec<_>>(),
-                    }))
-                }
-                ("POST", ["v1", "versions", id, "renumber"]) => {
-                    // Super-admin manual renumber (server
-                    // renumber_version_h). The server face checks
-                    // the role; the local face is the owner's own
-                    // library and the page only renders the entry
-                    // for super — same posture as the other local
-                    // governance arms.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let semver = body
-                        .get("semver")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let semver = qimu_core::semver::SemVer::parse(semver)?;
-                    store.renumber_version_recorded(
-                        id,
-                        semver,
-                        &self.owner.display_name,
-                        "超级管理员手动改号",
-                    )?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "versions", id, "reject"]) => {
-                    // 未通过 (server reject_version_h): the
-                    // not-passed state with its reason.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let reason = body
-                        .get("reason")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    store.reject_version(id, reason, &self.owner.display_name)?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "versions", id, "restore"]) => {
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    store.restore_version(id)?;
-                    Ok(json!({ "ok": true }))
                 }
                 ("POST", ["v1", "renditions", id, "seed-working"]) => {
                     // Birth (or fetch) the rendition's unnumbered
@@ -850,51 +484,6 @@ impl LocalStore {
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                     }))
-                }
-                ("POST", ["v1", "renditions", id, "insert-version-at"]) => {
-                    // 缝位新建版本 (server insert_version_at,
-                    // user ruling 2026-12-02): birth a version
-                    // holding only the pasted fragment's pages,
-                    // numbered into the line at the seam named
-                    // by base_version_id (null = the tail seam
-                    // behind the oldest version).
-                    let store = self.store.lock().unwrap();
-                    if store.get_rendition(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let base_id = body
-                        .get("base_version_id")
-                        .and_then(|v| v.as_str());
-                    let bytes = b64_field(&body, "data_base64")?;
-                    let (ver, shifts) = store.insert_version_at_seam(
-                        id,
-                        base_id,
-                        &bytes,
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                        "shifts": shifts
-                            .iter()
-                            .map(|(from, to)| json!({ "from": from, "to": to }))
-                            .collect::<Vec<_>>(),
-                    }))
-                }
-                ("POST", ["v1", "units", id, "use-sel"]) => {
-                    let store = self.store.lock().unwrap();
-                    // A unit this library does not hold falls
-                    // through to REST (admin in-place path,
-                    // relay model 2026-12-04).
-                    if store.get_unit(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let rendition_id = body
-                        .get("rendition_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let version_id = body.get("version_id").and_then(|v| v.as_str());
-                    store.set_use_sel(id, rendition_id, version_id)?;
-                    Ok(json!({ "ok": true }))
                 }
                 // Language marking, per-version form (user
                 // ruling 2026-12-03, superseding the 2026-12-01
@@ -915,113 +504,6 @@ impl LocalStore {
                     Ok(json!({
                         "ok": true,
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                    }))
-                }
-                // Language marking, subset form (user ruling
-                // 2026-12-01, 16:34): move / copy some pages of
-                // one version into the unit's target-language
-                // line's working draft (core
-                // `move_pages_to_language`). Same fallthrough
-                // discipline: a unit this library does not hold
-                // is the server face's to answer.
-                ("POST", ["v1", "units", id, "move-pages-to-language"]) => {
-                    let store = self.store.lock().unwrap();
-                    if store.get_unit(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let from_version_id = body
-                        .get("from_version_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let page_ids: Vec<String> = body
-                        .get("page_ids")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let lang = body
-                        .get("lang")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let outcome = store.move_pages_to_language(
-                        id,
-                        from_version_id,
-                        &page_ids,
-                        lang,
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "ok": true,
-                        "rendition_id": outcome.rendition_id,
-                        "version_id": outcome.version_id,
-                        "copied": outcome.copied,
-                        "moved": outcome.moved,
-                    }))
-                }
-                ("POST", ["v1", "units", id, "lang-mount"]) => {
-                    let store = self.store.lock().unwrap();
-                    // A unit this library does not hold falls
-                    // through to REST (admin in-place path,
-                    // relay model 2026-12-04).
-                    if store.get_unit(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let version_id = body
-                        .get("version_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let lang = body
-                        .get("lang")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let state = body
-                        .get("state")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    store.set_lang_mount(id, version_id, lang, state)?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "units", id, "line-order"]) => {
-                    let store = self.store.lock().unwrap();
-                    // A unit this library does not hold falls
-                    // through to REST (admin in-place path,
-                    // relay model 2026-12-04).
-                    if store.get_unit(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let rendition_id = body
-                        .get("rendition_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let version_ids: Vec<String> = body
-                        .get("version_ids")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|x| x.as_str().unwrap_or("").to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let rendition = store
-                        .get_rendition(rendition_id)
-                        .map_err(|_| NOT_FOUND.to_string())?;
-                    if rendition.unit_id != *id {
-                        return Err("版本线不属于当前模块".to_string());
-                    }
-                    let shifts = store.reorder_versions_recorded(
-                        rendition_id,
-                        &version_ids,
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({
-                        "ok": true,
-                        "shifts": shifts
-                            .into_iter()
-                            .map(|(id, from, to)| json!({ "id": id, "from": from, "to": to }))
-                            .collect::<Vec<_>>(),
                     }))
                 }
                 ("POST", ["v1", "versions", id, "reorder-pages"]) => {
@@ -1051,32 +533,6 @@ impl LocalStore {
                         &page_ids,
                         &self.owner.display_name,
                     )?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
-                    }))
-                }
-                ("POST", ["v1", "versions", id, "reorder-member-pages"]) => {
-                    // #105 rail drag (server reorder_member_pages
-                    // twin): the dragged order persists as the
-                    // member version's OWN page order, published
-                    // or not — the set's presentation follows at
-                    // once. Like the reorder arm, a version this
-                    // library does not hold falls through to REST.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let page_ids: Vec<String> = body
-                        .get("page_ids")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .map(|x| x.as_str().unwrap_or("").to_string())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    edit_lock_gate(&store, id, "调整页面顺序")?;
-                    let ver = store.reorder_member_pages(id, &page_ids)?;
                     Ok(json!({
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null),
                     }))
@@ -1242,22 +698,6 @@ impl LocalStore {
                         "dst_version": report.dst_version,
                     }))
                 }
-                ("POST", ["v1", "versions", id, "delete"]) => {
-                    // #101 history card 「放弃」 on a draft (server
-                    // delete_version): core's delete refuses
-                    // versions pinned by live showroom entries.
-                    // A version this library does not hold falls
-                    // through to REST (the scripts arm's
-                    // discipline below): the admin in-place path
-                    // (relay model, 2026-12-04) drops server
-                    // drafts through here.
-                    let store = self.store.lock().unwrap();
-                    if store.get_version(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    store.delete_version(id)?;
-                    Ok(json!({ "ok": true }))
-                }
                 ("GET", ["v1", "versions", id, "scripts"]) => {
                     // Page edit lock phase 2 (design §5.7):
                     // the CURRENT scripts array of one local
@@ -1273,34 +713,6 @@ impl LocalStore {
                         Err(_) => return Err(UNHANDLED.to_string()),
                     };
                     Ok(json!({ "scripts": ver.scripts }))
-                }
-                ("GET", ["v1", "versions", id, "page-text"]) => {
-                    // P4: the page editor's read side (server
-                    // `version_page_text`): the runs + element model
-                    // of one page, parsed from the local fragment
-                    // with the same core calls. A version this
-                    // library does not hold falls through to REST.
-                    let page: usize = query_param(q, "page")
-                        .and_then(|p| p.parse().ok())
-                        .unwrap_or(0);
-                    let store = self.store.lock().unwrap();
-                    let ver = match store.get_version(id) {
-                        Ok(v) => v,
-                        Err(_) => return Err(UNHANDLED.to_string()),
-                    };
-                    let bytes = store.version_fragment_bytes(&ver)?;
-                    let pkg = Package::load(&bytes)?;
-                    let runs = qimu_core::pptx::slide_text_runs(&pkg, page)?;
-                    let (slide_cx, slide_cy) = qimu_core::pptx::slide_size(&pkg);
-                    let elements =
-                        qimu_core::pptx::slide_elements(&pkg, page).unwrap_or_default();
-                    Ok(json!({
-                        "page": page,
-                        "runs": runs,
-                        "slide_cx": slide_cx,
-                        "slide_cy": slide_cy,
-                        "elements": serde_json::to_value(&elements).unwrap_or(json!([])),
-                    }))
                 }
                 ("PUT", ["v1", "versions", id, "scripts"]) => {
                     // P4: speaker-scripts save (server
@@ -1321,129 +733,6 @@ impl LocalStore {
                     edit_lock_gate(&store, id, "修改讲稿")?;
                     store.set_version_scripts(id, &scripts)?;
                     Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "versions", id, "edit-pages"]) => {
-                    // P4: the page editor's save (server
-                    // `edit_version_pages`, minus its preview_page
-                    // branch — previews never travel through the
-                    // dispatcher; page_editor's in-process preview
-                    // owns them). Applies the request to the local
-                    // fragment and inserts the bumped version, with
-                    // the server's exact verdicts. A version this
-                    // library does not hold falls through to REST.
-                    if body.get("preview_page").is_some() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let edits_v = body.get("edits").and_then(|v| v.as_array());
-                    let ops_v = body.get("ops").and_then(|v| v.as_array());
-                    if edits_v.map(|a| a.len()).unwrap_or(0) > 20_000
-                        || ops_v.map(|a| a.len()).unwrap_or(0) > 20_000
-                    {
-                        return Err("编辑操作过多".to_string());
-                    }
-                    let store = self.lock_timed("POST /v1/versions/:id/edit-pages");
-                    let ver = match store.get_version(id) {
-                        Ok(v) => v,
-                        Err(_) => return Err(UNHANDLED.to_string()),
-                    };
-                    let rend = store.get_rendition(&ver.rendition_id)?;
-                    let unit = store.get_unit(&rend.unit_id)?;
-                    let bytes = store.version_fragment_bytes(&ver)?;
-                    let added_pages = body
-                        .get("added_pages")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    let mut pkg = Package::load(&bytes)?;
-                    qimu_core::pptx::append_blank_slides(&mut pkg, added_pages)?;
-                    let mut by_page: std::collections::BTreeMap<
-                        usize,
-                        Vec<(usize, String)>,
-                    > = std::collections::BTreeMap::new();
-                    if let Some(edits) = edits_v {
-                        for e in edits {
-                            let page =
-                                e.get("page").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            let run =
-                                e.get("run").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                            let text = str_field(e, "text").unwrap_or_default();
-                            by_page.entry(page).or_default().push((run, text));
-                        }
-                    }
-                    let mut applied = added_pages;
-                    for (page, edits) in &by_page {
-                        applied +=
-                            qimu_core::pptx::replace_slide_text_runs(&mut pkg, *page, edits)?;
-                    }
-                    let empty_ops: Vec<Value> = Vec::new();
-                    let ops_by_page = slide_ops_from_json(
-                        ops_v.unwrap_or(&empty_ops),
-                    )?;
-                    for (page, ops) in &ops_by_page {
-                        applied += qimu_core::pptx::apply_slide_ops(&mut pkg, *page, ops)?;
-                    }
-                    if applied == 0 {
-                        return Err("没有可应用的修改".to_string());
-                    }
-                    let pages = qimu_core::pptx::slides(&pkg)?.len();
-                    let scripts: Vec<String> = match body.get("scripts") {
-                        Some(sv) => {
-                            let arr: Vec<String> = sv
-                                .as_array()
-                                .map(|a| {
-                                    a.iter()
-                                        .map(|x| x.as_str().unwrap_or("").to_string())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            if arr.len() != pages {
-                                return Err("讲稿数量与页面数量不匹配".to_string());
-                            }
-                            arr
-                        }
-                        None => {
-                            let mut sc = ver.scripts.clone();
-                            sc.resize(pages, String::new());
-                            sc
-                        }
-                    };
-                    let frag = pkg.to_bytes()?;
-                    let basis = if body
-                        .get("new_revision")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    {
-                        store.bump_unit_revision(&unit.id)?
-                    } else {
-                        unit.current_revision
-                    };
-                    // Number base: the highest NUMBERED row
-                    // (next_number_base) — an unnumbered
-                    // draft at the line's head has no number
-                    // to parse (drafts are unnumbered since
-                    // 2026-12-03).
-                    let base = store.next_number_base(&rend.id)?;
-                    let inc = match str_field(&body, "bump").as_deref() {
-                        Some("major") => qimu_core::Increment::Major,
-                        Some("patch") => qimu_core::Increment::Patch,
-                        _ => qimu_core::Increment::Minor,
-                    };
-                    let next = match base {
-                        Some(v) => qimu_core::SemVer::parse(&v.semver)?.bumped(inc),
-                        None => qimu_core::SemVer::new(1, 0, 0),
-                    };
-                    let new_ver = store.insert_version_with_scripts(
-                        &rend.id,
-                        next,
-                        basis,
-                        &self.owner.display_name,
-                        &str_field(&body, "note").unwrap_or_default(),
-                        &frag,
-                        "normal",
-                        Some(&scripts),
-                    )?;
-                    Ok(json!({
-                        "version": serde_json::to_value(&new_ver).unwrap_or(Value::Null)
-                    }))
                 }
                 ("POST", ["v1", "versions", id, "replace-content"]) => {
                     // The normal view's overwrite save (publish
@@ -2202,210 +1491,6 @@ impl LocalStore {
                         None => return Err(UNHANDLED.to_string()),
                     }
                 }
-                ("POST", ["v1", "indexes", id, "note"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.set_index_note(id, &str_field(&body, "note").unwrap_or_default())?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("GET", ["v1", "indexes", id, "commits"]) => {
-                    let branch = query_param(q, "branch").unwrap_or_else(|| "main".to_string());
-                    let store = self.store.lock().unwrap();
-                    let commits = store.list_commits(id, &branch)?;
-                    Ok(json!({ "commits": commits }))
-                }
-                ("GET", ["v1", "indexes", id, "snapshot"]) => {
-                    // The historical snapshot of one commit
-                    // (snapshot design §3): the commit record
-                    // plus its entries resolved as of the
-                    // commit's own creation time, computed
-                    // from this library's store in-process.
-                    // An index this library does not hold
-                    // falls through to the data's own side.
-                    let store = self.store.lock().unwrap();
-                    if store.get_index(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let commit_id = query_param(q, "commit").unwrap_or_default();
-                    let commit = store.get_commit(&commit_id)?;
-                    if commit.index_id != *id {
-                        return Err(NOT_FOUND.to_string());
-                    }
-                    // The language presentation rides the
-                    // same door (user ruling 2026-12-04
-                    // 01:01): with `lang` named, the rows
-                    // present each anchor's block
-                    // counterpart in it (the deck twin of
-                    // the server handler's pick).
-                    let rows = match query_param(q, "lang").filter(|l| !l.is_empty()) {
-                        Some(lang) => resolved_entries_at_lang(
-                            &store,
-                            &commit,
-                            &lang,
-                            &query_param(q, "top").unwrap_or_default(),
-                        ),
-                        None => resolved_entries_at(&store, &commit),
-                    };
-                    Ok(json!({
-                        "commit": serde_json::to_value(&commit)
-                            .unwrap_or(Value::Null),
-                        "resolved_entries": rows,
-                    }))
-                }
-                ("POST", ["v1", "indexes"]) => {
-                    let entries: Vec<qimu_core::model::IndexEntry> = body
-                        .get("entries")
-                        .and_then(|e| e.as_array())
-                        .map(|arr| arr.iter().map(index_entry_from_json).collect())
-                        .unwrap_or_default();
-                    let store = self.store.lock().unwrap();
-                    let idx = store.create_index(
-                        &str_field(&body, "name").unwrap_or_default(),
-                        opt_str_field(&body, "folder_id"),
-                        &str_field(&body, "group_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                        &str_field(&body, "scope").unwrap_or_else(|| "company".to_string()),
-                        entries,
-                    )?;
-                    Ok(payload_with_names(
-                        &store,
-                        "index",
-                        &idx.id,
-                        serde_json::to_value(&idx).unwrap_or(Value::Null),
-                    ))
-                }
-                ("POST", ["v1", "indexes", id, "commits"]) => {
-                    let entries: Vec<qimu_core::model::IndexEntry> = serde_json::from_value(
-                        body.get("entries").cloned().unwrap_or(json!([])),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    let store = self.store.lock().unwrap();
-                    let c = store.create_commit(
-                        id,
-                        &str_field(&body, "branch").unwrap_or_else(|| "main".to_string()),
-                        &self.owner.display_name,
-                        &str_field(&body, "message").unwrap_or_default(),
-                        entries,
-                    )?;
-                    Ok(serde_json::to_value(&c).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "indexes", id, "tags"]) => {
-                    let store = self.store.lock().unwrap();
-                    let t = store.create_tag(
-                        id,
-                        &str_field(&body, "branch").unwrap_or_else(|| "main".to_string()),
-                        &str_field(&body, "name").unwrap_or_default(),
-                    )?;
-                    Ok(serde_json::to_value(&t).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "indexes", id, "branches"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.create_branch_at(
-                        id,
-                        &str_field(&body, "name").unwrap_or_default(),
-                        &str_field(&body, "from").unwrap_or_else(|| "main".to_string()),
-                        opt_str_field(&body, "from_commit"),
-                        &self.owner.display_name,
-                    )?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "indexes", id, "merge", "preview"]) => {
-                    let store = self.store.lock().unwrap();
-                    let p = store.preview_merge(
-                        id,
-                        &str_field(&body, "from").unwrap_or_default(),
-                        &str_field(&body, "into").unwrap_or_else(|| "main".to_string()),
-                    )?;
-                    Ok(serde_json::to_value(&p).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "indexes", id, "merge"]) => {
-                    let resolutions: std::collections::HashMap<
-                        String,
-                        qimu_core::store::MergeResolution,
-                    > = match body.get("resolutions") {
-                        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-                            .map_err(|e| format!("冲突裁决参数格式无效：{e}"))?,
-                        _ => Default::default(),
-                    };
-                    let store = self.store.lock().unwrap();
-                    let c = store.execute_merge_resolved(
-                        id,
-                        &str_field(&body, "from").unwrap_or_default(),
-                        &str_field(&body, "into").unwrap_or_else(|| "main".to_string()),
-                        &self.owner.display_name,
-                        &resolutions,
-                    )?;
-                    Ok(json!({ "commit": c }))
-                }
-                ("POST", ["v1", "indexes", id, "merge", "batch", "preview"]) => {
-                    // The GUI only calls the queue endpoints, so without
-                    // these two a local-only library (no server) failed
-                    // every merge at the preview step. Order matters in
-                    // a queue and `from` is an array, not a set.
-                    let from = merge_queue_field(&body);
-                    let store = self.store.lock().unwrap();
-                    let p = store.preview_merge_batch(
-                        id,
-                        &from,
-                        &str_field(&body, "into").unwrap_or_else(|| "main".to_string()),
-                    )?;
-                    Ok(serde_json::to_value(&p).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "indexes", id, "merge", "batch"]) => {
-                    let from = merge_queue_field(&body);
-                    let resolutions: std::collections::HashMap<
-                        String,
-                        std::collections::HashMap<String, qimu_core::store::MergeResolution>,
-                    > = match body.get("resolutions") {
-                        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
-                            .map_err(|e| format!("冲突裁决参数格式无效：{e}"))?,
-                        _ => Default::default(),
-                    };
-                    let store = self.store.lock().unwrap();
-                    let out = store.execute_merge_batch(
-                        id,
-                        &from,
-                        &str_field(&body, "into").unwrap_or_else(|| "main".to_string()),
-                        &self.owner.display_name,
-                        &resolutions,
-                    )?;
-                    Ok(serde_json::to_value(&out).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "indexes", id, "folder"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.move_index_to_folder(id, opt_str_field(&body, "folder_id"))?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "indexes", "reorder"]) => {
-                    // Index overview card drag-and-drop (local
-                    // only — indexes never touch the server):
-                    // reseat a batch inside its shared home
-                    // folder group; seats persist in the
-                    // indexes_tbl.seat renumber inside the
-                    // store. The batch's group is the batch's
-                    // own business (a cross-folder batch is a
-                    // rehome and the store refuses it), so no
-                    // folder_id rides along.
-                    let store = self.store.lock().unwrap();
-                    let ids: Vec<String> = body
-                        .get("ids")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    store.reseat_indexes(&ids, opt_str_field(&body, "before_id"))?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "indexes", id, "lifecycle"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.set_index_lifecycle(
-                        id,
-                        &str_field(&body, "lifecycle").unwrap_or_default(),
-                    )?;
-                    Ok(json!({ "ok": true }))
-                }
                 // ---- attachments (P4) ----
                 ("POST", ["v1", "attachments"]) => {
                     // Attachments hang off units and indexes — this
@@ -2450,13 +1535,6 @@ impl LocalStore {
                         "filename": rec.filename,
                         "data_base64": crate::b64e(&bytes),
                     }))
-                }
-                // ---- export registry + index export (P4) ----
-                ("GET", ["v1", "exports"]) => {
-                    let store = self.store.lock().unwrap();
-                    let rows =
-                        store.list_exports(query_param(q, "index_id").as_deref())?;
-                    Ok(json!({ "exports": values_of(rows) }))
                 }
                 ("POST", ["v1", "indexes", id, "export"]) => {
                     // The index export the detail page's 导出 runs
@@ -2654,25 +1732,6 @@ impl LocalStore {
                     Ok(json!({
                         "page_count": page_count,
                         "data_base64": crate::b64e(&deck),
-                    }))
-                }
-                // ---- index graphs (P4) ----
-                ("GET", ["v1", "index-graphs"]) => {
-                    let store = self.store.lock().unwrap();
-                    let mut graphs = std::collections::BTreeMap::new();
-                    if let Some(id) = query_param(q, "index_id") {
-                        if store.get_index(&id).is_err() {
-                            return Err(UNHANDLED.to_string());
-                        }
-                        graphs.insert(id.clone(), store.index_graph(&id)?);
-                    } else {
-                        for index in store.list_indexes(None)? {
-                            let graph = store.index_graph(&index.id)?;
-                            graphs.insert(index.id.clone(), graph);
-                        }
-                    }
-                    Ok(json!({
-                        "graphs": serde_json::to_value(&graphs).unwrap_or_default()
                     }))
                 }
                 // ---- message center (full version, 2026-11-25):

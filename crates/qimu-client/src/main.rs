@@ -174,7 +174,6 @@ use settings_ui::SettingsState;
 use base64::Engine;
 use eframe::egui;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 
 /// Layout tokens: page content inset inside a dock frame — the
@@ -946,7 +945,6 @@ struct App {
     /// (product id, language code) — so a preference
     /// change re-keys every lookup (products_ui.rs).
     pd_covers: std::collections::HashMap<(String, String), IndexCover>,
-    index_search_tags: BTreeMap<String, Vec<String>>,
     content: ContentState,
     rendering_unit: Option<String>,
     pending_unit_reload: Option<String>,
@@ -1436,7 +1434,6 @@ impl App {
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
             pd_covers: std::collections::HashMap::new(),
-            index_search_tags: BTreeMap::new(),
             content: ContentState::default(),
             rendering_unit: None,
             pending_unit_reload: None,
