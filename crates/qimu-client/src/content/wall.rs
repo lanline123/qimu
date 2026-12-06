@@ -407,39 +407,13 @@ impl App {
             .ok().and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
             .unwrap_or_default();
 
-        // The double-click filter's standing state, with
-        // its exit (diagnosis DIAG-30-ONEFOLDER): while the
-        // sidebar tree's filter anchor stands, the wall
-        // narrows to that folder's subtree — the banner says
-        // so and clears it in place. It renders before the
-        // anchor is read below, so a clear lands this frame;
-        // no anchor, no banner. It is a status line, not an
-        // entry — the head-block removal below does not
-        // reach it.
-        if let Some(anchor) = self.content.folder_anchor.clone() {
-            let chain = if anchor.is_empty() {
-                "未分类".to_string()
-            } else {
-                let anchor_folder = self.folders.iter().find(|f| s(f, "id") == anchor);
-                anchor_folder
-                    .map(|f| {
-                        crate::index_controls::folder_chain_label(
-                            &self.folders,
-                            f,
-                            &self.lang_priority_codes(),
-                        )
-                    })
-                    .unwrap_or_else(|| anchor.clone())
-            };
-            ui.add_space(20.0);
-            ui.horizontal(|ui| {
-                ui.add_space(20.0);
-                ui.label(format!("正在筛选：{chain}，只显示该文件夹及子文件夹"));
-                if ui.button("清除筛选").clicked() {
-                    self.content.folder_anchor = None;
-                }
-            });
-        }
+        // No filter banner on this wall (user ruling
+        // 2026-12-06 19:12): the double-click filter and
+        // its anchor stand exactly as they were, but the
+        // standing "正在筛选" line and its clear button
+        // (line UK, after DIAG-30-ONEFOLDER) are removed —
+        // the filter carries no notice, and leaving it is
+        // the sidebar's plain click, as before.
 
         // No head block on this wall (user ruling 2026-12-06
         // 18:07): the title-with-count, the name search, the
@@ -554,12 +528,13 @@ impl App {
                 if matches!(wall_scroll, Some(None)) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
-                if listed == 0 {
-                    ui.label(egui::RichText::new(if wall_anchor.is_some() {
-                        "当前筛选下没有模块"
-                    } else {
-                        "暂无模块"
-                    }).color(palette_color(TEXT_WEAK)));
+                if listed == 0 && wall_anchor.is_none() {
+                    // The unfiltered empty wall says so. A
+                    // filtered-to-empty wall shows only its
+                    // sections and their placeholder cards —
+                    // the filter-state empty sentence is
+                    // removed (user ruling 2026-12-06 19:12).
+                    ui.label(egui::RichText::new("暂无模块").color(palette_color(TEXT_WEAK)));
                 }
                 for (at, sec) in sections.iter().enumerate() {
                     if at > 0 {
