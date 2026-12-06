@@ -103,22 +103,17 @@ jobs:
       # 2026-12-06 VU 缓存治理 (用户批准 VS 清单第 3 条): 原先全仓
       # 缓存总量 10.8GB 已超 GitHub 10GB 配额, LRU 淘汰下本线的大
       # 缓存偶被整条挤掉 (实测一轮 Rust cache 恢复 0 秒、全冷编译
-      # 736 秒、出 15 分钟离群轮)。治理 = 清陈旧条目 (已做, 见
-      # VU-REPORT) + 本线缓存拆两条 key: deps 条只存 crates.io
-      # 依赖 (cache-all-crates 关), vendor 条存全量 (含路径/git
-      # 依赖)。两条各自独立 LRU: 全量条被淘汰时 deps 条多半还在,
-      # 最坏只重编 ~33 个 vendor crate + 自有 crate, 不再全冷。
-      # 红线: vendor 条 (cache-all-crates: true) 不许再收窄 —
-      # 收掉就退回每轮重编 33 个 vendor crate 的老状态。
-      # 两条均开 cache-on-failure: 源码红轮 (并行线在飞时常有)
-      # 的依赖产物与绿轮无异, 红轮也存缓存, 首个绿轮即暖编译。
-      - name: Rust cache (registry deps)
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: qimu-build-deps
-          cache-on-failure: true
-
-      - name: Rust cache (vendor + git deps)
+      # 736 秒、出 15 分钟离群轮)。治理三件: ① 清陈旧缓存条目
+      # (一次性, 删 36 条约 6.1GB: 已删临时分支与已合并分支的
+      # apt/rust 副本 + main 上过期 apt 代); ② 本线缓存换新 key
+      # qimu-build-vendor 并开 cache-on-failure — 源码红轮 (并行
+      # 线在飞时常有) 的依赖产物与绿轮无异, 红轮也存缓存, 首个
+      # 绿轮即暖编译; ③ 曾试拆 deps/vendor 双 key 分层兜底,
+      # 实测 deps 条 (cache-all-crates 关) 在与全量条同 job 同
+      # target 时只存出 0.00GB 空条, 分层不成立, 已撤, 不留安慰剂。
+      # 红线: 本条 cache-all-crates: true 不许收窄 — 收掉就退回
+      # 每轮重编 ~33 个 vendor crate 的老状态。
+      - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: qimu-build-vendor
