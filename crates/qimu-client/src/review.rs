@@ -1691,13 +1691,15 @@ impl App {
                             .color(palette_color(TEXT_WEAK)),
                     );
                 }
+                // Format 2 carries no index scope (line
+                // SR3-a): the scope is chosen at publish time
+                // and rides the submission row itself — the
+                // landing line below is its one presentation.
                 ui.label(
                     egui::RichText::new(format!(
-                        "{}：{} · {} {}",
+                        "{}：{}",
                         tr("落地索引"),
-                        s(manifest, "index_name"),
-                        tr("索引公开范围"),
-                        s(manifest, "index_scope")
+                        s(manifest, "index_name")
                     ))
                     .size(11.5)
                     .color(palette_color(TEXT_WEAK)),
@@ -1759,96 +1761,120 @@ impl App {
             }
             ui.add_space(12.0);
             // The package's entries, in commit order, each with
-            // its resolved version's pages and speaker scripts —
-            // the exact set an approval lands.
-            let find_in = |arr: &Value, id: &str| -> Value {
-                arr.as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|x| s(x, "id") == id)
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            };
-            let entries = manifest["commit"]["entries"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for (n, e) in entries.iter().enumerate() {
-                let entry = &e["entry"];
-                let unit = find_in(&manifest["units"], &s(entry, "unit_id"));
-                let rend = find_in(&manifest["renditions"], &s(entry, "rendition_id"));
-                let ver = find_in(&manifest["versions"], &s(e, "version_id"));
-                let policy = if entry["policy"].is_object() {
-                    tr("版本锁定")
-                } else {
-                    tr("跟随最新（落地钉为审核版本）")
-                };
+            // its version's pages and speaker notes in the
+            // entry's landed language — the exact set an
+            // approval lands. The manifest is format 2
+            // (canonical, line SR3-a): entries stand in the
+            // ModuleIndexEntry shape, versions are
+            // multi-language bundles, and every page's render
+            // bytes travel under its own content hash (a
+            // single-page package, rendered at page 0 through
+            // the same staged-file door as before). A format-1
+            // package still sitting in staging is refused by
+            // name — never read compatibly, never rendered:
+            // the notice below is the same refusal the submit,
+            // review and landing doors answer with.
+            let format = i(manifest, "format");
+            if format == 1 {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{}. {} · {}/{} · v{} · {}",
-                        n + 1,
-                        s(&unit, "name"),
-                        s(&rend, "form"),
-                        s(&rend, "lang"),
-                        s(&ver, "semver"),
-                        policy
+                    egui::RichText::new(tr(
+                        "提交包为旧格式（format 1），当前版本已不受理，请提交人用当前客户端重新提交",
                     ))
-                    .size(13.0)
+                    .size(12.5)
                     .strong()
                     .color(palette_color(TEXT_MAIN)),
                 );
-                let total = i(&ver, "page_count");
-                let slots = entry["excerpt_slots"]
+            } else if format != 2 {
+                ui.label(
+                    egui::RichText::new(tr("提交包格式版本不受支持"))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            } else {
+                let find_in = |arr: &Value, id: &str| -> Value {
+                    arr.as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|x| s(x, "id") == id)
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                };
+                let entries = manifest["commit"]["entries"]
                     .as_array()
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if slots > 0 {
+                    .cloned()
+                    .unwrap_or_default();
+                for (n, e) in entries.iter().enumerate() {
+                    let ver = find_in(&manifest["versions"], &s(e, "version_id"));
+                    let module = find_in(&manifest["modules"], &s(&ver, "module_id"));
+                    let policy = if canon_policy_is_latest(&s(e, "policy_json")) {
+                        tr("保持最新（落地钉为审核版本）")
+                    } else {
+                        tr("版本锁定")
+                    };
                     ui.label(
                         egui::RichText::new(format!(
-                            "{}：{} {}，{} {}；{}",
-                            tr("摘页条目"),
-                            tr("版本共"),
-                            total,
-                            tr("本条目选用"),
-                            slots,
-                            tr("下方为版本全部页面，落地按摘页选用")
+                            "{}. {} · v{} · {}",
+                            n + 1,
+                            s(&module, "name"),
+                            s(&ver, "number"),
+                            policy
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    let language = s(e, "language");
+                    let groups = ver["groups"].as_array().cloned().unwrap_or_default();
+                    let pages = groups
+                        .iter()
+                        .find(|g| s(g, "language") == language)
+                        .and_then(|g| g["pages"].as_array().cloned())
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {} · {} {}",
+                            tr("条目语言"),
+                            language,
+                            pages.len(),
+                            tr("页")
                         ))
                         .size(11.5)
                         .color(palette_color(TEXT_WEAK)),
                     );
-                }
-                let hash = s(&ver, "fragment_hash");
-                let scripts = ver["scripts"].as_array().cloned().unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    for p in 0..total.max(0) as usize {
-                        ui.vertical(|ui| {
-                            ui.set_max_width(216.0);
-                            self.sub_thumb_ui(ui, &sub_id, &hash, p, 216.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} {} {}",
-                                    tr("第"),
-                                    p + 1,
-                                    tr("页")
-                                ))
-                                .size(11.0)
-                                .color(palette_color(TEXT_FAINT)),
-                            );
-                            let script = scripts
-                                .get(p)
-                                .and_then(|x| x.as_str())
-                                .unwrap_or_default();
-                            if !script.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(script)
-                                        .size(11.0)
-                                        .color(palette_color(TEXT_WEAK)),
+                    ui.horizontal_wrapped(|ui| {
+                        for (p, page) in pages.iter().enumerate() {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(216.0);
+                                self.sub_thumb_ui(
+                                    ui,
+                                    &sub_id,
+                                    &s(page, "content_hash"),
+                                    0,
+                                    216.0,
                                 );
-                            }
-                        });
-                    }
-                });
-                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {} {}",
+                                        tr("第"),
+                                        p + 1,
+                                        tr("页")
+                                    ))
+                                    .size(11.0)
+                                    .color(palette_color(TEXT_FAINT)),
+                                );
+                                let notes = s(page, "notes_text");
+                                if !notes.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(notes)
+                                            .size(11.0)
+                                            .color(palette_color(TEXT_WEAK)),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
             }
             if review_state_is_pending(&state) {
                 ui.horizontal(|ui| {
