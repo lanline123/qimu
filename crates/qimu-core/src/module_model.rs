@@ -8435,7 +8435,12 @@ mod tests {
         assert_eq!(preview.a.ref_count, 1);
         assert_eq!(preview.b.ref_count, 2);
         assert_eq!(preview.b.containers, vec!["M".to_string(), "N".to_string()]);
-        assert_eq!(preview.b.thumb_version_id, v1.id);
+        // The thumbnail anchor is the first referencing version
+        // in version-id order (module_page_anchor's definition);
+        // version ids are random, so either of Y's two
+        // referencing versions may hold the anchor — the same
+        // disjunction the suspected-pair sides above assert.
+        assert!(preview.b.thumb_version_id == v1.id || preview.b.thumb_version_id == v2.id);
         assert_eq!(preview.default_winner, y.id);
         assert_eq!(preview.pinned_by, None);
 

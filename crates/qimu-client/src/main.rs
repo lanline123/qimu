@@ -2929,12 +2929,12 @@ impl App {
         }
         if readonly {
             if let ConfirmAction::RetryEditOpen {
-                unit,
-                version,
+                ref unit,
+                ref version,
                 page,
             } = c.action
             {
-                self.open_page_editor_readonly(&unit, &version, page);
+                self.open_page_editor_readonly(unit, version, page);
             }
             if let ConfirmAction::RetryCanonEditOpen { spec, page } = c.action {
                 self.open_canonical_page_editor_readonly(spec, page);
