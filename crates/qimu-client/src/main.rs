@@ -120,7 +120,8 @@ use content_drawer::{
     DrawerActions, DrawerPageRef,
 };
 use content_detail::{
-    display_versions, latest_version, rendition_rows, resolve_unit_bar_version, unit_versions,
+    display_versions, latest_version, rendition_rows, resolve_unit_bar_version, unit_shown_lang,
+    unit_versions,
     ContentWriteCtx, RendRow, UnitState, UnitVersion,
 };
 use detail_act::DetailAct;
