@@ -110,16 +110,20 @@ jobs:
       # 最坏只重编 ~33 个 vendor crate + 自有 crate, 不再全冷。
       # 红线: vendor 条 (cache-all-crates: true) 不许再收窄 —
       # 收掉就退回每轮重编 33 个 vendor crate 的老状态。
+      # 两条均开 cache-on-failure: 源码红轮 (并行线在飞时常有)
+      # 的依赖产物与绿轮无异, 红轮也存缓存, 首个绿轮即暖编译。
       - name: Rust cache (registry deps)
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: qimu-build-deps
+          cache-on-failure: true
 
       - name: Rust cache (vendor + git deps)
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: qimu-build-vendor
           cache-all-crates: true
+          cache-on-failure: true
 
       - name: Build client only (staging profile, windows-gnu)
         run: cargo build --profile staging --target x86_64-pc-windows-gnu -p qimu-client -p qimu-cli
