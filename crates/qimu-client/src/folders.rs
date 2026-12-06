@@ -1094,6 +1094,58 @@ impl App {
         // after the #31 old face retired in line R3, and its
         // landing minted legacy single-page blocks.)
 
+        // Module drag-and-drop from the #30 wall (line WK,
+        // restoring the landing the canonical shell swap
+        // dropped; user ruling 2026-12-02: move-to-folder is
+        // one site-wide gesture): while a module drag is
+        // armed, hovering a folder row of the CONTENT tree
+        // marks it as the move target (the card drag's dashed
+        // onto frame), and releasing there files the dragged
+        // modules into that folder through the standing
+        // module folder route — the card menu's own backend.
+        // The content tree consumes only the ModuleFolderDrag
+        // payload, exactly as each other tree consumes only
+        // its own channel's drags. The sidebar renders before
+        // the wall, so consuming the drop here (and retiring
+        // the wall's drag state) keeps the wall's own resolve
+        // from resolving the same release as a cancel. The
+        // 全部 / 未分类 rows are not in row_rects and are not
+        // drop targets.
+        if scope == "content" {
+            let module_drag: Option<ModuleFolderDrag> =
+                egui::DragAndDrop::payload::<ModuleFolderDrag>(ui.ctx())
+                    .map(|p| ModuleFolderDrag {
+                        ids: p.ids.clone(),
+                    });
+            let module_pos = ui
+                .input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
+            if let (Some(drag), Some(pos)) = (module_drag, module_pos) {
+                if let Some((tid, _, rect)) =
+                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
+                {
+                    let (tid, rect) = (tid.clone(), *rect);
+                    let r = rect.shrink(0.5);
+                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
+                    let corners = [
+                        r.left_top(),
+                        r.right_top(),
+                        r.right_bottom(),
+                        r.left_bottom(),
+                        r.left_top(),
+                    ];
+                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
+                        ui.painter().add(shape);
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        self.content.module_card_drag = None;
+                        for id in &drag.ids {
+                            self.module_move_to_folder(id, &tid);
+                        }
+                    }
+                }
+            }
+        }
+
         // Inbox drag-and-drop from the share wall (user ruling
         // 2026-12-02: move-to-folder is one site-wide gesture,
         // and the inbox wall is its last surface): while an

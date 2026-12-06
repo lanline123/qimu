@@ -255,6 +255,20 @@ pub(crate) enum CanonicalAct {
     },
 }
 
+/// One armed card drag's press record on the canonical
+/// face (line WK, the CardPress discipline): the dragged
+/// card's id with its title, grip and size for the shared
+/// drag ghost. Both the page wall's and the version wall's
+/// drags carry it — one drag record shape for the one
+/// shared feedback layer.
+#[derive(Clone)]
+pub(crate) struct CanonCardDrag {
+    pub id: String,
+    pub title: String,
+    pub grab: egui::Vec2,
+    pub size: egui::Vec2,
+}
+
 /// The canonical face's whole state: the loaded snapshot
 /// plus the face's own session fields. Reloads rebuild the
 /// snapshot half and carry the session half over (see
@@ -305,15 +319,16 @@ pub(crate) struct CanonicalUnit {
     /// pick list. Set by the drop in the draw; the
     /// button-armed pick clears it.
     pub merge_pick_preset: Option<String>,
-    /// The version card being dragged (line VB), by
-    /// version id: set at drag start, spent by the drop
-    /// check over another version card, cleared when
-    /// the pointer releases. Session-transient — a
+    /// The version card being dragged (line VB), as its
+    /// press record (line WK): set at drag start, spent by
+    /// the drop check over another version card, cleared
+    /// when the pointer releases. Session-transient — a
     /// snapshot reload drops it with the gesture.
-    pub version_drag: Option<String>,
-    /// The page card being dragged (line VB), by
-    /// reference id — the page twin of `version_drag`.
-    pub page_drag: Option<String>,
+    pub version_drag: Option<CanonCardDrag>,
+    /// The page card being dragged (line VB), as its
+    /// press record (line WK) — the page twin of
+    /// `version_drag`, by reference id.
+    pub page_drag: Option<CanonCardDrag>,
     /// Page references selected for the clipboard / delete
     /// gestures (line W), in click order (spec §7.1).
     /// Selection is by reference ID, never by row index
@@ -1717,6 +1732,17 @@ pub(crate) enum CanonicalRefAct {
         language: String,
         create_group: bool,
     },
+    /// Move one shown reference into another VERSION of
+    /// the same module (line WK, restoring the retired
+    /// face's page-onto-version drag): the drop on a
+    /// version card in the version wall below. The runner
+    /// lands it in the target version's
+    /// presented-language group through the same unified
+    /// move the language mark rides.
+    MoveRefToVersion {
+        reference_id: String,
+        target_version_id: String,
+    },
     UndoHistory,
     RedoHistory,
 }
@@ -1943,6 +1969,90 @@ impl App {
         let record = move_record_from_outcome(&resp, &enrich);
         PAGE_REF_HISTORY.lock().unwrap().record(record);
         Ok(format!("{} {language}", tr("已标记为")))
+    }
+
+    /// Move one shown reference into another version's
+    /// presented-language group (line WK — the page card
+    /// dropped on a version card). The presented language
+    /// is read the way the face's own fill reads it: the
+    /// global content-language preference resolved against
+    /// the target version's groups, the version's first
+    /// group when the preference names none of them — the
+    /// group the target version would present. From there
+    /// the landing is the language move's own shape: the
+    /// unified service's move onto the (version, language)
+    /// anchor, appended after the group's last reference,
+    /// recorded into the app history the same way.
+    /// `target_label` names the version in the report.
+    pub(crate) fn page_ref_move_to_version(
+        &mut self,
+        reference_id: &str,
+        target_version_id: &str,
+        target_label: &str,
+        pages: &[CanonicalPage],
+    ) -> Result<String, String> {
+        let target = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-versions/{target_version_id}"),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let groups: Vec<String> = target
+            .get("languages")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|g| g.get("language").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if groups.is_empty() {
+            return Err("目标版本还没有页面组".to_string());
+        }
+        let pref = crate::app::pref_lang();
+        let language = if groups.iter().any(|g| g == &pref) {
+            pref
+        } else {
+            groups[0].clone()
+        };
+        // The landing group exists by construction (it is
+        // one of the target's own groups), so the move
+        // names it directly — the language move's anchor
+        // shape, no group creation on the way in.
+        let read = format!(
+            "/v1/module-versions/{target_version_id}/pages?language={language}"
+        );
+        let fresh_pages = match self.call_work("GET", &read, None) {
+            Ok(fresh) => {
+                let (_, _, rows) = canonical_pages_from(&fresh);
+                rows
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut anchor = json!({
+            "version_id": target_version_id,
+            "language": language,
+        });
+        if let Some(last) = fresh_pages.last() {
+            anchor["before_reference_id"] = json!(last.reference_id);
+        }
+        let resp = self
+            .call_work(
+                "POST",
+                "/v1/page-ref-ops/move",
+                Some(json!({
+                    "source_reference_ids": [reference_id],
+                    "anchor": anchor,
+                })),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut enrich = enrichment_from_pages(pages);
+        enrich.extend(enrichment_from_pages(&fresh_pages));
+        let record = move_record_from_outcome(&resp, &enrich);
+        PAGE_REF_HISTORY.lock().unwrap().record(record);
+        Ok(format!("{} {target_label}", tr("已移到版本")))
     }
 
     /// Undo/redo against the app-level page-reference history
@@ -2211,6 +2321,28 @@ impl App {
                         &reference_id,
                         &version_id,
                         &language,
+                        &pages,
+                    )?;
+                    Ok(Some(msg))
+                }
+                CanonicalRefAct::MoveRefToVersion {
+                    reference_id,
+                    target_version_id,
+                } => {
+                    let Some(cu) = st.canonical.as_ref() else {
+                        return Ok(None);
+                    };
+                    let pages = cu.pages.clone();
+                    let target_label = cu
+                        .versions
+                        .iter()
+                        .find(|v| v.id == target_version_id)
+                        .map(|v| v.label())
+                        .unwrap_or_else(|| target_version_id.clone());
+                    let msg = self.page_ref_move_to_version(
+                        &reference_id,
+                        &target_version_id,
+                        &target_label,
                         &pages,
                     )?;
                     Ok(Some(msg))
@@ -2603,6 +2735,10 @@ impl App {
             // after the loop (the loop borrows the rows,
             // so the selection cannot mutate inside it).
             let mut ref_toggles: Vec<String> = Vec::new();
+            // The page drag resolve's geometry (line WK):
+            // every page card's rect with its slot, read by
+            // the resolve after the grid.
+            let mut page_rects: Vec<(usize, egui::Rect)> = Vec::new();
             let shown_pages = cu.pages.clone();
             let version_id = version.id.clone();
             let (_, page_cell_w) = showroom_columns(ui, 280.0);
@@ -2744,48 +2880,28 @@ impl App {
                     } else if signals.select {
                         ref_toggles.push(page.reference_id.clone());
                     }
+                    page_rects.push((slot, resp.response.rect));
                     if signals.response.drag_started() {
-                        cu.page_drag = Some(page.reference_id.clone());
+                        // The drag's press record (line WK):
+                        // the reference id with the card's
+                        // title, grip and size for the shared
+                        // ghost.
+                        let grab_pos = signals
+                            .response
+                            .interact_pointer_pos()
+                            .unwrap_or(resp.response.rect.center());
+                        cu.page_drag = Some(CanonCardDrag {
+                            id: page.reference_id.clone(),
+                            title: title.clone(),
+                            grab: grab_pos - resp.response.rect.min,
+                            size: resp.response.rect.size(),
+                        });
                     }
-                    // The drop: a dragged reference released
-                    // over this card takes this card's place
-                    // in the order (the rows after it shift
-                    // one seat down) — the same full-order
-                    // payload the ↑/↓ seats send.
-                    if let Some(src) = cu.page_drag.clone() {
-                        if src != page.reference_id {
-                            let drop = ui.interact(
-                                resp.response.rect,
-                                ui.id().with((
-                                    "canonical-page-drop",
-                                    page.reference_id.as_str(),
-                                )),
-                                egui::Sense::hover(),
-                            );
-                            if drop.hovered()
-                                && ui.input(|i| i.pointer.any_released())
-                            {
-                                let mut ids = refs.clone();
-                                if let Some(from) =
-                                    ids.iter().position(|r| r == &src)
-                                {
-                                    let moved = ids.remove(from);
-                                    let at = ids
-                                        .iter()
-                                        .position(|r| {
-                                            r == &page.reference_id
-                                        })
-                                        .unwrap_or(ids.len());
-                                    ids.insert(at, moved);
-                                    acts.push(CanonicalAct::ReorderPages {
-                                        version_id: version_id.clone(),
-                                        language: cu.pages_language.clone(),
-                                        ordered_reference_ids: ids,
-                                    });
-                                }
-                            }
-                        }
-                    }
+                    // (The drop resolves after the grid,
+                    // line WK: a dragged reference released
+                    // over a card takes that card's place in
+                    // the order — the same full-order payload
+                    // the ↑/↓ seats send.)
                     // Right-click: the 标记语言 menu (line
                     // VB, user ruling 2026-12-06 23:08) —
                     // move this reference into another
@@ -2837,8 +2953,100 @@ impl App {
                 }
             });
             ui.spacing_mut().item_spacing = prev_spacing;
-            if ui.input(|i| i.pointer.any_released()) {
-                cu.page_drag = None;
+            // The page drag's resolve (line WK): the shared
+            // drag machine's feedback layer and the drop,
+            // resolved after the grid when every page rect is
+            // known — the deck walls' deck_drag_target over
+            // the collected slots, the shared seam lines at
+            // the seat, and the shared title ghost on the
+            // Foreground layer (it must survive the trip
+            // down to the version wall, where a drop moves
+            // the reference into that version — judged in the
+            // version wall below). A release below the page
+            // wall's band belongs to the version wall, never
+            // to a page reorder: the seam resolves only
+            // inside the band. The drag state itself clears
+            // after the version wall, beside the version
+            // drag's own clear.
+            if let Some(drag) = cu.page_drag.clone() {
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cu.page_drag = None;
+                } else if let Some(pos) = ui.input(|i| {
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                }) {
+                    let released =
+                        ui.input(|i| i.pointer.any_released());
+                    let in_band = page_rects
+                        .last()
+                        .map(|(_, r)| pos.y <= r.bottom() + CARD_GRID_GAP)
+                        .unwrap_or(false);
+                    if in_band {
+                        if let Some(target) =
+                            deck_drag_target(&page_rects, pos)
+                        {
+                            // The seam marks where the
+                            // dragged card lands: in front
+                            // of the card under the pointer
+                            // (it takes that card's place),
+                            // or behind the last card below
+                            // the wall.
+                            if target < page_rects.len() {
+                                paint_seam_line_before(
+                                    ui.painter(),
+                                    page_rects[target].1,
+                                );
+                            } else if let Some((_, last)) =
+                                page_rects.last()
+                            {
+                                paint_seam_line_after(
+                                    ui.painter(),
+                                    *last,
+                                );
+                            }
+                            if released {
+                                if let Some(from) = refs
+                                    .iter()
+                                    .position(|r| r == &drag.id)
+                                {
+                                    let mut at = target;
+                                    if at > from {
+                                        at -= 1;
+                                    }
+                                    if at != from {
+                                        let mut ids = refs.clone();
+                                        let moved = ids.remove(from);
+                                        ids.insert(at.min(ids.len()), moved);
+                                        acts.push(
+                                            CanonicalAct::ReorderPages {
+                                                version_id: version_id
+                                                    .clone(),
+                                                language: cu
+                                                    .pages_language
+                                                    .clone(),
+                                                ordered_reference_ids: ids,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let ghost = drag_ghost_rect(
+                        pos,
+                        drag.grab,
+                        drag.size,
+                        ui.ctx().screen_rect(),
+                    );
+                    paint_drag_ghost_on(
+                        &ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("canon-page-drag-ghost"),
+                        )),
+                        ghost,
+                        &drag.title,
+                        1,
+                    );
+                }
             }
             // Apply the card toggles (§7.1 order) and the
             // target activation that rides each click
@@ -3079,16 +3287,31 @@ impl App {
                     acts.push(CanonicalAct::SelectVersion(vid.clone()));
                 }
                 if signals.response.drag_started() {
-                    cu.version_drag = Some(vid.clone());
+                    // The drag's press record (line WK): the
+                    // version id with the card's title, grip
+                    // and size for the shared ghost.
+                    let grab_pos = signals
+                        .response
+                        .interact_pointer_pos()
+                        .unwrap_or(resp.response.rect.center());
+                    cu.version_drag = Some(CanonCardDrag {
+                        id: vid.clone(),
+                        title: title.clone(),
+                        grab: grab_pos - resp.response.rect.min,
+                        size: resp.response.rect.size(),
+                    });
                 }
                 // The drop: a dragged version released over
                 // this card arms the merge confirmation for
                 // the pair (consumed = dragged, subject =
                 // this card) — the MergePick panel opens in
                 // its confirmation form; the drop itself
-                // never merges.
+                // never merges. While the drag hovers this
+                // card, the shared dashed onto frame marks
+                // it as the merge subject (line WK — the
+                // feedback layer the drag used to lack).
                 if let Some(src) = cu.version_drag.clone() {
-                    if src != vid {
+                    if src.id != vid {
                         let drop = ui.interact(
                             resp.response.rect,
                             ui.id().with((
@@ -3097,13 +3320,86 @@ impl App {
                             )),
                             egui::Sense::hover(),
                         );
-                        if drop.hovered()
-                            && ui.input(|i| i.pointer.any_released())
-                        {
-                            cu.merge_pick_preset = Some(vid.clone());
-                            dialog_set = Some(CanonicalDialog::MergePick {
-                                consumed_id: src,
-                            });
+                        if drop.hovered() {
+                            let r = resp.response.rect.shrink(0.5);
+                            let stroke =
+                                egui::Stroke::new(1.0, palette_color(ACCENT));
+                            let corners = [
+                                r.left_top(),
+                                r.right_top(),
+                                r.right_bottom(),
+                                r.left_bottom(),
+                                r.left_top(),
+                            ];
+                            for shape in egui::Shape::dashed_line(
+                                &corners,
+                                stroke,
+                                5.0,
+                                4.0,
+                            ) {
+                                ui.painter().add(shape);
+                            }
+                            if ui.input(|i| i.pointer.any_released())
+                            {
+                                cu.merge_pick_preset = Some(vid.clone());
+                                dialog_set =
+                                    Some(CanonicalDialog::MergePick {
+                                        consumed_id: src.id,
+                                    });
+                            }
+                        }
+                    }
+                }
+                // A page card dragged onto this version card
+                // moves the reference into this version
+                // (line WK, restoring the retired face's
+                // page-onto-version drop): the landing is
+                // the target version's presented-language
+                // group, through the unified service's move
+                // — the runner's MoveRefToVersion works it
+                // out. The selected version itself is no
+                // target: its group is the page wall above.
+                // The hovered target wears the same dashed
+                // onto frame while the page drag rides over
+                // it.
+                if let Some(pdrag) = cu.page_drag.clone() {
+                    if vid != selected_id {
+                        let drop = ui.interact(
+                            resp.response.rect,
+                            ui.id().with((
+                                "canonical-page-version-drop",
+                                vid.as_str(),
+                            )),
+                            egui::Sense::hover(),
+                        );
+                        if drop.hovered() {
+                            let r = resp.response.rect.shrink(0.5);
+                            let stroke =
+                                egui::Stroke::new(1.0, palette_color(ACCENT));
+                            let corners = [
+                                r.left_top(),
+                                r.right_top(),
+                                r.right_bottom(),
+                                r.left_bottom(),
+                                r.left_top(),
+                            ];
+                            for shape in egui::Shape::dashed_line(
+                                &corners,
+                                stroke,
+                                5.0,
+                                4.0,
+                            ) {
+                                ui.painter().add(shape);
+                            }
+                            if ui.input(|i| i.pointer.any_released())
+                            {
+                                ref_acts.push(
+                                    CanonicalRefAct::MoveRefToVersion {
+                                        reference_id: pdrag.id.clone(),
+                                        target_version_id: vid.clone(),
+                                    },
+                                );
+                            }
                         }
                     }
                 }
@@ -3215,8 +3511,39 @@ impl App {
             }
         });
         ui.spacing_mut().item_spacing = prev_spacing;
+        // The version drag's ghost (line WK): the shared
+        // transparent title ghost on the Foreground layer —
+        // the layer the page drag's ghost rides above.
+        if let Some(drag) = cu.version_drag.clone() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cu.version_drag = None;
+            } else if let Some(pos) = ui.input(|i| {
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+            }) {
+                let ghost = drag_ghost_rect(
+                    pos,
+                    drag.grab,
+                    drag.size,
+                    ui.ctx().screen_rect(),
+                );
+                paint_drag_ghost_on(
+                    &ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("canon-version-drag-ghost"),
+                    )),
+                    ghost,
+                    &drag.title,
+                    1,
+                );
+            }
+        }
         if ui.input(|i| i.pointer.any_released()) {
             cu.version_drag = None;
+            // The page drag's clear stands here too (line
+            // WK): a page drag released over the version
+            // wall was spent by the drop check above, and
+            // its own section no longer clears it early.
+            cu.page_drag = None;
         }
         if cu.versions.is_empty() {
             ui.label(

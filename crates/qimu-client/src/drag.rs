@@ -277,6 +277,25 @@ pub(super) struct IndexFolderDrag {
     pub(super) ids: Vec<String>,
 }
 
+/// Drag-and-drop payload for a #30 canonical module card
+/// dragged out to the sidebar content folder tree (line WK,
+/// restoring the landing the canonical shell swap dropped —
+/// user ruling 2026-12-02: move-to-folder is one site-wide
+/// gesture, kept in the standard drag set by the
+/// 2026-12-07 drag model): the module ids being carried, in
+/// display order. A separate payload type from CardDrag's
+/// successors (DeckFolderDrag / InboxFolderDrag /
+/// IndexFolderDrag), so a module drag can never be read as
+/// a block, page, deck, share or index drag; the content
+/// tree consumes only this payload, exactly as each other
+/// tree consumes only its own channel's drags. The filing
+/// itself rides the standing POST /v1/modules/:id/folder
+/// route — the card menu's own backend.
+#[derive(Clone)]
+pub(super) struct ModuleFolderDrag {
+    pub(super) ids: Vec<String>,
+}
+
 
 /// THE long-press duration of the whole client (user ruling
 /// 2026-11-30: one site-wide value — it began as the folder

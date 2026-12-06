@@ -227,6 +227,30 @@ pub(super) fn dispatch(
                     .ok_or_else(|| "模块不存在".to_string())?;
                 Ok(json!({ "module": module }))
             }
+            // Reseat a batch of modules inside their shared
+            // home folder group (line WK): the #30 wall's
+            // in-wall drag sort. Filing is never touched here —
+            // the core refuses a cross-folder batch whole, and
+            // the wall re-files a cross-group drop through the
+            // folder route above before it reseats.
+            ("POST", ["v1", "modules", "reseat"]) => {
+                let ids: Vec<String> = body
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let before = body
+                    .get("before_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let store = local.store.lock().unwrap();
+                store.reseat_modules(&ids, before)?;
+                Ok(json!({ "reseated": ids.len() }))
+            }
             ("POST", ["v1", "modules", module_id, "import-pptx"]) => {
                 let filename = body
                     .get("filename")

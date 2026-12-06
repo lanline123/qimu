@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 14;
+pub const SCHEMA_VERSION: i64 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -18,6 +18,15 @@ pub struct Module {
     pub group_id: String,
     pub folder_id: String,
     pub created_ms: i64,
+    /// The module's manual seat inside its home folder group
+    /// (line WK): within a group, seated modules present by
+    /// seat ahead of the unseated, which keep creation order —
+    /// 0 is "unseated". `reseat_modules` renumbers only the
+    /// dragged batch's group, and a rehome clears the seat
+    /// (the module joins its new group unseated, at its end) —
+    /// the index overview's seat caliber
+    /// (Store::reseat_indexes) carried to modules.
+    pub seat: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,7 +245,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             description TEXT NOT NULL DEFAULT '',
             group_id TEXT NOT NULL DEFAULT '',
             folder_id TEXT NOT NULL DEFAULT '',
-            created_ms INTEGER NOT NULL
+            created_ms INTEGER NOT NULL,
+            seat INTEGER NOT NULL DEFAULT 0 -- (schema 15, line WK: the #30 wall's drag seat)
          );
          CREATE TABLE IF NOT EXISTS module_versions (
             id TEXT PRIMARY KEY,
@@ -620,6 +630,7 @@ pub fn create_module_in_group(
         group_id: group_id.to_string(),
         folder_id: folder_id.trim().to_string(),
         created_ms: crate::auth::now_ms(),
+        seat: 0,
     };
     conn.execute(
         "INSERT INTO modules(id,name,description,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -645,6 +656,7 @@ pub fn create_module(
         group_id: String::new(),
         folder_id: String::new(),
         created_ms: crate::auth::now_ms(),
+        seat: 0,
     };
     conn.execute(
         "INSERT INTO modules(id,name,description,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -656,7 +668,7 @@ pub fn create_module(
 /// Load a module by its stable identity.
 pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<Module>> {
     conn.query_row(
-        "SELECT id,name,description,group_id,folder_id,created_ms FROM modules WHERE id=?1",
+        "SELECT id,name,description,group_id,folder_id,created_ms,seat FROM modules WHERE id=?1",
         params![module_id],
         |r| Ok(Module {
             id: r.get(0)?,
@@ -665,6 +677,7 @@ pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option
             group_id: r.get(3)?,
             folder_id: r.get(4)?,
             created_ms: r.get(5)?,
+            seat: r.get(6)?,
         }),
     ).optional()
 }
@@ -672,7 +685,7 @@ pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option
 /// List modules by creation order.
 pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
     let mut stmt = conn.prepare(
-        "SELECT id,name,description,group_id,folder_id,created_ms FROM modules ORDER BY created_ms,id"
+        "SELECT id,name,description,group_id,folder_id,created_ms,seat FROM modules ORDER BY created_ms,id"
     )?;
     let rows = stmt.query_map([], |r| Ok(Module {
         id: r.get(0)?,
@@ -681,6 +694,7 @@ pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
         group_id: r.get(3)?,
         folder_id: r.get(4)?,
         created_ms: r.get(5)?,
+        seat: r.get(6)?,
     }))?;
     rows.collect()
 }
@@ -709,17 +723,97 @@ pub fn update_module(
 /// move-to-folder). Folder filing is pure placement: the
 /// module's identity, versions and index references do not
 /// move with it (move ≠ merge). An empty folder id files the
-/// module under 未分类.
+/// module under 未分类. The seat clears with the home change
+/// (line WK): a seat is only meaningful inside the group it
+/// was numbered in, so the module joins its new group
+/// unseated, at its end — the index side's caliber
+/// (Store::move_index).
 pub fn set_module_folder(
     conn: &Connection,
     module_id: &str,
     folder_id: &str,
 ) -> rusqlite::Result<()> {
     let changed = conn.execute(
-        "UPDATE modules SET folder_id=?2 WHERE id=?1",
+        "UPDATE modules SET folder_id=?2, seat=0 WHERE id=?1",
         params![module_id, folder_id.trim()],
     )?;
     if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    Ok(())
+}
+
+/// Reseat a batch of modules inside their shared home folder
+/// group (the #30 wall's in-wall drag sort, line WK —
+/// `Store::reseat_indexes`' surgery carried to the canonical
+/// module table): the batch, taken in the group's current
+/// display sequence, is lifted out and reinserted in front of
+/// `before_id` (None = the group's end; a before_id inside
+/// the batch or outside the group seats the batch at the
+/// end). The group's members are then renumbered 1..n along
+/// the new order; no other group's seats are touched, because
+/// the wall reads seats only within a folder partition.
+/// Every id must exist and share one home group — a
+/// cross-folder batch is a rehome, not a reseat, and is
+/// refused whole rather than half-applied. The group's
+/// display sequence is seated members by seat, the unseated
+/// in creation order behind them — the sequence the wall's
+/// section partition preserves from `list_modules`.
+pub fn reseat_modules(
+    conn: &Connection,
+    ids: &[String],
+    before_id: Option<&str>,
+) -> rusqlite::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let all = list_modules(conn)?;
+    let want: std::collections::HashSet<&String> = ids.iter().collect();
+    if all.iter().filter(|m| want.contains(&m.id)).count() != want.len() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "要重排的模块不存在".into(),
+        ));
+    }
+    let first = all
+        .iter()
+        .find(|m| want.contains(&m.id))
+        .ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName("要重排的模块不存在".into())
+        })?;
+    let group = first.folder_id.clone();
+    // The group's current display sequence.
+    let mut members: Vec<&Module> =
+        all.iter().filter(|m| m.folder_id == group).collect();
+    members.sort_by_key(|m| (m.seat == 0, m.seat));
+    // The batch in that same sequence (the caller's id order
+    // is not trusted — move_units' discipline).
+    let batch: Vec<String> = members
+        .iter()
+        .filter(|m| want.contains(&m.id))
+        .map(|m| m.id.clone())
+        .collect();
+    if batch.len() != want.len() {
+        // Every named module exists (checked above) but some
+        // live in another group: a cross-folder batch is a
+        // rehome, not a reseat.
+        return Err(rusqlite::Error::InvalidParameterName(
+            "只能在同一文件夹内重排模块".into(),
+        ));
+    }
+    let mut seq: Vec<String> = members.iter().map(|m| m.id.clone()).collect();
+    seq.retain(|x| !batch.contains(x));
+    let pos = before_id
+        .and_then(|b| seq.iter().position(|x| x == b))
+        .unwrap_or(seq.len());
+    for (off, id) in batch.iter().enumerate() {
+        seq.insert(pos + off, id.clone());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (idx, mid) in seq.iter().enumerate() {
+        tx.execute(
+            "UPDATE modules SET seat=?2 WHERE id=?1",
+            params![mid, (idx + 1) as i64],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -5959,6 +6053,45 @@ mod tests {
     }
 
     #[test]
+    fn module_reseat_renumbers_one_group_and_rehome_clears_seat() {
+        let conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        // Three modules in folder fa and one in fb. The
+        // group's display sequence is the list read's order
+        // (creation time, then id — the ids are random, so
+        // the sequence is read, not assumed).
+        create_module_in_group(&conn, "A", "", "g", "fa").unwrap();
+        create_module_in_group(&conn, "B", "", "g", "fa").unwrap();
+        create_module_in_group(&conn, "C", "", "g", "fa").unwrap();
+        let other = create_module_in_group(&conn, "X", "", "g", "fb").unwrap();
+        let list = list_modules(&conn).unwrap();
+        assert!(list.iter().all(|m| m.seat == 0));
+        let fa: Vec<String> = list
+            .iter()
+            .filter(|m| m.folder_id == "fa")
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(fa.len(), 3);
+        let (a, b, c) = (fa[0].clone(), fa[1].clone(), fa[2].clone());
+        // Drag c in front of a: the whole fa group renumbers.
+        reseat_modules(&conn, &[c.clone()], Some(&a)).unwrap();
+        let list = list_modules(&conn).unwrap();
+        let seat_of = |id: &str| list.iter().find(|m| m.id == id).unwrap().seat;
+        assert_eq!(seat_of(&c), 1);
+        assert_eq!(seat_of(&a), 2);
+        assert_eq!(seat_of(&b), 3);
+        // The other group is untouched (still unseated).
+        assert_eq!(seat_of(&other.id), 0);
+        // A batch spanning two groups is refused whole.
+        assert!(reseat_modules(&conn, &[a.clone(), other.id.clone()], None).is_err());
+        // A rehome clears the seat: c joins fb unseated.
+        set_module_folder(&conn, &c, "fb").unwrap();
+        let c_now = get_module(&conn, &c).unwrap().unwrap();
+        assert_eq!(c_now.folder_id, "fb");
+        assert_eq!(c_now.seat, 0);
+    }
+
+    #[test]
     fn canonical_indexes_are_group_scoped_and_have_main_branch() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
@@ -9843,6 +9976,10 @@ impl crate::store::Store {
 
     pub fn update_module_folder(&self, module_id: &str, folder_id: &str) -> Result<(), String> {
         set_module_folder(&self.conn, module_id, folder_id).map_err(|e| e.to_string())
+    }
+
+    pub fn reseat_modules(&self, ids: &[String], before_id: Option<&str>) -> Result<(), String> {
+        reseat_modules(&self.conn, ids, before_id).map_err(|e| e.to_string())
     }
 
     /// Return only an active version. Consumed identities are historical

@@ -75,13 +75,14 @@ pub(crate) struct ContentState {
     pub(crate) module_rename: Option<(String, String, String)>,
     pub(crate) module_name_focus: bool,
     pub(crate) module_pending_merge_drop: Option<(String, String)>,
-    /// The module card currently being dragged on the wall
-    /// (line UF): homegrown drag state in the version drag's
-    /// posture (a payload read at release time cannot rely on
-    /// egui's DragAndDrop store, which clears as the pointer
-    /// lifts). Set at drag start, spent by the drop checks in
-    /// the same render, cleared on release.
-    pub(crate) module_card_drag: Option<String>,
+    /// The module card drag currently running on the wall
+    /// (line UF, press record restored by line WK): homegrown
+    /// drag state in the version drag's posture (a payload
+    /// read at release time cannot rely on egui's DragAndDrop
+    /// store, which clears as the pointer lifts). Set at drag
+    /// start, spent by the drop resolve in the same render,
+    /// cleared on release.
+    pub(crate) module_card_drag: Option<ModuleCardDrag>,
     pub(crate) stack: NavStack<ContentFrame>,
 }
 
@@ -106,6 +107,24 @@ impl Default for ContentState {
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
     }
+}
+
+/// One in-progress drag of a #30 module card (line WK): the
+/// CardPress discipline carried to the canonical wall — the
+/// dragged set in display order (the effective selection when
+/// the pressed card belongs to it, the pressed card alone
+/// otherwise), the pressed card's title for the shared ghost,
+/// and its grip / size so the ghost wears the card's own
+/// shape. The wall's own state carries the drag (see
+/// `module_card_drag`); the DragAndDrop payload
+/// (drag::ModuleFolderDrag) rides alongside for the sidebar
+/// folder tree, the one outside consumer.
+#[derive(Clone)]
+pub(crate) struct ModuleCardDrag {
+    pub(crate) ids: Vec<String>,
+    pub(crate) title: String,
+    pub(crate) grab: egui::Vec2,
+    pub(crate) size: egui::Vec2,
 }
 
 /// Content frames: the maintenance wall (prototype wallView) and

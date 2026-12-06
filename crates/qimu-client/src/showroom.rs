@@ -436,6 +436,15 @@ pub(super) struct SrPresentState {
 pub(super) struct DeckState {
     pub(super) item: Value,
     pub(super) pages: Vec<ShowroomPage>,
+    /// The page titles riding beside `pages` (line WK):
+    /// backfilled wherever the frame's pages land — the
+    /// item's own titles on the legacy road, the canonical
+    /// presentation rows' titles on the canon road — so a
+    /// page press's drag ghost can wear its page's title
+    /// without re-reading the legacy `resolved_entries`
+    /// (canon decks carry none, and their ghosts used to
+    /// ride empty).
+    pub(super) titles: Vec<String>,
     pub(super) selected_page: Option<usize>,
     /// A view-page switch chosen in the title-row segctl
     /// （普通视图 / 讲稿）: the dispatcher opens that page over
@@ -1359,9 +1368,16 @@ impl App {
                     "本地缓存已过期（正式版已更新或条目已下架），打开的是旧版缓存"
                         .into();
             }
-            let pages = self
-                .cached_index_detail(item_id)
-                .map(|v| showroom_pages(&v))
+            let detail = self.cached_index_detail(item_id);
+            let pages = detail
+                .as_ref()
+                .map(|v| showroom_pages(v))
+                .unwrap_or_default();
+            // The ghost titles ride the same detail the
+            // pages came from (line WK).
+            let titles = detail
+                .as_ref()
+                .map(|v| showroom_page_titles(v))
                 .unwrap_or_default();
             self.showroom.stack.push(SrFrame::Deck(DeckState {
                 item: json!({
@@ -1369,6 +1385,7 @@ impl App {
                     "source_index_id": src, "submitted_by": "",
                 }),
                 pages,
+                titles,
                 selected_page: None,
                 page_request: None,
                 normal_rail_w: 150.0,
@@ -1441,6 +1458,7 @@ impl App {
         self.showroom.stack.push(SrFrame::Deck(DeckState {
             item: item.clone(),
             pages: Vec::new(),
+            titles: Vec::new(),
             selected_page: None,
             page_request: None,
             normal_rail_w: 150.0,
@@ -1474,6 +1492,7 @@ impl App {
         if !item_pages.is_empty() {
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                 d.pages = item_pages;
+                d.titles = showroom_page_titles(item);
             }
             self.settle_deck_pages();
             return;
@@ -1490,9 +1509,10 @@ impl App {
             // whose content this client cannot read, the
             // same face an unreadable legacy deck presents.
             if let Some(pres) = self.canon_item_presentation(item) {
-                let (pages, _, _) = canon_presentation_rows(&pres);
+                let (pages, titles, _) = canon_presentation_rows(&pres);
                 if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                     d.pages = pages;
+                    d.titles = titles;
                 }
             }
             self.settle_deck_pages();
@@ -1568,15 +1588,17 @@ impl App {
             SrFrame::Deck(d) => d.pages.is_empty(),
             _ => false,
         };
-        let cached_pages = if pages_empty {
+        let cached = if pages_empty {
             self.cached_index_detail(&s(&item, "id"))
-                .map(|v| showroom_pages(&v))
         } else {
             None
         };
-        if let Some(pages) = cached_pages {
+        if let Some(detail) = cached {
+            let pages = showroom_pages(&detail);
+            let titles = showroom_page_titles(&detail);
             if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                 d.pages = pages;
+                d.titles = titles;
             }
         }
         // 整份语言切换 (line C): with the pages settled, probe
@@ -1602,6 +1624,7 @@ impl App {
                 if let Ok(v) = ev.outcome {
                     if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
                         d.pages = showroom_pages(&v);
+                        d.titles = showroom_page_titles(&v);
                     }
                 }
                 if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
@@ -1797,7 +1820,7 @@ impl App {
         let Some(pres) = self.canon_item_presentation(&item) else {
             return;
         };
-        let (pages, _, _) = canon_presentation_rows(&pres);
+        let (pages, titles, _) = canon_presentation_rows(&pres);
         let target = match self.showroom.stack.top() {
             SrFrame::Deck(d) => d.view_lang.clone(),
             _ => None,
@@ -1814,6 +1837,7 @@ impl App {
         }
         if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
             d.pages = pages;
+            d.titles = titles;
             // A working order or a press in flight addresses
             // the previous presentation's pages positionally:
             // neither survives the sequence change (the
@@ -3436,9 +3460,25 @@ impl App {
                                 {
                                     st.page_press = Some(PagePress {
                                         slot: *idx,
-                                        title: showroom_page_titles(item)
+                                        // The frame's own
+                                        // titles first (line
+                                        // WK — canon decks
+                                        // backfill them from
+                                        // the presentation
+                                        // rows); the legacy
+                                        // read stands behind
+                                        // for decks whose
+                                        // titles never landed.
+                                        title: st
+                                            .titles
                                             .get(*idx)
                                             .cloned()
+                                            .filter(|t| !t.is_empty())
+                                            .or_else(|| {
+                                                showroom_page_titles(item)
+                                                    .get(*idx)
+                                                    .cloned()
+                                            })
                                             .unwrap_or_default(),
                                         gate: LongPressGate::start(now, origin),
                                         grab: origin - rect.min,

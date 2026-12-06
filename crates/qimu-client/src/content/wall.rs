@@ -260,12 +260,94 @@ impl App {
     /// card drop onto a folder section and the card menu's
     /// move-to-folder land on the one canonical filing route —
     /// placement only, never a merge (move ≠ merge).
-    fn module_move_to_folder(&mut self, module_id: &str, folder_id: &str) {
+    pub(crate) fn module_move_to_folder(&mut self, module_id: &str, folder_id: &str) {
         match self.call_work("POST", &format!("/v1/modules/{module_id}/folder"), Some(json!({
             "folder_id": folder_id
         }))) {
             Ok(_) => self.msg = "模块已移动到文件夹".to_string(),
             Err(e) => self.msg = format!("移动模块失败：{e}"),
+        }
+    }
+
+    /// Perform a #30 card drag's seat drop (line WK): the
+    /// batch lands in `folder` (None = the folder-less root
+    /// group) in front of `before` (None = the group's end).
+    /// Dropping the batch in front of one of its own members,
+    /// or exactly where it already sits, is a quiet no-op —
+    /// the folder drag's caliber (the retired wall's
+    /// card_drag_move, on the canonical routes). A drop
+    /// inside the batch's own group is a pure reseat
+    /// (POST /v1/modules/reseat); a drop into another group
+    /// re-files each stray member first (the standing folder
+    /// route — the core clears its seat on the way in) and
+    /// reseats the batch at the seam there, so one drop does
+    /// rehome + seat together.
+    fn module_card_drop_move(
+        &mut self,
+        modules: &[Value],
+        display_order: &[String],
+        ids: Vec<String>,
+        folder: Option<String>,
+        before: Option<String>,
+    ) {
+        if let Some(b) = &before {
+            if ids.contains(b) {
+                return;
+            }
+        }
+        let folder_of = |id: &str| -> String {
+            modules
+                .iter()
+                .find(|m| s(m, "id") == id)
+                .map(|m| s(m, "folder_id"))
+                .unwrap_or_default()
+        };
+        let target = folder.clone().unwrap_or_default();
+        // Already exactly there? Only a same-group drop can
+        // be: simulate it on the display order and compare.
+        if ids.iter().all(|id| folder_of(id) == target) {
+            let mut next: Vec<String> = display_order
+                .iter()
+                .filter(|id| !ids.contains(id))
+                .cloned()
+                .collect();
+            let at = match &before {
+                Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
+                None => {
+                    // The target group's end in display order:
+                    // just past its last remaining member.
+                    let mut end = next.len();
+                    for (idx, id) in next.iter().enumerate() {
+                        if folder_of(id) == target {
+                            end = idx + 1;
+                        }
+                    }
+                    end
+                }
+            };
+            for (k, id) in ids.iter().enumerate() {
+                next.insert(at + k, id.clone());
+            }
+            if next == display_order {
+                return;
+            }
+        }
+        let moved = ids.len();
+        // Rehome the strays first (their seats clear
+        // server-side), then reseat the batch at the seam in
+        // its group.
+        for id in &ids {
+            if folder_of(id) != target {
+                self.module_move_to_folder(id, &target);
+            }
+        }
+        match self.call_work(
+            "POST",
+            "/v1/modules/reseat",
+            Some(json!({ "ids": ids, "before_id": before })),
+        ) {
+            Ok(_) => self.msg = format!("已移动 {moved} 个模块"),
+            Err(e) => self.msg = format!("移动失败：{e}"),
         }
     }
 
@@ -441,6 +523,15 @@ impl App {
         // the #31 detail face, reached by the card open
         // gesture — the wall is the pure card wall.
         let mut blank_clear = false;
+        // The drag resolve's geometry (line WK): every card's
+        // rect with its home folder, every section block's
+        // rect, and the empty folders' placeholder rects —
+        // rebuilt by the body render below and read by its
+        // closing resolve, the folder tree's row-rects
+        // discipline.
+        let mut card_rects: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
+        let mut block_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
+        let mut empty_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
         let mut ctx = ModuleWallRenderCtx {
             wall_scroll,
             wall_anchor: wall_anchor.as_deref(),
@@ -455,6 +546,9 @@ impl App {
             display_order: &mut display_order,
             acts: &mut acts,
             blank_clear: &mut blank_clear,
+            card_rects: &mut card_rects,
+            block_rects: &mut block_rects,
+            empty_rects: &mut empty_rects,
         };
         self.module_wall_body(ui, &mut ctx);
 
@@ -539,12 +633,14 @@ impl App {
                 ModuleWallAct::DropMerge(source, target) => {
                     self.content.module_pending_merge_drop = Some((source, target));
                 }
-                ModuleWallAct::DropFolder(id, folder) => {
-                    let current = modules.iter().find(|m| s(m, "id") == id)
-                        .map(|m| s(m, "folder_id")).unwrap_or_default();
-                    if current != folder {
-                        self.module_move_to_folder(&id, &folder);
-                    }
+                ModuleWallAct::DropSeat(ids, folder, before) => {
+                    self.module_card_drop_move(
+                        &modules,
+                        &display_order,
+                        ids,
+                        folder,
+                        before,
+                    );
                 }
                 ModuleWallAct::EmptyNew(folder) => {
                     self.content.folder_filter = Some(folder.clone());
@@ -721,6 +817,9 @@ impl App {
                                     .color(palette_color(TEXT_WEAK)),
                             );
                         }
+                        // The drag resolve's wall clip (line
+                        // WK): the section blocks span it.
+                        let wall_clip = ui.clip_rect();
                         for (at, sec) in ctx.sections.iter().enumerate() {
                             if at > 0 {
                                 ui.add_space(8.0);
@@ -738,6 +837,18 @@ impl App {
                                 |_| {},
                             );
                             content_rects.push(sec_hdr);
+                            // The section's drag geometry
+                            // (line WK): its block spans from
+                            // the header to the section's foot;
+                            // its folder in the drag machine's
+                            // shape (None = the folder-less
+                            // root group).
+                            let sec_top = sec_hdr.top();
+                            let sec_folder: Option<String> = if sec.key == "__root__" {
+                                None
+                            } else {
+                                Some(sec.key.clone())
+                            };
                             if let Some(Some(want)) = &ctx.wall_scroll {
                                 let hit = if want.is_empty() {
                                     sec.key == "__root__"
@@ -748,27 +859,12 @@ impl App {
                                     ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
                                 }
                             }
-                            // A dragged module card dropped on the
-                            // section header re-files into this section's
-                            // folder (the 未分类 bucket files to "").
-                            if let Some(source) = ctx.drag_source.as_ref() {
-                                let hdr_resp = ui.interact(
-                                    sec_hdr,
-                                    ui.id().with(("module-section-drop", sec.key.as_str())),
-                                    egui::Sense::hover(),
-                                );
-                                if hdr_resp.hovered() && ctx.released {
-                                    let target_folder = if sec.key == "__root__" {
-                                        String::new()
-                                    } else {
-                                        sec.key.clone()
-                                    };
-                                    ctx.acts.push(ModuleWallAct::DropFolder(
-                                        source.clone(),
-                                        target_folder,
-                                    ));
-                                }
-                            }
+                            // (A dragged module card dropped on
+                            // the section header re-files into
+                            // this section's folder — the drag
+                            // resolve at the end of this body
+                            // reads it as the block's append
+                            // seat, line WK.)
                             // An empty real folder's placeholder (the
                             // #30 form, as the #20 list paints it): a
                             // bordered frame under the group header with
@@ -796,6 +892,7 @@ impl App {
                                     egui::Sense::hover(),
                                 );
                                 content_rects.push(rect);
+                                ctx.empty_rects.push((sec_folder.clone(), rect));
                                 ui.painter().rect_filled(
                                     rect,
                                     6.0,
@@ -1013,6 +1110,23 @@ impl App {
                                                 },
                                             );
                                             content_rects.push(resp.response.rect);
+                                            // The drag resolve's card
+                                            // geometry (line WK): the
+                                            // card's rect with its
+                                            // home folder, in display
+                                            // order.
+                                            ctx.card_rects.push((
+                                                id.clone(),
+                                                {
+                                                    let f = s(module, "folder_id");
+                                                    if f.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(f)
+                                                    }
+                                                },
+                                                resp.response.rect,
+                                            ));
                                             // The whole card senses click and
                                             // drag through the standard
                                             // card's gesture signals (user
@@ -1036,7 +1150,62 @@ impl App {
                                             );
                                             let card_resp = &card_signals.response;
                                             if card_resp.drag_started() {
-                                                *ctx.drag_source = Some(id.clone());
+                                                // The drag's press
+                                                // record (line WK,
+                                                // the CardPress
+                                                // discipline): the
+                                                // dragged set in
+                                                // display order —
+                                                // the effective
+                                                // selection when
+                                                // the pressed card
+                                                // belongs to it, the
+                                                // pressed card alone
+                                                // otherwise — with
+                                                // the card's title,
+                                                // grip and size for
+                                                // the shared ghost.
+                                                let ids: Vec<String> = if selected {
+                                                    let mut wanted: Vec<String> =
+                                                        Vec::new();
+                                                    if let Some(anchor) =
+                                                        &self.content.module_selected_id
+                                                    {
+                                                        wanted.push(anchor.clone());
+                                                    }
+                                                    for m in &self.content.module_multi {
+                                                        if !wanted.contains(m) {
+                                                            wanted.push(m.clone());
+                                                        }
+                                                    }
+                                                    let mut ordered: Vec<String> =
+                                                        Vec::new();
+                                                    for sec in ctx.sections.iter() {
+                                                        for row in sec.rows.iter() {
+                                                            let rid = s(row, "id");
+                                                            if wanted.contains(&rid) {
+                                                                ordered.push(rid);
+                                                            }
+                                                        }
+                                                    }
+                                                    if ordered.is_empty() {
+                                                        vec![id.clone()]
+                                                    } else {
+                                                        ordered
+                                                    }
+                                                } else {
+                                                    vec![id.clone()]
+                                                };
+                                                let grab_pos = card_resp
+                                                    .interact_pointer_pos()
+                                                    .unwrap_or(resp.response.rect.center());
+                                                *ctx.drag_source = Some(ModuleCardDrag {
+                                                    ids,
+                                                    title: name.clone(),
+                                                    grab: grab_pos
+                                                        - resp.response.rect.min,
+                                                    size: resp.response.rect.size(),
+                                                });
                                             }
                                             if card_signals.open {
                                                 ctx.acts.push(ModuleWallAct::Open(id.clone()));
@@ -1053,21 +1222,15 @@ impl App {
                                                     shift,
                                                 });
                                             }
-                                            // A dragged card released over a
-                                            // different module card arms the
-                                            // merge confirmation — the drop
-                                            // itself never merges.
-                                            if let Some(source) = ctx.drag_source.as_ref() {
-                                                if source != &id
-                                                    && card_resp.hovered()
-                                                    && ctx.released
-                                                {
-                                                    ctx.acts.push(ModuleWallAct::DropMerge(
-                                                        source.clone(),
-                                                        id.clone(),
-                                                    ));
-                                                }
-                                            }
+                                            // (A dragged card released
+                                            // over this one arms the
+                                            // merge confirmation — the
+                                            // drag resolve at the end
+                                            // of this body reads the
+                                            // card's centre as the
+                                            // merge target, line WK;
+                                            // the drop itself never
+                                            // merges.)
                                             // The 修订语言 gate rides
                                             // the list payload (user
                                             // ruling 2026-12-06
@@ -1219,12 +1382,175 @@ impl App {
                                 ui.spacing_mut().item_spacing = prev_spacing;
                             }
                             ui.add_space(4.0);
+                            // The section's block rect for
+                            // the drag resolve (line WK):
+                            // header top to the section's
+                            // foot, spanning the wall clip.
+                            ctx.block_rects.push((
+                                sec_folder,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(wall_clip.left(), sec_top),
+                                    egui::pos2(wall_clip.right(), ui.cursor().top()),
+                                ),
+                            ));
                         }
                         if blank_click_clear(ui, &content_rects) {
                             *ctx.blank_clear = true;
                         }
                     });
             });
+        // The card drag's resolve (line WK): the shared drag
+        // machine's feedback layer and the drop itself,
+        // resolved after the body render when every card
+        // rect is known — the retired wall's card_drag_resolve
+        // shape on this wall's re-judged landings (line UF):
+        // a lone card's centre on another card arms the
+        // module-merge confirmation (the dashed onto frame;
+        // the drop itself never merges), every other seat is
+        // the shared drag_seam_target's — a seat inside the
+        // batch's own group reseats it there, a seat in
+        // another group rehomes + reseats in one drop. The
+        // ghost is the shared transparent title ghost on the
+        // Foreground layer, so it survives the trip over the
+        // fixed sidebar, where the tree paints its own dashed
+        // target frame and takes the drop (folders.rs). The
+        // tree payload rides warm while the drag runs, the
+        // dnd discipline every wall's payload keeps.
+        if let Some(drag) = ctx.drag_source.clone() {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                *ctx.drag_source = None;
+            } else {
+                if !ctx.released {
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        ModuleFolderDrag {
+                            ids: drag.ids.clone(),
+                        },
+                    );
+                }
+                if let Some(pos) = ui.input(|i| {
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos())
+                }) {
+                    enum Drop {
+                        Seam(Option<String>, Option<String>),
+                        Merge(String),
+                    }
+                    let mut target: Option<Drop> = None;
+                    // The merge target is checked first,
+                    // against the hovered card: a lone source
+                    // on a different card's centre (the hit
+                    // geometry is the retired wall's — the
+                    // card's centre is the merge, the gaps
+                    // are the seam). A multi-card drag can
+                    // never merge: it falls through to the
+                    // plain seam, so a mistaken merge can
+                    // never happen.
+                    if drag.ids.len() == 1 {
+                        if let Some((hid, hrect)) = ctx
+                            .card_rects
+                            .iter()
+                            .find(|(_, _, r)| r.contains(pos))
+                            .map(|(id, _, r)| (id.clone(), *r))
+                        {
+                            if hid != drag.ids[0] {
+                                let centre = egui::Rect::from_center_size(
+                                    hrect.center(),
+                                    hrect.size() * 0.5,
+                                );
+                                if centre.contains(pos) {
+                                    // ONTO feedback: the
+                                    // folder tree's dashed
+                                    // frame.
+                                    let r = hrect.shrink(0.5);
+                                    let stroke =
+                                        egui::Stroke::new(1.0, palette_color(ACCENT));
+                                    let corners = [
+                                        r.left_top(),
+                                        r.right_top(),
+                                        r.right_bottom(),
+                                        r.left_bottom(),
+                                        r.left_top(),
+                                    ];
+                                    for shape in egui::Shape::dashed_line(
+                                        &corners,
+                                        stroke,
+                                        5.0,
+                                        4.0,
+                                    ) {
+                                        ui.painter().add(shape);
+                                    }
+                                    target = Some(Drop::Merge(hid));
+                                }
+                            }
+                        }
+                    }
+                    if target.is_none() {
+                        target = drag_seam_target(
+                            ctx.card_rects,
+                            ctx.block_rects,
+                            pos,
+                            None,
+                        )
+                        .map(|(folder, before)| Drop::Seam(folder, before));
+                    }
+                    // Seam feedback, in the folder drag's
+                    // language: a 2pt accent line in the gap
+                    // at the seat (the shared
+                    // drag::paint_drag_seam).
+                    if let Some(Drop::Seam(folder, before)) = &target {
+                        paint_drag_seam(
+                            ui.painter(),
+                            ctx.card_rects,
+                            ctx.empty_rects,
+                            ui.clip_rect(),
+                            folder,
+                            before,
+                        );
+                    }
+                    // The ghost, painted last so it floats
+                    // over the wall — the folder ghost's
+                    // language: transparent, accent outline
+                    // and text only, wearing the pressed
+                    // card's size and grip, clamped to the
+                    // screen so the trip to the sidebar tree
+                    // keeps it.
+                    let ghost = drag_ghost_rect(
+                        pos,
+                        drag.grab,
+                        drag.size,
+                        ui.ctx().screen_rect(),
+                    );
+                    paint_drag_ghost_on(
+                        &ui.ctx().layer_painter(egui::LayerId::new(
+                            egui::Order::Foreground,
+                            egui::Id::new("module-card-drag-ghost"),
+                        )),
+                        ghost,
+                        &drag.title,
+                        drag.ids.len(),
+                    );
+                    // Perform the drop on release.
+                    if ctx.released {
+                        match target {
+                            Some(Drop::Merge(tid)) => {
+                                ctx.acts.push(ModuleWallAct::DropMerge(
+                                    drag.ids[0].clone(),
+                                    tid,
+                                ));
+                            }
+                            Some(Drop::Seam(folder, before)) => {
+                                ctx.acts.push(ModuleWallAct::DropSeat(
+                                    drag.ids.clone(),
+                                    folder,
+                                    before,
+                                ));
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1247,10 +1573,13 @@ struct ModuleWallRenderCtx<'a> {
     merge_source_now: Option<&'a str>,
     modules_len: usize,
     released: bool,
-    drag_source: &'a mut Option<String>,
+    drag_source: &'a mut Option<ModuleCardDrag>,
     display_order: &'a mut Vec<String>,
     acts: &'a mut Vec<ModuleWallAct>,
     blank_clear: &'a mut bool,
+    card_rects: &'a mut Vec<(String, Option<String>, egui::Rect)>,
+    block_rects: &'a mut Vec<(Option<String>, egui::Rect)>,
+    empty_rects: &'a mut Vec<(Option<String>, egui::Rect)>,
 }
 
 /// One folder section of the module wall: the modules filed
@@ -1276,7 +1605,11 @@ enum ModuleWallAct {
     MergeInto(String),
     CancelMergeSource,
     DropMerge(String, String),
-    DropFolder(String, String),
+    /// A card drag's seat drop (line WK): the dragged batch,
+    /// its landing group (None = the folder-less root group)
+    /// and the seat it lands in front of (None = the group's
+    /// end) — spent by module_card_drop_move.
+    DropSeat(Vec<String>, Option<String>, Option<String>),
     EmptyNew(String),
     EmptyImport(String),
 }
@@ -1351,7 +1684,11 @@ fn module_folder_rank(folders: &[Value]) -> std::collections::HashMap<String, us
 /// it still heads a section — empty folders show their
 /// group header (user ruling 2026-12-05, the #30 caliber) —
 /// when `admit_empty` stands (the wall passes it standing).
-/// Within a section the list read's order stands.
+/// Within a section, seated modules present by seat ahead of
+/// the unseated in list order (line WK — the module record's
+/// `seat`, numbered per folder group by the core's
+/// reseat_modules; the sort is stable, so the unseated keep
+/// the list read's creation order).
 fn module_wall_sections(
     modules: &[Value],
     folders: &[Value],
@@ -1390,7 +1727,13 @@ fn module_wall_sections(
         }
     }
     let mut sections: Vec<ModuleSection> = Vec::new();
-    for (key, label, rows) in buckets {
+    for (key, label, mut rows) in buckets {
+        // The seat order within the group (line WK): seated
+        // first by seat, the unseated behind in list order.
+        rows.sort_by_key(|m| {
+            let seat = m.get("seat").and_then(Value::as_i64).unwrap_or(0);
+            (seat == 0, seat)
+        });
         let (note, depth) = crate::index_controls::section_header_extras(folders, &key);
         sections.push(ModuleSection {
             key,
