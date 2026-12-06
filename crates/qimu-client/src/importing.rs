@@ -1711,7 +1711,6 @@ impl App {
                 // set, applied inline: this is a jump, not a
                 // pick from the wall).
                 self.page = Page::Index;
-                self.index.canonical_workspace = true;
                 self.index.canonical_selected_id = Some(index_id.clone());
                 self.index.canonical_history = None;
                 self.index.canonical_pins_open = false;

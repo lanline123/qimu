@@ -53,18 +53,7 @@ impl App {
                 title: &title,
                 cover: &cover,
                 cover_page: 0,
-                selected: if matches!(self.pick, Some(PickState::Insert { .. })) {
-                        self.insert_pick_selected(&uid)
-                    } else if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
-                        self.create_index_pick_selected(&uid)
-                    } else if let Some(PickState::SwapModule { selected, .. }) = &self.pick {
-                        // The swap pick's radio (user ruling
-                        // 2026-12-04): exactly one card wears
-                        // the ring — the seeded home module
-                        // until a click or a dive moves the
-                        // selection to another module.
-                        selected == &uid
-                    } else if let Some(PickState::Bind { blocks, .. }) = &self.pick {
+                selected: if let Some(PickState::Bind { blocks, .. }) = &self.pick {                    } else if let Some(PickState::Bind { blocks, .. }) = &self.pick {
                         // The bind session's whole-block take
                         // (user ruling 2026-12-03): the ring
                         // reads the session's block set, not
@@ -199,59 +188,12 @@ impl App {
                         );
                     }
                 });
-                if matches!(
-                        app.pick,
-                        Some(PickState::Insert { .. }) | Some(PickState::CreateIndex { .. })
-                    )
-                {
-                    // The version-dive's mark (user ruling
-                    // 2026-12-02): this block's entry will
-                    // take the version confirmed in its #31,
-                    // not the default latest resolution.
-                    if let Some(ver) = app.pick_version(&uid) {
-                        ui.add_space(8.0);
-                        chip(
-                            ui,
-                            &craft_i18n::fmt(
-                                tr("已指定 v{semver}"),
-                                &[("semver", ver.semver.as_str())],
-                            ),
-                            palette_color(CHIP_GREEN_FG),
-                            CHIP_GREEN_BG,
-                        );
-                    }
-                }
-                if matches!(app.pick, Some(PickState::Insert { .. })) {
-                    ui.add_space(8.0);
-                    if let Some(PickState::Insert { selected, .. }) = &app.pick {
-                        if let Some(order) = selected
-                            .iter()
-                            .position(|pick| pick.unit_id == uid)
-                        {
-                            chip(
-                                ui,
-                                &craft_i18n::fmt(
-                                    tr("第 {n} 个插入"),
-                                    &[("n", &(order + 1).to_string())],
-                                ),
-                                palette_color(CHIP_GREEN_FG),
-                                CHIP_GREEN_BG,
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new(tr("单击选择 · 再点取消"))
-                                    .small()
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
-                        }
-                    }
-                }
             },
         );
         // Feed the folder-flow virtualization's card metric:
         // this card's height over its cover, filed under its
         // variant (pick-insert mode × has a cover version).
-        let insert = matches!(self.pick, Some(PickState::Insert { .. }));
+        let insert = false;
         w.flow_metrics.card_body[insert as usize][cover_ver.is_object() as usize] =
             Some(outer.response.rect.height() - card_w * 9.0 / 16.0);
         // Card drag bookkeeping: register this card's rect for
@@ -373,56 +315,6 @@ impl App {
             // render.
         } else if import_locked && (click.clicked() || click.double_clicked()) {
             self.say("该页正在导入成块，完成后再操作");
-        } else if matches!(self.pick, Some(PickState::SwapModule { .. }))
-            && (click.clicked() || click.double_clicked())
-        {
-            // The swap pick's click contract (user ruling
-            // 2026-12-04): a plain click moves the single
-            // selection to this card (the radio feed — the
-            // first half of a double-click feeding it is
-            // harmless, the dive selects the same module);
-            // a double-click dives into the module's #31 to
-            // point at a concrete version, the bar and the
-            // session following it there.
-            if click.double_clicked() {
-                self.swap_version_dive(item);
-            } else {
-                self.swap_pick_select(item);
-            }
-        } else if matches!(
-            self.pick,
-            Some(PickState::CreateIndex { .. }) | Some(PickState::Insert { .. })
-        ) && (click.clicked() || click.double_clicked())
-        {
-            // The two wall picks share the version-dive
-            // (user ruling 2026-12-02): a double-click dives
-            // into the block's #31 to choose the version its
-            // entry will take; a plain click feeds the pick's
-            // own selection (the create pick's shared wall
-            // model over its own anchor / multi set / the
-            // insert pick's toggle — the card's plain-click
-            // branch below serves the wall's own selection,
-            // which is not the pick's to move). The pick is
-            // snapshotted before the feed: if the click
-            // turns out to be the first half of a
-            // double-click, the dive restores the snapshot,
-            // so diving never converges the set.
-            if click.double_clicked() {
-                let now = ui.input(|i| i.time);
-                self.pick_version_dive(item, now);
-            } else {
-                self.pick_click_snap = Some((
-                    uid.clone(),
-                    ui.input(|i| i.time),
-                    self.pick.clone().unwrap(),
-                ));
-                if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
-                    let mods = ui.ctx().input(|inp| inp.modifiers);
-                    self.feed_create_index_pick(item, mods);
-                } else {
-                    self.toggle_insert_pick_item(item);
-                }
-            }
         } else if matches!(self.pick, Some(PickState::Bind { .. }))
             && (click.clicked() || click.double_clicked())
         {

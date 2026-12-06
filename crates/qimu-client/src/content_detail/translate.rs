@@ -281,10 +281,7 @@ impl App {
             return (false, "内容语言清单中暂无其他语言");
         }
         let switched = match self.page {
-            Page::Index => matches!(
-                self.index.stack.top(),
-                IndexFrame::Detail(d) if d.view_lang.is_some()
-            ),
+            Page::Index => false,
             Page::Showroom => matches!(
                 self.showroom.stack.top(),
                 SrFrame::Deck(d) if d.view_lang.is_some()
@@ -316,10 +313,7 @@ impl App {
                 ContentFrame::Unit(_) => true,
                 ContentFrame::Wall(_) => !self.wall_bar_targets().is_empty(),
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(_) => true,
-                IndexFrame::Overview(ov) => !ov.targets().is_empty(),
-            },
+            Page::Index => false,
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(_) => true,
                 SrFrame::Wall => !self.showroom.targets().is_empty(),
@@ -404,23 +398,7 @@ impl App {
                     }
                 }
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(d) => {
-                    ask.indexes.push((
-                        d.index_id.clone(),
-                        if d.branch.is_empty() {
-                            "main".to_string()
-                        } else {
-                            d.branch.clone()
-                        },
-                    ));
-                }
-                IndexFrame::Overview(ov) => {
-                    for id in ov.targets() {
-                        ask.indexes.push((id, "main".to_string()));
-                    }
-                }
-            },
+            Page::Index => {},
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
                     push_entry_refs(&mut ask.version_refs, &st.item);

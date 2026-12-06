@@ -284,71 +284,7 @@ impl App {
                 // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                // pick-pages mode: the entry's currently resolved version,
-                // page by page with checkboxes (initial state = the entry's
-                // existing excerpt, all pages when there is none)
-                let pick_vid = match &self.pick {
-                    Some(PickState::Pages {
-                        unit_id,
-                        version_id,
-                        ..
-                    }) if *unit_id == s(&unit, "id") => Some(version_id.clone()),
-                    _ => None,
-                };
-                let pick_none = pick_vid.is_none();
-                if let Some(vid) = pick_vid {
-                    let total = detail
-                        .get("renditions")
-                        .and_then(|r| r.as_array())
-                        .and_then(|arr| {
-                            arr.iter().find_map(|r| {
-                                r.get("versions").and_then(|v| v.as_array()).and_then(|vs| {
-                                    vs.iter()
-                                        .find(|v| s(v, "id") == vid)
-                                        .map(|v| i(v, "page_count") as usize)
-                                })
-                            })
-                        })
-                        .unwrap_or(0);
-                    ui.label(
-                        egui::RichText::new("当前解析版本 · 逐页勾选")
-                            .strong()
-                            .size(16.0),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for p in 0..total {
-                            ui.vertical(|ui| {
-                                self.thumb_ui(ui, &vid, p, 200.0);
-                                if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                                    if p < sel.len() {
-                                        ui.checkbox(&mut sel[p], format!("第 {} 页", p + 1));
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.small_button("全选").clicked() {
-                            if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                                for b in sel.iter_mut() {
-                                    *b = true;
-                                }
-                            }
-                        }
-                        if ui.small_button("清空").clicked() {
-                            if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                                for b in sel.iter_mut() {
-                                    *b = false;
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                }
-                if pick_none && st.deck_view != UnitDeckView::Detail {
+                if st.deck_view != UnitDeckView::Detail {
                     // A native deck view (缩略 #211 / 备注
                     // #212) replaces the detail face inside
                     // this same scroll area, under the unit

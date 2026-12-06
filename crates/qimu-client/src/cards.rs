@@ -909,11 +909,6 @@ impl App {
         // an in-place write-back moves the indexes generation
         // like any other landing, so the cache re-reads.
         self.indexes_gen += 1;
-        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-            if d.index_id == index_id {
-                d.detail["index"]["name"] = json!(name);
-            }
-        }
         if let Some(st) = &mut self.view_slots.normal {
             if st.item.get("id").and_then(|v| v.as_str()) == Some(index_id) {
                 st.item["title"] = json!(name);

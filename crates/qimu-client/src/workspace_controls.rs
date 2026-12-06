@@ -173,16 +173,9 @@ impl App {
         ui.menu_button(egui::RichText::new(tr("索引")).size(12.0), |ui| {
             if menu_item(ui, "索引总览") {
                 self.navigate_to(Page::Index);
-                self.index.stack.pop_to(0);
             }
             if menu_item(ui, "新建索引") {
                 self.act_new_index();
-            }
-            if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                if menu_item(ui, "派生关系") {
-                    st.view = IndexDetailView::Lineage;
-                    self.navigate_to(Page::Index);
-                }
             }
         })
         .response
@@ -890,7 +883,7 @@ impl App {
                 match target {
                     SearchTarget::Index(id) => {
                         self.navigate_to(Page::Index);
-                        self.open_index_detail_as(&id, "main".into());
+                        self.open_index_face();
                     }
                     SearchTarget::Unit(id) => {
                         self.navigate_to(Page::Content);

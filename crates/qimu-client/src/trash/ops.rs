@@ -215,15 +215,9 @@ impl App {
         }
         if kinds.iter().any(|k| *k == "index") {
             if let Some(local) = self.local.clone() {
-                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                    overview.graphs = None;
-                }
                 self.indexes = local.list_indexes();
                 self.indexes_gen += 1;
             } else if let Ok(v) = self.call("GET", "/v1/indexes", None) {
-                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                    overview.graphs = None;
-                }
                 self.indexes = v
                     .get("indexes")
                     .and_then(|f| f.as_array())

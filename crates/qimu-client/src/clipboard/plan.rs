@@ -10,8 +10,6 @@ use super::*;
 pub(crate) enum PasteLanding {
     Wall,
     Unit,
-    IndexDetail,
-    IndexOverview,
     DeckWall,
     LocalWall { from_all: bool },
 }
@@ -631,22 +629,7 @@ impl App {
                 }
                 ContentFrame::Wall(_) => Some(PasteLanding::Wall),
             },
-            Page::Index => {
-                // Line DF1: while the canonical index surface
-                // stands (the page's default face), the legacy
-                // index landings do not exist — a paste on this
-                // page runs through the face's own service
-                // (deck_bar keys / the clip_paste gate), never
-                // through the fragment landings keyed on the
-                // legacy stack below.
-                if self.index.canonical_workspace {
-                    return None;
-                }
-                match self.index.stack.top() {
-                    IndexFrame::Detail(_) => Some(PasteLanding::IndexDetail),
-                    IndexFrame::Overview(_) => Some(PasteLanding::IndexOverview),
-                }
-            }
+            Page::Index => None,
             Page::Showroom => {
                 // The 104 slot over a deck owns the surface
                 // (its rail folds back into the deck frame
@@ -703,18 +686,6 @@ impl App {
                 // folded or adopted into earlier blocks.
                 let folder = self.content.folder_filter.clone();
                 self.paste_import_files(files, folder, true);
-            }
-            PasteLanding::IndexOverview => {
-                self.paste_import_files(files, None, false);
-            }
-            PasteLanding::IndexDetail => {
-                // Whole-PPT files into the OPEN index
-                // (B line, user ruling 2026-12-02): the
-                // files' pages become entries of this
-                // index at the seam landing — the detail
-                // is a file landing in its own right,
-                // not the redirect below.
-                self.clip_insert_pptx_files_into_index(files);
             }
             PasteLanding::Unit
             | PasteLanding::DeckWall
@@ -846,8 +817,6 @@ impl App {
                 match landing {
                     PasteLanding::Wall => "Wall",
                     PasteLanding::Unit => "Unit",
-                    PasteLanding::IndexDetail => "IndexDetail",
-                    PasteLanding::IndexOverview => "IndexOverview",
                     PasteLanding::DeckWall => "DeckWall",
                     PasteLanding::LocalWall { .. } => "LocalWall",
                 },
@@ -903,18 +872,6 @@ impl App {
                     return;
                 }
             }
-            PasteLanding::IndexDetail => {
-                if let Some(cut) = self.pending_cut_validate() {
-                    self.copy_cut_into_index_detail(&cut, true);
-                    return;
-                }
-            }
-            PasteLanding::IndexOverview => {
-                if let Some(cut) = self.pending_cut_validate() {
-                    self.copy_cut_into_index_overview(&cut, true);
-                    return;
-                }
-            }
             _ => {}
         }
         // The internal take never captures (dual-channel
@@ -931,8 +888,6 @@ impl App {
                     self.paste_into_content_wall(&bytes);
                 }
                 PasteLanding::Unit => self.paste_into_unit_detail_form(&bytes, true),
-                PasteLanding::IndexDetail => self.clip_paste_into_index(true),
-                PasteLanding::IndexOverview => self.paste_into_index_overview(&bytes, true),
                 PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
                 PasteLanding::LocalWall { from_all } => {
                     self.paste_create_local_deck(&bytes, from_all)
@@ -996,8 +951,6 @@ impl App {
                 match landing {
                     PasteLanding::Wall => "Wall",
                     PasteLanding::Unit => "Unit",
-                    PasteLanding::IndexDetail => "IndexDetail",
-                    PasteLanding::IndexOverview => "IndexOverview",
                     PasteLanding::DeckWall => "DeckWall",
                     PasteLanding::LocalWall { .. } => "LocalWall",
                 },
@@ -1016,8 +969,6 @@ impl App {
                     self.paste_into_content_wall(&bytes);
                 }
                 PasteLanding::Unit => self.paste_into_unit_detail_form(&bytes, true),
-                PasteLanding::IndexDetail => self.clip_paste_into_index(true),
-                PasteLanding::IndexOverview => self.paste_into_index_overview(&bytes, true),
                 PasteLanding::DeckWall => self.paste_into_deck_wall(&bytes),
                 PasteLanding::LocalWall { from_all } => {
                     self.paste_create_local_deck(&bytes, from_all)

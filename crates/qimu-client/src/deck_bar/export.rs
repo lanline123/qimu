@@ -68,28 +68,11 @@ impl App {
     /// on #21), unrendered selected ids in selection
     /// order at the tail.
     pub(crate) fn wall_export_indexes(&self) -> Vec<Value> {
-        let targets = match self.index.stack.top() {
-            IndexFrame::Overview(ov) => ov.targets(),
-            _ => return Vec::new(),
-        };
-        if targets.is_empty() {
-            return Vec::new();
-        }
-        let mut ordered: Vec<String> = Vec::new();
-        for id in self.index_overview_display_order() {
-            if targets.contains(&id) && !ordered.contains(&id) {
-                ordered.push(id);
-            }
-        }
-        for id in &targets {
-            if !ordered.contains(id) {
-                ordered.push(id.clone());
-            }
-        }
-        ordered
-            .iter()
-            .filter_map(|id| self.indexes.iter().find(|x| s(x, "id") == *id).cloned())
-            .collect()
+        // Line I-2: the overview selection this read died
+        // with the legacy wall; no deck-bar export set
+        // stands on the index page any more.
+        Vec::new()
+
     }
 
 

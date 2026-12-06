@@ -170,12 +170,10 @@ impl App {
         // cut / delete slots that key off it all grey out
         // together — the selection itself is also retired
         // by the switch, this is the belt to that brace.
-        let entry_targets: Vec<usize> = if self.page == Page::Index && !self.idx_view_switched()
-        {
-            self.idx_entry_targets()
-        } else {
-            Vec::new()
-        };
+        // Line I-2: the entry target set belonged to the
+        // legacy index detail; the canonical face's entry
+        // operations are in-face, so this set stands empty.
+        let entry_targets: Vec<usize> = Vec::new();
         // #31 page selection (the detail's two page faces —
         // the page wall and the version wall's working
         // card): while a unit detail is the open frame, its
@@ -198,14 +196,10 @@ impl App {
         // model (user ruling 2026-11-30): the index
         // overview's and the showroom wall's multi sets —
         // the count and 清空选择 slots below read them.
-        let ov_multi: Vec<String> = if self.page == Page::Index {
-            match self.index.stack.top() {
-                IndexFrame::Overview(ov) => ov.multi.clone(),
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
+        // Line I-2: the index overview's multi set died
+        // with the legacy wall; the canonical face's
+        // selection is its own and does not feed this slot.
+        let ov_multi: Vec<String> = Vec::new();
         let sr_multi: Vec<String> = if self.page == Page::Showroom {
             self.showroom.multi.clone()
         } else {
@@ -342,15 +336,12 @@ impl App {
                 .as_deref()
                 .and_then(|id| self.find_showroom_item(id))
                 .map(crate::share_dialogs::ShareSubject::Item)
-        } else if self.page == Page::Index && self.index.canonical_workspace {
+        } else if self.page == Page::Index {
             // The canonical face (line SR3-d): the selected
             // canonical index is the page's whole object —
             // the subject names the module index and the
             // server forms share it under the canonical
-            // value domain (item_kind "module_index"). The
-            // legacy stack arms below serve the legacy face
-            // only; on this face their frames are retired
-            // (line DF1) and must not lend a stale selection.
+            // value domain (item_kind "module_index").
             self.index.canonical_selected_id.as_deref().and_then(|id| {
                 let indexes = self
                     .call_work("GET", "/v1/module-indexes", None)
@@ -366,52 +357,6 @@ impl App {
                         index_id: id.to_string(),
                     })
             })
-        } else if self.page == Page::Index {
-            match self.index.stack.top() {
-                IndexFrame::Overview(ov) => ov.selected.as_deref().and_then(|id| {
-                    self.indexes
-                        .iter()
-                        .find(|index| s(index, "id") == id)
-                        .map(|index| crate::share_dialogs::ShareSubject::Index {
-                            title: s(index, "name"),
-                            meta: "整个索引".to_string(),
-                            index_id: id.to_string(),
-                            branch: "main".to_string(),
-                        })
-                }),
-                IndexFrame::Detail(d) => {
-                    let targets = d.entry_targets();
-                    if targets.is_empty() {
-                        Some(crate::share_dialogs::ShareSubject::Index {
-                            title: s(&d.detail["index"], "name"),
-                            meta: "整个索引".to_string(),
-                            index_id: d.index_id.clone(),
-                            branch: if d.branch.is_empty() {
-                                "main".to_string()
-                            } else {
-                                d.branch.clone()
-                            },
-                        })
-                    } else {
-                        let pages = detail_entry_pages(&d.detail, &targets);
-                        if pages.is_empty() {
-                            None
-                        } else {
-                            Some(crate::share_dialogs::ShareSubject::Pages {
-                                title: s(&d.detail["index"], "name"),
-                                meta: format!(
-                                    "所选 {} 个条目 · {} 页",
-                                    targets.len(),
-                                    pages.len()
-                                ),
-                                pages,
-                                unit_id: None,
-                            })
-                        }
-                    }
-                }
-                _ => None,
-            }
         } else if self.page == Page::Content {
             match self.content.stack.top() {
                 ContentFrame::Wall(w) => {
@@ -558,14 +503,8 @@ impl App {
             "分享给…"
         } else if self.page == Page::Showroom {
             "分享给…（先选中一份演示）"
-        } else if self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
-        {
+        } else if self.page == Page::Index {
             "分享给…（先选中一个索引）"
-        } else if self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Detail(_))
-        {
-            "分享给…（所选条目尚无可分享的页面）"
         } else if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
         {
@@ -595,14 +534,8 @@ impl App {
         let ext_target = share_target.clone();
         let ext_no_target: &str = if self.page == Page::Showroom {
             "先选中一份演示"
-        } else if self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
-        {
+        } else if self.page == Page::Index {
             "先选中一个索引"
-        } else if self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Detail(_))
-        {
-            "所选条目尚无可打开的页面"
         } else if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
         {
@@ -882,37 +815,9 @@ impl App {
         //   3. Everywhere else: the open deck, as before.
         // A running batch greys both buttons and names
         // itself on the working kind's button.
-        let detail_index: Option<(Value, String, String, bool, String)> =
-            if self.page == Page::Index {
-                match self.index.stack.top() {
-                    IndexFrame::Detail(d)
-                        if d.view == IndexDetailView::Wall
-                            && d.snapshot.is_none()
-                            && d.compare.is_none() =>
-                    {
-                        let index = d.detail.get("index").cloned().unwrap_or_default();
-                        let mut name = s(&index, "name");
-                        if name.is_empty() {
-                            name = self
-                                .indexes
-                                .iter()
-                                .find(|x| s(x, "id") == d.index_id)
-                                .map(|x| s(x, "name"))
-                                .unwrap_or_default();
-                        }
-                        Some((
-                            index,
-                            d.index_id.clone(),
-                            d.branch.clone(),
-                            d.include_notes,
-                            name,
-                        ))
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
+        // Line I-2: the detail-index export context was the
+        // legacy detail's; the canonical face exports in-face.
+        let detail_index: Option<(Value, String, String, bool, String)> = None;
         // Selection export (#30 / #31 / #105, user ruling
         // 2026-12-02): the content faces' own context,
         // resolved BEFORE the three standing contexts below —
@@ -935,14 +840,8 @@ impl App {
         // click then exports nothing, where the per-frame
         // computation used to keep them dark — the click
         // guards on the computed set being non-empty.)
-        let index_wall = detail_index.is_none()
-            && self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Overview(_));
-        let index_wall_has_targets = index_wall
-            && match self.index.stack.top() {
-                IndexFrame::Overview(ov) => !ov.targets().is_empty(),
-                _ => false,
-            };
+        let index_wall = false;
+        let index_wall_has_targets = false;
         let wall_items: Vec<WallExportItem> = if detail_index.is_some() {
             Vec::new()
         } else if self.page == Page::Showroom
@@ -992,20 +891,6 @@ impl App {
                 if let Some((specs, stem)) = self.resolve_unit_export() {
                     self.export_unit_pages_pdf(&specs, &stem);
                 }
-            } else if let Some((_, id, branch, include_notes, name)) = &detail_index {
-                let (id, branch, name) = (id.clone(), branch.clone(), name.clone());
-                if self.idx_view_switched() {
-                    // Switched language view (langswitch
-                    // follow-up, user ruling 2026-12-03):
-                    // the displayed pages go out through the
-                    // explicit entry-set channel — the by-id
-                    // chain would assemble the original
-                    // language the user no longer sees.
-                    let pages = self.idx_switched_export_pages().unwrap_or_default();
-                    self.export_entry_set_pdf(&pages, &name, *include_notes);
-                } else {
-                    self.export_index_bar_pdf(&id, &branch, *include_notes, &name);
-                }
             } else if index_wall {
                 let items: Vec<WallExportItem> = self
                     .wall_export_indexes()
@@ -1044,20 +929,6 @@ impl App {
             if unit_ctx.is_some() {
                 if let Some((specs, stem)) = self.resolve_unit_export() {
                     self.export_unit_pages_pptx(&specs, &stem);
-                }
-            } else if let Some((index, _, _, include_notes, name)) = &detail_index {
-                if self.idx_view_switched() {
-                    // Switched language view (langswitch
-                    // follow-up, user ruling 2026-12-03):
-                    // the displayed pages go out through the
-                    // explicit entry-set channel — the by-id
-                    // chain would assemble the original
-                    // language the user no longer sees.
-                    let pages = self.idx_switched_export_pages().unwrap_or_default();
-                    self.export_entry_set_pptx(&pages, name, *include_notes);
-                } else {
-                    let index = index.clone();
-                    self.export_index_file(&index, "personal");
                 }
             } else if index_wall {
                 let items: Vec<WallExportItem> = self
@@ -1246,9 +1117,7 @@ impl App {
             )
             .clicked()
         {
-            if !entry_targets.is_empty() {
-                self.clip_copy_entries(&entry_targets, false);
-            } else if !unit_page_targets.is_empty() {
+            if !unit_page_targets.is_empty() {
                 // #31 page copy: the shown version's picked
                 // pages land on the clipboard. Any version
                 // serves — copying OUT of a published
@@ -1307,18 +1176,6 @@ impl App {
                     _ => (String::new(), String::new()),
                 };
                 self.clip_register_pending_cut(&uid, &vid, &unit_page_targets);
-            } else if !entry_targets.is_empty() {
-                // Entry cut: the fragment lands in the
-                // clipboard first, then the entries leave the
-                // source index (clip_copy_entries commits the
-                // removal). Selection clears on full success,
-                // the same audit-N3 rule as the wall cut below.
-                if self.clip_copy_entries(&entry_targets, true) {
-                    if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-                        d.entry_anchor = None;
-                        d.entry_sel.clear();
-                    }
-                }
             } else if self.clip_copy_units(&wall_targets, true) {
                 // Same #406 class as the delete arms: cutting
                 // the open block out from under its light flags
@@ -1452,9 +1309,7 @@ impl App {
             .tool(ui, ChromeIcon::Trash, &del_tip, del_enabled, false, true)
             .clicked()
         {
-            if !entry_targets.is_empty() {
-                self.idx_remove_selected_entries();
-            } else if !unit_page_targets.is_empty() {
+            if !unit_page_targets.is_empty() {
                 // #31 page delete: only a draft / working shown
                 // version gives its pages up here — published
                 // history is a snapshot, and its pages leave
@@ -1518,14 +1373,6 @@ impl App {
             if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                 st.page_anchor = None;
                 st.page_sel.clear();
-            }
-            if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-                d.entry_anchor = None;
-                d.entry_sel.clear();
-            }
-            if let IndexFrame::Overview(ov) = self.index.stack.top_mut() {
-                ov.selected = None;
-                ov.multi.clear();
             }
             if matches!(self.showroom.stack.top(), SrFrame::Wall) {
                 self.showroom.selected_card = None;

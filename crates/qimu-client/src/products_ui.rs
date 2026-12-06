@@ -1063,7 +1063,7 @@ impl App {
                 }
                 "index" => {
                     let ref_id = s(m, "ref_id");
-                    self.open_index_detail_as(&ref_id, "main".to_string());
+                    self.open_index_face();
                 }
                 // Canonical targets (line SR2-a): a
                 // module_index material opens the canonical

@@ -406,12 +406,11 @@ impl App {
             Page::Media => "media",
         };
         let detail = match self.page {
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(d) => {
-                    Some(json!({ "kind": "index", "id": d.index_id }))
-                }
-                _ => None,
-            },
+            Page::Index => self
+                .index
+                .canonical_selected_id
+                .as_ref()
+                .map(|id| json!({ "kind": "index", "id": id })),
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
                     Some(json!({ "kind": "unit", "id": st.unit_id }))
@@ -495,7 +494,7 @@ impl App {
                     return Err(format!("index not found: {id}"));
                 }
                 self.page = Page::Index;
-                self.open_index_detail(id);
+                self.open_index_face();
             }
             "unit" => {
                 let found = self.units.iter().any(|x| {

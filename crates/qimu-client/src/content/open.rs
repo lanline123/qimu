@@ -15,10 +15,6 @@ impl App {
     }
 
     pub(crate) fn open_unit_detail_with_stack(&mut self, unit_id: &str, push: bool) {
-        // Any fresh drill into a block ends a version-dive
-        // session that is not this opening (the dive sets
-        // its target only after its own open returns).
-        self.pick_version_for = None;
         // A staged import's one-page wrappers are about to be
         // absorbed by grouping (audit N1): opening one now would
         // leave the detail frame pointing at a permanently
@@ -383,7 +379,6 @@ impl App {
     /// pop the content stack back to the wall and clear the wall
     /// selection, exactly what the old field pair did.
     pub(crate) fn close_unit_detail(&mut self) {
-        self.index_maintenance_return = None;
         self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
         self.content.stack.pop_to(0);
         if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
@@ -392,20 +387,6 @@ impl App {
         }
     }
 
-    pub(crate) fn return_from_index_maintenance(&mut self) -> bool {
-        let Some(ret) = self.index_maintenance_return.take() else {
-            return false;
-        };
-        self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
-        self.content.stack.pop_to(0);
-        self.page = Page::Index;
-        self.open_index_detail_as(&ret.index_id, ret.branch);
-        if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-            st.entry_sel.clear();
-            st.entry_anchor = Some(ret.entry_pos);
-        }
-        true
-    }
 
     pub(crate) fn load_attachments(&mut self, parent_id: &str) {
         // Async P1-B: a pure cache fill — the synchronous

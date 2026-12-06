@@ -138,39 +138,7 @@ impl App {
                         .collect()
                 }
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(d) => {
-                    let label = self
-                        .indexes
-                        .iter()
-                        .find(|x| s(x, "id") == d.index_id)
-                        .map(|x| s(x, "name"))
-                        .unwrap_or_default();
-                    vec![DelTarget {
-                        kind: "index",
-                        id: d.index_id.clone(),
-                        label,
-                    }]
-                }
-                IndexFrame::Overview(ov) => ov
-                    .targets()
-                    .into_iter()
-                    .map(|id| {
-                        let label = self
-                            .indexes
-                            .iter()
-                            .find(|x| s(x, "id") == id)
-                            .map(|x| s(x, "name"))
-                            .unwrap_or_default();
-                        DelTarget {
-                            kind: "index",
-                            id,
-                            label,
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
+            Page::Index => Vec::new(),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
                     // 整份语言切换 (lang-switch line C): the
@@ -500,22 +468,6 @@ impl App {
                     // The index is going away — take its light
                     // down with it so closed is consumed on the
                     // next frame.
-                    if matches!(self.index.stack.top(), IndexFrame::Detail(st) if st.index_id == t.id)
-                    {
-                        self.overlays
-                            .retain(|o| !matches!(o, Overlay::Light(_)));
-                    }
-                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                        if st.index_id == t.id {
-                            st.closed = true;
-                        }
-                    }
-                    if let IndexFrame::Overview(ov) = self.index.stack.root_mut() {
-                        ov.multi.retain(|id| id != &t.id);
-                        if ov.selected.as_deref() == Some(t.id.as_str()) {
-                            ov.selected = None;
-                        }
-                    }
                 }
                 "showroom" => {
                     // The notes view is a slot now, not a

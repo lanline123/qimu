@@ -70,7 +70,7 @@ impl App {
         band: egui::Rect,
         force_real: bool,
     ) {
-        let insert = matches!(self.pick, Some(PickState::Insert { .. }));
+        let insert = false;
         let order_codes = self.lang_priority_codes();
         for row in items.chunks(per_row) {
             let row_h: Option<f32> = if force_real {
@@ -287,119 +287,6 @@ impl App {
     /// height is the 28px row height — the old caller-fixed
     /// 240/300×26 box in the default Body font shrank depth-0
     /// names from 15px to 13.5 and clipped long names.
-    /// The index backbar's in-place editor (name / note),
-    /// mirroring flow_edit_field's contract exactly: LEFT_CENTER
-    /// galley alignment, focus requested once, Esc cancels,
-    /// focus loss (incl. Enter) commits. Returns (commit,
-    /// cancel); the caller commits after the frame closes so
-    /// the state borrow is free. Sizing follows the display
-    /// state (2026-11-30 fix): per-kind font (name 17 / note
-    /// 12.5 — TextEdit has no weight channel, so the name's
-    /// strong face is a declared approximation while editing),
-    /// content-measured width, and the bar's 28px row height;
-    /// the old fixed 240×26 Body-font box shrank the text it
-    /// was editing and clipped anything wider than 240.
-    pub(crate) fn idx_edit_field(
-        &mut self,
-        ui: &mut egui::Ui,
-        st: &mut IndexDetailState,
-    ) -> (bool, bool) {
-        let mut commit = false;
-        let mut cancel = false;
-        if let Some((kind, text)) = &mut st.idx_edit {
-            let font = egui::FontId::new(
-                match *kind {
-                    IdxEditKind::Name => 13.5,
-                    IdxEditKind::Note => 12.5,
-                },
-                egui::FontFamily::Proportional,
-            );
-            // Content-measured width (chip()'s layout_no_wrap
-            // measure) + the TextEdit's chrome and cursor
-            // allowance, clamped to [160, available minus the
-            // right tab cluster's reserve], re-measured every
-            // frame so the field grows with the text but never
-            // eats the tabs / repick button.
-            let measured = ui
-                .painter()
-                .layout_no_wrap(text.clone(), font.clone(), palette_color(TEXT_MAIN))
-                .size()
-                .x;
-            let cap = (ui.available_width() - IDX_BAR_CLUSTER_RESERVE).max(160.0);
-            let width = (measured + 28.0).clamp(160.0, cap);
-            let resp = ui.add_sized(
-                [width, 28.0],
-                egui::TextEdit::singleline(text)
-                    .font(font)
-                    .align(egui::Align2::LEFT_CENTER),
-            );
-            if st.idx_edit_focus {
-                resp.request_focus();
-                st.idx_edit_focus = false;
-            }
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                cancel = true;
-            } else if resp.lost_focus() {
-                commit = true;
-            }
-        }
-        (commit, cancel)
-    }
-
-    /// Commit a backbar edit: the name goes through the rename
-    /// endpoint, the note through the note endpoint (core store
-    /// on the local dispatch and the server alike — the
-    /// endpoints were added with this feature, mirroring the
-    /// folder pair). An emptied name is refused; an emptied
-    /// note simply clears the note. Returns true when the edit
-    /// landed and the detail should reload.
-    pub(crate) fn idx_edit_commit(&mut self, st: &mut IndexDetailState) -> bool {
-        let Some((kind, text)) = st.idx_edit.take() else {
-            return false;
-        };
-        let id = st.index_id.clone();
-        match kind {
-            IdxEditKind::Name => {
-                let name = text.trim().to_string();
-                if name.is_empty() {
-                    self.msg = "索引名不能为空".into();
-                    return false;
-                }
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/indexes/{id}/rename"),
-                    Some(json!({ "name": name, "lang": st.view_lang })),
-                ) {
-                    Ok(_) => {
-                        self.msg = "已重命名".into();
-                        true
-                    }
-                    Err(e) => {
-                        self.msg = format!("重命名失败：{e}");
-                        false
-                    }
-                }
-            }
-            IdxEditKind::Note => {
-                let note = text.trim().to_string();
-                match self.call_work(
-                    "POST",
-                    &format!("/v1/indexes/{id}/note"),
-                    Some(json!({ "note": note })),
-                ) {
-                    Ok(_) => {
-                        self.msg = "已保存备注".into();
-                        true
-                    }
-                    Err(e) => {
-                        self.msg = format!("备注保存失败：{e}");
-                        false
-                    }
-                }
-            }
-        }
-    }
-
     pub(crate) fn flow_edit_field(&mut self, ui: &mut egui::Ui, w: &mut WallState, font_size: f32) {
         let mut commit = false;
         let mut cancel = false;

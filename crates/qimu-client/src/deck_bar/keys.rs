@@ -116,22 +116,7 @@ impl App {
                 }),
                 ContentFrame::Wall(_) => None,
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Overview(_) => None,
-                // While a #406 light tops the detail, sdClose
-                // closes the light, not the frame (deckbar_back
-                // is Light-first here too) — the label says so,
-                // exactly as the Content arm words it.
-                IndexFrame::Detail(_)
-                    if self
-                        .overlays
-                        .iter()
-                        .any(|o| matches!(o, Overlay::Light(_))) =>
-                {
-                    Some("关闭当前整页视图")
-                }
-                _ => Some("返回上一层"),
-            },
+            Page::Index => None,
             Page::Trash => match self.trash.stack.top() {
                 TrashFrame::Preview(_) => Some("返回上一层"),
                 TrashFrame::List(_) => None,
@@ -300,23 +285,6 @@ impl App {
                     // back closes the slot with its close-out,
                     // one level, before the frame itself moves.
                     self.close_normal_slot();
-                } else {
-                    // Tag first: acting on the frame must not
-                    // happen while a stack borrow is alive.
-                    let top = match self.index.stack.top() {
-                        IndexFrame::Detail(_) => 1,
-                        IndexFrame::Overview(_) => 0,
-                    };
-                    match top {
-                        1 => {
-                            if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                                st.closed = true;
-                            }
-                        }
-                        // 0 = the overview: a first-level
-                        // page — the chain stops here.
-                        _ => {}
-                    }
                 }
             }
             Page::Trash => {
@@ -419,22 +387,6 @@ impl App {
             return;
         }
         if self.delete_key_dialog_open() {
-            return;
-        }
-        // Index-detail entry selection takes the key first:
-        // Delete removes the selected entries from the index
-        // (the sdDel slot's precedence, same here). Line DF1:
-        // the arm stands down while the canonical index
-        // surface stands — its targets belong to the legacy
-        // detail, which that face replaces; entry deletion
-        // there is the face's own in-face action.
-        if self.page == Page::Index
-            && !self.index.canonical_workspace
-            && !self.idx_view_switched()
-            && !self.idx_entry_targets().is_empty()
-        {
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
-            self.idx_remove_selected_entries();
             return;
         }
         // Canonical #31 face (line W): Delete removes the
@@ -733,7 +685,7 @@ impl App {
         // one app clipboard (spec SS5) — the fragment dispatch
         // below keys its index landings on the legacy index
         // stack and must never fire under this face.
-        if self.page == Page::Index && self.index.canonical_workspace {
+        if self.page == Page::Index {
             paste_log("paste_key", "pressed; canonical index face -> service paste");
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
             self.canonical_service_paste();
@@ -946,28 +898,6 @@ impl App {
     /// while any of them is live, or one Esc would both cancel
     /// the interaction AND pop the frame behind it.
     fn esc_interaction_active(&self) -> bool {
-        // The version-dive's Esc belongs to the pick bar's
-        // confirm bar in #31 (it cancels the dive and
-        // returns to the wall pick), never to the app's
-        // back chain.
-        if self.pick_version_target().is_some() {
-            return true;
-        }
-        // The 更换版本 session (user ruling 2026-12-04
-        // 23:20): Esc is the swap bar's own cancel while
-        // the session's #31 stands on top — the pick bar
-        // consumes the key in its render pass, so the
-        // app-level back key stands down. Scoped to the
-        // session's frame: anywhere else the session is
-        // stale and the bar drops it on its next render.
-        if let Some(session) = &self.version_swap {
-            if matches!(
-                self.content.stack.top(),
-                ContentFrame::Unit(st) if st.unit_id == session.unit_id
-            ) {
-                return true;
-            }
-        }
         if self.card_press.is_some() || self.folder_press.is_some() {
             return true;
         }
@@ -978,34 +908,6 @@ impl App {
         // and the unit detail), so the app-level back key
         // stands down while the session is live.
         if matches!(self.pick, Some(PickState::Bind { .. })) {
-            return true;
-        }
-        // The #20 → #30 create pick (user ruling 2026-12-02):
-        // Esc cancels the pick and returns to #20 — the pick
-        // bar consumes the key in its own render pass, so the
-        // app-level back key stands down while it is live,
-        // the Bind discipline above.
-        if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
-            return true;
-        }
-        // The Insert pick （重选页面 / 插入条目， user
-        // report 2026-12-04): Esc cancels the pick back to
-        // the index detail — the pick bar consumes the key
-        // in its own render pass, so the app-level back key
-        // stands down while it is live, the CreateIndex
-        // discipline above. (Before this arm the key fell
-        // through to the back path, whose label is None at
-        // the wall root — Esc read as dead in the pick.)
-        if matches!(self.pick, Some(PickState::Insert { .. })) {
-            return true;
-        }
-        // The swap pick （模块更换， user ruling 2026-12-04):
-        // the same discipline — at the wall the pick bar
-        // consumes Esc as the swap's cancel; inside the
-        // version dive the pick_version_target arm above has
-        // already claimed the key (the dive steps back to
-        // the wall, the session alive).
-        if matches!(self.pick, Some(PickState::SwapModule { .. })) {
             return true;
         }
         // The #105 bind drawer (phase 2): while it matches the
@@ -1049,11 +951,6 @@ impl App {
         // wall retires with this same press in the render pass
         // (B line — the content wall's rule above, carried to
         // the entry wall's pin).
-        if let IndexFrame::Detail(st) = self.index.stack.top() {
-            if st.pinned_seam.is_some() {
-                return true;
-            }
-        }
         if let SrFrame::Deck(st) = self.showroom.stack.top() {
             if st.page_press.is_some() || st.page_drag.is_some() {
                 return true;
@@ -1161,9 +1058,6 @@ impl App {
         {
             return true;
         }
-        match self.index.stack.top() {
-            IndexFrame::Detail(st) => st.more_action.is_some() || st.merge_dialog.is_some(),
-            _ => false,
-        }
+        false
     }
 }

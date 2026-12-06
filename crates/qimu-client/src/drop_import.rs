@@ -536,11 +536,7 @@ impl App {
     /// 未分类 caliber (全部 and the Some("") sentinel both
     /// read as no folder) is the callers' `.filter` on top.
     fn index_drop_seat(&self) -> Option<String> {
-        if self.index.canonical_workspace {
-            self.index.canonical_folder.clone()
-        } else {
-            self.index.overview_folder.clone()
-        }
+        self.index.canonical_folder.clone()
     }
 
     pub(super) fn os_drop_wall_catch(&mut self, ui: &mut egui::Ui) {

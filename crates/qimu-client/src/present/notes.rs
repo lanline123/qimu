@@ -168,18 +168,7 @@ impl App {
         // view payload — its synthetic switched rows in
         // place of the original resolution — and the view
         // locks its page order with the switch.
-        let (detail, view_switched) = match self.index.stack.top() {
-            IndexFrame::Detail(d)
-                if d.index_id == index_id
-                    && (if d.branch.is_empty() {
-                        "main".to_string()
-                    } else {
-                        d.branch.clone()
-                    }) == branch =>
-            {
-                d.view_payload()
-            }
-            _ => match self.call_work(
+        let (detail, view_switched) = match self.call_work(
                 "GET",
                 &format!(
                     "/v1/indexes/{index_id}?branch={}",
@@ -192,8 +181,7 @@ impl App {
                     self.msg = format!("打开索引失败：{e}");
                     return None;
                 }
-            },
-        };
+            };
         let pages = showroom_pages(&detail);
         if pages.is_empty() {
             self.msg = "该索引暂无可查看的页面".into();
@@ -698,34 +686,6 @@ impl App {
                 self.sync_present_notes(&deck_id, st.pages.clone());
             }
             NotesHost::Index => {
-                if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-                    let index_id = s(&st.item["index"], "id");
-                    if !index_id.is_empty() && d.index_id == index_id {
-                        for entry in d
-                            .detail
-                            .get_mut("resolved_entries")
-                            .and_then(Value::as_array_mut)
-                            .into_iter()
-                            .flatten()
-                        {
-                            let version = &mut entry["resolved"];
-                            let vid = s(version, "id");
-                            let Some(arr) = version
-                                .get_mut("scripts")
-                                .and_then(Value::as_array_mut)
-                            else {
-                                continue;
-                            };
-                            for page in
-                                st.pages.iter().filter(|p| p.version_id == vid)
-                            {
-                                if let Some(cell) = arr.get_mut(page.slot) {
-                                    *cell = json!(page.note);
-                                }
-                            }
-                        }
-                    }
-                }
             }
             NotesHost::Plain => {}
         }
@@ -787,30 +747,11 @@ impl App {
                 }
                 _ => None,
             },
-            NotesHost::Index => match self.index.stack.top() {
-                IndexFrame::Detail(d)
-                    if d.index_id == st.index_id
-                        && (if d.branch.is_empty() {
-                            "main".to_string()
-                        } else {
-                            d.branch.clone()
-                        }) == st.branch =>
-                {
-                    let (rows, switched) = d.view_rows();
-                    for (k, arr) in version_scripts_map_of_rows(rows) {
-                        st.scripts.entry(k).or_insert(arr);
-                    }
-                    let pages = showroom_pages_of_rows(rows);
-                    let mut titles = showroom_page_titles_of_rows(rows);
-                    titles.resize(pages.len(), String::new());
-                    Some((pages, titles, switched))
-                }
-                _ => {
-                    let pages = showroom_pages(&st.item);
-                    let mut titles = showroom_page_titles(&st.item);
-                    titles.resize(pages.len(), String::new());
-                    Some((pages, titles, st.order_locked))
-                }
+            NotesHost::Index => {
+                let pages = showroom_pages(&st.item);
+                let mut titles = showroom_page_titles(&st.item);
+                titles.resize(pages.len(), String::new());
+                Some((pages, titles, st.order_locked))
             },
             NotesHost::Plain => None,
         };

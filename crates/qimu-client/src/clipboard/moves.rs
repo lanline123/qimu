@@ -57,63 +57,8 @@ impl App {
         // stack; under the canonical face the Overview arm
         // would otherwise mint a legacy index out of shadow
         // state the user cannot see.
-        if self.page == Page::Index && self.index.canonical_workspace {
+        if self.page == Page::Index {
             self.canonical_service_paste();
-            return;
-        }
-        // In an open index detail the paste lands as ENTRIES of
-        // the current index (user ruling 2026-11-27): the
-        // fragment is published as content blocks through this
-        // function's own machinery, then inserted through the
-        // entry channel confirm_insert_pick lands through.
-        if self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Detail(_))
-        {
-            if let Some(cut) = self.pending_cut_validate() {
-                self.copy_cut_into_index_detail(&cut, split_into_blocks);
-                return;
-            }
-            self.clip_paste_into_index(split_into_blocks);
-            return;
-        }
-        // On the index overview (#20) the buttons take the
-        // same landing as Ctrl+V (user caliber 2026-12-02:
-        // pasting copied pages or a copied file on the index
-        // wall creates a NEW index): fragment bytes go to the
-        // overview creation with the button's own split form,
-        // and a file-only clipboard falls through to the
-        // whole-deck import channel, exactly paste_dispatch's
-        // split. Without this divert the buttons fell into
-        // the generic path below and pasted content blocks
-        // into the content wall's folder instead.
-        if self.page == Page::Index
-            && matches!(self.index.stack.top(), IndexFrame::Overview(_))
-        {
-            if let Some(cut) = self.pending_cut_validate() {
-                self.copy_cut_into_index_overview(&cut, split_into_blocks);
-                return;
-            }
-            let nonce_before = self.toast_nonce;
-            match self.clip_take() {
-                ClipTake::Bytes(bytes) => {
-                    self.paste_into_index_overview(&bytes, split_into_blocks)
-                }
-                // Aligned with paste_dispatch's arm (paste
-                // hardening 2026-12-02): batch11 copied the
-                // silent `Failed => {}` here; it speaks now,
-                // nonce-guarded like the others.
-                ClipTake::Failed => self.say_take_failed_if_silent(nonce_before),
-                ClipTake::Pending => {}
-                ClipTake::Empty(miss) => {
-                    let files =
-                        qimu_bridge::platform_bridge().read_clipboard_files();
-                    if files.is_empty() {
-                        self.say_clip_miss(&miss);
-                    } else {
-                        self.paste_import_files(files, None, false);
-                    }
-                }
-            }
             return;
         }
         // Deferred cut (stage 3): on the block detail the

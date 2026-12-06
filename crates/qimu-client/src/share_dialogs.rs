@@ -1551,7 +1551,7 @@ Err(error) => {
             }
             "index" => {
                 self.page = Page::Index;
-                self.open_index_detail_as(&item_id, "main".to_string());
+                self.open_index_face();
             }
             // A canonical index share lands on the
             // canonical index face (line SR3-d) — the same
@@ -2291,10 +2291,7 @@ Err(error) => {
         if !self.need_identity("申请公开") {
             return;
         }
-        let branch = match self.index.stack.top() {
-            IndexFrame::Detail(state) => state.branch.clone(),
-            _ => "main".into(),
-        };
+        let branch = "main".to_string();
         // Async P3: the two open reads ride TM flights; the
         // construction computation runs in
         // `finish_push_preview` / `finish_push_dialog` with

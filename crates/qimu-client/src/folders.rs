@@ -125,16 +125,9 @@ impl App {
                     }
                 }
                 TreeDomain::Index => {
-                    if self.index.canonical_workspace {
-                        // Line DF3: the canonical face's own
-                        // filter anchor takes the gesture; the
-                        // legacy stack under it is retired by
-                        // the face's render, no pop is owed.
-                        self.index.canonical_filter = Some(dbl);
-                    } else {
-                        self.index.overview_filter = Some(dbl);
-                        self.index.stack.pop_to(0);
-                    }
+                    // Line DF3: the canonical face's own
+                    // filter anchor takes the gesture.
+                    self.index.canonical_filter = Some(dbl);
                 }
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = Some(dbl);
@@ -173,14 +166,8 @@ impl App {
                     }
                 }
                 TreeDomain::Index => {
-                    if self.index.canonical_workspace {
-                        self.index.canonical_filter = None;
-                        self.index.canonical_scroll = Some(selected.clone());
-                    } else {
-                        self.index.overview_filter = None;
-                        self.index.overview_scroll = Some(selected.clone());
-                        self.index.stack.pop_to(0);
-                    }
+                    self.index.canonical_filter = None;
+                    self.index.canonical_scroll = Some(selected.clone());
                 }
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = None;
@@ -208,25 +195,10 @@ impl App {
         match domain {
             TreeDomain::Content => self.content.folder_filter = selected,
             TreeDomain::Index => {
-                if self.index.canonical_workspace {
-                    // Line DF3: the canonical face's seat —
-                    // the locate / create / import landing —
-                    // follows the tree outright; the face has
-                    // no drill stack whose derivation could
-                    // pause it.
-                    self.index.canonical_folder = selected;
-                } else {
-                    // Off the overview the seat follows the tree
-                    // every frame (the drill stack's derivation
-                    // is the nav body's, and a drag arm's write
-                    // must land); in a detail, only a gesture
-                    // moves it — the pre-convergence conditional,
-                    // kept.
-                    let in_detail = matches!(self.index.stack.top(), IndexFrame::Detail(_));
-                    if !in_detail || gestured {
-                        self.index.overview_folder = selected;
-                    }
-                }
+                // Line DF3: the canonical face's seat — the
+                // locate / create / import landing — follows
+                // the tree outright.
+                self.index.canonical_folder = selected;
             }
             TreeDomain::ShowroomOrg => {
                 if self.showroom.folder != selected {
@@ -1225,64 +1197,6 @@ impl App {
                     if ui.input(|i| i.pointer.any_released()) {
                         self.showroom.inbox_press = None;
                         self.inbox_folder_drop(drag.ids, tid);
-                    }
-                }
-            }
-        }
-        // Index drag-and-drop from the #20 overview wall
-        // (user ruling 2026-12-02: move-to-folder is one
-        // site-wide gesture, and the overview wall was its
-        // last unwired surface): while an index drag is
-        // armed, hovering a folder row of the INDEX tree
-        // marks it as the move target (the card drag's
-        // dashed onto frame), and releasing there files the
-        // dragged indexes into that folder through the
-        // existing move_index_to_folder route — the very
-        // backend #20.1's move dialog applies. The segment
-        // is the content tree's CardDrag segment in shape
-        // and discipline; it reads only the IndexFolderDrag
-        // payload and only under the index scope, so an
-        // index drag can never land in the content /
-        // showroom / inbox trees, nor theirs here. The
-        // sidebar renders before the wall, so consuming the
-        // drop here (and retiring the press on the overview
-        // frame) keeps the wall's housekeeping from
-        // resolving the same release as a cancel. The
-        // 全部 / 未分类 rows are not in row_rects and are
-        // not drop targets.
-        if scope == "index" {
-            let index_drag: Option<IndexFolderDrag> =
-                egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).map(|p| {
-                    IndexFolderDrag {
-                        ids: p.ids.clone(),
-                    }
-                });
-            let index_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (index_drag, index_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
-                    if ui.input(|i| i.pointer.any_released()) {
-                        if let IndexFrame::Overview(ov) =
-                            self.index.stack.top_mut()
-                        {
-                            ov.press = None;
-                        }
-                        self.index_folder_drop(drag.ids, tid);
                     }
                 }
             }

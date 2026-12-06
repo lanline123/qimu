@@ -685,12 +685,6 @@ pub(super) enum DeckView {
     Notes,
 }
 
-pub(super) struct IndexMaintenanceReturn {
-    pub(super) index_id: String,
-    pub(super) branch: String,
-    pub(super) entry_pos: usize,
-}
-
 #[derive(Clone)]
 pub(super) enum BarViewTarget {
     Showroom {
@@ -1250,7 +1244,7 @@ impl App {
             }
             "index" => {
                 self.page = Page::Index;
-                self.open_index_detail_as(item_id, "main".to_string());
+                self.open_index_face();
             }
             "module_index" => {
                 self.pd_open_canonical_index(item_id);
@@ -2334,18 +2328,7 @@ impl App {
         // view payload — its synthetic switched rows in
         // place of the original resolution — and the view
         // locks its page order with the switch.
-        let (detail, view_switched) = match self.index.stack.top() {
-            IndexFrame::Detail(d)
-                if d.index_id == index_id
-                    && (if d.branch.is_empty() {
-                        "main".to_string()
-                    } else {
-                        d.branch.clone()
-                    }) == branch =>
-            {
-                d.view_payload()
-            }
-            _ => {
+        let (detail, view_switched) = {
                 // Async P3: the supplementary detail read
                 // rides a TM flight; the construction runs
                 // in `on_ctor_read_landed` with the sync
@@ -2375,8 +2358,7 @@ impl App {
                     }
                 }
                 return None;
-            }
-        };
+            };
         self.finish_index_normal(detail, view_switched, index_id, &branch, name, from)
     }
 
@@ -2455,20 +2437,7 @@ impl App {
             self.msg = "所选内容暂无可查看的页面".into();
             return None;
         }
-        let scripts = match self.index.stack.top() {
-            // The save base follows the frame's view
-            // payload (langviews wiring fix): in a switched
-            // language view the sequence's pages are
-            // counterpart pages, and their notes read and
-            // save against the counterpart versions' own
-            // scripts — the whole-object constructor's
-            // base (finish_index_normal eats the payload
-            // the same way) and the switched deck's
-            // lang_scripts merge already work like this.
-            // Unswitched, the payload is the detail itself.
-            IndexFrame::Detail(d) => version_scripts_map(&d.view_payload().0),
-            _ => std::collections::HashMap::new(),
-        };
+        let scripts = std::collections::HashMap::new();
         let selected_page = from.min(pages.len() - 1);
         Some(SrNormalState {
             item: json!({ "id": "", "title": title }),
@@ -2733,20 +2702,6 @@ impl App {
         slot: usize,
         text: &str,
     ) {
-        if let IndexFrame::Detail(d) = self.index.stack.top_mut() {
-            if d.index_id == index_id {
-                if let Some(rows) = d
-                    .detail
-                    .get_mut("resolved_entries")
-                    .and_then(Value::as_array_mut)
-                {
-                    set_note_in_rows(rows, vid, slot, text);
-                }
-                if let Some(rows) = d.switched_rows.as_mut() {
-                    set_note_in_rows(rows, vid, slot, text);
-                }
-            }
-        }
     }
 
     /// Re-derive the open 普通视图's page sequence from its
@@ -2789,23 +2744,7 @@ impl App {
                 }
                 _ => None,
             },
-            NormalSrc::Index => match self.index.stack.top() {
-                IndexFrame::Detail(d)
-                    if d.index_id == st.index_id
-                        && (if d.branch.is_empty() {
-                            "main".to_string()
-                        } else {
-                            d.branch.clone()
-                        }) == st.branch =>
-                {
-                    let (rows, switched) = d.view_rows();
-                    for (k, arr) in version_scripts_map_of_rows(rows) {
-                        st.scripts.entry(k).or_insert(arr);
-                    }
-                    Some((showroom_pages_of_rows(rows), switched))
-                }
-                _ => None,
-            },
+            NormalSrc::Index => None,
             NormalSrc::Pages => None,
         };
         if let Some((mut pages, locked)) = derived {
@@ -3855,12 +3794,7 @@ impl App {
             // The index host's name context: the index
             // detail frame's switched language when the
             // frame on top is this index's own, else none.
-            let idx_lang = match self.index.stack.top() {
-                IndexFrame::Detail(d) if d.index_id == s(&st.item, "id") => {
-                    d.view_lang.clone()
-                }
-                _ => None,
-            };
+            let idx_lang: Option<String> = None;
             self.std_title_chan(
                 ui,
                 &mut st.item,
@@ -5212,18 +5146,6 @@ impl App {
         };
         if cid.is_empty() {
             return tr("跟随索引最新").to_string();
-        }
-        if let IndexFrame::Detail(d) = self.index.stack.top() {
-            if d.index_id == s(item, "source_index_id") {
-                if let Some(list) = d.commits.as_ref().and_then(|c| c["commits"].as_array()) {
-                    if let Some(c) = list.iter().find(|c| s(c, "id") == cid) {
-                        let msg = s(c, "message");
-                        if !msg.is_empty() {
-                            return msg;
-                        }
-                    }
-                }
-            }
         }
         let short: String = cid.chars().take(8).collect();
         craft_i18n::fmt(tr("提交 {id}"), &[("id", &short)])

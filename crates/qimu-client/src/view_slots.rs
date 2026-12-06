@@ -247,20 +247,7 @@ impl App {
                 // switched show is the open frame's view
                 // payload flattened, presented along the
                 // page-sequence road instead.
-                let switched_pages = match self.index.stack.top() {
-                    IndexFrame::Detail(d)
-                        if d.index_id == *index_id
-                            && (if d.branch.is_empty() {
-                                "main".to_string()
-                            } else {
-                                d.branch.clone()
-                            }) == *branch =>
-                    {
-                        let (payload, switched) = d.view_payload();
-                        switched.then(|| showroom_pages(&payload))
-                    }
-                    _ => None,
-                };
+                let switched_pages: Option<Vec<ShowroomPage>> = None;
                 if let Some(pages) = switched_pages {
                     let title = if name.is_empty() {
                         "索引".to_string()

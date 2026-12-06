@@ -238,9 +238,6 @@ impl App {
                 self.groups = groups;
                 self.units = units;
                 self.units_gen += 1;
-                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                    overview.graphs = None;
-                }
                 self.indexes = indexes;
                 self.indexes_gen += 1;
                 self.open_refresh_pending = false;
@@ -603,9 +600,6 @@ impl App {
                 self.units_gen += 1;
             }
             if indexes {
-                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                    overview.graphs = None;
-                }
                 self.indexes = local.list_indexes();
                 self.indexes_gen += 1;
                 // Merge-cover fix (2026-12-05): same
@@ -633,9 +627,6 @@ impl App {
                             if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
                                 self.put_cover(&xid, vid, fell_back);
                             }
-                        }
-                        if !tags_known {
-                            self.remember_index_tags(&xid, &d);
                         }
                     }
                 }
@@ -727,9 +718,6 @@ impl App {
         self.groups = local.list_groups();
         self.units = local.list_units();
         self.units_gen += 1;
-        if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-            overview.graphs = None;
-        }
         self.indexes = local.list_indexes();
         self.indexes_gen += 1;
         // The content-language list loads FIRST in this
@@ -812,9 +800,6 @@ impl App {
                     if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
                         self.put_cover(&xid, vid, fell_back);
                     }
-                }
-                if !tags_known {
-                    self.remember_index_tags(&xid, &d);
                 }
             }
         }
@@ -1586,9 +1571,6 @@ impl App {
             }
             RemoteKind::SweepIndexes => {
                 if let Ok(v) = outcome {
-                    if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                        overview.graphs = None;
-                    }
                     self.indexes = v
                         .get("indexes")
                         .and_then(|f| f.as_array())
@@ -1773,7 +1755,6 @@ impl App {
                                 self.put_cover(&xid, vid, fell_back);
                             }
                         }
-                        self.remember_index_tags(&xid, &d);
                     }
                 }
             }
@@ -2128,9 +2109,6 @@ impl App {
 
     pub(super) fn reread_indexes(&mut self) {
         if let Some(local) = self.local.clone() {
-            if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                overview.graphs = None;
-            }
             self.indexes = local.list_indexes();
             self.indexes_gen += 1;
         }

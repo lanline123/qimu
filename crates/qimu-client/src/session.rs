@@ -1458,15 +1458,10 @@ impl App {
         self.showroom.inbox_anchor = None;
         // Derived caches (refetched / rebuilt on next refresh).
         self.index_covers.clear();
-        self.index_tags.clear();
         self.index_search_tags.clear();
         self.att_cache.clear();
         // Navigation hygiene for the index and workspace faces
         // (view state only — the data itself is local, below).
-        self.index.stack = NavStack::new(IndexFrame::Overview(OverviewState::default()));
-        self.index.overview_folder = None;
-        self.index.overview_filter = None;
-        self.index.overview_scroll = None;
         self.workspace_controls = WorkspaceControls::default();
         // Working lists: local-library property while it is open
         // (refresh_local owns them); server-fed in the fallback.

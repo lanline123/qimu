@@ -31,10 +31,6 @@ mod i18n;
 mod importing;
 mod index;
 mod index_controls;
-mod index_version_history;
-mod index_lineage;
-mod index_merge;
-mod index_snapshot;
 mod local_env;
 mod media_ui;
 mod menu_bar;
@@ -140,7 +136,6 @@ use org_copy::{
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
 use share_dialogs::{DialogCtx, NameProbeSite};
-use index_lineage::IndexGraphs;
 use index_snapshot::{CompareView, SnapshotView};
 use menu_bar::*;
 use palette::*;
@@ -384,10 +379,8 @@ enum Overlay {
     Present(PresentState),
     PageEdit(PageEditState),
     Light(LightState),
-    PickTemplate(PickTemplateState),
     Confirm(ConfirmState),
     DeckInfo(DeckInfoState),
-    InsertOrder(InsertOrderState),
     DraftPublish(DraftPublishState),
 }
 
@@ -1030,7 +1023,6 @@ struct App {
     /// (product id, language code) — so a preference
     /// change re-keys every lookup (products_ui.rs).
     pd_covers: std::collections::HashMap<(String, String), IndexCover>,
-    index_tags: std::collections::HashMap<String, String>,
     index_search_tags: BTreeMap<String, Vec<String>>,
     content: ContentState,
     rendering_unit: Option<String>,
@@ -1321,7 +1313,6 @@ struct App {
     /// old SrFrame::Normal frame and the embedded_normal
     /// field are retired into them (see view_slots.rs).
     view_slots: view_slots::ViewSlots,
-    index_maintenance_return: Option<IndexMaintenanceReturn>,
     /// Toast state (the framework has no status bar): the message
     /// currently floating and when it appeared, in egui time.
     workspace_controls: WorkspaceControls,
@@ -1343,30 +1334,6 @@ struct App {
     /// the library opened fine.
     local_open_error: Option<String>,
     share_dialog: Option<ShareDialogState>,
-    create_index_dialog: Option<CreateIndexDialog>,
-    /// The version-dive's target block (the Insert /
-    /// CreateIndex wall picks): Some while the block's #31
-    /// stands open for its version choice — the pick bar
-    /// renders the dive's confirm bar there. Set only by
-    /// the dive itself, after its own opening of the detail
-    /// returns; cleared on every settle and by any fresh
-    /// unit opening that is not the dive's.
-    pick_version_for: Option<String>,
-    /// The 更换版本 session (user ruling 2026-12-04
-    /// 23:20): Some while an index entry's module #31
-    /// stands open for the version swap — the pick bar
-    /// renders the session's 确认更换 / 取消 bar there.
-    /// Set by the detail's SwapVersion dispatch; cleared
-    /// on every settle, and by the bar itself when its
-    /// frame has closed (stale).
-    version_swap: Option<VersionSwapSession>,
-    /// The wall pick's state snapshot taken just before a
-    /// card click feeds the selection (Insert / CreateIndex
-    /// picks): if the click turns out to be the first half
-    /// of a double-click, the version-dive restores it, so
-    /// diving never converges the set the user had built.
-    /// (unit id, click time, pick state).
-    pick_click_snap: Option<(String, f64, PickState)>,
     pull_dialog: Option<PullDialogState>,
     push_dialog: Option<PushDialogState>,
     share_code_dialog: Option<ShareCodeState>,
@@ -1589,7 +1556,6 @@ impl App {
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
             pd_covers: std::collections::HashMap::new(),
-            index_tags: std::collections::HashMap::new(),
             index_search_tags: BTreeMap::new(),
             content: ContentState::default(),
             rendering_unit: None,
@@ -1698,16 +1664,11 @@ impl App {
             uni_seats: load_uni_wall_seats(),
             winit_window: cc.winit_window().cloned(),
             view_slots: view_slots::ViewSlots::new(),
-            index_maintenance_return: None,
             login_open: false,
             about_open: false,
             local,
             local_open_error,
             share_dialog: None,
-            create_index_dialog: None,
-            pick_version_for: None,
-            version_swap: None,
-            pick_click_snap: None,
             pull_dialog: None,
             push_dialog: None,
             share_code_dialog: None,
@@ -1832,7 +1793,7 @@ impl App {
                 Ok("index") => {
                     if let Some(first) = app.indexes.first() {
                         let id = s(first, "id");
-                        app.open_index_detail(&id);
+                        app.open_index_face();
                     }
                 }
                 Ok("unit") => {
@@ -1928,7 +1889,7 @@ impl App {
                 if let Some(uid) = open.strip_prefix("unit:") {
                     app.open_unit_detail(uid);
                 } else if let Some(iid) = open.strip_prefix("index:") {
-                    app.open_index_detail(iid);
+                    app.open_index_face();
                 } else if let Some(item_id) = open.strip_prefix("showroom:") {
                     if let Some(item) = app
                         .showroom_live
@@ -1971,46 +1932,6 @@ impl App {
                     }
                 }
                 app.pdf_open(&json!({ "id": att_id, "filename": "preview.pdf" }));
-            }
-            if let Ok(pick) = std::env::var("QIMU_PICK") {
-                let parts: Vec<&str> = pick.split(':').collect();
-                if parts.len() == 3 {
-                    let (mode, idx_id, n) = (parts[0], parts[1], parts[2]);
-                    app.open_index_detail(idx_id);
-                    if mode == "pages" {
-                        if let Ok(pos) = n.parse::<usize>() {
-                            let resolved = match app.index.stack.top() {
-                                IndexFrame::Detail(d) => d
-                                    .detail
-                                    .get("resolved_entries")
-                                    .and_then(|r| r.as_array())
-                                    .cloned()
-                                    .unwrap_or_default(),
-                                _ => Vec::new(),
-                            };
-                            if let Some(re) = resolved.get(pos).cloned() {
-                                let total = re
-                                    .get("resolved")
-                                    .map(|v| i(v, "page_count"))
-                                    .unwrap_or(0)
-                                    .max(0) as usize;
-                                app.start_pick_pages(pos, &re, vec![true; total]);
-                            }
-                        }
-                    } else if mode == "insert" {
-                        if let Ok(at) = n.parse::<usize>() {
-                            app.pick = Some(PickState::Insert {
-                                index_name: app.current_index_name(),
-                                at,
-                                selected: Vec::new(),
-                                replace: None,
-                                versions: Vec::new(),
-                            });
-                            app.content.stack.pop_to(0);
-                            app.page = Page::Content;
-                        }
-                    }
-                }
             }
         }
         // Startup statistics contact (contract §4.1/§4.2), once,
@@ -2296,10 +2217,7 @@ impl App {
                 ContentFrame::Wall(_) => ("30", "wall"),
                 ContentFrame::Unit(_) => ("31", "detail"),
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Overview(_) => ("20", "wall"),
-                IndexFrame::Detail(_) => ("20.1", "detail"),
-            },
+            Page::Index => ("20", "wall"),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Wall => ("10", "wall"),
                 SrFrame::Deck(_) => ("10", "detail"),
@@ -2556,11 +2474,11 @@ impl eframe::App for App {
                         if self.showroom.inbox_anchor.as_deref() == Some(id.as_str()) {
                             self.showroom.inbox_anchor = None;
                         }
-                        if self.index.overview_folder.as_deref() == Some(id.as_str()) {
-                            self.index.overview_folder = None;
+                        if self.index.canonical_folder.as_deref() == Some(id.as_str()) {
+                            self.index.canonical_folder = None;
                         }
-                        if self.index.overview_filter.as_deref() == Some(id.as_str()) {
-                            self.index.overview_filter = None;
+                        if self.index.canonical_filter.as_deref() == Some(id.as_str()) {
+                            self.index.canonical_filter = None;
                         }
                         // Plaza assignments homed in the deleted
                         // folder follow the same lift/trash
@@ -3049,13 +2967,7 @@ impl App {
                     self.overlays.pop();
                     self.end_present(ui);
                 }
-                Some(Overlay::PickTemplate(_)) => {
-                    self.overlays.pop();
-                }
                 Some(Overlay::DeckInfo(_)) => {
-                    self.overlays.pop();
-                }
-                Some(Overlay::InsertOrder(_)) => {
                     self.overlays.pop();
                 }
                 Some(Overlay::DraftPublish(_)) => {
@@ -3123,19 +3035,13 @@ impl App {
         match ov {
             Overlay::Confirm(c) => self.confirm_ui(ui, c),
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
-            Overlay::PickTemplate(t) => self.pick_template_ui(ui, t),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),
-            // A light also survives above the index detail:
-            // #7c entry thumbnails push one directly (user
-            // ruling 2026-11-30), and ix_main_body renders it
-            // there the way ct_main_body renders it above the
-            // unit frame. The content/unit condition is the
-            // original gate, verbatim; the index/detail arm is
-            // an OR addition.
+            // The content/unit condition is the original
+            // gate, verbatim. (A matching index/detail arm
+            // died with the legacy index face, line I-2:
+            // the canonical face pushes no lights.)
             Overlay::Light(light) => ((self.page == Page::Content
                 && matches!(self.content.stack.top(), ContentFrame::Unit(_)))
-                || (self.page == Page::Index
-                    && matches!(self.index.stack.top(), IndexFrame::Detail(_)))
                 // The native sequence thumbnails view (#211)
                 // pushes its own lights from any home page
                 // (overview / walls included): without this
@@ -3148,7 +3054,6 @@ impl App {
                 || (self.page == Page::Showroom && self.deck_light_matches(&light)))
             .then_some(Overlay::Light(light)),
             Overlay::Present(p) => self.present_ui(ui, screen, p),
-            Overlay::InsertOrder(state) => self.insert_order_ui(ui, screen, state),
             Overlay::DraftPublish(state) => self.draft_publish_ui(ui, state),
         }
     }
@@ -3942,55 +3847,6 @@ fn main() {
                 ))
                 .show();
         }
-    }
-}
-
-#[cfg(test)]
-mod insert_order_tests {
-    use super::*;
-
-    fn pick(unit_id: &str) -> InsertPick {
-        InsertPick {
-            unit_id: unit_id.into(),
-            rendition_id: format!("rendition-{unit_id}"),
-            version_id: format!("version-{unit_id}"),
-            semver: "1.0.0".into(),
-        }
-    }
-
-    #[test]
-    fn selection_keeps_click_order_and_deselects() {
-        let mut selected = Vec::new();
-        for id in ["a", "b", "a", "c"] {
-            toggle_insert_pick(&mut selected, pick(id));
-        }
-        assert_eq!(
-            selected,
-            vec![pick("b"), pick("c")],
-            "reselection must append, while cancellation removes only the clicked item"
-        );
-    }
-
-    #[test]
-    fn dragging_moves_a_card_before_the_target() {
-        let mut state = InsertOrderState::new(vec![pick("a"), pick("b"), pick("c")]);
-        // Forwards: a lands immediately before c (the card at `before`).
-        state.move_card(0, 2);
-        assert_eq!(state.picks(), vec![pick("b"), pick("a"), pick("c")]);
-        // Backwards: c lands immediately before a. `move_card` takes the
-        // dragged card's stable id and the index it drops *before*, so a
-        // backwards drag lands at `before`, not after it — the old
-        // expectation here ([c, b, a]) described dropping c at the very
-        // front, which is a different target index.
-        state.move_card(2, 1);
-        assert_eq!(state.picks(), vec![pick("b"), pick("c"), pick("a")]);
-        // To the very front.
-        state.move_card(2, 0);
-        assert_eq!(state.picks(), vec![pick("c"), pick("b"), pick("a")]);
-        // Dropping onto the slot the card already sits in is a no-op,
-        // not a shift.
-        state.move_card(2, 1);
-        assert_eq!(state.picks(), vec![pick("c"), pick("b"), pick("a")]);
     }
 }
 

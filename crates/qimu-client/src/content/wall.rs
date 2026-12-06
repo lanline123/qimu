@@ -85,7 +85,7 @@ impl App {
                         bottom: 14,
                     })
                     .show(ui, |ui| {
-                        if self.pick.is_some() || self.version_swap.is_some() {
+                        if self.pick.is_some() {
                             page_side_frame().show(ui, |ui| self.pick_bar(ui));
                         }
                         // The bind session (user ruling
@@ -120,9 +120,7 @@ impl App {
         };
         if self.content.stack.depth() == depth {
             if closed {
-                if !self.return_from_index_maintenance() {
-                    self.content.stack.pop();
-                }
+                self.content.stack.pop();
             } else {
                 self.content.stack.replace_top(frame);
             }
@@ -730,7 +728,7 @@ impl App {
         // renders the legacy wall it was built on — those
         // sessions switch with line E, never under the user's
         // feet mid-session.
-        if self.content.module_workspace && self.pick.is_none() && self.version_swap.is_none() {
+        if self.content.module_workspace && self.pick.is_none() {
             self.module_workspace_ui(ui);
             return;
         }
@@ -806,7 +804,7 @@ impl App {
                 bottom: 14,
             })
             .show(ui, |ui| {
-            if self.pick.is_some() || self.version_swap.is_some() {
+            if self.pick.is_some() {
                 // The pick bar is frame content, not scroll
                 // content: hand the reserve back so the bar
                 // keeps the page's 22px right line unchanged.
@@ -1622,8 +1620,7 @@ impl App {
                     Self::wall_blank_hit(w, wall_viewport, p)
                         && Self::wall_seam_at(&seam_bands, p).is_none()
                 });
-                let blank_live = self.pick.is_none()
-                    || matches!(self.pick, Some(PickState::CreateIndex { .. }));
+                let blank_live = self.pick.is_none();
                 w.blank_press = if hit && blank_live && !self.delete_key_dialog_open() {
                     bg_pos
                 } else {
@@ -1638,17 +1635,7 @@ impl App {
                             && Self::wall_seam_at(&seam_bands, p).is_none()
                     });
                     if on_blank && !self.delete_key_dialog_open() {
-                        if let Some(PickState::CreateIndex {
-                            anchor,
-                            selected,
-                            versions,
-                            ..
-                        }) = &mut self.pick
-                        {
-                            *anchor = None;
-                            selected.clear();
-                            versions.clear();
-                        } else if self.pick.is_none() {
+                        if self.pick.is_none() {                        } else if self.pick.is_none() {
                             w.selected = None;
                             w.multi.clear();
                             w.empty_selected = None;
