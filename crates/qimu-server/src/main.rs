@@ -464,14 +464,6 @@ fn b64d(s: &str) -> Result<Vec<u8>, (StatusCode, Json<Value>)> {
         .map_err(|e| bad(format!("base64 解码失败: {e}")))
 }
 
-fn visible_set(
-    st: &St,
-    user: &UserRec,
-) -> Result<Option<std::collections::HashSet<String>>, (StatusCode, Json<Value>)> {
-    let store = st.store.lock().unwrap();
-    store.visible_groups(user).map_err(bad)
-}
-
 mod lock_timing;
 mod routes_ai;
 mod routes_auth;
@@ -1012,10 +1004,6 @@ async fn main() {
         .route("/v1/submissions/:id/manifest", get(submission_manifest_view))
         .route("/v1/submissions/:id/files/:hash", get(submission_staged_file))
         .route("/v1/submissions/:id", delete(delete_submission))
-        .route("/v1/trash", get(list_trash).post(add_trash))
-        .route("/v1/trash/purge-all", post(purge_all_trash))
-        .route("/v1/trash/:id/restore", post(restore_trash))
-        .route("/v1/trash/:id/purge", post(purge_trash))
         .route("/v1/versions/:id/replace-content", post(replace_version_content))
         .route("/v1/showroom/:id/export", post(export_showroom))
         .route("/v1/showroom/:id/export-pdf", post(export_showroom_pdf))

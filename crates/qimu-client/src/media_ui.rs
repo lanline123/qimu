@@ -235,9 +235,8 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 //       的草稿 / 正式模块版本数）/ pages 逐页明细。页面是
 //       全局共享实体：正式版本同样呈现压缩后的内容，确
 //       认框据此明示，不再有旧模型的「已发布永不改写」
-//       与新建工作草稿语义。seeded_drafts /
-//       blocked_renditions 为核心的旧模型遗留字段，
-//       canonical 线恒 0 / 空，本页不读。
+//       与新建工作草稿语义。（核心曾为旧模型形状兼容保
+//       留的遗留字段已随旧扫描残部摘除，线 XK。）
 //   Store::compress_media_original(&self, hash, tier, author)
 //       -> SResult<MediaOriginalOutcome>
 //       压原件全链（片段重写→指纹/实体迁移→inplace 登记），

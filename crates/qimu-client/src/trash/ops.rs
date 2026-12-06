@@ -4,31 +4,6 @@
 use super::*;
 
 impl App {
-    /// Whether deleting this server deck is a PUBLISH-side
-    /// deletion (line VZ, VG item 14): the deck is one the
-    /// signed-in user published themselves (its stable
-    /// submitter id is theirs). Such a delete takes the deck
-    /// down for everyone — it goes through the server's own
-    /// trash (whose gate is exactly owner-or-super on this
-    /// kind) and lands in the server recycle bin — instead of
-    /// the local-removal exception, which exists for decks
-    /// the user merely received. A super account deleting
-    /// SOMEONE ELSE's deck keeps the local-removal semantics
-    /// here; the org console's takedown of others' content
-    /// lives on the review faces, not in this funnel.
-    fn showroom_publish_delete_mine(&self, item_id: &str) -> bool {
-        let uid = self.user_id();
-        if uid.is_empty() {
-            return false;
-        }
-        self.showroom_live
-            .iter()
-            .chain(self.local_showroom.iter())
-            .find(|x| s(x, "id") == item_id)
-            .map(|x| s(x, "submitted_by_id") == uid)
-            .unwrap_or(false)
-    }
-
     /// Move an object to the trash (soft delete) — the producers:
     /// unit detail, index detail, showroom cards.
     pub(crate) fn trash_add(&mut self, kind: &str, object_id: &str) -> bool {
@@ -58,40 +33,15 @@ impl App {
             && self.local.is_some()
             && !self.showroom_is_local(object_id)
         {
-            // One's OWN published deck deletes on the publish
-            // side (line VZ, VG item 14): the server trashes
-            // the item itself — it leaves every wall and sits
-            // in the server recycle bin, restorable there —
-            // and the local shadow below only keeps this
-            // machine's walls from resurrecting it before the
-            // next live re-read. Unlike the removal exception
-            // below this CAN fail for want of a server, and
-            // the failure is spoken plainly: silently
-            // shadowing an item that is still published would
-            // dress a local removal up as a takedown.
-            // P4 sync-registered (line VZ): the delete funnel
-            // is a standing synchronous seat; this REST-direct
-            // call (never the local dispatch, whose trash arm
-            // owns only this library's rows) composes its
-            // verdict in the same pass.
-            if self.showroom_publish_delete_mine(object_id) {
-                return match self.call(
-                    "POST",
-                    "/v1/trash",
-                    Some(json!({ "kind": "showroom", "object_id": object_id })),
-                ) {
-                    Ok(_) => {
-                        self.org_remove_local(object_id);
-                        self.say(tr("已下架并移入服务器回收站"));
-                        self.changed(Change::ShowroomLive);
-                        true
-                    }
-                    Err(e) => {
-                        self.say(format!("删除失败：{e}"));
-                        false
-                    }
-                };
-            }
+            // Retirement (line XK, rulings 2026-12-06
+            // 23:28 + 2026-12-07 01:06): the publish-side
+            // takedown that used to fire here — an own
+            // published deck also deleted on the server
+            // through the old /v1/trash face — is retired
+            // with the organization trash funnel. Deleting
+            // an own published deck now ends at the local
+            // removal below: the server original stays
+            // published for everyone else.
             let name = self
                 .showroom_live
                 .iter()
@@ -149,16 +99,16 @@ impl App {
     /// bar, while the batch needs the reason per item. Server
     /// decks never reach the route at all: their delete is a
     /// local removal (the 15:36 exception in trash_add), so
-    /// they cannot fail and create no trash row — except one's
-    /// OWN published decks, whose delete is publish-side
-    /// (line VZ, VG item 14, the branch in trash_add): those
-    /// ride the server's trash route directly, can fail like
-    /// any server write, and report in their own list. Returns
-    /// the failures as (target, reason), the ids of the server
-    /// decks removed locally, and the ids of the own decks
-    /// taken down on the server (for the caller's result
-    /// wording); successes only mark the trash stale —
-    /// the caller refreshes once, scoped to the kinds that
+    /// they cannot fail and create no trash row. (One's OWN
+    /// published decks used to delete publish-side here —
+    /// the server trashed the item and the ids rode the
+    /// third return list; that takedown was retired with
+    /// the organization trash funnel, line XK, and the list
+    /// now always comes back empty.) Returns the failures
+    /// as (target, reason), the ids of the server decks
+    /// removed locally, and the (now always empty) third
+    /// list; successes only mark the trash stale — the
+    /// caller refreshes once, scoped to the kinds that
     /// actually went away (refresh_after_trash_delete).
     pub(crate) fn trash_add_many(
         &mut self,
@@ -166,7 +116,10 @@ impl App {
     ) -> (Vec<(DelTarget, String)>, Vec<String>, Vec<String>) {
         let mut failures = Vec::new();
         let mut removed_org: Vec<String> = Vec::new();
-        let mut published_down: Vec<String> = Vec::new();
+        // Never filled since the publish-side takedown's
+        // retirement (line XK); kept as the return's third
+        // list so the caller's wording code stands.
+        let published_down: Vec<String> = Vec::new();
         let mut any_ok = false;
         for t in targets {
             if t.kind == "unit"
@@ -183,32 +136,15 @@ impl App {
             // ruling 2026-12-02 15:36): a server deck is
             // removed locally — shadowed, cache bundle
             // dropped. No materialization, no trash row, no
-            // network: this arm cannot fail. One's OWN
-            // published deck is the exception to the
-            // exception (line VZ, VG item 14): its delete is
-            // publish-side — the server trashes the item —
-            // so this arm CAN fail, and reports per item like
-            // the route below (P4 sync-registered with
-            // trash_add's seat).
+            // network: this arm cannot fail. (The publish-
+            // side takedown an own published deck used to
+            // take here — the server's own trash route —
+            // was retired with the organization trash
+            // funnel, line XK.)
             if t.kind == "showroom"
                 && self.local.is_some()
                 && !self.showroom_is_local(&t.id)
             {
-                if self.showroom_publish_delete_mine(&t.id) {
-                    match self.call(
-                        "POST",
-                        "/v1/trash",
-                        Some(json!({ "kind": "showroom", "object_id": t.id })),
-                    ) {
-                        Ok(_) => {
-                            self.org_remove_local(&t.id);
-                            published_down.push(t.id.clone());
-                            any_ok = true;
-                        }
-                        Err(e) => failures.push((t.clone(), e)),
-                    }
-                    continue;
-                }
                 self.org_remove_local(&t.id);
                 removed_org.push(t.id.clone());
                 any_ok = true;

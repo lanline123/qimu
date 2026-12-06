@@ -700,11 +700,11 @@ impl App {
     /// version never falls back to the rendition's latest. The
     /// local library assembles it from its page-reference
     /// sequence with the DB scripts as notes
-    /// (`assemble_version_deck`); a version this library does not
-    /// hold falls back to the REST fragment, with the scripts the
-    /// detail payload already carries written back in-process —
-    /// script saves update the DB only, so a bare fragment could
-    /// otherwise present stale notes.
+    /// (`assemble_version_deck`). A version this library does
+    /// not hold is not presented: the REST fragment leg that
+    /// used to fetch it from the server was retired with the
+    /// old-format organization content (line XK, rulings
+    /// 2026-12-06 23:28 + 2026-12-07 01:06).
     pub(crate) fn present_unit_version(
         &mut self,
         title: &str,
@@ -725,12 +725,15 @@ impl App {
         self.present_unit_version_impl(title, version, mode, page, Some(page))
     }
 
-    /// P4 sync whitelist: the version-deck acquisition of
-    /// the present/share family (local assembly first, the
-    /// Work fragment leg as fallback, the payload's scripts
-    /// written back). Its worker twin is produce.rs's
-    /// `version_deck`, audited leg-for-leg equivalent at P4
-    /// (2026-12-03) — keep the two in sync.
+    /// The version-deck acquisition of the present/share
+    /// family: local assembly only. The Work fragment leg
+    /// that used to fetch a version this library does not
+    /// hold from the server was retired (line XK, rulings
+    /// 2026-12-06 23:28 + 2026-12-07 01:06) — such a version
+    /// refuses here in local words. produce.rs's
+    /// `version_deck` keeps its own acquisition for the
+    /// produce family; the P4 leg-for-leg sync note is
+    /// retired with this leg.
     pub(crate) fn load_unit_version_deck(&mut self, version: &Value) -> Result<(Vec<u8>, i64), String> {
         let version_id = s(version, "id");
         let local_outcome = self
@@ -740,45 +743,7 @@ impl App {
         match local_outcome {
             Some(Ok(v)) => Ok(v),
             Some(Err(e)) => Err(e),
-            None => {
-                let resp = self
-                    .call_work(
-                        "GET",
-                        &format!("/v1/versions/{version_id}/fragment"),
-                        None,
-                    )
-                    .map_err(|e| e.to_string())?;
-                let data = resp
-                    .get("data_base64")
-                    .and_then(|x| x.as_str())
-                    .ok_or_else(|| "片段响应缺少数据".to_string())?;
-                let raw = b64d(data).map_err(|_| "片段数据损坏".to_string())?;
-                let scripts: Vec<String> = version
-                    .get("scripts")
-                    .and_then(|x| x.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|t| t.as_str().unwrap_or("").to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let bytes = if scripts.iter().any(|t| !t.is_empty()) {
-                    match qimu_core::pptx::Package::load(&raw) {
-                        Ok(mut pkg) => {
-                            for (slot, script) in scripts.iter().enumerate() {
-                                if !script.is_empty() {
-                                    qimu_core::pptx::set_notes_text(&mut pkg, slot, script);
-                                }
-                            }
-                            pkg.to_bytes().unwrap_or(raw)
-                        }
-                        Err(_) => raw,
-                    }
-                } else {
-                    raw
-                };
-                Ok((bytes, i(version, "page_count")))
-            }
+            None => Err("本地库未持有该版本".to_string()),
         }
     }
 
@@ -890,7 +855,10 @@ impl App {
 
     /// Resolve one index to deck bytes and open it in the views.
     /// The local library assembles in-process without registering an
-    /// export; an organization-side index takes the REST export path.
+    /// export. An index this library does not hold is not presented:
+    /// the REST export leg that used to fetch it from the server was
+    /// retired with the old-format organization content (line XK,
+    /// rulings 2026-12-06 23:28 + 2026-12-07 01:06).
     pub(crate) fn present_index_id_views(
         &mut self,
         index_id: &str,
@@ -936,30 +904,8 @@ impl App {
                 return true;
             }
             None => {
-                let resp = match self.call_work(
-                    "POST",
-                    &format!("/v1/indexes/{index_id}/export"),
-                    Some(json!({
-                        "branch": branch,
-                        "kind": "personal",
-                        "include_notes": true,
-                    })),
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.msg = format!("演示失败：{e}");
-                        return true;
-                    }
-                };
-                let Some(data) = resp.get("data_base64").and_then(|x| x.as_str()) else {
-                    self.msg = "演示失败：导出响应缺少稿件数据".into();
-                    return true;
-                };
-                let Ok(bytes) = b64d(data) else {
-                    self.msg = "演示失败：导出数据损坏".into();
-                    return true;
-                };
-                (bytes, i(&resp, "page_count"))
+                self.msg = "演示失败：本地库未持有该索引".into();
+                return true;
             }
         };
         // The temporary-cache road (temp_cache.rs, user ruling

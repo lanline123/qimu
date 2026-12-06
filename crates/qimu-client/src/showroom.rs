@@ -1348,79 +1348,15 @@ impl App {
             // rather than through the cache fallback below.
             self.open_showroom_deck(&it);
         } else {
-            self.showroom.stack.pop_to(0);
-            // Not in the live list (e.g. offline after a restart):
-            // the offline cache bundle still knows this deck's
-            // source index and its pages (T1 cache payload).
-            let entry = self
-                .cache_entries
-                .iter()
-                .find(|e| s(e, "key") == format!("sr_{item_id}"));
-            let src = entry.map(|e| s(e, "source_index_id")).unwrap_or_default();
-            if entry
-                .map(|e| e.get("stale").and_then(|v| v.as_bool()) == Some(true))
-                .unwrap_or(false)
-            {
-                // A stale bundle still opens — offline access is
-                // the cache's point — but it must not present
-                // itself as the item's current formal version.
-                self.msg =
-                    "本地缓存已过期（正式版已更新或条目已下架），打开的是旧版缓存"
-                        .into();
-            }
-            let detail = self.cached_index_detail(item_id);
-            let pages = detail
-                .as_ref()
-                .map(|v| showroom_pages(v))
-                .unwrap_or_default();
-            // The ghost titles ride the same detail the
-            // pages came from (line WK).
-            let titles = detail
-                .as_ref()
-                .map(|v| showroom_page_titles(v))
-                .unwrap_or_default();
-            self.showroom.stack.push(SrFrame::Deck(DeckState {
-                item: json!({
-                    "id": item_id, "title": title,
-                    "source_index_id": src, "submitted_by": "",
-                }),
-                pages,
-                titles,
-                selected_page: None,
-                page_request: None,
-                normal_rail_w: 150.0,
-                normal_notes_h: 132.0,
-                preview_request: None,
-                closed: false,
-                reorder: None,
-                saved_copy: None,
-                page_press: None,
-                page_drag: None,
-                jump_to: None,
-                view_lang: None,
-                pages_orig: None,
-                lang_src: None,
-                lang_spans: Vec::new(),
-                lang_avail: None,
-                lang_canon: false,
-                lang_own: None,
-                canon_entries_orig: None,
-                lang_auto_pref: false,
-                pages_pending: false,
-                lang_apply_flight: None,
-                lang_apply_seq: 0,
-                lang_kept: Vec::new(),
-                lang_scattered: Vec::new(),
-                lang_unavail: Vec::new(),
-                lang_scripts: std::collections::HashMap::new(),
-                lang_titles: Vec::new(),
-            }));
-            // The cache bundle's pages are not this synthetic
-            // item's resolved entries, so the probe's own
-            // validation leaves the deck unswitchable — it
-            // runs anyway so every deck frame's lang state is
-            // built by the one path.
-            self.probe_deck_lang();
+            // Retirement (line XK, rulings 2026-12-06
+            // 23:28 + 2026-12-07 01:06): a reference that
+            // resolves neither in the live list nor in the
+            // group space no longer opens from the offline
+            // cache bundle — that ghost road dressed
+            // old-format cache copies up as the deck. The
+            // honest word instead, the posture the
+            // shadowed branch above already takes.
+            self.msg = "该演示不在当前列表中，无法打开".into();
         }
     }
 
@@ -1523,47 +1459,16 @@ impl App {
             self.settle_deck_pages();
             return;
         }
-        // Async P1-B (DESIGN §1.4 A class): the source index
-        // read rides the TaskManager; the deck stands open
-        // with its page wall empty (its own loading face)
-        // until `on_deck_read_landed` settles the pages and
-        // runs the tail below. A submission-point refusal is
-        // the read's failure verdict and lands at once.
-        //
-        // V2 (server-dependence audit 2026-12-04): the read
-        // rides the WORK channel, not the pure-REST seat it
-        // used before — the local dispatcher answers first,
-        // so a local deck's source index is read out of the
-        // local library and never touches the server (the
-        // indexes-never-touch-the-server red line), and a
-        // cold local deck no longer opens onto an empty page
-        // wall just because the server is down. An org deck
-        // whose source index this library does not hold
-        // falls through to REST — the org face's lawful
-        // dependence. This is the same seat the index open
-        // itself rides; holding is decided by the local
-        // dispatcher, so no second origin bookkeeping is
-        // needed here.
-        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
-            d.pages_pending = true;
-        }
-        match self.remote_submit_work_get(
-            RemoteKind::DeckPages,
-            &s(item, "id"),
-            format!("/v1/indexes/{src}"),
-        ) {
-            SubmitResult::Flight(_) => {}
-            SubmitResult::Gated(fail) | SubmitResult::Refused(fail) => {
-                self.on_deck_read_landed(RemoteEvent {
-                    token: 0,
-                    kind: RemoteKind::DeckPages,
-                    res_key: s(item, "id"),
-                    session_gen: self.session_gen,
-                    knocked: false,
-                    outcome: Err(fail),
-                });
-            }
-        }
+        // Retirement (line XK, rulings 2026-12-06 23:28 +
+        // 2026-12-07 01:06): the source-index read that used
+        // to settle a legacy deck's pages here — the work
+        // channel, local dispatch first and the server for
+        // an organization deck this library does not hold —
+        // is retired with the old-format organization
+        // content. A legacy deck whose payload carries no
+        // pages settles with the offline cache or stands
+        // empty, exactly like the branches above.
+        self.settle_deck_pages();
     }
 
     /// The deck open's tail (async P1-B): the offline cache
@@ -1977,9 +1882,11 @@ impl App {
         }
         // The note save base, built with the 讲稿视图's own
         // fallback chain (build_deck_notes): the item
-        // itself, the offline cache bundle, then the source
-        // index detail — a version left uncovered stays
-        // read-only in the notes box.
+        // itself, then the offline cache bundle — a version
+        // left uncovered stays read-only in the notes box.
+        // (The source index detail leg that used to fill
+        // the rest from the server was retired with the
+        // old-format organization content, line XK.)
         let mut scripts = version_scripts_map(&item);
         let uncovered = |scripts: &std::collections::HashMap<String, Vec<String>>| {
             pages.iter().any(|p| !scripts.contains_key(&p.version_id))
@@ -1988,20 +1895,6 @@ impl App {
             if let Some(v) = self.cached_index_detail(&s(&item, "id")) {
                 for (k, arr) in version_scripts_map(&v) {
                     scripts.entry(k).or_insert(arr);
-                }
-            }
-        }
-        if uncovered(&scripts) {
-            let src = s(&item, "source_index_id");
-            if !src.is_empty() {
-                // P4 sync-registered: constructor supplementary
-                // read — the cache is tried first, this GET only
-                // fills uncovered scripts and its failure is
-                // tolerated; the state is built inline below.
-                if let Ok(v) = self.call("GET", &format!("/v1/indexes/{src}"), None) {
-                    for (k, arr) in version_scripts_map(&v) {
-                        scripts.entry(k).or_insert(arr);
-                    }
                 }
             }
         }
@@ -2053,15 +1946,18 @@ impl App {
         })
     }
 
-    /// Build the #216 payload for an index target (view
-    /// slots phase 4: the index chain's normal view is this
-    /// same page, opened on the index's flattened page
-    /// sequence — the hosted shell's refusal / external
-    /// jump it used to land on is retired). The detail
-    /// payload is the open detail frame's own when it
-    /// already shows this index on this branch, else the
-    /// detail's own GET (build_index_thumbs' resolution,
-    /// verbatim). Builds WITHOUT touching the slot.
+    /// Build the normal-view state for one index by id.
+    /// RETIRED (line XK, rulings 2026-12-06 23:28 +
+    /// 2026-12-07 01:06): the by-id detail read this
+    /// constructor rode — the old /v1/indexes face, local
+    /// dispatch first and the server behind it — went
+    /// offline with the old-format index content, and the
+    /// Index view target that reached this constructor is
+    /// no longer produced by any face (canonical indexes
+    /// open through page-sequence targets). The constructor
+    /// refuses in the read's own words; its construction
+    /// tail below stays for the (now unsubmitted) ctor
+    /// landing arm.
     pub(super) fn build_index_normal(
         &mut self,
         index_id: &str,
@@ -2069,48 +1965,9 @@ impl App {
         name: &str,
         from: usize,
     ) -> Option<SrNormalState> {
-        let branch = if branch.is_empty() {
-            "main".to_string()
-        } else {
-            branch.to_string()
-        };
-        // A switched frame's views follow the switch
-        // (langviews line): the open frame hands over its
-        // view payload — its synthetic switched rows in
-        // place of the original resolution — and the view
-        // locks its page order with the switch.
-        let (detail, view_switched) = {
-                // Async P3: the supplementary detail read
-                // rides a TM flight; the construction runs
-                // in `on_ctor_read_landed` with the sync
-                // seat's wording.
-                match self.remote_submit_work_get(
-                    RemoteKind::IndexNormalBuild,
-                    &format!("idx-normal:{index_id}"),
-                    format!(
-                        "/v1/indexes/{index_id}?branch={}",
-                        query_component(&branch)
-                    ),
-                ) {
-                    SubmitResult::Flight(tok) => {
-                        self.ctor_ctx.insert(
-                            tok,
-                            CtorCtx::IndexNormal {
-                                index_id: index_id.to_string(),
-                                branch: branch.clone(),
-                                name: name.to_string(),
-                                from,
-                            },
-                        );
-                    }
-                    SubmitResult::Refused(f) | SubmitResult::Gated(f) => {
-                        self.msg =
-                            format!("打开索引失败：{}", f.into_string());
-                    }
-                }
-                return None;
-            };
-        self.finish_index_normal(detail, view_switched, index_id, &branch, name, from)
+        let _ = (index_id, branch, name, from);
+        self.msg = "打开索引失败：旧格式索引已下线".into();
+        None
     }
 
     /// build_index_normal's construction tail (the sync
@@ -4156,35 +4013,11 @@ impl App {
                 }
             }
         }
-        if uncovered(&values) {
-            let src = s(&item, "source_index_id");
-            if !src.is_empty() {
-                // Async P3: the supplementary read rides a
-                // TM flight; the light builds in
-                // `on_ctor_read_landed` (a failed read keeps
-                // the sync `if let Ok` posture: build with
-                // what is held).
-                match self.remote_submit_get(
-                    RemoteKind::DeckLightOpen,
-                    &format!("deck-light:{src}"),
-                    format!("/v1/indexes/{src}"),
-                ) {
-                    SubmitResult::Flight(tok) => {
-                        self.ctor_ctx.insert(
-                            tok,
-                            CtorCtx::DeckLight {
-                                item,
-                                pages,
-                                values,
-                                index,
-                            },
-                        );
-                    }
-                    _ => self.finish_deck_light(item, pages, values, index),
-                }
-                return;
-            }
-        }
+        // The supplementary source-index read that used
+        // to fill the rest from the server was retired
+        // with the old-format organization content (line
+        // XK): the light builds with what is held — the
+        // posture a failed read always kept.
         self.finish_deck_light(item, pages, values, index);
     }
 
@@ -4281,39 +4114,11 @@ impl App {
                     }
                 }
             }
-            if uncovered(&values) {
-                let src = s(&item, "source_index_id");
-                if !src.is_empty() {
-                    // Async P3: the supplementary read rides
-                    // a TM flight; the light builds in
-                    // `on_ctor_read_landed` (a failed read
-                    // keeps the sync `if let Ok` posture).
-                    match self.remote_submit_get(
-                        RemoteKind::NormalLightOpen,
-                        &format!("normal-light:{src}"),
-                        format!("/v1/indexes/{src}"),
-                    ) {
-                        SubmitResult::Flight(tok) => {
-                            self.ctor_ctx.insert(
-                                tok,
-                                CtorCtx::NormalLight {
-                                    item: item.clone(),
-                                    pages: pages.clone(),
-                                    values,
-                                    index,
-                                },
-                            );
-                        }
-                        _ => self.finish_normal_deck_light(
-                            item.clone(),
-                            pages.clone(),
-                            values,
-                            index,
-                        ),
-                    }
-                    return;
-                }
-            }
+            // The supplementary source-index read that
+            // used to fill the rest from the server was
+            // retired with the old-format organization
+            // content (line XK): the light builds with
+            // what is held, as a failed read always did.
             self.finish_normal_deck_light(item, pages.clone(), values, index);
         } else {
             let ctx = self.held_ctx(&st.pages);

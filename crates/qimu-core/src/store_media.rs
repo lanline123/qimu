@@ -1370,18 +1370,6 @@ pub struct MediaOriginalImpact {
     /// edit exactly like drafts do — the count is stated
     /// plainly so the confirmation dialog can say so.
     pub published_versions: i64,
-    /// Legacy field, kept for shape compatibility: the
-    /// canonical line seeds no working drafts (there is no
-    /// per-version content to carry the compressed page),
-    /// always 0.
-    pub seeded_drafts: i64,
-    /// Legacy field: page identity never migrates in the
-    /// canonical model — the entity id is stable, only its
-    /// content record changes — always false.
-    pub full_migration: bool,
-    /// Legacy field: no referencing version can be blocked
-    /// in the canonical line — always empty.
-    pub blocked_renditions: Vec<String>,
     pub pages: Vec<MediaOriginalPageImpact>,
 }
 
@@ -1391,9 +1379,6 @@ pub struct MediaOriginalPageImpact {
     pub title: String,
     pub draft_versions: i64,
     pub published_versions: i64,
-    pub full_migration: bool,
-    pub blocked: Vec<String>,
-    pub notes: Vec<String>,
 }
 
 /// The result of one original-line compression.
@@ -1410,15 +1395,6 @@ pub struct MediaOriginalOutcome {
     /// compressed image.
     pub pages_migrated: i64,
     pub pages_skipped_noop: i64,
-    /// Legacy counters of the retired per-version rewrite
-    /// mechanics. The canonical line rewrites no version
-    /// rows (references resolve the shared entity), seeds
-    /// no drafts, retires no entities and spares no
-    /// published version — all four are always 0.
-    pub draft_versions_rewritten: i64,
-    pub drafts_seeded: i64,
-    pub entities_retired: i64,
-    pub published_versions_untouched: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -1633,9 +1609,6 @@ impl Store {
                 title: p.title.clone(),
                 draft_versions: p.draft_version_ids.len() as i64,
                 published_versions: p.formal_version_ids.len() as i64,
-                full_migration: false,
-                blocked: Vec::new(),
-                notes: Vec::new(),
             });
         }
         Ok(MediaOriginalImpact {
@@ -1644,9 +1617,6 @@ impl Store {
             page_count: plan.pages.len() as i64,
             draft_versions: draft_ids.len() as i64,
             published_versions: published_ids.len() as i64,
-            seeded_drafts: 0,
-            full_migration: false,
-            blocked_renditions: Vec::new(),
             pages: page_impacts,
         })
     }
@@ -1704,10 +1674,6 @@ impl Store {
             tier: tier.as_str().to_string(),
             pages_migrated: 0,
             pages_skipped_noop: (plan.pages.len() - active.len()) as i64,
-            draft_versions_rewritten: 0,
-            drafts_seeded: 0,
-            entities_retired: 0,
-            published_versions_untouched: 0,
         };
         if active.is_empty() {
             return Ok(outcome);
