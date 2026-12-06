@@ -1466,6 +1466,7 @@ impl App {
                 ChromeIcon::Refresh,
                 "清空选择",
                 !wall_multi.is_empty()
+                    || !wall_sel.is_empty()
                     || !entry_targets.is_empty()
                     || !ov_multi.is_empty()
                     || !sr_multi.is_empty()
@@ -1479,6 +1480,17 @@ impl App {
         {
             if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
                 w.multi.clear();
+            }
+            // The #30 canonical wall's selection (line
+            // WC): it lives in ContentState, not the legacy
+            // wall fields above — clearing drops the anchor
+            // and the multi set the copy / cut / combine
+            // seats read.
+            if self.page == Page::Content
+                && matches!(self.content.stack.top(), ContentFrame::Wall(_))
+            {
+                self.content.module_multi.clear();
+                self.content.module_selected_id = None;
             }
             if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                 st.page_anchor = None;
