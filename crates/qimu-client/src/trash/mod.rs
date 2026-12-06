@@ -53,18 +53,27 @@ impl CanonTrashRow {
 }
 
 /// A restore / purge prompt standing over the bin: which
-/// of the two actions it asks for, and the row it names.
-/// The standard confirm (modal_kit::confirm) is
-/// caller-owned state — this is the open state the page
-/// carries between frames, taken out for the draw and put
-/// back while the answer is still pending.
+/// of the two actions it asks for, and the rows it names
+/// — one row for a card's own button, the batch selection
+/// for the batch bar's purge. The standard confirm
+/// (modal_kit::confirm) is caller-owned state — this is
+/// the open state the page carries between frames, taken
+/// out for the draw and put back while the answer is
+/// still pending.
 pub(super) struct CanonTrashConfirm {
     pub(super) purge: bool,
-    pub(super) row: CanonTrashRow,
+    pub(super) rows: Vec<CanonTrashRow>,
 }
 
 pub(super) struct TrashState {
     pub(super) rows: Vec<CanonTrashRow>,
+    /// The batch selection (version ids): a card click
+    /// toggles the row's membership — the bin's standing
+    /// selection form, which the canonical rebuild first
+    /// shipped without (line VT restored it). The batch
+    /// bar above the wall acts on the set, and the set is
+    /// pruned against the rows on every load.
+    pub(super) selected: std::collections::HashSet<String>,
     pub(super) loaded: bool,
     /// A failed load (the module list itself did not
     /// answer): the page shows the error with a retry and
@@ -93,6 +102,7 @@ impl TrashState {
     pub(super) fn new() -> Self {
         Self {
             rows: vec![],
+            selected: std::collections::HashSet::new(),
             loaded: false,
             load_error: String::new(),
             load_note: String::new(),
@@ -185,6 +195,12 @@ impl App {
                 // so rows sharing a timestamp keep module
                 // order).
                 rows.sort_by(|a, b| b.trashed_ms.cmp(&a.trashed_ms));
+                // The batch selection names rows by id; a
+                // row that left the bin (restored or purged
+                // from another face) leaves the set with it.
+                self.trash
+                    .selected
+                    .retain(|id| rows.iter().any(|r| &r.version_id == id));
                 self.trash.rows = rows;
                 self.trash.loaded = true;
                 self.trash.load_error.clear();
@@ -207,7 +223,10 @@ impl App {
 impl App {
     pub(super) fn trash_list_ui(&mut self, ui: &mut egui::Ui) {
         let rows = self.trash.rows.clone();
+        let selected = self.trash.selected.clone();
         let mut ask: Option<CanonTrashConfirm> = None;
+        let mut toggle: Option<String> = None;
+        let mut batch: Option<&'static str> = None;
         let mut retry = false;
 
         egui::ScrollArea::vertical()
@@ -229,6 +248,30 @@ impl App {
                 });
             });
             ui.add_space(10.0);
+            if !selected.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {} {}",
+                            tr("已选"),
+                            selected.len(),
+                            tr("项")
+                        ))
+                        .size(12.0)
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    if btn_default(ui, tr("批量恢复")).clicked() {
+                        batch = Some("restore");
+                    }
+                    if btn_danger(ui, tr("批量彻底删除")).clicked() {
+                        batch = Some("purge");
+                    }
+                    if btn_default(ui, tr("取消选择")).clicked() {
+                        batch = Some("clear");
+                    }
+                });
+                ui.add_space(10.0);
+            }
             if !self.trash.load_error.is_empty() {
                 card_frame().show(ui, |ui| {
                     ui.label(
@@ -274,13 +317,27 @@ impl App {
             // standing actions under it — restore and purge,
             // each behind the standard confirmation
             // (trash_confirm_ui).
+            // Gestures are the standard card's (line VT):
+            // the signals are read in the component
+            // (cards.rs std_card_signals) over the cover
+            // rect — the #31 version cards' seat, which
+            // keeps the card's own buttons out of the
+            // click's way. A single click toggles the row
+            // in the batch selection (the bin's standing
+            // form: the batch bar above the wall restores
+            // / purges / clears the set, beside the cards'
+            // own buttons); a double click is consumed
+            // with no landing — no drill face stands
+            // behind a trashed version, and the open-first
+            // chain keeps its second press from toggling
+            // the check.
             let (columns, card_w) = showroom_columns(ui, 280.0);
             ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
             for chunk in rows.chunks(columns) {
                 ui.horizontal_top(|ui| {
                     for row in chunk {
                         let row_c = row.clone();
-                        let _ = self.std_card(
+                        let resp = self.std_card(
                             ui,
                             StdCard {
                                 width: card_w,
@@ -291,7 +348,7 @@ impl App {
                                 title: &row.module_name,
                                 cover: &row.version_id,
                                 cover_page: 0,
-                                selected: false,
+                                selected: selected.contains(&row.version_id),
                                 scope: None,
                                 variant: CardVariant::Normal,
                             },
@@ -328,19 +385,36 @@ impl App {
                                         if btn_primary(ui, tr("恢复")).clicked() {
                                             ask = Some(CanonTrashConfirm {
                                                 purge: false,
-                                                row: row_c.clone(),
+                                                rows: vec![row_c.clone()],
                                             });
                                         }
                                         if btn_danger(ui, tr("彻底删除")).clicked() {
                                             ask = Some(CanonTrashConfirm {
                                                 purge: true,
-                                                row: row_c.clone(),
+                                                rows: vec![row_c.clone()],
                                             });
                                         }
                                     });
                                 });
                             },
                         );
+                        // The standard card's gesture
+                        // signals, read over the cover
+                        // rect (see the wall note above):
+                        // open consumed first, then the
+                        // selecting click toggles the row.
+                        let signals = std_card_signals(
+                            ui,
+                            resp.inner,
+                            ui.id().with(("trash_card", row.version_id.as_str())),
+                            egui::Sense::click(),
+                        );
+                        if signals.open {
+                            // Consumed, no landing (the
+                            // wall note above).
+                        } else if signals.select {
+                            toggle = Some(row.version_id.clone());
+                        }
                     }
                 });
             }
@@ -354,22 +428,82 @@ impl App {
         if let Some(c) = ask {
             self.trash.confirm = Some(c);
         }
+        if let Some(vid) = toggle {
+            if !self.trash.selected.remove(&vid) {
+                self.trash.selected.insert(vid);
+            }
+        }
+        match batch {
+            Some("clear") => {
+                self.trash.selected.clear();
+            }
+            Some("restore") => {
+                // The batch restore rides the same
+                // standing face as a card's own button,
+                // row by row; a multi-row landing reports
+                // the count (a single row keeps its own
+                // face's message, renumber note included).
+                let targets: Vec<CanonTrashRow> = rows
+                    .iter()
+                    .filter(|r| selected.contains(&r.version_id))
+                    .cloned()
+                    .collect();
+                let n = targets.len();
+                for row in &targets {
+                    self.trash_canon_restore(row);
+                }
+                if n > 1 {
+                    self.msg = format!("{} {} {}", tr("已恢复"), n, tr("项"));
+                }
+                self.trash.selected.clear();
+            }
+            Some("purge") => {
+                let targets: Vec<CanonTrashRow> = rows
+                    .iter()
+                    .filter(|r| selected.contains(&r.version_id))
+                    .cloned()
+                    .collect();
+                if !targets.is_empty() {
+                    self.trash.confirm = Some(CanonTrashConfirm {
+                        purge: true,
+                        rows: targets,
+                    });
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The restore / purge confirmation: the standard
     /// modal (line US's ConfirmSpec, user ruling
     /// 2026-12-06 21:43), naming the object — which
     /// module's which version — and, for purge, the
-    /// consequence. The confirmed answer runs the standing
-    /// execution faces in ops (trash_canon_restore /
-    /// trash_canon_purge).
+    /// consequence. The batch bar's purge names the
+    /// selection's count instead (its rows are many
+    /// modules' versions). The confirmed answer runs the
+    /// standing execution faces in ops (trash_canon_restore
+    /// / trash_canon_purge).
     pub(super) fn trash_confirm_ui(&mut self, ui: &mut egui::Ui) {
         let Some(confirm) = self.trash.confirm.take() else {
             return;
         };
-        let row = confirm.row.clone();
+        let row = confirm.rows[0].clone();
         let label = row.version_label();
-        let outcome = if confirm.purge {
+        let many = confirm.rows.len() > 1;
+        let outcome = if confirm.purge && many {
+            let title = tr("批量彻底删除").to_string();
+            let body = format!(
+                "{} {} {}",
+                tr("选中的"),
+                confirm.rows.len(),
+                tr("项已删版本将被永久删除，不可恢复。")
+            );
+            crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("canon_trash_confirm"),
+                crate::modal_kit::ConfirmSpec::danger(&title, &body, tr("彻底删除")),
+            )
+        } else if confirm.purge {
             let title = tr("彻底删除版本").to_string();
             let body = format!(
                 "{}「{}」{} {} {}",
@@ -406,8 +540,23 @@ impl App {
             }
             crate::modal_kit::ConfirmOutcome::Confirmed => {
                 if confirm.purge {
-                    self.trash_canon_purge(&row);
+                    // Row by row through the standing face;
+                    // a multi-row landing reports the
+                    // count and leaves the selection
+                    // cleared (its rows are gone either
+                    // way — the load prune is the backstop).
+                    let n = confirm.rows.len();
+                    for row in &confirm.rows {
+                        self.trash_canon_purge(row);
+                    }
+                    if n > 1 {
+                        self.msg = format!("{} {} {}", tr("已彻底删除"), n, tr("项"));
+                        self.trash.selected.clear();
+                    }
                 } else {
+                    // A restore prompt only ever names one
+                    // row (a card's own button; the batch
+                    // restore asks nothing).
                     self.trash_canon_restore(&row);
                 }
             }
