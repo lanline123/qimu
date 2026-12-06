@@ -206,6 +206,7 @@ fn open_aligns_stale_page_ids_and_leaves_unresolvable_ends() {
             r.get(0)
         })
         .unwrap();
+    drop(conn);
     assert_eq!(logged, 0);
     std::fs::remove_dir_all(&root).unwrap();
 }

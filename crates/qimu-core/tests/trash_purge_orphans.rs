@@ -74,6 +74,7 @@ fn unit_purge_takes_its_versions_trash_rows_along() {
         .query_row("SELECT COUNT(*) FROM versions", [], |r| r.get(0))
         .unwrap();
     assert_eq!(left, 0);
+    drop(conn);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

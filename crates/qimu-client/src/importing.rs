@@ -765,18 +765,16 @@ impl App {
         );
     }
 
-    /// Import a dropped PPTX as new canonical modules -- the
-    /// module wall's road since line P5-3: the deck is opened
-    /// first and its plan decides the modules, one block per
-    /// module, so a sectioned deck becomes several modules
-    /// after the plan prompt while a sectionless deck becomes
-    /// the single module named after the file, exactly as the
-    /// eager-create road did before.
+    /// Import a dropped PPTX as new canonical modules -- when
+    /// `per_page` is true every slide lands as its own
+    /// one-page module; otherwise the opened plan decides the
+    /// modules (one block per section, or the single deck).
     pub(super) fn import_module_ppt_new_path(
         &mut self,
         path: std::path::PathBuf,
         group_id: String,
         folder_id: String,
+        per_page: bool,
     ) {
         self.start_module_import(
             path,
@@ -787,7 +785,7 @@ impl App {
             },
             "正在新建模块并导入",
             None,
-            false,
+            per_page,
             false,
         );
     }

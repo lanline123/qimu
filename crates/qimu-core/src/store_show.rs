@@ -1072,7 +1072,7 @@ impl Store {
         if days <= 0 {
             return Ok(Vec::new());
         }
-        let cutoff = now - days * 86_400_000;
+        let cutoff = now.saturating_sub(days.saturating_mul(86_400_000));
         let mut stmt = self
             .conn
             .prepare(

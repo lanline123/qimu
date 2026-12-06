@@ -984,12 +984,21 @@ pub(crate) async fn open_module_import_v2(
     module_import_open_gate(&st, &user)?;
     let bytes = b64d(&req.data_base64)?;
     let stem = module_import_stem(&req.filename);
-    let language = req.language.as_deref().filter(|s| !s.trim().is_empty());
-    let mut store = st.store.lock().unwrap();
-    let opened = store
-        .open_module_import(&bytes, language, &stem)
-        .map_err(bad)?;
-    let report = store.check_module_import_duplicate(&opened).map_err(bad)?;
+    let language = req
+        .language
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let st_blk = st.clone();
+    let (opened, report) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let mut store = st_blk.store.lock().unwrap();
+        let opened = store.open_module_import(&bytes, language.as_deref(), &stem)?;
+        let report = store.check_module_import_duplicate(&opened)?;
+        Ok((opened, report))
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
     let plan = opened.plan.clone();
     Ok(Json(json!({
         "opened": opened,
@@ -1013,11 +1022,16 @@ pub(crate) async fn import_module_pptx_v2(
     let user = auth(&st, &headers)?;
     module_for_access(&st, &user, &module_id, "publish")?;
     let bytes = b64d(&req.data_base64)?;
-    let mut store = st.store.lock().unwrap();
+    let st_blk = st.clone();
+    let module_id_blk = module_id.clone();
     if let (Some(opened), Some(plan)) = (req.opened, req.plan) {
-        let landed = store
-            .commit_module_import_planned(&module_id, &opened, &plan, &bytes)
-            .map_err(bad)?;
+        let landed = tokio::task::spawn_blocking(move || {
+            let mut store = st_blk.store.lock().unwrap();
+            store.commit_module_import_planned(&module_id_blk, &opened, &plan, &bytes)
+        })
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
         let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
         let versions: Vec<Value> = landed
             .into_iter()
@@ -1027,10 +1041,19 @@ pub(crate) async fn import_module_pptx_v2(
             json!({ "versions": versions, "page_count": page_count }),
         ));
     }
-    let language = req.language.as_deref().filter(|s| !s.trim().is_empty());
-    let (version, page_count) = store
-        .import_module_pptx(&module_id, &req.filename, &bytes, language)
-        .map_err(bad)?;
+    let filename = req.filename.clone();
+    let language = req
+        .language
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let (version, page_count) = tokio::task::spawn_blocking(move || {
+        let mut store = st_blk.store.lock().unwrap();
+        store.import_module_pptx(&module_id_blk, &filename, &bytes, language.as_deref())
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))?
+    .map_err(bad)?;
     Ok(Json(
         json!({ "version": version, "page_count": page_count }),
     ))

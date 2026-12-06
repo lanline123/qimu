@@ -135,6 +135,7 @@ fn store_merge_rejects_a_second_merge_of_the_same_loser() {
         )
         .unwrap();
     assert_eq!(loser_alive, 1);
+    drop(conn);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

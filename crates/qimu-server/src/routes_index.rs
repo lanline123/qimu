@@ -558,15 +558,25 @@ pub(crate) async fn export_index(
     } else {
         None
     };
-    let (deck, manifest, page_count) = build_export_asof(
-        &st,
-        Some(&user),
-        &commit.entries,
-        Some(source),
-        kind,
-        req.include_notes.unwrap_or(false),
-        as_of,
-    )?;
+    let st_blk = st.clone();
+    let user_blk = user.clone();
+    let entries_blk = commit.entries.clone();
+    let source_blk = source;
+    let kind_blk = kind.to_string();
+    let include_notes = req.include_notes.unwrap_or(false);
+    let (deck, manifest, page_count) = tokio::task::spawn_blocking(move || {
+        build_export_asof(
+            &st_blk,
+            Some(&user_blk),
+            &entries_blk,
+            Some(source_blk),
+            &kind_blk,
+            include_notes,
+            as_of,
+        )
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))??;
     let export_id = qimu_core::auth::new_id("exp");
     {
         let store = st.store.lock().unwrap();

@@ -143,6 +143,7 @@ fn fingerprint_hit_with_multiple_stock_entities_takes_the_earliest() {
         )
         .unwrap();
     assert_eq!(same_fp, 2, "no third entity was created for the known fingerprint");
+    drop(conn);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

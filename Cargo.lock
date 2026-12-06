@@ -2070,7 +2070,7 @@ dependencies = [
 [[package]]
 name = "ecolor"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "bytemuck",
  "emath",
@@ -2079,7 +2079,7 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2113,7 +2113,7 @@ dependencies = [
 [[package]]
 name = "egui"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "accesskit",
  "ahash",
@@ -2132,7 +2132,7 @@ dependencies = [
 [[package]]
 name = "egui-wgpu"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2151,7 +2151,7 @@ dependencies = [
 [[package]]
 name = "egui-winit"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "accesskit_winit",
  "arboard",
@@ -2176,7 +2176,7 @@ dependencies = [
 [[package]]
 name = "egui_extras"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "ahash",
  "egui",
@@ -2190,7 +2190,7 @@ dependencies = [
 [[package]]
 name = "egui_glow"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2203,12 +2203,11 @@ dependencies = [
 [[package]]
 name = "egui_system_font_provider"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "epaint",
  "fontique",
  "log",
- "poll-promise",
  "skrifa 0.44.0",
  "sys-locale",
  "unicode-script",
@@ -2223,7 +2222,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 [[package]]
 name = "emath"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "bytemuck",
 ]
@@ -2292,7 +2291,7 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -2318,7 +2317,7 @@ dependencies = [
 [[package]]
 name = "epaint_default_fonts"
 version = "0.37.0"
-source = "git+https://github.com/lanline123/egui.git?rev=f411e882f5882f66dbe0f1d63f276dd3380b80f6#f411e882f5882f66dbe0f1d63f276dd3380b80f6"
+source = "git+https://github.com/lanline123/egui.git?rev=9c76ce7bd736ad88e2a28bb492960faab3676c46#9c76ce7bd736ad88e2a28bb492960faab3676c46"
 
 [[package]]
 name = "equator"
@@ -4982,16 +4981,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "poll-promise"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f6a58fecbf9da8965bcdb20ce4fd29788d1acee68ddbb64f0ba1b81bccdb7df"
-dependencies = [
- "document-features",
- "static_assertions",
-]
-
-[[package]]
 name = "polling"
 version = "3.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5177,6 +5166,7 @@ dependencies = [
  "egui_system_font_provider",
  "fontique",
  "image",
+ "log",
  "pdfcraft-render",
  "qimu-bridge",
  "qimu-core",
@@ -5197,6 +5187,8 @@ name = "qimu-core"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "craft-ai-core",
+ "craft-ai-openai",
  "craft-atomic",
  "craft-opc",
  "craft-xml",
@@ -5245,8 +5237,6 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
- "craft-ai-core",
- "craft-ai-openai",
  "qimu-core",
  "qimu-render",
  "serde",

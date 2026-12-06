@@ -435,12 +435,20 @@ impl App {
             let source_name = modules.iter().find(|m| s(m, "id") == source)
                 .map(|m| s(m, "name")).filter(|n| !n.is_empty())
                 .unwrap_or(source.clone());
-            ui.horizontal(|ui| {
-                ui.label(format!("模块合并来源：{source_name}（点目标模块卡菜单的「合并到此模块」，或把来源卡拖到目标卡上确认）"));
-                if ui.small_button("取消").clicked() { self.content.module_merge_module_source = None; }
-            });
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 20,
+                    right: 20,
+                    top: 12,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("模块合并来源：{source_name}（点目标模块卡菜单的「合并到此模块」，或把来源卡拖到目标卡上确认）"));
+                        if ui.small_button("取消").clicked() { self.content.module_merge_module_source = None; }
+                    });
+                });
         }
-        ui.add_space(8.0);
 
         // The folder sections (gap G-U4): the sidebar seats
         // land here — the one-shot scroll intent is taken now
@@ -505,395 +513,81 @@ impl App {
         // module is selected (its own reads and writes are
         // the panel method's); the wall keeps the rest. The
         // split is a plain allocation — no panel widget —
-        // in the body's own frame.
+        // in the body's own frame. Both columns pin top-down
+        // layout explicitly so `ui.horizontal_top` never leaks
+        // left-to-right placement into `Frame` or `ScrollArea`.
         let panel_module = self.content.module_selected_id.clone();
-        let avail = ui.available_size();
-        ui.horizontal_top(|ui| {
-            let wall_w = if panel_module.is_some() {
-                (avail.x - 412.0).max(280.0)
-            } else {
-                avail.x
-            };
-            ui.allocate_ui(egui::vec2(wall_w, avail.y), |ui| {
-            // The wall body keeps a uniform 20px margin on
-            // all four sides (user ruling 2026-12-06 18:07):
-            // the group-header rules and the card grid inset
-            // with the scroll content instead of touching the
-            // body's edges. The wall branch carried no margin
-            // of its own before this frame (0px).
-            egui::Frame::new()
-                .inner_margin(egui::Margin::same(20))
-                .show(ui, |ui| {
-            egui::ScrollArea::vertical().id_salt("canonical-module-wall").show(ui, |ui| {
-                if matches!(wall_scroll, Some(None)) {
-                    ui.scroll_to_cursor(Some(egui::Align::TOP));
-                }
-                if listed == 0 && wall_anchor.is_none() {
-                    // The unfiltered empty wall says so. A
-                    // filtered-to-empty wall shows only its
-                    // sections and their placeholder cards —
-                    // the filter-state empty sentence is
-                    // removed (user ruling 2026-12-06 19:12).
-                    ui.label(egui::RichText::new("暂无模块").color(palette_color(TEXT_WEAK)));
-                }
-                for (at, sec) in sections.iter().enumerate() {
-                    if at > 0 {
-                        ui.add_space(8.0);
-                    }
-                    // The shared group header (user ruling
-                    // 2026-12-05: every wall's group headers take
-                    // the #30 form — the folder's ancestor-chain
-                    // label, its note beside it, the full-width
-                    // rule; no count rides along).
-                    let sec_hdr = group_header(
-                        ui,
-                        &sec.label,
-                        sec.note.as_deref(),
-                        sec.depth,
-                        |_| {},
-                    );
-                    if let Some(Some(want)) = &wall_scroll {
-                        let hit = if want.is_empty() {
-                            sec.key == "__root__"
-                        } else {
-                            sec.key == *want
-                        };
-                        if hit {
-                            ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
-                        }
-                    }
-                    // A dragged module card dropped on the
-                    // section header re-files into this section's
-                    // folder (the 未分类 bucket files to "").
-                    if let Some(source) = &drag_source {
-                        let hdr_resp = ui.interact(
-                            sec_hdr,
-                            ui.id().with(("module-section-drop", sec.key.as_str())),
-                            egui::Sense::hover(),
+        let mut blank_clear = false;
+        let mut ctx = ModuleWallRenderCtx {
+            wall_scroll,
+            wall_anchor: wall_anchor.as_deref(),
+            listed,
+            sections: &sections,
+            folder_menu: &folder_menu,
+            merge_source_now: merge_source_now.as_deref(),
+            modules_len,
+            released,
+            drag_source: &mut drag_source,
+            display_order: &mut display_order,
+            acts: &mut acts,
+            blank_clear: &mut blank_clear,
+        };
+        if let Some(module_id) = &panel_module {
+            let avail = ui.available_size();
+            ui.horizontal_top(|ui| {
+                let panel_w = 400.0;
+                let gap = ui.spacing().item_spacing.x;
+                let wall_w = (avail.x - panel_w - gap).max(280.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(wall_w, avail.y),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        self.module_wall_body(ui, &mut ctx);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(panel_w, avail.y),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let r = ui.max_rect();
+                        ui.painter().vline(
+                            r.min.x + 0.5,
+                            r.y_range(),
+                            egui::Stroke::new(1.0, palette_color(SEPARATOR)),
                         );
-                        if hdr_resp.hovered() && released {
-                            let target_folder = if sec.key == "__root__" {
-                                String::new()
-                            } else {
-                                sec.key.clone()
-                            };
-                            acts.push(ModuleWallAct::DropFolder(source.clone(), target_folder));
-                        }
-                    }
-                    // An empty real folder's placeholder (the
-                    // #30 form, as the #20 list paints it): a
-                    // bordered frame under the group header with
-                    // the two create entries for THIS folder.
-                    // Shown on the standing grouped list and
-                    // under a filter anchor alike (absorbed
-                    // from PR #14, user ruling 2026-12-06
-                    // 18:32); only the pseudo sections never
-                    // show it (note None marks them).
-                    if sec.note.is_some() && sec.rows.is_empty() {
-                        // Match the shared StdCard geometry (#20 / #30):
-                        // one card column width and the same 16:9 cover +
-                        // standard body height, rather than a full-width
-                        // 64px strip that distorts the card grid.
-                        let prior_spacing = ui.spacing().item_spacing;
-                        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                        let (_, placeholder_width) = showroom_columns(ui, 280.0);
-                        ui.spacing_mut().item_spacing = prior_spacing;
-                        let placeholder_height =
-                            placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(placeholder_width, placeholder_height),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(
-                            rect,
-                            6.0,
-                            palette_color(CARD_BG),
-                        );
-                        ui.painter().rect_stroke(
-                            rect,
-                            6.0,
-                            egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
-                            egui::StrokeKind::Middle,
-                        );
-                        let mut want_new = false;
-                        let mut want_import = false;
-                        ui.scope_builder(
-                            egui::UiBuilder::new().max_rect(rect),
-                            |ui| {
-                                ui.vertical_centered(|ui| {
-                                    ui.add_space((rect.height() - 28.0) / 2.0);
-                                    let new_label = tr("新建模块");
-                                    let new_galley = ui.painter().layout_no_wrap(
-                                        new_label.to_string(),
-                                        egui::FontId::proportional(12.5),
-                                        egui::Color32::WHITE,
-                                    );
-                                    let new_w = new_galley.size().x + 20.0;
-                                    let import_label = tr("导入 PPT");
-                                    let import_galley = ui.painter().layout_no_wrap(
-                                        import_label.to_string(),
-                                        egui::FontId::proportional(12.5),
-                                        egui::Color32::WHITE,
-                                    );
-                                    let import_w = import_galley.size().x + 20.0;
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 0.0;
-                                        let w = ui.available_width();
-                                        ui.add_space(
-                                            (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
-                                        );
-                                        if btn_primary(ui, new_label).clicked() {
-                                            want_new = true;
-                                        }
-                                        ui.add_space(8.0);
-                                        if btn_default(ui, import_label).clicked() {
-                                            want_import = true;
-                                        }
-                                    });
-                                });
-                            },
-                        );
-                        ui.advance_cursor_after_rect(rect);
-                        if want_new {
-                            acts.push(ModuleWallAct::EmptyNew(sec.key.clone()));
-                        }
-                        if want_import {
-                            acts.push(ModuleWallAct::EmptyImport(sec.key.clone()));
-                        }
-                    }
-                    if sec.rows.is_empty() {
-                        continue;
-                    }
-                    // The standard-card grid (showroom_columns'
-                    // streaming count at the 280 minimum, std_card
-                    // bodies — the #20 wall's posture, line UC).
-                    let prev_spacing = ui.spacing().item_spacing;
-                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                    let (columns, card_w) = showroom_columns(ui, 280.0);
-                    for row in sec.rows.chunks(columns) {
-                        ui.horizontal_top(|ui| {
-                            for module in row {
-                                let id = s(module, "id");
-                                display_order.push(id.clone());
-                                let selected = self.content.module_selected_id.as_deref() == Some(id.as_str())
-                                    || self.content.module_multi.iter().any(|m| m == &id);
-                                let name = s(module, "name");
-                                let description = s(module, "description");
-                                // Card face (line A2 semantics):
-                                // the module's follow-latest
-                                // presentation, resolved per
-                                // language by the list read. A
-                                // fallback presentation wears the
-                                // shared fallback mark (ruling
-                                // 2026-12-06 00:19: one mark for
-                                // both fallback kinds).
-                                let res = module.get("latest_resolution").cloned().unwrap_or(Value::Null);
-                                let (cover, summary, fell_back) = if res.is_object() {
-                                    let number = res.get("number").and_then(Value::as_str).unwrap_or("—");
-                                    let language = s(&res, "language");
-                                    let pages = res.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-                                    let fell = res.get("fell_back").and_then(Value::as_bool).unwrap_or(false);
-                                    (
-                                        s(&res, "version_id"),
-                                        format!("最新正式版 v{number} · {language} · {pages} 页"),
-                                        fell,
-                                    )
-                                } else if let Some(dc) =
-                                    module.get("draft_cover").filter(|v| v.is_object())
-                                {
-                                    // Draft-cover fallback
-                                    // (line UH): no formal
-                                    // version resolves, so the
-                                    // newest draft lends the
-                                    // card its cover and is
-                                    // named as a draft in the
-                                    // summary — imported decks
-                                    // land as drafts only and
-                                    // must not render as blank
-                                    // cards. The review chip
-                                    // below reads `cover`, so
-                                    // it borrows from this
-                                    // draft, and a language
-                                    // fallback wears the
-                                    // shared mark, the same
-                                    // posture as the formal
-                                    // branch.
-                                    let language = s(dc, "language");
-                                    let pages = dc.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-                                    let fell = dc.get("fell_back").and_then(Value::as_bool).unwrap_or(false);
-                                    (
-                                        s(dc, "version_id"),
-                                        format!("草稿 · {language} · {pages} 页"),
-                                        fell,
-                                    )
-                                } else {
-                                    let drafts = module.get("draft_count").and_then(Value::as_u64).unwrap_or(0);
-                                    (
-                                        String::new(),
-                                        if drafts > 0 {
-                                            format!("暂无正式版 · 草稿 {drafts}")
-                                        } else {
-                                            "暂无正式版".to_string()
-                                        },
-                                        false,
-                                    )
-                                };
-                                let formal_count = module.get("formal_count").and_then(Value::as_u64).unwrap_or(0);
-                                let draft_count = module.get("draft_count").and_then(Value::as_u64).unwrap_or(0);
-                                let created = fmt_time(i(module, "created_ms"));
-                                let resp = self.std_card(
-                                    ui,
-                                    StdCard {
-                                        width: card_w,
-                                        min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
-                                        title: &name,
-                                        cover: &cover,
-                                        cover_page: 0,
-                                        selected,
-                                        scope: None,
-                                        variant: CardVariant::Normal,
-                                    },
-                                    |app, ui| {
-                                        ui.label(
-                                            egui::RichText::new(summary)
-                                                .size(11.5)
-                                                .color(palette_color(TEXT_WEAK)),
-                                        );
-                                        card_tag_row(ui, None, |ui| {
-                                            // The resolved version's
-                                            // review mark propagates
-                                            // up to the card (ruling
-                                            // 2026-12-04 22:38).
-                                            app.paint_review_chip_for(ui, &cover);
-                                            if fell_back && !cover.is_empty() {
-                                                chip(
-                                                    ui,
-                                                    tr("缺译"),
-                                                    egui::Color32::WHITE,
-                                                    CHIP_RED_BG,
-                                                );
-                                            }
-                                        });
-                                        std_list_card_meta(ui, |ui| {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{formal_count} 个正式版 · {draft_count} 份草稿 · {created}"
-                                                ))
-                                                .size(11.0)
-                                                .color(palette_color(TEXT_WEAK)),
-                                            );
-                                        });
-                                    },
-                                );
-                                // The whole card senses click and
-                                // drag: click selects (the shared
-                                // selection model — plain moves
-                                // the anchor and clears the multi
-                                // set, Ctrl/⌘ toggles, Shift takes
-                                // the display-order range), double
-                                // click drills into #31, and a drag
-                                // carries the module card payload.
-                                let card_resp = ui.interact(
-                                    resp.response.rect,
-                                    ui.scope_id().with(("canonical-module-card", id.as_str())),
-                                    egui::Sense::click_and_drag(),
-                                );
-                                if card_resp.drag_started() {
-                                    drag_source = Some(id.clone());
-                                }
-                                if card_resp.double_clicked() {
-                                    acts.push(ModuleWallAct::Open(id.clone()));
-                                } else if card_resp.clicked() {
-                                    let (ctrl, shift) = ui.input(|i| {
-                                        (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift)
-                                    });
-                                    acts.push(ModuleWallAct::Select {
-                                        id: id.clone(),
-                                        ctrl,
-                                        shift,
-                                    });
-                                }
-                                // A dragged card released over a
-                                // different module card arms the
-                                // merge confirmation — the drop
-                                // itself never merges.
-                                if let Some(source) = &drag_source {
-                                    if source != &id && card_resp.hovered() && released {
-                                        acts.push(ModuleWallAct::DropMerge(
-                                            source.clone(),
-                                            id.clone(),
-                                        ));
-                                    }
-                                }
-                                card_resp.context_menu(|ui| {
-                                    ui.set_min_width(160.0);
-                                    if ui.button("打开详情").clicked() {
-                                        acts.push(ModuleWallAct::Open(id.clone()));
-                                        ui.close();
-                                    }
-                                    if ui.button("重命名…").clicked() {
-                                        acts.push(ModuleWallAct::Rename(
-                                            id.clone(),
-                                            name.clone(),
-                                            description.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                    ui.menu_button("移动到文件夹", |ui| {
-                                        if ui.button("未分类").clicked() {
-                                            acts.push(ModuleWallAct::MoveFolder(
-                                                id.clone(),
-                                                String::new(),
-                                            ));
-                                            ui.close();
-                                        }
-                                        for (fid, label) in &folder_menu {
-                                            if ui.button(label).clicked() {
-                                                acts.push(ModuleWallAct::MoveFolder(
-                                                    id.clone(),
-                                                    fid.clone(),
-                                                ));
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                                    ui.separator();
-                                    if merge_source_now.as_deref() == Some(id.as_str()) {
-                                        ui.label("待合并来源");
-                                        if ui.button("取消合并").clicked() {
-                                            acts.push(ModuleWallAct::CancelMergeSource);
-                                            ui.close();
-                                        }
-                                    } else if merge_source_now.is_some() {
-                                        if ui.button("合并到此模块").clicked() {
-                                            acts.push(ModuleWallAct::MergeInto(id.clone()));
-                                            ui.close();
-                                        }
-                                    } else if modules_len > 1 {
-                                        if ui.button("设为合并来源").clicked() {
-                                            acts.push(ModuleWallAct::MergeSource(id.clone()));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                            }
-                        });
-                    }
-                    ui.spacing_mut().item_spacing = prev_spacing;
-                }
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 16,
+                                right: 20,
+                                top: 20,
+                                bottom: 20,
+                            })
+                            .show(ui, |ui| {
+                                self.module_version_panel(ui, module_id);
+                            });
+                    },
+                );
             });
-            });
-            });
-            if let Some(module_id) = &panel_module {
-                ui.allocate_ui(egui::vec2(400.0, avail.y), |ui| {
-                    self.module_version_panel(ui, module_id);
-                });
-            }
-        });
+        } else {
+            self.module_wall_body(ui, &mut ctx);
+        }
 
         // The drag state outlives the render only while the
         // drag does.
         self.content.module_card_drag = if released { None } else { drag_source };
+
+        if blank_clear
+            && acts.is_empty()
+            && self.overlays.is_empty()
+            && self.content.module_pending_create.is_none()
+            && self.content.module_rename.is_none()
+            && self.content.module_pending_merge_drop.is_none()
+            && self.content.module_pending_formalize.is_none()
+            && self.content.module_pending_move.is_none()
+        {
+            self.content.module_selected_id = None;
+            self.content.module_multi.clear();
+        }
 
         // Spend the collected card intents.
         for act in acts {
@@ -1170,6 +864,420 @@ impl App {
             }
         }
     }
+
+    /// Render the #30 module wall's scrollable folder sections
+    /// inside a uniform 20px frame, matching the #20 wall's
+    /// vertical-flow discipline.
+    fn module_wall_body(&mut self, ui: &mut egui::Ui, ctx: &mut ModuleWallRenderCtx<'_>) {
+        let mut content_rects: Vec<egui::Rect> = Vec::new();
+        egui::Frame::new()
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("canonical-module-wall")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        if matches!(ctx.wall_scroll, Some(None)) {
+                            ui.scroll_to_cursor(Some(egui::Align::TOP));
+                        }
+                        if ctx.listed == 0 && ctx.wall_anchor.is_none() {
+                            // The unfiltered empty wall says so. A
+                            // filtered-to-empty wall shows only its
+                            // sections and their placeholder cards —
+                            // the filter-state empty sentence is
+                            // removed (user ruling 2026-12-06 19:12).
+                            ui.label(
+                                egui::RichText::new("暂无模块")
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                        for (at, sec) in ctx.sections.iter().enumerate() {
+                            if at > 0 {
+                                ui.add_space(8.0);
+                            }
+                            // The shared group header (user ruling
+                            // 2026-12-05: every wall's group headers take
+                            // the #30 form — the folder's ancestor-chain
+                            // label, its note beside it, the full-width
+                            // rule; no count rides along).
+                            let sec_hdr = group_header(
+                                ui,
+                                &sec.label,
+                                sec.note.as_deref(),
+                                sec.depth,
+                                |_| {},
+                            );
+                            content_rects.push(sec_hdr);
+                            if let Some(Some(want)) = &ctx.wall_scroll {
+                                let hit = if want.is_empty() {
+                                    sec.key == "__root__"
+                                } else {
+                                    sec.key == *want
+                                };
+                                if hit {
+                                    ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
+                                }
+                            }
+                            // A dragged module card dropped on the
+                            // section header re-files into this section's
+                            // folder (the 未分类 bucket files to "").
+                            if let Some(source) = ctx.drag_source.as_ref() {
+                                let hdr_resp = ui.interact(
+                                    sec_hdr,
+                                    ui.id().with(("module-section-drop", sec.key.as_str())),
+                                    egui::Sense::hover(),
+                                );
+                                if hdr_resp.hovered() && ctx.released {
+                                    let target_folder = if sec.key == "__root__" {
+                                        String::new()
+                                    } else {
+                                        sec.key.clone()
+                                    };
+                                    ctx.acts.push(ModuleWallAct::DropFolder(
+                                        source.clone(),
+                                        target_folder,
+                                    ));
+                                }
+                            }
+                            // An empty real folder's placeholder (the
+                            // #30 form, as the #20 list paints it): a
+                            // bordered frame under the group header with
+                            // the two create entries for THIS folder.
+                            // Shown on the standing grouped list and
+                            // under a filter anchor alike (absorbed
+                            // from PR #14, user ruling 2026-12-06
+                            // 18:32); only the pseudo sections never
+                            // show it (note None marks them).
+                            if (sec.note.is_some() || sec.key == "__root__") && sec.rows.is_empty()
+                            {
+                                // Match the shared StdCard geometry (#20 / #30):
+                                // one card column width and the same 16:9 cover +
+                                // standard body height, rather than a full-width
+                                // 64px strip that distorts the card grid.
+                                let prior_spacing = ui.spacing().item_spacing;
+                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                let (_, placeholder_width) = showroom_columns(ui, 280.0);
+                                ui.spacing_mut().item_spacing = prior_spacing;
+                                let placeholder_height =
+                                    placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(placeholder_width, placeholder_height),
+                                    egui::Sense::hover(),
+                                );
+                                content_rects.push(rect);
+                                ui.painter().rect_filled(
+                                    rect,
+                                    6.0,
+                                    palette_color(CARD_BG),
+                                );
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    6.0,
+                                    egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
+                                    egui::StrokeKind::Middle,
+                                );
+                                let mut want_new = false;
+                                let mut want_import = false;
+                                ui.scope_builder(
+                                    egui::UiBuilder::new().max_rect(rect),
+                                    |ui| {
+                                        ui.vertical_centered(|ui| {
+                                            ui.add_space((rect.height() - 28.0) / 2.0);
+                                            let new_label = tr("新建模块");
+                                            let new_galley = ui.painter().layout_no_wrap(
+                                                new_label.to_string(),
+                                                egui::FontId::proportional(12.5),
+                                                egui::Color32::WHITE,
+                                            );
+                                            let new_w = new_galley.size().x + 20.0;
+                                            let import_label = tr("导入 PPT");
+                                            let import_galley = ui.painter().layout_no_wrap(
+                                                import_label.to_string(),
+                                                egui::FontId::proportional(12.5),
+                                                egui::Color32::WHITE,
+                                            );
+                                            let import_w = import_galley.size().x + 20.0;
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                let w = ui.available_width();
+                                                ui.add_space(
+                                                    (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
+                                                );
+                                                if btn_primary(ui, new_label).clicked() {
+                                                    want_new = true;
+                                                }
+                                                ui.add_space(8.0);
+                                                if btn_default(ui, import_label).clicked() {
+                                                    want_import = true;
+                                                }
+                                            });
+                                        });
+                                    },
+                                );
+                                ui.advance_cursor_after_rect(rect);
+                                if want_new {
+                                    ctx.acts.push(ModuleWallAct::EmptyNew(sec.key.clone()));
+                                }
+                                if want_import {
+                                    ctx.acts.push(ModuleWallAct::EmptyImport(sec.key.clone()));
+                                }
+                            }
+                            if !sec.rows.is_empty() {
+                                // The standard-card grid (showroom_columns'
+                                // streaming count at the 280 minimum, std_card
+                                // bodies — the #20 wall's posture, line UC).
+                                let prev_spacing = ui.spacing().item_spacing;
+                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                let (columns, card_w) = showroom_columns(ui, 280.0);
+                                for row in sec.rows.chunks(columns) {
+                                    ui.horizontal_top(|ui| {
+                                        for module in row {
+                                            let id = s(module, "id");
+                                            ctx.display_order.push(id.clone());
+                                            let selected = self.content.module_selected_id.as_deref()
+                                                == Some(id.as_str())
+                                                || self.content.module_multi.iter().any(|m| m == &id);
+                                            let name = s(module, "name");
+                                            let description = s(module, "description");
+                                            // Card face (line A2 semantics):
+                                            // the module's follow-latest
+                                            // presentation, resolved per
+                                            // language by the list read. A
+                                            // fallback presentation wears the
+                                            // shared fallback mark (ruling
+                                            // 2026-12-06 00:19: one mark for
+                                            // both fallback kinds).
+                                            let res = module
+                                                .get("latest_resolution")
+                                                .cloned()
+                                                .unwrap_or(Value::Null);
+                                            let (cover, summary, fell_back) = if res.is_object() {
+                                                let number = res
+                                                    .get("number")
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or("—");
+                                                let language = s(&res, "language");
+                                                let pages = res
+                                                    .get("page_count")
+                                                    .and_then(Value::as_u64)
+                                                    .unwrap_or(0);
+                                                let fell = res
+                                                    .get("fell_back")
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(false);
+                                                (
+                                                    s(&res, "version_id"),
+                                                    format!(
+                                                        "最新正式版 v{number} · {language} · {pages} 页"
+                                                    ),
+                                                    fell,
+                                                )
+                                            } else if let Some(dc) = module
+                                                .get("draft_cover")
+                                                .filter(|v| v.is_object())
+                                            {
+                                                let language = s(dc, "language");
+                                                let pages = dc
+                                                    .get("page_count")
+                                                    .and_then(Value::as_u64)
+                                                    .unwrap_or(0);
+                                                let fell = dc
+                                                    .get("fell_back")
+                                                    .and_then(Value::as_bool)
+                                                    .unwrap_or(false);
+                                                (
+                                                    s(dc, "version_id"),
+                                                    format!("草稿 · {language} · {pages} 页"),
+                                                    fell,
+                                                )
+                                            } else {
+                                                let drafts = module
+                                                    .get("draft_count")
+                                                    .and_then(Value::as_u64)
+                                                    .unwrap_or(0);
+                                                (
+                                                    String::new(),
+                                                    if drafts > 0 {
+                                                        format!("暂无正式版 · 草稿 {drafts}")
+                                                    } else {
+                                                        "暂无正式版".to_string()
+                                                    },
+                                                    false,
+                                                )
+                                            };
+                                            let formal_count = module
+                                                .get("formal_count")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0);
+                                            let draft_count = module
+                                                .get("draft_count")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0);
+                                            let created = fmt_time(i(module, "created_ms"));
+                                            let resp = self.std_card(
+                                                ui,
+                                                StdCard {
+                                                    width: card_w,
+                                                    min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
+                                                    title: &name,
+                                                    cover: &cover,
+                                                    cover_page: 0,
+                                                    selected,
+                                                    scope: None,
+                                                    variant: CardVariant::Normal,
+                                                },
+                                                |app, ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(summary)
+                                                            .size(11.5)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                    );
+                                                    card_tag_row(ui, None, |ui| {
+                                                        // The resolved version's
+                                                        // review mark propagates
+                                                        // up to the card (ruling
+                                                        // 2026-12-04 22:38).
+                                                        app.paint_review_chip_for(ui, &cover);
+                                                        if fell_back && !cover.is_empty() {
+                                                            chip(
+                                                                ui,
+                                                                tr("缺译"),
+                                                                egui::Color32::WHITE,
+                                                                CHIP_RED_BG,
+                                                            );
+                                                        }
+                                                    });
+                                                    std_list_card_meta(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{formal_count} 个正式版 · {draft_count} 份草稿 · {created}"
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                            content_rects.push(resp.response.rect);
+                                            // The whole card senses click and
+                                            // drag: click selects (the shared
+                                            // selection model — plain moves
+                                            // the anchor and clears the multi
+                                            // set, Ctrl/⌘ toggles, Shift takes
+                                            // the display-order range), double
+                                            // click drills into #31, and a drag
+                                            // carries the module card payload.
+                                            let card_resp = ui.interact(
+                                                resp.response.rect,
+                                                ui.scope_id()
+                                                    .with(("canonical-module-card", id.as_str())),
+                                                egui::Sense::click_and_drag(),
+                                            );
+                                            if card_resp.drag_started() {
+                                                *ctx.drag_source = Some(id.clone());
+                                            }
+                                            if card_resp.double_clicked() {
+                                                ctx.acts.push(ModuleWallAct::Open(id.clone()));
+                                            } else if card_resp.clicked() {
+                                                let (ctrl, shift) = ui.input(|i| {
+                                                    (
+                                                        i.modifiers.ctrl || i.modifiers.command,
+                                                        i.modifiers.shift,
+                                                    )
+                                                });
+                                                ctx.acts.push(ModuleWallAct::Select {
+                                                    id: id.clone(),
+                                                    ctrl,
+                                                    shift,
+                                                });
+                                            }
+                                            // A dragged card released over a
+                                            // different module card arms the
+                                            // merge confirmation — the drop
+                                            // itself never merges.
+                                            if let Some(source) = ctx.drag_source.as_ref() {
+                                                if source != &id
+                                                    && card_resp.hovered()
+                                                    && ctx.released
+                                                {
+                                                    ctx.acts.push(ModuleWallAct::DropMerge(
+                                                        source.clone(),
+                                                        id.clone(),
+                                                    ));
+                                                }
+                                            }
+                                            card_resp.context_menu(|ui| {
+                                                ui.set_min_width(160.0);
+                                                if ui.button("打开详情").clicked() {
+                                                    ctx.acts.push(ModuleWallAct::Open(id.clone()));
+                                                    ui.close();
+                                                }
+                                                if ui.button("重命名…").clicked() {
+                                                    ctx.acts.push(ModuleWallAct::Rename(
+                                                        id.clone(),
+                                                        name.clone(),
+                                                        description.clone(),
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                ui.menu_button("移动到文件夹", |ui| {
+                                                    if ui.button("未分类").clicked() {
+                                                        ctx.acts.push(ModuleWallAct::MoveFolder(
+                                                            id.clone(),
+                                                            String::new(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    for (fid, label) in ctx.folder_menu {
+                                                        if ui.button(label).clicked() {
+                                                            ctx.acts.push(
+                                                                ModuleWallAct::MoveFolder(
+                                                                    id.clone(),
+                                                                    fid.clone(),
+                                                                ),
+                                                            );
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                                ui.separator();
+                                                if ctx.merge_source_now == Some(id.as_str()) {
+                                                    ui.label("待合并来源");
+                                                    if ui.button("取消合并").clicked() {
+                                                        ctx.acts.push(
+                                                            ModuleWallAct::CancelMergeSource,
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                } else if ctx.merge_source_now.is_some() {
+                                                    if ui.button("合并到此模块").clicked() {
+                                                        ctx.acts.push(ModuleWallAct::MergeInto(
+                                                            id.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                } else if ctx.modules_len > 1 {
+                                                    if ui.button("设为合并来源").clicked() {
+                                                        ctx.acts.push(ModuleWallAct::MergeSource(
+                                                            id.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                                ui.spacing_mut().item_spacing = prev_spacing;
+                            }
+                            ui.add_space(4.0);
+                        }
+                        if blank_click_clear(ui, &content_rects) {
+                            *ctx.blank_clear = true;
+                        }
+                    });
+            });
+    }
 }
 
 
@@ -1180,6 +1288,21 @@ impl App {
 // index_controls helpers, so the two walls cannot drift apart
 // on the header's field caliber.
 // ---------------------------------------------------------------------------
+
+struct ModuleWallRenderCtx<'a> {
+    wall_scroll: Option<Option<String>>,
+    wall_anchor: Option<&'a str>,
+    listed: usize,
+    sections: &'a [ModuleSection],
+    folder_menu: &'a [(String, String)],
+    merge_source_now: Option<&'a str>,
+    modules_len: usize,
+    released: bool,
+    drag_source: &'a mut Option<String>,
+    display_order: &'a mut Vec<String>,
+    acts: &'a mut Vec<ModuleWallAct>,
+    blank_clear: &'a mut bool,
+}
 
 /// One folder section of the module wall: the modules filed
 /// under one content folder (or the folder-less bucket).

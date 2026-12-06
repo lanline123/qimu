@@ -124,6 +124,8 @@ fn schema_v11_carries_the_provenance_column() {
         Some("'auto'"),
         "rows written without a decision default to 'auto'"
     );
+    drop(stmt);
+    drop(conn);
     drop(store);
     std::fs::remove_dir_all(&root).unwrap();
 }

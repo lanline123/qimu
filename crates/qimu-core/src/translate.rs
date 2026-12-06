@@ -363,25 +363,46 @@ fn xml_unescape(s: &str) -> String {
     out
 }
 
-/// Replace the `nth` (0-based) `<a:t>` element whose DECODED
-/// text equals `old`, writing `new` escaped. The old code
-/// string-replaced the first raw `<a:t>{escaped old}</a:t>`
-/// occurrence (audit L6): runs stored with character
-/// references or CDATA never matched (the run was silently
-/// counted as translated but left in the source language),
-/// and two identical runs on one slide — or a translation
-/// equal to a sibling run's source — collided on the first
-/// hit. Occurrence-exact, decode-aware matching fixes both.
-/// Returns the new xml and whether a replacement happened.
-fn replace_run_nth(xml: &str, old: &str, new: &str, nth: usize) -> (String, bool) {
-    let mut seen = 0usize;
+/// Single-pass occurrence-exact replacement over all non-empty `<a:t>` runs of
+/// one slide XML, skipping XML comments and CDATA so indices match `collect_runs`.
+/// `expected_and_new` must have one entry `(old_decoded, new_decoded_opt)` for
+/// every run in `extract_texts(xml)` where `!text.trim().is_empty()`.
+fn replace_slide_runs(xml: &str, expected_and_new: &[(String, Option<String>)]) -> (String, usize) {
+    let mut out = String::with_capacity(xml.len());
+    let mut cursor = 0usize;
     let mut pos = 0usize;
-    while let Some(off) = xml[pos..].find("<a:t") {
+    let mut run_idx = 0usize;
+    let mut applied = 0usize;
+    while pos < xml.len() {
+        let rem = &xml[pos..];
+        if rem.starts_with("<!--") {
+            if let Some(end) = rem.find("-->") {
+                pos += end + 3;
+                continue;
+            }
+            break;
+        }
+        if rem.starts_with("<![CDATA[") {
+            if let Some(end) = rem.find("]]>") {
+                pos += end + 3;
+                continue;
+            }
+            break;
+        }
+        let Some(off) = rem.find("<a:t") else {
+            break;
+        };
         let tag_start = pos + off;
+        // Handle any earlier comment/CDATA appearing before `<a:t`.
+        if let Some(c_off) = rem[..off].find("<!--") {
+            pos += c_off;
+            continue;
+        }
+        if let Some(c_off) = rem[..off].find("<![CDATA[") {
+            pos += c_off;
+            continue;
+        }
         let after = &xml[tag_start + 4..];
-        // Only `<a:t>` / `<a:t ...attrs>` is a text run: the
-        // next char must end or space the tag name, otherwise
-        // this is `<a:tbl>`, `<a:tc>`, … and not a run at all.
         match after.chars().next() {
             Some('>') | Some('/') => {}
             Some(c) if c.is_whitespace() => {}
@@ -390,7 +411,6 @@ fn replace_run_nth(xml: &str, old: &str, new: &str, nth: usize) -> (String, bool
                 continue;
             }
         }
-        // A self-closed `<a:t/>` carries no text and is skipped.
         let Some(gt) = after.find('>') else { break };
         if after.as_bytes().get(gt.saturating_sub(1)) == Some(&b'/') {
             pos = tag_start + 4 + gt + 1;
@@ -399,19 +419,26 @@ fn replace_run_nth(xml: &str, old: &str, new: &str, nth: usize) -> (String, bool
         let inner_start = tag_start + 4 + gt + 1;
         let Some(close) = xml[inner_start..].find("</a:t>") else { break };
         let inner_end = inner_start + close;
-        if xml_unescape(&xml[inner_start..inner_end]) == old {
-            if seen == nth {
-                let mut out = String::with_capacity(xml.len() + new.len());
-                out.push_str(&xml[..inner_start]);
-                out.push_str(&xml_escape(new));
-                out.push_str(&xml[inner_end..]);
-                return (out, true);
+        let decoded = xml_unescape(&xml[inner_start..inner_end]);
+        // `collect_runs` uses `extract_texts`, which drops completely empty runs
+        // and `translate_package_chunked` translates runs with `!t.trim().is_empty()`.
+        if !decoded.is_empty() && !decoded.trim().is_empty() {
+            if let Some((expected, new_opt)) = expected_and_new.get(run_idx) {
+                if *expected == decoded {
+                    if let Some(new_text) = new_opt {
+                        out.push_str(&xml[cursor..inner_start]);
+                        out.push_str(&xml_escape(new_text));
+                        cursor = inner_end;
+                        applied += 1;
+                    }
+                    run_idx += 1;
+                }
             }
-            seen += 1;
         }
         pos = inner_end + 6;
     }
-    (xml.to_string(), false)
+    out.push_str(&xml[cursor..]);
+    (out, applied)
 }
 
 fn xml_escape(s: &str) -> String {
@@ -467,9 +494,11 @@ pub fn translate_package_chunked(
         on_progress,
     )?;
     let mut out = pkg.clone();
-    let mut idx = 0;
-    // group replacements per slide to apply sequentially
-    let mut by_slide: std::collections::BTreeMap<String, Vec<(String, String)>> =
+    let mut idx = 0usize;
+    let mut total_expected_changes = 0usize;
+    // Group ALL non-empty runs per slide in document order so unchanged runs keep
+    // later duplicate runs aligned and earlier replacements never collide.
+    let mut by_slide: std::collections::BTreeMap<String, Vec<(String, Option<String>)>> =
         Default::default();
     for (part, text) in &runs {
         if text.trim().is_empty() {
@@ -477,41 +506,30 @@ pub fn translate_package_chunked(
         }
         let new = translated[idx].clone();
         idx += 1;
-        if new != *text {
-            by_slide
-                .entry(part.clone())
-                .or_default()
-                .push((text.clone(), new));
+        let rep = if new != *text {
+            total_expected_changes += 1;
+            Some(new)
+        } else {
+            None
+        };
+        by_slide
+            .entry(part.clone())
+            .or_default()
+            .push((text.clone(), rep));
+    }
+    let mut applied_changes = 0usize;
+    for (part, expected_and_new) in &by_slide {
+        if !expected_and_new.iter().any(|(_, r)| r.is_some()) {
+            continue;
+        }
+        let xml = out.get_text(part)?;
+        let (next, applied) = replace_slide_runs(&xml, expected_and_new);
+        applied_changes += applied;
+        if applied > 0 {
+            out.parts.insert(part.clone(), next.into_bytes());
         }
     }
-    let mut failed = 0usize;
-    // Occurrence counters per (slide, source text): the runs
-    // were collected in deck order, so the k-th pair for a
-    // given text targets the k-th matching element.
-    let mut occurrence: std::collections::HashMap<(String, String), usize> =
-        Default::default();
-    for (part, pairs) in &by_slide {
-        let mut xml = out.get_text(part)?;
-        for (old, new) in pairs {
-            let key = (part.clone(), old.clone());
-            let nth = {
-                let e = occurrence.entry(key).or_default();
-                let v = *e;
-                *e += 1;
-                v
-            };
-            let (next, applied) = replace_run_nth(&xml, old, new, nth);
-            xml = next;
-            if !applied {
-                failed += 1;
-            }
-        }
-        out.parts.insert(part.clone(), xml.into_bytes());
-    }
-    // The returned count is runs actually translated: a run
-    // whose replacement could not be applied is not counted
-    // (and is visible on stderr) instead of being silently
-    // reported as translated (audit L6).
+    let failed = total_expected_changes.saturating_sub(applied_changes);
     if failed > 0 {
         eprintln!("translate: {failed} run replacement(s) could not be applied");
     }
@@ -599,5 +617,20 @@ mod tests {
             ]
         );
         assert_eq!(rep, GlossaryReport::default());
+    }
+
+    #[test]
+    fn duplicate_and_unchanged_runs_replace_in_exact_order() {
+        let xml = r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Hello</a:t></a:r><a:r><a:t>Hello</a:t></a:r><a:r><a:t>Target</a:t></a:r></a:p></p:txBody></p:sp></p:cSld></p:sld>"#;
+        let (out, applied) = replace_slide_runs(
+            xml,
+            &[
+                ("Hello".into(), None),
+                ("Hello".into(), Some("Target".into())),
+                ("Target".into(), Some("Final".into())),
+            ],
+        );
+        assert_eq!(applied, 2);
+        assert!(out.contains("<a:t>Hello</a:t></a:r><a:r><a:t>Target</a:t></a:r><a:r><a:t>Final</a:t>"));
     }
 }

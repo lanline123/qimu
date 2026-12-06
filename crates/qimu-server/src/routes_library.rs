@@ -1203,6 +1203,9 @@ pub(crate) async fn version_fragment(
     Path(id): Path<String>,
 ) -> Api<Value> {
     let auth_res = auth(&st, &headers);
+    if auth_res.is_err() && !has_guest_session(&st, &headers) {
+        return Err(auth_res.unwrap_err());
+    }
     let (ver, group_id, unit_id) = {
         let store = st.store.lock().unwrap();
         let ver = store.get_version(&id).map_err(|_| not_found())?;
@@ -1239,6 +1242,9 @@ pub(crate) async fn version_thumb(
     Path((id, page)): Path<(String, usize)>,
 ) -> Api<Value> {
     let auth_res = auth(&st, &headers);
+    if auth_res.is_err() && !has_guest_session(&st, &headers) {
+        return Err(auth_res.unwrap_err());
+    }
     let (root, ver) = {
         let (ver, group_id, unit_id, page_entity) = {
             let store = st.store.lock().unwrap();
@@ -1274,6 +1280,9 @@ pub(crate) async fn version_thumb(
         let store = st.store.lock().unwrap();
         (store.root().to_path_buf(), ver)
     };
+    if page >= ver.page_count.max(0) as usize {
+        return Err(not_found());
+    }
     // Thumbnail cache key (line ⑤, matching the client's
     // local_render): the PAGE ENTITY id, not the version id — one
     // render per page per library, shared by every version that

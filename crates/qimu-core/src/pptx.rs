@@ -1612,6 +1612,50 @@ fn xml_unescape_text(s: &str) -> String {
 /// The text runs (`<a:t>` contents, XML-unescaped, in document order)
 /// of one slide of the package. `slide_idx` is 0-based deck order.
 /// This is the read side of the page-level visual editor: the client
+fn next_text_run_span(xml: &str) -> Option<(usize, usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(pos) = xml[offset..].find("<a:t") {
+        let start = offset + pos;
+        let after = &xml[start + 4..];
+        let next_ch = after.chars().next();
+        if !matches!(next_ch, Some('>') | Some('/')) && !next_ch.is_some_and(char::is_whitespace) {
+            offset = start + 4;
+            continue;
+        }
+        let gt = after.find('>')?;
+        if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
+            offset = start + 4 + gt + 1;
+            continue;
+        }
+        let open_end = start + 4 + gt + 1;
+        let close_rel = xml[open_end..].find("</a:t>")?;
+        return Some((open_end, open_end + close_rel, open_end + close_rel + 6));
+    }
+    None
+}
+
+fn balanced_element_span(xml: &str, tag: &str) -> Option<(usize, usize)> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut offset = 0usize;
+    while let Some(pos) = xml[offset..].find(&open_prefix) {
+        let start = offset + pos;
+        let after = &xml[start + open_prefix.len()..];
+        let next_ch = after.chars().next();
+        if !matches!(next_ch, Some('>') | Some('/')) && !next_ch.is_some_and(char::is_whitespace) {
+            offset = start + open_prefix.len();
+            continue;
+        }
+        let (_, _, tag_end, _, sc) = next_tag(xml, start)?;
+        if sc {
+            return Some((start, tag_end));
+        }
+        let close_rel = xml[tag_end..].find(&close_tag)?;
+        return Some((start, tag_end + close_rel + close_tag.len()));
+    }
+    None
+}
+
 /// shows one editable field per run.
 pub fn slide_text_runs(pkg: &Package, slide_idx: usize) -> PptxResult<Vec<String>> {
     let refs = slides(pkg)?;
@@ -1621,15 +1665,9 @@ pub fn slide_text_runs(pkg: &Package, slide_idx: usize) -> PptxResult<Vec<String
     let xml = pkg.get_text(&sref.part)?;
     let mut out = Vec::new();
     let mut rest = xml.as_str();
-    while let Some(s) = rest.find("<a:t>") {
-        let after = &rest[s + 5..];
-        match after.find("</a:t>") {
-            Some(e) => {
-                out.push(xml_unescape_text(&after[..e]));
-                rest = &after[e + 6..];
-            }
-            None => break,
-        }
+    while let Some((inner_start, inner_end, next_pos)) = next_text_run_span(rest) {
+        out.push(xml_unescape_text(&rest[inner_start..inner_end]));
+        rest = &rest[next_pos..];
     }
     Ok(out)
 }
@@ -1637,9 +1675,8 @@ pub fn slide_text_runs(pkg: &Package, slide_idx: usize) -> PptxResult<Vec<String
 /// Replace the contents of individual text runs of one slide, in
 /// place. `edits` are (run_index, new_text); run indices follow
 /// `slide_text_runs`. New text is XML-escaped on write. Returns the
-/// number of runs actually replaced. Runs are plain `<a:t>` elements
-/// (the same authoring assumption `personalize` makes: a placeholder
-/// or editable string sits inside a single run).
+/// number of runs actually replaced. Runs are `<a:t>` elements
+/// (including attributes such as `xml:space="preserve"`).
 pub fn replace_slide_text_runs(
     pkg: &mut Package,
     slide_idx: usize,
@@ -1654,57 +1691,35 @@ pub fn replace_slide_text_runs(
         .ok_or_else(|| format!("slide index {slide_idx} out of range"))?;
     let part = sref.part.clone();
     let xml = pkg.get_text(&part)?;
-    // Split the slide XML at every <a:t>...</a:t> run, keeping the
-    // separators, so replacements can be spliced by run index.
-    let mut segments: Vec<String> = Vec::new(); // even: literal, odd: run content
-    let mut rest = xml.as_str();
-    loop {
-        match rest.find("<a:t>") {
-            Some(s) => {
-                let after = &rest[s + 5..];
-                match after.find("</a:t>") {
-                    Some(e) => {
-                        segments.push(format!("{}<a:t>", &rest[..s]));
-                        segments.push(after[..e].to_string());
-                        rest = &after[e + 6..];
-                    }
-                    None => {
-                        segments.push(rest.to_string());
-                        rest = "";
-                        break;
-                    }
-                }
-            }
-            None => {
-                segments.push(rest.to_string());
-                break;
-            }
-        }
-        if rest.is_empty() {
-            break;
-        }
+    let mut spans = Vec::new();
+    let mut pos = 0usize;
+    while let Some((inner_start, inner_end, next_pos)) = next_text_run_span(&xml[pos..]) {
+        spans.push((pos + inner_start, pos + inner_end));
+        pos += next_pos;
     }
-    let run_count = segments.len() / 2;
-    let mut applied = 0usize;
-    let mut new_segments = segments.clone();
+    let mut replacements: std::collections::BTreeMap<usize, String> = Default::default();
     for (run, text) in edits {
-        if *run < run_count {
-            new_segments[run * 2 + 1] = xml_escape_text(text);
-            applied += 1;
+        if *run < spans.len() {
+            replacements.insert(*run, xml_escape_text(text));
         }
     }
-    if applied == 0 {
+    if replacements.is_empty() {
         return Ok(0);
     }
     let mut out = String::with_capacity(xml.len());
-    for (idx, seg) in new_segments.iter().enumerate() {
-        out.push_str(seg);
-        if idx % 2 == 1 {
-            out.push_str("</a:t>");
+    let mut cursor = 0usize;
+    for (idx, (s, e)) in spans.iter().enumerate() {
+        out.push_str(&xml[cursor..*s]);
+        if let Some(new_val) = replacements.get(&idx) {
+            out.push_str(new_val);
+        } else {
+            out.push_str(&xml[*s..*e]);
         }
+        cursor = *e;
     }
+    out.push_str(&xml[cursor..]);
     pkg.parts.insert(part, out.into_bytes());
-    Ok(applied)
+    Ok(replacements.len())
 }
 
 // ---------- slide element model (visual page editor v2) ----------
@@ -2197,7 +2212,10 @@ fn set_tag_attr(xml: &str, tag_start: usize, name: &str, value: &str) -> String 
 
 /// Paragraph spans (absolute, within the element block).
 fn para_spans(block: &str) -> Vec<(usize, usize)> {
-    let Some(ts) = block.find("<p:txBody>") else {
+    let Some(ts) = block.find("<p:txBody").filter(|&i| {
+        let ch = block[i + 9..].chars().next();
+        ch == Some('>') || ch.is_some_and(char::is_whitespace)
+    }) else {
         return Vec::new();
     };
     let tbody = &block[ts..];
@@ -2240,8 +2258,8 @@ fn para_ppr(pblock: &str) -> String {
 /// The first run's `<a:rPr...>` tag text within a block (style
 /// template for cloned runs/paragraphs).
 fn first_rpr(block: &str) -> String {
-    find_tag_text(block, "<a:rPr")
-        .map(str::to_string)
+    balanced_element_span(block, "a:rPr")
+        .map(|(s, e)| block[s..e].to_string())
         .unwrap_or_else(|| "<a:rPr lang=\"zh-CN\" dirty=\"0\"/>".to_string())
 }
 
@@ -2299,8 +2317,8 @@ fn op_set_text(block: &str, para: usize, run: usize, text: &str) -> Option<Strin
     let r = *run_spans(block, p).get(run)?;
     let rb = &block[r.0..r.1];
     let esc = xml_escape_text(text);
-    let new_rb = if let (Some(a), Some(b)) = (rb.find("<a:t>"), rb.find("</a:t>")) {
-        format!("{}{}{}", &rb[..a + 5], esc, &rb[b..])
+    let new_rb = if let Some((inner_start, inner_end, _)) = next_text_run_span(rb) {
+        format!("{}{}{}", &rb[..inner_start], esc, &rb[inner_end..])
     } else if rb.contains("<a:t/>") {
         rb.replace("<a:t/>", &format!("<a:t>{esc}</a:t>"))
     } else {
@@ -2411,11 +2429,30 @@ fn op_move_resize(
         let xfrm = format!(
             "<a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm>"
         );
-        let anchor = ["<p:spPr>", "<p:spPr ", "<p:grpSpPr>"]
+        if let Some(xs) = out.find("<a:xfrm") {
+            let (_, _, xe, _, xsc) = next_tag(&out, xs)?;
+            if xsc {
+                return Some(format!("{}{}{}", &out[..xs], xfrm, &out[xe..]));
+            }
+            if let Some(xc) = out[xe..].find("</a:xfrm>") {
+                let xend = xe + xc + "</a:xfrm>".len();
+                return Some(format!("{}{}{}", &out[..xs], xfrm, &out[xend..]));
+            }
+        }
+        let anchor = ["<p:spPr>", "<p:spPr ", "<p:spPr/>", "<p:grpSpPr>", "<p:grpSpPr ", "<p:grpSpPr/>"]
             .iter()
-            .filter_map(|a| out.find(a).map(|i| (a, i)))
-            .next()?;
-        let tag_end = out[anchor.1..].find('>')? + anchor.1 + 1;
+            .filter_map(|a| out.find(a))
+            .min()?;
+        let (_, _, tag_end, _, sc) = next_tag(&out, anchor)?;
+        if sc {
+            let open_tag = out[anchor..tag_end].trim_end_matches("/>");
+            let tag_name = open_tag[1..].split_whitespace().next()?;
+            return Some(format!(
+                "{}{open_tag}>{xfrm}</{tag_name}>{}",
+                &out[..anchor],
+                &out[tag_end..]
+            ));
+        }
         out = format!("{}{}{}", &out[..tag_end], xfrm, &out[tag_end..]);
         return Some(out);
     }
@@ -2461,15 +2498,19 @@ fn ensure_content_type(pkg: &mut Package, ext: &str) {
     let Ok(ct) = pkg.get_text(CONTENT_TYPES) else {
         return;
     };
-    if ct.contains(&format!("Extension=\"{ext}\"")) {
+    let ext_lower = ext.to_ascii_lowercase();
+    if ct
+        .to_ascii_lowercase()
+        .contains(&format!("extension=\"{ext_lower}\""))
+    {
         return;
     }
     let Some(pos) = ct.find("</Types>") else {
         return;
     };
     let add = format!(
-        "<Default Extension=\"{ext}\" ContentType=\"{}\"/>",
-        content_type_for(ext)
+        "<Default Extension=\"{ext_lower}\" ContentType=\"{}\"/>",
+        content_type_for(&ext_lower)
     );
     let out = format!("{}{}{}", &ct[..pos], add, &ct[pos..]);
     pkg.parts
@@ -2501,12 +2542,13 @@ pub fn apply_slide_ops(pkg: &mut Package, slide_idx: usize, ops: &[SlideOp]) -> 
     if ops.is_empty() {
         return Ok(0);
     }
-    let refs = slides(pkg)?;
+    let mut staged = pkg.clone();
+    let refs = slides(&staged)?;
     let sref = refs
         .get(slide_idx)
         .ok_or_else(|| format!("slide index {slide_idx} out of range"))?;
     let part = sref.part.clone();
-    let mut xml = pkg.get_text(&part)?;
+    let mut xml = staged.get_text(&part)?;
     let mut applied = 0usize;
     for command in ops {
         let (parents, op) = match command {
@@ -2523,7 +2565,7 @@ pub fn apply_slide_ops(pkg: &mut Package, slide_idx: usize, ops: &[SlideOp]) -> 
                 if !parents.is_empty() {
                     return Err("新增元素只能放在页面根层".into());
                 }
-                Some(add_element(pkg, &part, &xml, el)?)
+                Some(add_element(&mut staged, &part, &xml, el)?)
             }
             SlideOp::ResetStyle { el, para, run } => {
                 edit_element(*el, &|block| reset_run_style(block, *para, *run))
@@ -2539,7 +2581,7 @@ pub fn apply_slide_ops(pkg: &mut Package, slide_idx: usize, ops: &[SlideOp]) -> 
             }
             SlideOp::ReplacePic { el, bytes, ext } => {
                 if let Some((a, b)) = span(*el) {
-                    op_replace_pic(pkg, &part, &xml[a..b], bytes, ext)?
+                    op_replace_pic(&mut staged, &part, &xml[a..b], bytes, ext)?
                         .map(|block| splice(&xml, (a, b), &block))
                 } else {
                     None
@@ -2597,7 +2639,8 @@ pub fn apply_slide_ops(pkg: &mut Package, slide_idx: usize, ops: &[SlideOp]) -> 
         }
     }
     if applied > 0 {
-        pkg.parts.insert(part, xml.into_bytes());
+        staged.parts.insert(part, xml.into_bytes());
+        *pkg = staged;
     }
     Ok(applied)
 }

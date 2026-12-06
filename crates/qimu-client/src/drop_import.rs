@@ -333,7 +333,7 @@ impl App {
         if let Some(module_id) = job.module_id {
             self.import_module_ppt_path(job.path, module_id);
         } else if let Some((group_id, folder_id)) = job.new_module {
-            self.import_module_ppt_new_path(job.path, group_id, folder_id);
+            self.import_module_ppt_new_path(job.path, group_id, folder_id, job.per_page);
         } else {
             self.import_ppt_path_scoped(
                 job.path,
@@ -478,7 +478,7 @@ impl App {
         self.drop_import_queue.extend(it);
         let mut parts: Vec<String> = Vec::new();
         if total > 0 {
-            parts.push(format!("开始拖放导入：{total} 份 PPT，每份将按其章节计划新建模块"));
+            parts.push(format!("开始拖放导入：{total} 份 PPT，每页将新建为独立模块"));
         }
         if created_folders > 0 {
             parts.push(format!("新建 {created_folders} 个文件夹"));

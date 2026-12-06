@@ -200,19 +200,23 @@ pub fn read_deck_id(deck: &[u8]) -> Option<String> {
     let core = pkg.get_text(CORE_PART).ok()?;
     // Editors may normalize the token (LibreOffice turns "qimu:deck_x"
     // into "qimu deck_x" — the colon becomes a keyword separator), so
-    // accept any light separator run before the deck_ id.
-    let pos = core.find("qimu")?;
-    let rest = &core[pos + "qimu".len()..];
-    let rest = rest.trim_start_matches(|c| c == ':' || c == ' ' || c == ';' || c == ',');
-    let id: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    if id.starts_with("deck_") {
-        Some(id)
-    } else {
-        None
+    // accept any light separator run before the deck_ id. Scan every
+    // "qimu" occurrence in case `<dc:creator>qimu</dc:creator>` sits
+    // before `<cp:keywords>`.
+    let mut search = core.as_str();
+    while let Some(pos) = search.find("qimu") {
+        let rest = &search[pos + "qimu".len()..];
+        let trimmed = rest.trim_start_matches(|c| c == ':' || c == ' ' || c == ';' || c == ',');
+        let id: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if id.starts_with("deck_") {
+            return Some(id);
+        }
+        search = rest;
     }
+    None
 }
 
 fn remove_property(xml: &str, name: &str) -> String {

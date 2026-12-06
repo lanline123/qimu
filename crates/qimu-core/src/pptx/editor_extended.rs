@@ -282,10 +282,14 @@ pub(super) fn add_picture_relationship(
     bytes: &[u8],
     ext: &str,
 ) -> PptxResult<String> {
-    if !matches!(ext, "png" | "jpg" | "gif" | "bmp") {
+    let ext_norm = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    if !matches!(
+        ext_norm.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "svg" | "tif" | "tiff"
+    ) {
         return Err("未支持的图片格式".into());
     }
-    let media = format!("ppt/media/qimu_{:x}.{ext}", Sha256::digest(bytes));
+    let media = format!("ppt/media/qimu_{:x}.{ext_norm}", Sha256::digest(bytes));
     let rel_part = rels_part_name(part);
     let mut rels: Vec<_> = parse_rels(&pkg.get_text(&rel_part).unwrap_or_default())
         .into_iter()
@@ -303,7 +307,7 @@ pub(super) fn add_picture_relationship(
     ));
     pkg.parts.insert(rel_part, rels_xml(&rels).into_bytes());
     pkg.parts.entry(media).or_insert_with(|| bytes.to_vec());
-    ensure_content_type(pkg, ext);
+    ensure_content_type(pkg, &ext_norm);
     Ok(rid)
 }
 

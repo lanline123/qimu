@@ -596,7 +596,7 @@ pub(crate) fn mig_total_chunks(rt: &MigRt) -> u64 {
             .iter()
             .find(|b| b.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str()))
         {
-            total += b.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0);
+            total = total.saturating_add(b.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0));
         }
     }
     total
@@ -853,7 +853,7 @@ pub(crate) async fn mig_want(
         else {
             return Err(bad(format!("缺失清单含未知内容：{hash}")));
         };
-        total += b.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        total = total.saturating_add(b.get("size").and_then(|v| v.as_u64()).unwrap_or(0));
     }
     rt.want = Some(req.hashes);
     rt.want_total_bytes = total;
@@ -1098,12 +1098,20 @@ pub(crate) async fn post_admin_backup(State(st): State<St>, headers: HeaderMap) 
     }
     let ts = qimu_core::auth::now_ms();
     let dest = st.data_dir.join("backups").join(format!("backup-{ts}"));
-    let store = st.store.lock().unwrap();
-    let files = store.backup_to(&dest).map_err(bad)?;
     let path_str = dest.display().to_string();
-    let _ = store.set_setting("last_backup_ms", &ts.to_string());
-    let _ = store.set_setting("last_backup_path", &path_str);
-    let _ = store.set_setting("last_backup_files", &files.to_string());
+    let st_blk = st.clone();
+    let dest_blk = dest;
+    let path_blk = path_str.clone();
+    let files = tokio::task::spawn_blocking(move || -> Result<usize, (StatusCode, Json<Value>)> {
+        let store = st_blk.store.lock().unwrap();
+        let files = store.backup_to(&dest_blk).map_err(bad)?;
+        let _ = store.set_setting("last_backup_ms", &ts.to_string());
+        let _ = store.set_setting("last_backup_path", &path_blk);
+        let _ = store.set_setting("last_backup_files", &files.to_string());
+        Ok(files)
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))??;
     Ok(Json(json!({
         "ok": true,
         "host_name": machine_name(),

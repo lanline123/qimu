@@ -742,7 +742,7 @@ impl Store {
             return Ok(true);
         }
         if product.origin == "admin" {
-            return Ok(true);
+            return Ok(product.status != "off");
         }
         self.share_reaches_user(user, "product", &product.id)
     }

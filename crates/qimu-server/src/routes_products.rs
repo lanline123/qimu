@@ -45,8 +45,16 @@ pub(crate) fn own_product(
 pub(crate) async fn list_products_h(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
+    let (_subscribed, effective) = enterprise_effective(&store);
+    let dispatched_on = effective
+        .get("products")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut out = Vec::new();
     for p in store.list_products().map_err(bad)? {
+        if p.origin == "admin" && !dispatched_on && user.role != "super" {
+            continue;
+        }
         if store.product_access(&user, &p).map_err(bad)? {
             out.push(product_json(&store, &p, false).map_err(bad)?);
         }
@@ -96,6 +104,16 @@ pub(crate) async fn get_product_h(
         Ok(p) => p,
         Err(_) => return Err(not_found()),
     };
+    if p.origin == "admin" && user.role != "super" {
+        let (_subscribed, effective) = enterprise_effective(&store);
+        let dispatched_on = effective
+            .get("products")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !dispatched_on {
+            return Err(not_found());
+        }
+    }
     if !store.product_access(&user, &p).map_err(bad)? {
         return Err(not_found());
     }
@@ -118,6 +136,16 @@ fn product_material_for_access(
         Ok(p) => p,
         Err(_) => return Err(not_found()),
     };
+    if p.origin == "admin" && user.role != "super" {
+        let (_subscribed, effective) = enterprise_effective(&store);
+        let dispatched_on = effective
+            .get("products")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !dispatched_on {
+            return Err(not_found());
+        }
+    }
     if !store.product_access(user, &p).map_err(bad)? {
         return Err(not_found());
     }
@@ -230,12 +258,17 @@ pub(crate) async fn patch_product_h(
     let folder = match &req.folder_id {
         None => None,
         Some(Value::Null) => Some(None),
-        Some(v) => Some(v.as_str()),
+        Some(Value::String(s)) => Some(Some(s.as_str())),
+        Some(_) => return Err(bad("folder_id 必须为字符串或 null")),
     };
+    let name = req.name.as_deref().map(str::trim);
+    if matches!(name, Some("")) {
+        return Err(bad("产品名称不能为空"));
+    }
     let p = store
         .update_product(
             &id,
-            req.name.as_deref().map(str::trim),
+            name,
             req.intro.as_deref(),
             req.cover_ref.as_deref(),
             folder,
@@ -511,12 +544,17 @@ pub(crate) async fn patch_admin_product_h(
     let folder = match &req.folder_id {
         None => None,
         Some(Value::Null) => Some(None),
-        Some(v) => Some(v.as_str()),
+        Some(Value::String(s)) => Some(Some(s.as_str())),
+        Some(_) => return Err(bad("folder_id 必须为字符串或 null")),
     };
+    let name = req.name.as_deref().map(str::trim);
+    if matches!(name, Some("")) {
+        return Err(bad("产品名称不能为空"));
+    }
     let p = store
         .update_product(
             &id,
-            req.name.as_deref().map(str::trim),
+            name,
             req.intro.as_deref(),
             req.cover_ref.as_deref(),
             folder,

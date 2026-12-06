@@ -62,19 +62,35 @@ fn is_slide_part(name: &str) -> bool {
     name.starts_with("ppt/slides/") && name.ends_with(".xml")
 }
 
+fn next_text_run(xml: &str) -> Option<(usize, usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(pos) = xml[offset..].find("<a:t") {
+        let start = offset + pos;
+        let after = &xml[start + 4..];
+        let next_ch = after.chars().next();
+        if !matches!(next_ch, Some('>') | Some('/')) && !next_ch.is_some_and(char::is_whitespace) {
+            offset = start + 4;
+            continue;
+        }
+        let gt = after.find('>')?;
+        if gt > 0 && after.as_bytes()[gt - 1] == b'/' {
+            offset = start + 4 + gt + 1;
+            continue;
+        }
+        let open_end = start + 4 + gt + 1;
+        let close_rel = xml[open_end..].find("</a:t>")?;
+        return Some((open_end, open_end + close_rel, open_end + close_rel + 6));
+    }
+    None
+}
+
 /// Text contents of every `<a:t>` run, in document order.
 fn text_runs(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
-    while let Some(s) = rest.find("<a:t>") {
-        let after = &rest[s + 5..];
-        match after.find("</a:t>") {
-            Some(e) => {
-                out.push(after[..e].to_string());
-                rest = &after[e + 6..];
-            }
-            None => break,
-        }
+    while let Some((inner_start, inner_end, next_pos)) = next_text_run(rest) {
+        out.push(rest[inner_start..inner_end].to_string());
+        rest = &rest[next_pos..];
     }
     out
 }
@@ -103,17 +119,12 @@ pub fn substitute(
         let xml = String::from_utf8_lossy(&bytes).to_string();
         let mut out = String::with_capacity(xml.len());
         let mut rest = xml.as_str();
-        while let Some(s) = rest.find("<a:t>") {
-            let after = &rest[s + 5..];
-            match after.find("</a:t>") {
-                Some(e) => {
-                    out.push_str(&rest[..s + 5]);
-                    let run = &after[..e];
-                    out.push_str(&replace_in_run(run, values, scrub, &mut missing));
-                    rest = &after[e..];
-                }
-                None => break,
-            }
+        while let Some((inner_start, inner_end, next_pos)) = next_text_run(rest) {
+            out.push_str(&rest[..inner_start]);
+            let run = &rest[inner_start..inner_end];
+            out.push_str(&replace_in_run(run, values, scrub, &mut missing));
+            out.push_str("</a:t>");
+            rest = &rest[next_pos..];
         }
         out.push_str(rest);
         if out != xml {
@@ -206,5 +217,30 @@ mod tests {
         assert!(missing2.is_empty());
         let xml = String::from_utf8_lossy(&pkg.parts[&first]).to_string();
         assert!(!xml.contains("{{phone}}"), "scrubbed token removed");
+    }
+
+    #[test]
+    fn substitute_handles_xml_space_preserve_attribute() {
+        let Some(mut pkg) = redwood() else {
+            return;
+        };
+        let first = slides(&pkg).expect("slides")[0].part.clone();
+        let xml = String::from_utf8_lossy(&pkg.parts[&first]).to_string();
+        let pos = xml.find("<a:t>").unwrap();
+        let end = xml[pos..].find("</a:t>").unwrap() + pos + 6;
+        let doctored = format!(
+            "{}<a:t xml:space=\"preserve\"> {{{{name}}}} </a:t>{}",
+            &xml[..pos],
+            &xml[end..]
+        );
+        pkg.parts.insert(first.clone(), doctored.into_bytes());
+
+        assert!(find_tokens(&pkg).contains(&"name".to_string()));
+        let mut values = BTreeMap::new();
+        values.insert("name".to_string(), "李四".to_string());
+        let missing = substitute(&mut pkg, &values, &[]);
+        assert!(missing.is_empty());
+        let out = String::from_utf8_lossy(&pkg.parts[&first]).to_string();
+        assert!(out.contains("<a:t xml:space=\"preserve\"> 李四 </a:t>"));
     }
 }

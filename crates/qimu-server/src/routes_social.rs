@@ -1338,6 +1338,16 @@ pub(crate) async fn create_share(
                 Ok(p) => p,
                 Err(_) => return Err(not_found()),
             };
+            if p.origin == "admin" && user.role != "super" {
+                let (_subscribed, effective) = enterprise_effective(&store);
+                let dispatched_on = effective
+                    .get("products")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !dispatched_on {
+                    return Err(forbidden());
+                }
+            }
             if !store.product_access(&user, &p).map_err(bad)? {
                 return Err(forbidden());
             }
@@ -1624,6 +1634,7 @@ pub(crate) async fn resolve_share(
             .get_module_index(item_id)
             .map_err(bad)?
             .is_some(),
+        Some("product") => store.get_product(item_id).is_ok(),
         _ => store.get_showroom(item_id).map_err(bad)?.is_some(),
     };
     if !exists {
@@ -1943,6 +1954,9 @@ pub(crate) async fn export_showroom(
 ) -> Api<Value> {
     let auth_res = auth(&st, &headers);
     let guest = has_guest_session(&st, &headers);
+    if auth_res.is_err() && !guest {
+        return Err(auth_res.unwrap_err());
+    }
     let (entries, source, exporter, kind) = {
         let store = st.store.lock().unwrap();
         let item = store
@@ -1973,14 +1987,23 @@ pub(crate) async fn export_showroom(
         };
         (entries, source, exporter, kind)
     };
-    let (deck, manifest, page_count) = build_export_canon(
-        &st,
-        exporter.as_ref(),
-        &entries,
-        Some(source),
-        kind,
-        req.include_notes.unwrap_or(false),
-    )?;
+    let st_blk = st.clone();
+    let exporter_blk = exporter.clone();
+    let entries_blk = entries.clone();
+    let kind_blk = kind.to_string();
+    let include_notes = req.include_notes.unwrap_or(false);
+    let (deck, manifest, page_count) = tokio::task::spawn_blocking(move || {
+        build_export_canon(
+            &st_blk,
+            exporter_blk.as_ref(),
+            &entries_blk,
+            Some(source),
+            &kind_blk,
+            include_notes,
+        )
+    })
+    .await
+    .map_err(|e| bad(e.to_string()))??;
     Ok(Json(json!({
         "page_count": page_count,
         "manifest": manifest,
@@ -2045,6 +2068,9 @@ pub(crate) async fn export_showroom_pdf(
     };
     let auth_res = auth(&st, &headers);
     let guest = has_guest_session(&st, &headers);
+    if auth_res.is_err() && !guest {
+        return Err(auth_res.unwrap_err());
+    }
     let (entries, source, exporter, kind) = {
         let store = st.store.lock().unwrap();
         let item = store
@@ -2078,26 +2104,33 @@ pub(crate) async fn export_showroom_pdf(
     // The notes form is pointless without the speaker scripts written
     // back into the deck's notes pages, so it implies include_notes.
     let include_notes = req.include_notes.unwrap_or(form == "notes");
-    let (deck, _manifest, page_count) = build_export_canon(
-        &st,
-        exporter.as_ref(),
-        &entries,
-        Some(source),
-        kind,
-        include_notes,
-    )?;
-    if let Some(p) = req.page {
-        if (p as i64) >= page_count {
-            return Err(bad("页码超出演示稿页数"));
-        }
-    }
-    // The in-process export is CPU-heavy: keep it off the async
-    // runtime's threads (the subprocess era paid an exec instead).
+    let st_blk = st.clone();
+    let exporter_blk = exporter.clone();
+    let entries_blk = entries.clone();
+    let kind_blk = kind.to_string();
     let pdf_form = form.clone();
-    let pdf = tokio::task::spawn_blocking(move || deck_to_pdf(&deck, &pdf_form, req.page))
-        .await
-        .map_err(|e| bad(e.to_string()))?
-        .map_err(bad)?;
+    let page_opt = req.page;
+    let (pdf, page_count) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u8>, i64), (StatusCode, Json<Value>)> {
+            let (deck, _manifest, page_count) = build_export_canon(
+                &st_blk,
+                exporter_blk.as_ref(),
+                &entries_blk,
+                Some(source),
+                &kind_blk,
+                include_notes,
+            )?;
+            if let Some(p) = page_opt {
+                if (p as i64) >= page_count {
+                    return Err(bad("页码超出演示稿页数"));
+                }
+            }
+            let pdf = deck_to_pdf(&deck, &pdf_form, page_opt).map_err(bad)?;
+            Ok((pdf, page_count))
+        },
+    )
+    .await
+    .map_err(|e| bad(e.to_string()))??;
     Ok(Json(json!({
         "page_count": if req.page.is_some() { 1 } else { page_count },
         "form": form,

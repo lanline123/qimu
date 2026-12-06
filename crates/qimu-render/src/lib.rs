@@ -145,6 +145,9 @@ pub fn render_edit_preview(pptx_bytes: &[u8], page: usize) -> Result<Vec<u8>, St
         return Err("预览页超出范围".into());
     }
     let (png, _, _) = deckcraft_engine::cmd::file::render_png_with(&doc, page, 1.0, true, false);
+    if !valid_png(&png) {
+        return Err("DeckCraft 渲染产出无效图像".into());
+    }
     Ok(png)
 }
 
@@ -318,7 +321,7 @@ pub fn render_deck_page(deck: &[u8], index: usize) -> Option<Vec<u8>> {
         return None;
     }
     let (png, _, _) = deckcraft_engine::cmd::file::render_png_with(&doc, index, 0.75, false, false);
-    Some(png)
+    valid_png(&png).then_some(png)
 }
 
 /// Render one thumbnail page from a fragment byte string into

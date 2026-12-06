@@ -912,6 +912,7 @@ impl Store {
     pub fn dept_chain_up(&self, dept_id: &str) -> SResult<Vec<String>> {
         let depts = self.list_departments()?;
         let mut chain = vec![dept_id.to_string()];
+        let mut visited: HashSet<String> = HashSet::from([dept_id.to_string()]);
         let mut cur = dept_id.to_string();
         loop {
             match depts
@@ -919,11 +920,11 @@ impl Store {
                 .find(|d| d.id == cur)
                 .and_then(|d| d.parent_id.clone())
             {
-                Some(p) => {
+                Some(p) if visited.insert(p.clone()) => {
                     chain.push(p.clone());
                     cur = p;
                 }
-                None => break,
+                _ => break,
             }
         }
         Ok(chain)

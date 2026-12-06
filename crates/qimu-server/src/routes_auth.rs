@@ -96,6 +96,9 @@ pub(crate) async fn guest_auth(State(st): State<St>, headers: HeaderMap) -> Api<
         let now = qimu_core::auth::now_ms();
         let ip = peer_ip_str(&headers).unwrap_or_default();
         let mut guard = st.guest_guard.lock().unwrap();
+        if guard.len() > 4096 {
+            guard.retain(|_, (_, first_ms)| now - *first_ms <= 3600 * 1000);
+        }
         let entry = guard.entry(ip).or_insert((0, now));
         if now - entry.1 > 3600 * 1000 {
             *entry = (0, now);
@@ -654,6 +657,19 @@ pub(crate) async fn put_languages(
     Json(req): Json<LanguagesReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
+    let mut languages: Vec<String> = Vec::with_capacity(req.languages.len());
+    for raw_name in &req.languages {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(bad("语言名称不能为空"));
+        }
+        if !languages.iter().any(|existing| existing == name) {
+            languages.push(name.to_string());
+        }
+    }
+    if languages.is_empty() {
+        return Err(bad("请至少保留一种内容语言"));
+    }
     let store = st.store.lock().unwrap();
     if user.role != "super" {
         // Language module D1 (user ruling 2026-12-01): adding a
@@ -665,12 +681,12 @@ pub(crate) async fn put_languages(
         let old: Vec<String> = raw
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_else(|| vec!["中文".into(), "英语".into(), "日语".into()]);
-        if !old.iter().all(|name| req.languages.contains(name)) {
+        if !old.iter().all(|name| languages.contains(name)) {
             return Err(forbidden());
         }
     }
     store
-        .set_setting("languages", &json!(req.languages).to_string())
+        .set_setting("languages", &json!(languages).to_string())
         .map_err(bad)?;
     // Base-language table (user ruling 2026-12-05 01:37):
     // a language that just entered the content list is

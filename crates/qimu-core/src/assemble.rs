@@ -126,10 +126,12 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
         .max()
         .unwrap_or(0)
         + 1;
-    let mut fresh_rid = || {
+    let mut fresh_rid = || -> Result<String, String> {
         let id = format!("rId{next_rid}");
-        next_rid += 1;
-        id
+        next_rid = next_rid
+            .checked_add(1)
+            .ok_or_else(|| "关系编号溢出，无法继续组装".to_string())?;
+        Ok(id)
     };
 
     let mut new_pres_rel_items: Vec<(String, String, String, bool)> = Vec::new();
@@ -177,13 +179,19 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
         // silently replace a base page with the fragment's.
         // Fall back to a distinct prefix for the whole fragment
         // (the rename map, rels and content types all follow).
-        if frag
+        let mut salt = 1u32;
+        while frag
             .parts
             .keys()
             .filter(|name| !is_shared(name))
             .any(|name| out.parts.contains_key(&renamed(name, &prefix)))
         {
-            prefix = format!("q{i}x_");
+            prefix = if salt == 1 {
+                format!("q{i}x_")
+            } else {
+                format!("q{i}x{salt}_")
+            };
+            salt += 1;
         }
         // rename map for this fragment
         let mut map: BTreeMap<String, String> = BTreeMap::new();
@@ -273,7 +281,7 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
                 if let Some(rel) = rel_by_id.get(rid) {
                     let abs = resolve_target(PRESENTATION, &rel.target);
                     if let Some(new_master) = map.get(&abs) {
-                        let new_rid = fresh_rid();
+                        let new_rid = fresh_rid()?;
                         let mut item = El::new("p:sldMasterId");
                         item.set_attr("id", master_id.to_string());
                         item.set_attr("r:id", &new_rid);
@@ -292,7 +300,7 @@ pub fn assemble(fragments: &[Package]) -> Result<Package, String> {
         // slides of this fragment
         for s in slides(frag)? {
             if let Some(new_part) = map.get(&s.part) {
-                let new_rid = fresh_rid();
+                let new_rid = fresh_rid()?;
                 new_pres_rel_items.push((
                     new_rid.clone(),
                     SLIDE_TYPE.to_string(),

@@ -614,6 +614,15 @@ impl PowerPointBridge for WindowsBridge {
         let slides = get_obj(&pres, "Slides")?;
         let before = get_i32(&slides, "Count")? as usize;
 
+        for rep in replacements {
+            if rep.start == 0 || rep.start > before + 1 {
+                return Err(format!(
+                    "替换起始页码 {} 超出当前文稿范围（共 {before} 页）",
+                    rep.start
+                ));
+            }
+        }
+
         // Descending order: replacements below never shift the positions of
         // the ones still to be applied above them.
         let mut ordered: Vec<&SlideReplacement> = replacements.iter().collect();
