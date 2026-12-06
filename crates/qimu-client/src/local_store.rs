@@ -24,26 +24,23 @@ use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    LangSwitchItem, MergeRebinds, PageBindingRec, Store,
-    TrashRec, UnitPosition, UnitSnapshot, UserRec, VerTagRec, VersionLineSnap,
-    VersionRowSnap,
+    LangSwitchItem, MergeRebinds, PageBindingRec, Store, TrashRec, UnitPosition, UnitSnapshot,
+    UserRec, VerTagRec, VersionLineSnap, VersionRowSnap,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 pub use crate::library_discovery::{
-    bootstrap_path, candidate_library_dirs, library_dir, library_resolution,
-    probe_library, read_bootstrap, relocate_library, standard_library_dir,
-    take_relocate_notice, write_bootstrap, Bootstrap, DeferredCandidate,
-    LibraryCounts, LibraryOrigin, LibraryResolution, OldLibraryPolicy,
-    PendingRelocate, RescueOffer,
+    Bootstrap, DeferredCandidate, LibraryCounts, LibraryOrigin, LibraryResolution,
+    OldLibraryPolicy, PendingRelocate, RescueOffer, bootstrap_path, candidate_library_dirs,
+    library_dir, library_resolution, probe_library, read_bootstrap, relocate_library,
+    standard_library_dir, take_relocate_notice, write_bootstrap,
 };
 use crate::local_dispatch::{
-    build_deck_local, entries_deck_spec, entry_set_entries, payload_with_names, resolved_entries,
-    spec_pages_for, unit_json,
-    unit_pages_entries, EntrySetPage, UnitPagesSpec,
+    EntrySetPage, UnitPagesSpec, build_deck_local, entries_deck_spec, entry_set_entries,
+    payload_with_names, resolved_entries, spec_pages_for, unit_json, unit_pages_entries,
 };
 use crate::tr;
 
@@ -467,8 +464,7 @@ impl LocalStore {
                     continue;
                 };
                 for version in versions.iter().filter(|v| {
-                    v.kind == qimu_core::module_model::VersionKind::Formal
-                        && v.trashed_ms.is_none()
+                    v.kind == qimu_core::module_model::VersionKind::Formal && v.trashed_ms.is_none()
                 }) {
                     if let Ok(contents) = store.list_module_languages(&version.id) {
                         for content in &contents {
@@ -536,10 +532,7 @@ impl LocalStore {
     /// channels (paste phase 2): the first existing index
     /// whose branch head — or a published tag — resolves
     /// to exactly this page-sequence fingerprint, if any.
-    pub fn find_index_by_seq_fp(
-        &self,
-        seq_fp: &str,
-    ) -> Option<qimu_core::store::IndexSeqMatch> {
+    pub fn find_index_by_seq_fp(&self, seq_fp: &str) -> Option<qimu_core::store::IndexSeqMatch> {
         let store = self.store.lock().unwrap();
         store
             .find_indexes_by_seq_fp(seq_fp)
@@ -558,14 +551,10 @@ impl LocalStore {
     /// using version, then the newest version), so the
     /// FIRST row is the preferred target and an empty vec
     /// means the page is not in this library at all.
-    pub fn page_containers(
-        &self,
-        page_id: &str,
-    ) -> Vec<qimu_core::store::PageContainer> {
+    pub fn page_containers(&self, page_id: &str) -> Vec<qimu_core::store::PageContainer> {
         let store = self.store.lock().unwrap();
         store.page_containers(page_id).unwrap_or_default()
     }
-
 
     /// Duplicate classification for the message center
     /// (paste dedup, user rulings 2026-12-02): the preferred
@@ -916,18 +905,14 @@ impl LocalStore {
                 }
                 None => store
                     .get_module_index_branch_head(index_id, "main")?
-                    .ok_or_else(|| {
-                        "请先在索引中提交内容，再推送到演示厅".to_string()
-                    })?,
+                    .ok_or_else(|| "请先在索引中提交内容，再推送到演示厅".to_string())?,
             };
             // Relay-model filing, mirrored from the server
             // handler: a pointed id wins; otherwise the
             // carried folder name resolves against this
             // library's showroom tree.
             let resolved_folder = match folder_name {
-                Some(n) if !n.trim().is_empty() => {
-                    store.folder_id_by_name("showroom", n)?
-                }
+                Some(n) if !n.trim().is_empty() => store.folder_id_by_name("showroom", n)?,
                 _ => None,
             };
             let folder = match folder_id {
@@ -1268,10 +1253,9 @@ impl LocalStore {
             created_ms: 0,
         };
         let run = || -> Result<(Vec<u8>, i64), String> {
-            let (pkgs, _bindings, binding_scripts) =
-                store.product_material_export(&material, None)?.ok_or_else(|| {
-                    "该材料不是 canonical 引用".to_string()
-                })?;
+            let (pkgs, _bindings, binding_scripts) = store
+                .product_material_export(&material, None)?
+                .ok_or_else(|| "该材料不是 canonical 引用".to_string())?;
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
@@ -1866,6 +1850,60 @@ impl LocalStore {
         store.file_get(&rec.hash).ok()
     }
 
+    /// One page of a canonical module version, resolved for
+    /// presentation (line UA, the canonical thumbnail channel's
+    /// resolution half): the version's language group is picked
+    /// by the unified resolution — the caller's language when
+    /// given, else this library's effective content-language
+    /// preference, with the persisted base-language order walked
+    /// on a miss (core's `resolve_module_language_with_fallback`,
+    /// the same entry the module-version pages route reads) —
+    /// and the page at index `page` in that group comes back as
+    /// (page entity id, resolved language, content hash). The
+    /// hash is the entity row's content pointer, which every
+    /// content edit moves together with the canonical content
+    /// record (core's replace_page_content_full), so it versions
+    /// the page's bytes exactly. None when the id is not an
+    /// active canonical module version in this library, when no
+    /// language group resolves, or when the group holds no page
+    /// at that index — never an answer borrowed from the legacy
+    /// version tables for a canonical id.
+    pub fn module_version_page(
+        &self,
+        version_id: &str,
+        page: usize,
+        language: Option<&str>,
+    ) -> Option<(String, String, String)> {
+        let store = self.store.lock().unwrap();
+        store.get_module_version(version_id).ok()??;
+        let requested = match language {
+            Some(code) if !code.trim().is_empty() => code.trim().to_string(),
+            _ => store.content_language(),
+        };
+        let resolved = store
+            .resolve_module_language_with_fallback(version_id, &requested, None)
+            .ok()??;
+        let pages = store
+            .list_module_pages(version_id, &resolved.language)
+            .ok()?;
+        let rec = pages.get(page)?;
+        Some((
+            rec.id.clone(),
+            resolved.language.clone(),
+            rec.content_hash.clone(),
+        ))
+    }
+
+    /// The canonical content package bytes of a module page
+    /// entity (core's module_page_contents record): None when
+    /// the entity owns no canonical content record — the
+    /// record-less stock the canonical read entry has never
+    /// served (line C / R13).
+    pub fn module_page_package_bytes(&self, page_id: &str) -> Option<Vec<u8>> {
+        let store = self.store.lock().unwrap();
+        store.get_module_page_content(page_id).ok().flatten()
+    }
+
     /// Raw file-store bytes by content hash (deck files among
     /// the callers).
     pub fn file_bytes(&self, hash: &str) -> Option<Vec<u8>> {
@@ -2007,7 +2045,6 @@ impl LocalStore {
             _ => None,
         }
     }
-
 }
 
 impl Drop for LocalStore {
@@ -2297,9 +2334,11 @@ mod tests {
         // canonical presentation, resolved onto the formal.
         let canon_entries = row["canon_entries"].as_array().unwrap();
         assert_eq!(canon_entries.len(), 2);
-        assert!(canon_entries
-            .iter()
-            .all(|e| e["version_id"] == version_id.as_str()));
+        assert!(
+            canon_entries
+                .iter()
+                .all(|e| e["version_id"] == version_id.as_str())
+        );
 
         // DB final state: only the canonical anchor and the
         // pin board; zero legacy pins anywhere.
@@ -2348,30 +2387,31 @@ mod tests {
         {
             let store = local.store.lock().unwrap();
             assert_eq!(store.list_showroom(None).unwrap().len(), 1);
-            let board = store
-                .list_module_index_pins(&index_id)
-                .unwrap()
-                .unwrap();
+            let board = store.list_module_index_pins(&index_id).unwrap().unwrap();
             assert_eq!(board.commit_id, commit2);
         }
 
         // Fall-through discipline: a legacy reference body
         // and a canonical body for an index this library
         // does not hold are NOT answered locally.
-        assert!(local
-            .dispatch(
-                "POST",
-                "/v1/showroom",
-                Some(&json!({"title":"旧","source_index_id":"idx-legacy"})),
-            )
-            .is_none());
-        assert!(local
-            .dispatch(
-                "POST",
-                "/v1/showroom",
-                Some(&json!({"title":"外","canon_index_id":"midx-missing"})),
-            )
-            .is_none());
+        assert!(
+            local
+                .dispatch(
+                    "POST",
+                    "/v1/showroom",
+                    Some(&json!({"title":"旧","source_index_id":"idx-legacy"})),
+                )
+                .is_none()
+        );
+        assert!(
+            local
+                .dispatch(
+                    "POST",
+                    "/v1/showroom",
+                    Some(&json!({"title":"外","canon_index_id":"midx-missing"})),
+                )
+                .is_none()
+        );
     }
 
     /// Line SR1-e acceptance: the canonical language
@@ -2480,9 +2520,11 @@ mod tests {
         let at_zh = local
             .showroom_canon_entries_at(&index_id, Some(&commit), "zh")
             .expect("held index answers");
-        assert!(at_zh
-            .iter()
-            .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
+        assert!(
+            at_zh
+                .iter()
+                .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh")
+        );
 
         // Sameness with the published face: freeze the
         // pin board, and the channel's read IS the pin
@@ -2517,9 +2559,11 @@ mod tests {
             .showroom_canon_entries_at(&index_id, Some(&commit), "en")
             .expect("held index answers");
         assert_eq!(pinned_at_en, values_of(face));
-        assert!(pinned_at_en
-            .iter()
-            .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
+        assert!(
+            pinned_at_en
+                .iter()
+                .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh")
+        );
         // On the board, the menu follows the frozen
         // identities: only the frozen bundle's own
         // language remains on offer.
@@ -2804,8 +2848,7 @@ mod tests {
         // guard names the pasted index for the same fragment.
         {
             let store = local.store.lock().unwrap();
-            for rec in store.list_showroom(None).unwrap() {
-            }
+            for rec in store.list_showroom(None).unwrap() {}
         }
         assert_eq!(
             local
@@ -3301,15 +3344,21 @@ mod tests {
 
         // Targets this library does not hold — and the
         // legacy forms — are not this assembly's business.
-        assert!(local
-            .assemble_product_material_deck("module_index", "idx-missing")
-            .is_none());
-        assert!(local
-            .assemble_product_material_deck("module_version", "mv-missing")
-            .is_none());
-        assert!(local
-            .assemble_product_material_deck("deck", "deck-1")
-            .is_none());
+        assert!(
+            local
+                .assemble_product_material_deck("module_index", "idx-missing")
+                .is_none()
+        );
+        assert!(
+            local
+                .assemble_product_material_deck("module_version", "mv-missing")
+                .is_none()
+        );
+        assert!(
+            local
+                .assemble_product_material_deck("deck", "deck-1")
+                .is_none()
+        );
     }
 
     // -----------------------------------------------------------------
@@ -3395,5 +3444,4 @@ mod tests {
         assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));
         assert!(rec.source_index_id.is_none());
     }
-
 }

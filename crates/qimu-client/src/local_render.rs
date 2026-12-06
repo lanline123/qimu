@@ -30,8 +30,8 @@
 //! rendering behavior are unchanged.
 
 pub use qimu_render::{
-    cached_thumb, export_pdf, page_phash, render_edit_preview, render_frag_thumbs,
-    render_stage_image, thumb_and_phash, PdfFail,
+    PdfFail, cached_thumb, export_pdf, page_phash, render_edit_preview, render_frag_thumbs,
+    render_stage_image, thumb_and_phash,
 };
 use qimu_render::{epoch_dir, read_cached_png};
 
@@ -78,6 +78,16 @@ pub fn local_thumb(
         // library, so the page must not go blank (and get pinned as
         // failed) over a broken entity record.
     }
+    // Canonical module versions (line UA): an id the legacy
+    // tables do not hold may be a module version id — the
+    // showroom and product walls feed exactly those as card
+    // covers. Resolve it through the canonical thumbnail
+    // channel; a miss there (not a canonical version here, no
+    // resolvable page, no canonical content) falls through to
+    // the legacy fragment path below, unchanged.
+    if let Some(bytes) = module_page_thumb(local, version_id, page, None) {
+        return Some(bytes);
+    }
     // Legacy fallback: a version whose pages carry no entity ids
     // (the page-entity migration could not split its fragment)
     // keeps the version-keyed whole-fragment render it always had.
@@ -101,10 +111,7 @@ pub fn local_thumb(
 /// Pages whose thumbnail already exists return from disk — the
 /// post-import warm-up walks the imported pages in order through
 /// here, so cards light up one by one in page order.
-pub fn page_thumb(
-    local: &crate::local_store::LocalStore,
-    page_id: &str,
-) -> Option<Vec<u8>> {
+pub fn page_thumb(local: &crate::local_store::LocalStore, page_id: &str) -> Option<Vec<u8>> {
     let cache_dir = local.thumb_cache_dir(page_id);
     let cache_file = epoch_dir(&cache_dir).join("0.png");
     if let Some(bytes) = read_cached_png(&cache_file) {
@@ -122,5 +129,52 @@ pub fn page_thumb(
     // A publish just landed in the disk cache: give the
     // cache its (throttled) chance to stay in budget.
     local.sweep_thumb_disk_cache(page_id);
+    out
+}
+
+/// Resolve one thumbnail page for a canonical module version
+/// (line UA): the channel the walls' canonical covers ride.
+/// `LocalStore::module_version_page` resolves the version's
+/// presentation language through the unified chain (the
+/// explicit language when given, else the library's
+/// content-language preference, the base order walked on a
+/// miss) and names the page at `page` in that group; the page
+/// then renders from its canonical single-page package through
+/// the same render + disk-cache machinery as `page_thumb`.
+/// The cache key carries the version id, the resolved
+/// language, the page entity id and the page's content hash,
+/// so a content edit — which moves the hash — misses the old
+/// entry and re-renders under a fresh key (the stale directory
+/// is left for the sweep, exactly as pre-keying orphan
+/// directories always were). None when the version is not a
+/// canonical module version in this library, no language group
+/// resolves, the page does not exist, or the entity owns no
+/// canonical content — the caller keeps its placeholder and
+/// its other fallbacks, and a canonical id is never answered
+/// from the legacy version tables.
+pub fn module_page_thumb(
+    local: &crate::local_store::LocalStore,
+    version_id: &str,
+    page: usize,
+    language: Option<&str>,
+) -> Option<Vec<u8>> {
+    let (page_id, language, content_hash) =
+        local.module_version_page(version_id, page, language)?;
+    // The key becomes one directory name under the cache root:
+    // keep every component free of path separators.
+    let key = format!("mvthumb-{version_id}-{language}-{page_id}-{content_hash}")
+        .replace('/', "_")
+        .replace('\\', "_");
+    let cache_dir = local.thumb_cache_dir(&key);
+    let cache_file = epoch_dir(&cache_dir).join("0.png");
+    if let Some(bytes) = read_cached_png(&cache_file) {
+        return Some(bytes);
+    }
+    let bytes = local.module_page_package_bytes(&page_id)?;
+    render_frag_thumbs(&bytes, &cache_dir).ok()?;
+    let out = read_cached_png(&cache_file);
+    // A publish just landed in the disk cache: give the
+    // cache its (throttled) chance to stay in budget.
+    local.sweep_thumb_disk_cache(&key);
     out
 }

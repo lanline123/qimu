@@ -1,8 +1,10 @@
 //! Local-first dispatch for the canonical module/version/page/index model.
-use super::*;
 use super::payload::b64_field;
+use super::*;
 use qimu_core::import::{ImportBlockSpec, ModuleImportOpened};
-use qimu_core::module_model::{ModuleIndexEntry, ModuleMergeRequest, VersionKind, VersionMergeRequest};
+use qimu_core::module_model::{
+    ModuleIndexEntry, ModuleMergeRequest, VersionKind, VersionMergeRequest,
+};
 use qimu_core::semver::Increment;
 
 pub(super) fn dispatch(
@@ -32,14 +34,24 @@ pub(super) fn dispatch(
                 }
                 let mut enriched = Vec::with_capacity(modules.len());
                 for module in &modules {
-                    let mut value = serde_json::to_value(module)
-                        .map_err(|e| format!("模块序列化失败：{e}"))?;
+                    let mut value =
+                        serde_json::to_value(module).map_err(|e| format!("模块序列化失败：{e}"))?;
                     let versions = store.list_module_versions(&module.id)?;
-                    let formal_count = versions.iter().filter(|v| v.kind == VersionKind::Formal).count();
-                    let draft_count = versions.iter().filter(|v| v.kind == VersionKind::Draft).count();
-                    let resolution = match store.latest_active_formal_module_version_for_language(&module.id, &requested)? {
+                    let formal_count = versions
+                        .iter()
+                        .filter(|v| v.kind == VersionKind::Formal)
+                        .count();
+                    let draft_count = versions
+                        .iter()
+                        .filter(|v| v.kind == VersionKind::Draft)
+                        .count();
+                    let resolution = match store
+                        .latest_active_formal_module_version_for_language(&module.id, &requested)?
+                    {
                         Some(res) => {
-                            let page_count = store.list_module_pages(&res.version.id, &res.language)?.len();
+                            let page_count = store
+                                .list_module_pages(&res.version.id, &res.language)?
+                                .len();
                             json!({
                                 "version_id": res.version.id,
                                 "number": res.version.number,
@@ -59,31 +71,53 @@ pub(super) fn dispatch(
             }
             ("POST", ["v1", "modules"]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-                let description = body.get("description").and_then(Value::as_str).unwrap_or_default();
-                let group = body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                let description = body
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let group = body
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(&local.default_group_id);
-                let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                let folder = body
+                    .get("folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let store = local.store.lock().unwrap();
                 let module = store.create_module_in_group(name, description, group, folder)?;
                 Ok(json!({ "module": module }))
             }
             ("GET", ["v1", "modules", id]) => {
                 let store = local.store.lock().unwrap();
-                let module = store.get_module_record(id)?.ok_or_else(|| "模块不存在".to_string())?;
+                let module = store
+                    .get_module_record(id)?
+                    .ok_or_else(|| "模块不存在".to_string())?;
                 let versions = store.list_module_versions(id)?;
                 Ok(json!({ "module": module, "versions": versions }))
             }
             ("PUT", ["v1", "modules", id]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-                let description = body.get("description").and_then(Value::as_str).unwrap_or_default();
+                let description = body
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let store = local.store.lock().unwrap();
                 store.update_module_record(id, name, description)?;
-                let module = store.get_module_record(id)?.ok_or_else(|| "模块不存在".to_string())?;
+                let module = store
+                    .get_module_record(id)?
+                    .ok_or_else(|| "模块不存在".to_string())?;
                 Ok(json!({ "module": module }))
             }
             ("POST", ["v1", "modules", module_id, "import-pptx"]) => {
-                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
-                let language = body.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+                let filename = body
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
                 let bytes = b64_field(body, "data_base64")?;
                 let mut store = local.store.lock().unwrap();
                 // Planned commit (line P5-3, design §3): when the
@@ -99,7 +133,8 @@ pub(super) fn dispatch(
                         .map_err(|e| format!("导入打开状态无效：{e}"))?;
                     let plan: Vec<ImportBlockSpec> = serde_json::from_value(plan_v.clone())
                         .map_err(|e| format!("导入计划无效：{e}"))?;
-                    let landed = store.commit_module_import_planned(module_id, &opened, &plan, &bytes)?;
+                    let landed =
+                        store.commit_module_import_planned(module_id, &opened, &plan, &bytes)?;
                     let page_count: usize = landed.iter().map(|(_, n)| *n).sum();
                     let versions: Vec<Value> = landed
                         .into_iter()
@@ -107,7 +142,8 @@ pub(super) fn dispatch(
                         .collect();
                     return Ok(json!({ "versions": versions, "page_count": page_count }));
                 }
-                let (version, page_count) = store.import_module_pptx(module_id, filename, &bytes, language)?;
+                let (version, page_count) =
+                    store.import_module_pptx(module_id, filename, &bytes, language)?;
                 Ok(json!({
                     "version": version,
                     "page_count": page_count
@@ -129,8 +165,14 @@ pub(super) fn dispatch(
                 // a prompt for the client, never a veto — no
                 // commit route consults it. The server carries
                 // the same route in the same shape (line P5-8).
-                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
-                let language = body.get("language").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+                let filename = body
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
                 let bytes = b64_field(body, "data_base64")?;
                 let stem = std::path::Path::new(filename)
                     .file_stem()
@@ -154,26 +196,36 @@ pub(super) fn dispatch(
                 // module named after it (an unnamed block after the
                 // file stem), holding one fresh draft. The group /
                 // folder placement matches POST /v1/modules.
-                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
+                let filename = body
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let bytes = b64_field(body, "data_base64")?;
-                let opened: ModuleImportOpened = serde_json::from_value(
-                    body.get("opened").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|e| format!("导入打开状态无效：{e}"))?;
-                let plan: Vec<ImportBlockSpec> = serde_json::from_value(
-                    body.get("plan").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|e| format!("导入计划无效：{e}"))?;
-                let group = body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                let opened: ModuleImportOpened =
+                    serde_json::from_value(body.get("opened").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("导入打开状态无效：{e}"))?;
+                let plan: Vec<ImportBlockSpec> =
+                    serde_json::from_value(body.get("plan").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("导入计划无效：{e}"))?;
+                let group = body
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(&local.default_group_id);
-                let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                let folder = body
+                    .get("folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 // The auto-index's folder (design §5.2): the
                 // import context's index folder when the caller
                 // names one, else unclassified. The #20-side
                 // entries pass theirs since line P5-8 (the
                 // scoped pipeline funnel carries the drop's /
                 // picker's index folder into the commit).
-                let index_folder = body.get("index_folder_id").and_then(Value::as_str).unwrap_or_default();
+                let index_folder = body
+                    .get("index_folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let stem = std::path::Path::new(filename)
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
@@ -222,20 +274,34 @@ pub(super) fn dispatch(
                 let failures = store.list_import_index_failures()?;
                 Ok(json!({ "failures": failures }))
             }
-            ("POST", ["v1", "module-imports", "index-failures", failure_id, "retry"]) => {
+            (
+                "POST",
+                [
+                    "v1",
+                    "module-imports",
+                    "index-failures",
+                    failure_id,
+                    "retry",
+                ],
+            ) => {
                 // Rebuild one recorded auto-index from its
                 // stored payload; success clears the record.
                 let mut store = local.store.lock().unwrap();
-                let index_id = store.retry_import_index_failure(
-                    failure_id,
-                    &local.owner.display_name,
-                )?;
-                let index_name = store
-                    .get_module_index(&index_id)?
-                    .map(|index| index.name);
+                let index_id =
+                    store.retry_import_index_failure(failure_id, &local.owner.display_name)?;
+                let index_name = store.get_module_index(&index_id)?.map(|index| index.name);
                 Ok(json!({ "index_id": index_id, "index_name": index_name }))
             }
-            ("POST", ["v1", "module-imports", "index-failures", failure_id, "dismiss"]) => {
+            (
+                "POST",
+                [
+                    "v1",
+                    "module-imports",
+                    "index-failures",
+                    failure_id,
+                    "dismiss",
+                ],
+            ) => {
                 // Give up on one recorded auto-index; the
                 // imported content is not touched.
                 let store = local.store.lock().unwrap();
@@ -259,16 +325,17 @@ pub(super) fn dispatch(
                 // is held in state "dup_hold" for the decision
                 // route below. The server carries the same
                 // route in the same shape (line P5-8).
-                let filename = body.get("filename").and_then(Value::as_str).unwrap_or_default();
+                let filename = body
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let bytes = b64_field(body, "data_base64")?;
-                let opened: ModuleImportOpened = serde_json::from_value(
-                    body.get("opened").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|e| format!("导入打开状态无效：{e}"))?;
-                let plan: Vec<ImportBlockSpec> = serde_json::from_value(
-                    body.get("plan").cloned().unwrap_or(Value::Null),
-                )
-                .map_err(|e| format!("导入计划无效：{e}"))?;
+                let opened: ModuleImportOpened =
+                    serde_json::from_value(body.get("opened").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("导入打开状态无效：{e}"))?;
+                let plan: Vec<ImportBlockSpec> =
+                    serde_json::from_value(body.get("plan").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("导入计划无效：{e}"))?;
                 let acknowledge = body
                     .get("acknowledge_duplicate")
                     .and_then(Value::as_bool)
@@ -294,10 +361,19 @@ pub(super) fn dispatch(
                         acknowledge,
                     )?,
                     None => {
-                        let group = body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                        let group = body
+                            .get("group_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
                             .unwrap_or(&local.default_group_id);
-                        let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
-                        let index_folder = body.get("index_folder_id").and_then(Value::as_str).unwrap_or_default();
+                        let folder = body
+                            .get("folder_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let index_folder = body
+                            .get("index_folder_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
                         store.open_module_import_lazy_new_modules(
                             &opened,
                             &plan,
@@ -339,12 +415,12 @@ pub(super) fn dispatch(
                     .and_then(Value::as_u64)
                     .map(|i| i as usize);
                 let mut store = local.store.lock().unwrap();
-                let outcome = store.split_module_import_page(
-                    pending_id,
-                    index,
-                    &local.owner.display_name,
-                )?;
-                Ok(serde_json::to_value(outcome).map_err(|e| format!("懒拆结果序列化失败：{e}"))?)
+                let outcome =
+                    store.split_module_import_page(pending_id, index, &local.owner.display_name)?;
+                Ok(
+                    serde_json::to_value(outcome)
+                        .map_err(|e| format!("懒拆结果序列化失败：{e}"))?,
+                )
             }
             ("POST", ["v1", "module-imports", pending_id, "dup-decision"]) => {
                 // The whole-deck duplicate decision for a held
@@ -364,7 +440,10 @@ pub(super) fn dispatch(
                 // retry cap marks the import failed here
                 // instead of spinning on it; the record and
                 // everything landed stay for the user.
-                let error = body.get("error").and_then(Value::as_str).unwrap_or_default();
+                let error = body
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
                 let state = store.fail_module_lazy_import(pending_id, error)?;
                 Ok(serde_json::to_value(state).map_err(|e| format!("懒拆状态序列化失败：{e}"))?)
@@ -385,8 +464,9 @@ pub(super) fn dispatch(
                 Ok(json!({ "ok": true }))
             }
             ("POST", ["v1", "modules", module_id, "versions"]) => {
-                let kind: VersionKind = serde_json::from_value(body.get("kind").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| format!("版本类型无效：{e}"))?;
+                let kind: VersionKind =
+                    serde_json::from_value(body.get("kind").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("版本类型无效：{e}"))?;
                 let number = body.get("number").and_then(Value::as_str);
                 if kind != VersionKind::Draft || number.is_some() {
                     return Err("新建模块版本只能创建草稿，正式版本必须通过正式化操作生成".into());
@@ -396,8 +476,9 @@ pub(super) fn dispatch(
                 Ok(json!({ "version": version }))
             }
             ("POST", ["v1", "module-versions", version_id, "formalize"]) => {
-                let increment: Increment = serde_json::from_value(body.get("increment").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| format!("版本增量类型无效：{e}"))?;
+                let increment: Increment =
+                    serde_json::from_value(body.get("increment").cloned().unwrap_or(Value::Null))
+                        .map_err(|e| format!("版本增量类型无效：{e}"))?;
                 let mut store = local.store.lock().unwrap();
                 let version = store.formalize_module_version(version_id, increment)?;
                 Ok(json!({ "version": version }))
@@ -425,8 +506,12 @@ pub(super) fn dispatch(
             }
             ("GET", ["v1", "module-versions", version_id]) => {
                 let store = local.store.lock().unwrap();
-                let version = store.get_module_version(version_id)?.ok_or_else(|| "版本不存在".to_string())?;
-                let module = store.get_module_record(&version.module_id)?.ok_or_else(|| "模块不存在".to_string())?;
+                let version = store
+                    .get_module_version(version_id)?
+                    .ok_or_else(|| "版本不存在".to_string())?;
+                let module = store
+                    .get_module_record(&version.module_id)?
+                    .ok_or_else(|| "模块不存在".to_string())?;
                 let languages = store.list_module_languages(version_id)?;
                 Ok(json!({ "module": module, "version": version, "languages": languages }))
             }
@@ -436,7 +521,10 @@ pub(super) fn dispatch(
                 Ok(json!({ "version_id": version_id, "languages": languages }))
             }
             ("POST", ["v1", "module-versions", version_id, "languages"]) => {
-                let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let store = local.store.lock().unwrap();
                 let (language, page_group) = store.ensure_module_language(version_id, language)?;
                 Ok(json!({ "language": language, "page_group": page_group }))
@@ -448,15 +536,26 @@ pub(super) fn dispatch(
             }
             ("GET", ["v1", "module-versions", version_id, "pages"]) => {
                 let requested_language = query_value(query, "language").unwrap_or_default();
-                if requested_language.is_empty() { return Err("language 参数不能为空".into()); }
+                if requested_language.is_empty() {
+                    return Err("language 参数不能为空".into());
+                }
                 // An explicit `base_languages` query value overrides the
                 // persisted global base-language order; without it the
                 // unified entry reads the setting (handover §3.3).
                 let base_languages = query_value(query, "base_languages").map(|raw| {
-                    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect::<Vec<_>>()
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
                 });
                 let store = local.store.lock().unwrap();
-                let resolved = store.resolve_module_language_with_fallback(version_id, &requested_language, base_languages.as_deref())?
+                let resolved = store
+                    .resolve_module_language_with_fallback(
+                        version_id,
+                        &requested_language,
+                        base_languages.as_deref(),
+                    )?
                     .ok_or_else(|| "当前版本没有请求语言或任何可用基准语言".to_string())?;
                 let pages = store.list_module_pages(version_id, &resolved.language)?;
                 Ok(json!({
@@ -467,45 +566,142 @@ pub(super) fn dispatch(
                     "pages": pages
                 }))
             }
+            ("GET", ["v1", "module-versions", version_id, "thumb"]) => {
+                // Canonical thumbnail channel (line UA): the
+                // walls' canonical covers are module version
+                // ids, which the legacy thumb chain cannot
+                // resolve at any hop (its local resolver and
+                // the server route both key on the legacy
+                // version tables). `page` indexes into the
+                // resolved language group (0, the cover, by
+                // default); `language` defaults to the
+                // library's content-language preference —
+                // both resolved through the unified fallback
+                // chain inside LocalStore::module_version_page,
+                // and the render itself is local_render's
+                // module_page_thumb, the same channel
+                // App::thumb's in-process leg now falls into
+                // for canonical ids. A version this library
+                // does not hold as a canonical module version,
+                // a group with no such page, or a page without
+                // canonical content is an honest local
+                // not_found — never an answer borrowed from
+                // the legacy version tables.
+                let page: usize = query_value(query, "page")
+                    .and_then(|raw| raw.parse().ok())
+                    .unwrap_or(0);
+                let language = query_value(query, "language");
+                match crate::local_render::module_page_thumb(
+                    local,
+                    version_id,
+                    page,
+                    language.as_deref(),
+                ) {
+                    Some(bytes) => Ok(json!({
+                        "version_id": version_id,
+                        "page": page,
+                        "image_base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes),
+                    })),
+                    None => Err(format!("not_found: 模块版本 {version_id} 无可渲染的缩略图")),
+                }
+            }
             ("POST", ["v1", "module-versions", version_id, "pages"]) => {
-                let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
-                let hash = body.get("content_hash").and_then(Value::as_str).unwrap_or_default();
-                let title = body.get("title").and_then(Value::as_str).unwrap_or_default();
-                let description = body.get("description").and_then(Value::as_str).unwrap_or_default();
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let hash = body
+                    .get("content_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let title = body
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let description = body
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
                 // With content bytes attached, the page is born with
                 // canonical-owned content (line C); the hash-only form
                 // stays as the metadata-only append it always was.
-                let page = if body.get("data_base64").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                let page = if body
+                    .get("data_base64")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
                     let bytes = b64_field(body, "data_base64")?;
-                    let fingerprint = body.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
-                    let notes_text = body.get("notes_text").and_then(Value::as_str).unwrap_or_default();
-                    store.append_module_page_content_with_notes(version_id, language, &bytes, fingerprint, title, description, notes_text)?
+                    let fingerprint = body
+                        .get("fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let notes_text = body
+                        .get("notes_text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    store.append_module_page_content_with_notes(
+                        version_id,
+                        language,
+                        &bytes,
+                        fingerprint,
+                        title,
+                        description,
+                        notes_text,
+                    )?
                 } else {
                     store.append_module_page(version_id, language, hash, title, description)?
                 };
                 Ok(json!({ "page": page }))
             }
             ("POST", ["v1", "module-versions", version_id, "page-references"]) => {
-                let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
-                let page_id = body.get("page_id").and_then(Value::as_str).unwrap_or_default();
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let page_id = body
+                    .get("page_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
                 let page = store.reference_module_page(version_id, language, page_id)?;
                 Ok(json!({ "page": page }))
             }
             ("PUT", ["v1", "module-pages", page_id]) => {
-                let hash = body.get("content_hash").and_then(Value::as_str).unwrap_or_default();
-                let title = body.get("title").and_then(Value::as_str).unwrap_or_default();
-                let description = body.get("description").and_then(Value::as_str).unwrap_or_default();
+                let hash = body
+                    .get("content_hash")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let title = body
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let description = body
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
                 // With content bytes attached, the shared entity's
                 // content is replaced through the canonical content
                 // service (line C); the hash-only form keeps the
                 // metadata-only edit semantics.
-                let response = if body.get("data_base64").and_then(Value::as_str).is_some_and(|s| !s.is_empty()) {
+                let response = if body
+                    .get("data_base64")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                {
                     let bytes = b64_field(body, "data_base64")?;
-                    let fingerprint = body.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
-                    let new_hash = store.update_module_page_content(page_id, &bytes, fingerprint, title, description)?;
+                    let fingerprint = body
+                        .get("fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    let new_hash = store.update_module_page_content(
+                        page_id,
+                        &bytes,
+                        fingerprint,
+                        title,
+                        description,
+                    )?;
                     json!({ "ok": true, "content_hash": new_hash })
                 } else {
                     store.update_module_page(page_id, hash, title, description)?;
@@ -521,7 +717,8 @@ pub(super) fn dispatch(
             }
             ("GET", ["v1", "module-pages", page_id, "content"]) => {
                 let store = local.store.lock().unwrap();
-                let bytes = store.get_module_page_content(page_id)?
+                let bytes = store
+                    .get_module_page_content(page_id)?
                     .ok_or_else(|| "页面内容不存在".to_string())?;
                 Ok(json!({
                     "page_id": page_id,
@@ -535,9 +732,18 @@ pub(super) fn dispatch(
                 Ok(json!({ "ok": true }))
             }
             ("POST", ["v1", "module-versions", version_id, "pages", "reorder"]) => {
-                let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
-                let ids = body.get("ordered_reference_ids").and_then(Value::as_array).into_iter()
-                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let ids = body
+                    .get("ordered_reference_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
                 store.reorder_module_pages(version_id, language, &ids)?;
                 Ok(json!({ "ok": true }))
@@ -549,38 +755,73 @@ pub(super) fn dispatch(
             // selection order, single-transaction atomicity) live
             // exactly once.
             ("POST", ["v1", "page-ref-ops", "copy"]) => {
-                let ids = body.get("source_reference_ids").and_then(Value::as_array).into_iter()
-                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let ids = body
+                    .get("source_reference_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
                 let anchor = page_ref_anchor(&store, body)?;
                 let outcome = store.copy_page_refs(&ids, &anchor)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
             ("POST", ["v1", "page-ref-ops", "move"]) => {
-                let ids = body.get("source_reference_ids").and_then(Value::as_array).into_iter()
-                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let ids = body
+                    .get("source_reference_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
                 let anchor = page_ref_anchor(&store, body)?;
                 let outcome = store.move_page_refs(&ids, &anchor)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
             ("POST", ["v1", "page-ref-ops", "delete"]) => {
-                let ids = body.get("reference_ids").and_then(Value::as_array).into_iter()
-                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let ids = body
+                    .get("reference_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
                 let outcome = store.delete_page_refs(&ids)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
             ("POST", ["v1", "page-ref-ops", "reorder"]) => {
-                let ids = body.get("ordered_reference_ids").and_then(Value::as_array).into_iter()
-                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let ids = body
+                    .get("ordered_reference_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
-                let group_id = match body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let group_id = match body
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(group_id) => group_id.to_string(),
                     None => {
-                        let version_id = body.get("version_id").and_then(Value::as_str).unwrap_or_default();
-                        let language = body.get("language").and_then(Value::as_str).unwrap_or_default();
-                        store.page_ref_group_id(version_id, language)?
+                        let version_id = body
+                            .get("version_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let language = body
+                            .get("language")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        store
+                            .page_ref_group_id(version_id, language)?
                             .ok_or_else(|| "页面组不存在".to_string())?
                     }
                 };
@@ -598,29 +839,51 @@ pub(super) fn dispatch(
             // logic; permission is evaluated where an identity
             // exists).
             ("POST", ["v1", "module-pages", "merge"]) => {
-                let winner_id = body.get("winner_id").and_then(Value::as_str).unwrap_or_default();
-                let loser_id = body.get("loser_id").and_then(Value::as_str).unwrap_or_default();
-                let author = body.get("author").and_then(Value::as_str).unwrap_or("local");
+                let winner_id = body
+                    .get("winner_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let loser_id = body
+                    .get("loser_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let author = body
+                    .get("author")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local");
                 let mut store = local.store.lock().unwrap();
                 let outcome = store.merge_module_pages(winner_id, loser_id, author)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
             ("POST", ["v1", "module-pages", "unmerge"]) => {
-                let merge_id = body.get("merge_id").and_then(Value::as_str).unwrap_or_default();
+                let merge_id = body
+                    .get("merge_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
                 let outcome = store.unmerge_module_pages(merge_id)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
             ("POST", ["v1", "modules", module_id, "versions", "delete-batch"]) => {
-                let ids = body.as_array().into_iter().flatten()
-                    .filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let ids = body
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
                 store.delete_module_versions(&ids)?;
                 Ok(json!({ "ok": true, "deleted_count": ids.len() }))
             }
             ("POST", ["v1", "modules", module_id, "versions", "purge-batch"]) => {
-                let ids = body.as_array().into_iter().flatten()
-                    .filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+                let ids = body
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
                 let mut store = local.store.lock().unwrap();
                 store.purge_module_versions(&ids)?;
                 Ok(json!({ "ok": true, "purged_count": ids.len() }))
@@ -631,19 +894,38 @@ pub(super) fn dispatch(
                 Ok(json!({ "versions": versions }))
             }
             ("POST", ["v1", "modules", module_id, "versions", "reorder"]) => {
-                let moved_id = body.get("moved_version_id").and_then(Value::as_str).unwrap_or_default();
-                let ids = body.get("ordered_version_ids").and_then(Value::as_array).into_iter()
-                    .flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
-                let increment: Option<Increment> = body.get("increment").cloned().filter(|v| !v.is_null())
-                    .map(serde_json::from_value).transpose().map_err(|e| format!("版本增量类型无效：{e}"))?;
+                let moved_id = body
+                    .get("moved_version_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let ids = body
+                    .get("ordered_version_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let increment: Option<Increment> = body
+                    .get("increment")
+                    .cloned()
+                    .filter(|v| !v.is_null())
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|e| format!("版本增量类型无效：{e}"))?;
                 let mut store = local.store.lock().unwrap();
-                let version = store.reorder_module_versions(module_id, moved_id, &ids, increment)?;
+                let version =
+                    store.reorder_module_versions(module_id, moved_id, &ids, increment)?;
                 Ok(json!({ "version": version }))
             }
             ("POST", ["v1", "modules", module_id, "versions", "copy"]) => {
-                let source_id = body.get("source_version_id").and_then(Value::as_str).unwrap_or_default();
+                let source_id = body
+                    .get("source_version_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
-                let version = store.copy_module_version(source_id, module_id, VersionKind::Draft, None)?;
+                let version =
+                    store.copy_module_version(source_id, module_id, VersionKind::Draft, None)?;
                 Ok(json!({ "version": version }))
             }
             ("POST", ["v1", "module-versions", "merge"]) => {
@@ -666,26 +948,39 @@ pub(super) fn dispatch(
             }
             ("POST", ["v1", "module-indexes"]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-                let group = body.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                let group = body
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .unwrap_or(&local.default_group_id);
-                let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                let folder = body
+                    .get("folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
                 let index = store.create_module_index_in_group(name, group, folder)?;
                 Ok(json!({ "index": index }))
             }
             ("GET", ["v1", "module-indexes", index_id]) => {
                 let store = local.store.lock().unwrap();
-                let index = store.get_module_index(index_id)?.ok_or_else(|| "索引不存在".to_string())?;
+                let index = store
+                    .get_module_index(index_id)?
+                    .ok_or_else(|| "索引不存在".to_string())?;
                 let branches = store.list_module_index_branches(index_id)?;
                 Ok(json!({ "index": index, "branches": branches }))
             }
             ("PUT", ["v1", "module-indexes", index_id]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
-                let folder = body.get("folder_id").and_then(Value::as_str).unwrap_or_default();
+                let folder = body
+                    .get("folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let note = body.get("note").and_then(Value::as_str).unwrap_or_default();
                 let store = local.store.lock().unwrap();
                 store.update_module_index(index_id, name, folder, note)?;
-                let index = store.get_module_index(index_id)?.ok_or_else(|| "索引不存在".to_string())?;
+                let index = store
+                    .get_module_index(index_id)?
+                    .ok_or_else(|| "索引不存在".to_string())?;
                 Ok(json!({ "index": index }))
             }
             ("DELETE", ["v1", "module-indexes", index_id]) => {
@@ -714,11 +1009,18 @@ pub(super) fn dispatch(
                     return Err("分支不存在".into());
                 }
                 match store.get_module_index_branch_head(index_id, branch)? {
-                    None => Ok(json!({ "branch": branch, "head": null, "entries": [], "stored_entries": [] })),
+                    None => Ok(
+                        json!({ "branch": branch, "head": null, "entries": [], "stored_entries": [] }),
+                    ),
                     Some(commit_id) => {
-                        let commit = store.get_module_index_commit(&commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
+                        let commit = store
+                            .get_module_index_commit(&commit_id)?
+                            .ok_or_else(|| "提交不存在".to_string())?;
                         let requested_language = query_value(query, "language");
-                        let entries = store.read_module_index_entries_resolved_for_language(&commit_id, requested_language.as_deref())?;
+                        let entries = store.read_module_index_entries_resolved_for_language(
+                            &commit_id,
+                            requested_language.as_deref(),
+                        )?;
                         // The stored entries ride along: the
                         // working face reads its policy labels and
                         // its commit base from stored truth (the
@@ -728,11 +1030,23 @@ pub(super) fn dispatch(
                         // 00:18: locking pins the version the
                         // resolved read presents).
                         let stored_entries = store.read_module_index_entries(&commit_id)?;
-                        Ok(json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries }))
+                        Ok(
+                            json!({ "branch": branch, "head": commit, "entries": entries, "stored_entries": stored_entries }),
+                        )
                     }
                 }
             }
-            ("GET", ["v1", "module-indexes", index_id, "branches", branch, "commits"]) => {
+            (
+                "GET",
+                [
+                    "v1",
+                    "module-indexes",
+                    index_id,
+                    "branches",
+                    branch,
+                    "commits",
+                ],
+            ) => {
                 let store = local.store.lock().unwrap();
                 let branches = store.list_module_index_branches(index_id)?;
                 if !branches.iter().any(|(name, _)| name == branch) {
@@ -740,31 +1054,69 @@ pub(super) fn dispatch(
                 }
                 Ok(json!({ "commits": store.list_module_index_commits(index_id, branch)? }))
             }
-            ("POST", ["v1", "module-indexes", index_id, "branches", branch, "commits"]) => {
-                let message = body.get("message").and_then(Value::as_str).unwrap_or_default();
+            (
+                "POST",
+                [
+                    "v1",
+                    "module-indexes",
+                    index_id,
+                    "branches",
+                    branch,
+                    "commits",
+                ],
+            ) => {
+                let message = body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let entries: Vec<ModuleIndexEntry> = serde_json::from_value(
-                    body.get("entries").cloned().unwrap_or_else(|| json!([]))
-                ).map_err(|e| format!("索引条目无效：{e}"))?;
+                    body.get("entries").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| format!("索引条目无效：{e}"))?;
                 let mut store = local.store.lock().unwrap();
-                let commit_id = store.commit_module_index_entries(index_id, branch, &local.owner.display_name, message, &entries)?;
-                let commit = store.get_module_index_commit(&commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
-                let requested_language = query_value(query, "language")
-                    .or_else(|| body.get("language").and_then(Value::as_str).map(str::to_string));
-                let entries = store.read_module_index_entries_resolved_for_language(&commit_id, requested_language.as_deref())?;
+                let commit_id = store.commit_module_index_entries(
+                    index_id,
+                    branch,
+                    &local.owner.display_name,
+                    message,
+                    &entries,
+                )?;
+                let commit = store
+                    .get_module_index_commit(&commit_id)?
+                    .ok_or_else(|| "提交不存在".to_string())?;
+                let requested_language = query_value(query, "language").or_else(|| {
+                    body.get("language")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                });
+                let entries = store.read_module_index_entries_resolved_for_language(
+                    &commit_id,
+                    requested_language.as_deref(),
+                )?;
                 Ok(json!({ "commit": commit, "entries": entries }))
             }
             ("GET", ["v1", "module-indexes", index_id, "commits", commit_id]) => {
                 let store = local.store.lock().unwrap();
-                let commit = store.get_module_index_commit(commit_id)?.ok_or_else(|| "提交不存在".to_string())?;
-                if commit.index_id != *index_id { return Err("提交不存在".into()); }
+                let commit = store
+                    .get_module_index_commit(commit_id)?
+                    .ok_or_else(|| "提交不存在".to_string())?;
+                if commit.index_id != *index_id {
+                    return Err("提交不存在".into());
+                }
                 let requested_language = query_value(query, "language");
-                let entries = store.read_module_index_entries_resolved_for_language(commit_id, requested_language.as_deref())?;
+                let entries = store.read_module_index_entries_resolved_for_language(
+                    commit_id,
+                    requested_language.as_deref(),
+                )?;
                 Ok(json!({ "commit": commit, "entries": entries }))
             }
             ("POST", ["v1", "module-indexes", index_id, "pins"]) => {
                 // Publish: freeze the named commit's resolved
                 // versions as the index's pin board (line E).
-                let commit_id = body.get("commit_id").and_then(Value::as_str).unwrap_or_default();
+                let commit_id = body
+                    .get("commit_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let mut store = local.store.lock().unwrap();
                 let pin_set = store.set_module_index_pins(index_id, commit_id)?;
                 Ok(json!({ "pin_set": pin_set }))
@@ -776,7 +1128,10 @@ pub(super) fn dispatch(
                 let store = local.store.lock().unwrap();
                 let pin_set = store.list_module_index_pins(index_id)?;
                 let requested_language = query_value(query, "language");
-                let entries = store.read_module_index_pins_resolved_for_language(index_id, requested_language.as_deref())?;
+                let entries = store.read_module_index_pins_resolved_for_language(
+                    index_id,
+                    requested_language.as_deref(),
+                )?;
                 Ok(json!({ "pin_set": pin_set, "entries": entries }))
             }
             ("DELETE", ["v1", "module-indexes", index_id, "pins"]) => {
@@ -787,7 +1142,11 @@ pub(super) fn dispatch(
             _ => Err("__NO_ROUTE__".into()),
         }
     })();
-    if matches!(&result, Err(e) if e == "__NO_ROUTE__") { None } else { Some(result) }
+    if matches!(&result, Err(e) if e == "__NO_ROUTE__") {
+        None
+    } else {
+        Some(result)
+    }
 }
 
 /// Build the core service's logical anchor from a request body
@@ -800,17 +1159,32 @@ fn page_ref_anchor(
     body: &Value,
 ) -> Result<qimu_core::page_ref_ops::PageRefAnchor, String> {
     let anchor = body.get("anchor").cloned().unwrap_or(Value::Null);
-    let group_id = match anchor.get("group_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    let group_id = match anchor
+        .get("group_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         Some(group_id) => group_id.to_string(),
         None => {
-            let version_id = anchor.get("version_id").and_then(Value::as_str).unwrap_or_default();
-            let language = anchor.get("language").and_then(Value::as_str).unwrap_or_default();
-            store.page_ref_group_id(version_id, language)?
+            let version_id = anchor
+                .get("version_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let language = anchor
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            store
+                .page_ref_group_id(version_id, language)?
                 .ok_or_else(|| "页面组不存在".to_string())?
         }
     };
     let side = |key: &str| {
-        anchor.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+        anchor
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
     };
     Ok(qimu_core::page_ref_ops::PageRefAnchor {
         group_id,
@@ -831,12 +1205,19 @@ mod tests {
     use super::*;
 
     fn root() -> std::path::PathBuf {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-        std::env::temp_dir().join(format!("qimu-module-dispatch-{}-{stamp}", std::process::id()))
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "qimu-module-dispatch-{}-{stamp}",
+            std::process::id()
+        ))
     }
 
     fn call(local: &LocalStore, method: &str, path: &[&str], query: &str, body: Value) -> Value {
-        dispatch(local, method, path, query, &body).expect("canonical route is claimed")
+        dispatch(local, method, path, query, &body)
+            .expect("canonical route is claimed")
             .expect("canonical route succeeds")
     }
 
@@ -845,7 +1226,12 @@ mod tests {
     /// this outcome is NotHeld or NoRoute, so an Answered
     /// outcome — success or honest local error alike —
     /// proves the call never left the machine.
-    fn call_work_seat(local: &LocalStore, method: &str, path: &str, body: Value) -> Result<Value, String> {
+    fn call_work_seat(
+        local: &LocalStore,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Result<Value, String> {
         match local.dispatch_ui_outcome(method, path, Some(&body)) {
             crate::local_dispatch::DispatchOutcome::Answered(r) => r,
             _ => panic!("{method} {path} was not answered by the local library"),
@@ -861,29 +1247,83 @@ mod tests {
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
 
-        let draft_a = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let draft_b = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        assert_ne!(draft_a["id"], draft_b["id"], "each new draft must be an independent version object");
+        let draft_a = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_b = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        assert_ne!(
+            draft_a["id"], draft_b["id"],
+            "each new draft must be an independent version object"
+        );
         assert_eq!(draft_a["number"], Value::Null);
         assert_eq!(draft_b["number"], Value::Null);
 
-        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
-        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
-        assert_eq!(formal_a["id"], draft_a["id"], "formalization must preserve the draft identity");
+        let formal_a = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_a["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
+        let formal_b = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_b["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
+        assert_eq!(
+            formal_a["id"], draft_a["id"],
+            "formalization must preserve the draft identity"
+        );
         assert_eq!(formal_b["id"], draft_b["id"]);
         assert_eq!(formal_a["kind"], "formal");
 
         // A drop that does not change the order is a no-op, not a new
         // formal release. A real move keeps the ID and obtains a new number.
-        let before = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
+        let before = call(&local, "GET", &["v1", "modules", module_id], "", json!({}))["versions"]
+            .as_array()
+            .unwrap()
+            .clone();
         let unchanged_order = before.iter().map(|v| v["id"].clone()).collect::<Vec<_>>();
-        let no_op = call(&local, "POST", &["v1","modules",module_id,"versions","reorder"], "", json!({
-            "moved_version_id":formal_a["id"],"ordered_version_ids":unchanged_order
-        }))["version"].clone();
+        let no_op = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions", "reorder"],
+            "",
+            json!({
+                "moved_version_id":formal_a["id"],"ordered_version_ids":unchanged_order
+            }),
+        )["version"]
+            .clone();
         assert_eq!(no_op["number"], formal_a["number"]);
         let moved_order = vec![formal_b["id"].clone(), formal_a["id"].clone()];
         let moved = call(&local, "POST", &["v1","modules",module_id,"versions","reorder"], "", json!({
@@ -894,61 +1334,188 @@ mod tests {
 
         // Draft as merge subject consumes a formal source but remains a
         // draft and keeps the subject ID.
-        let draft_subject = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let draft_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
-            "subject_version_id":draft_subject["id"],"consumed_version_ids":[moved["id"]]
-        }))["outcome"].clone();
+        let draft_subject = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_merge = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", "merge"],
+            "",
+            json!({
+                "subject_version_id":draft_subject["id"],"consumed_version_ids":[moved["id"]]
+            }),
+        )["outcome"]
+            .clone();
         assert_eq!(draft_merge["survivor_version_id"], draft_subject["id"]);
-        let active_after_draft_merge = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
-        let survivor = active_after_draft_merge.iter().find(|v| v["id"] == draft_subject["id"]).unwrap();
+        let active_after_draft_merge =
+            call(&local, "GET", &["v1", "modules", module_id], "", json!({}))["versions"]
+                .as_array()
+                .unwrap()
+                .clone();
+        let survivor = active_after_draft_merge
+            .iter()
+            .find(|v| v["id"] == draft_subject["id"])
+            .unwrap();
         assert_eq!(survivor["kind"], "draft");
         assert_eq!(survivor["number"], Value::Null);
-        assert!(!active_after_draft_merge.iter().any(|v| v["id"] == moved["id"]));
+        assert!(
+            !active_after_draft_merge
+                .iter()
+                .any(|v| v["id"] == moved["id"])
+        );
 
         // Formal as merge subject consumes a draft source but retains its
         // formal number and identity.
-        let formal_subject_draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let formal_subject = call(&local, "POST", &["v1","module-versions",formal_subject_draft["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"major"
-        }))["version"].clone();
-        let draft_source = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let formal_subject_draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let formal_subject = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                formal_subject_draft["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"major"
+            }),
+        )["version"]
+            .clone();
+        let draft_source = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
         let formal_number = formal_subject["number"].clone();
         let formal_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
             "subject_version_id":formal_subject["id"],"consumed_version_ids":[draft_source["id"]]
         }))["outcome"].clone();
         assert_eq!(formal_merge["survivor_version_id"], formal_subject["id"]);
-        let active_after_formal_merge = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
-        let formal_survivor = active_after_formal_merge.iter().find(|v| v["id"] == formal_subject["id"]).unwrap();
+        let active_after_formal_merge =
+            call(&local, "GET", &["v1", "modules", module_id], "", json!({}))["versions"]
+                .as_array()
+                .unwrap()
+                .clone();
+        let formal_survivor = active_after_formal_merge
+            .iter()
+            .find(|v| v["id"] == formal_subject["id"])
+            .unwrap();
         assert_eq!(formal_survivor["kind"], "formal");
         assert_eq!(formal_survivor["number"], formal_number);
 
         // Draft + draft keeps the designated draft subject.
-        let draft_subject_2 = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let draft_source_2 = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft_subject_2 = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_source_2 = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
         let draft_draft_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
             "subject_version_id":draft_subject_2["id"],"consumed_version_ids":[draft_source_2["id"]]
         }))["outcome"].clone();
-        assert_eq!(draft_draft_merge["survivor_version_id"], draft_subject_2["id"]);
+        assert_eq!(
+            draft_draft_merge["survivor_version_id"],
+            draft_subject_2["id"]
+        );
 
         // Formal + formal keeps the designated formal subject and its number.
-        let formal_subject_2_draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let formal_source_2_draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let formal_subject_2 = call(&local, "POST", &["v1","module-versions",formal_subject_2_draft["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
-        let formal_source_2 = call(&local, "POST", &["v1","module-versions",formal_source_2_draft["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
+        let formal_subject_2_draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let formal_source_2_draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let formal_subject_2 = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                formal_subject_2_draft["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
+        let formal_source_2 = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                formal_source_2_draft["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
         let formal_number_2 = formal_subject_2["number"].clone();
         let formal_formal_merge = call(&local, "POST", &["v1","module-versions","merge"], "", json!({
             "subject_version_id":formal_subject_2["id"],"consumed_version_ids":[formal_source_2["id"]]
         }))["outcome"].clone();
-        assert_eq!(formal_formal_merge["survivor_version_id"], formal_subject_2["id"]);
-        let final_versions = call(&local, "GET", &["v1","modules",module_id], "", json!({}))["versions"].as_array().unwrap().clone();
-        let formal_subject_2_after = final_versions.iter().find(|v| v["id"] == formal_subject_2["id"]).unwrap();
+        assert_eq!(
+            formal_formal_merge["survivor_version_id"],
+            formal_subject_2["id"]
+        );
+        let final_versions =
+            call(&local, "GET", &["v1", "modules", module_id], "", json!({}))["versions"]
+                .as_array()
+                .unwrap()
+                .clone();
+        let formal_subject_2_after = final_versions
+            .iter()
+            .find(|v| v["id"] == formal_subject_2["id"])
+            .unwrap();
         assert_eq!(formal_subject_2_after["kind"], "formal");
         assert_eq!(formal_subject_2_after["number"], formal_number_2);
-        assert!(!final_versions.iter().any(|v| v["id"] == formal_source_2["id"]));
+        assert!(
+            !final_versions
+                .iter()
+                .any(|v| v["id"] == formal_source_2["id"])
+        );
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
@@ -970,40 +1537,98 @@ mod tests {
         // Both modules own a formal 1.0.0 — legal while they are
         // separate modules, and exactly the collision a naive transfer
         // would produce.
-        let a_draft = call(&local, "POST", &["v1","modules",a_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let a_formal = call(&local, "POST", &["v1","module-versions",a_draft["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
+        let a_draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", a_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let a_formal = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                a_draft["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
         assert_eq!(a_formal["number"], "1.0.0");
-        let b_draft = call(&local, "POST", &["v1","modules",b_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let b_formal = call(&local, "POST", &["v1","module-versions",b_draft["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
+        let b_draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", b_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let b_formal = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                b_draft["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
         assert_eq!(b_formal["number"], "1.0.0");
-        let b_extra_draft = call(&local, "POST", &["v1","modules",b_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let b_extra_draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", b_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
 
-        let outcome = call(&local, "POST", &["v1","modules","merge"], "", json!({
-            "source_module_id": b_id, "target_module_id": a_id
-        }))["outcome"].clone();
+        let outcome = call(
+            &local,
+            "POST",
+            &["v1", "modules", "merge"],
+            "",
+            json!({
+                "source_module_id": b_id, "target_module_id": a_id
+            }),
+        )["outcome"]
+            .clone();
         assert_eq!(outcome["dissolved_module_id"], b_id);
         assert_eq!(outcome["target_module_id"], a_id);
         assert_eq!(outcome["demoted_formal_count"], 1);
-        assert_eq!(outcome["transferred_version_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            outcome["transferred_version_ids"].as_array().unwrap().len(),
+            2
+        );
 
         // The source module is gone.
-        let gone = dispatch(&local, "GET", &["v1","modules",b_id], "", &json!({}))
+        let gone = dispatch(&local, "GET", &["v1", "modules", b_id], "", &json!({}))
             .expect("canonical route is claimed");
         assert!(gone.is_err(), "a dissolved module must not be readable");
 
         // A's own formal version is untouched; B's versions arrived as
         // drafts of A with their numbers surrendered — no collision.
-        let a_after = call(&local, "GET", &["v1","modules",a_id], "", json!({}));
+        let a_after = call(&local, "GET", &["v1", "modules", a_id], "", json!({}));
         let versions = a_after["versions"].as_array().unwrap();
         let a_formal_after = versions.iter().find(|v| v["id"] == a_formal["id"]).unwrap();
         assert_eq!(a_formal_after["kind"], "formal");
         assert_eq!(a_formal_after["number"], "1.0.0");
         for transferred in [&b_formal, &b_extra_draft] {
-            let row = versions.iter().find(|v| v["id"] == transferred["id"]).unwrap();
+            let row = versions
+                .iter()
+                .find(|v| v["id"] == transferred["id"])
+                .unwrap();
             assert_eq!(row["kind"], "draft");
             assert_eq!(row["number"], Value::Null);
         }
@@ -1020,79 +1645,228 @@ mod tests {
             "name":"Test module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
-        let version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
-            "kind":"draft"
-        }))["version"].clone();
+        let version = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({
+                "kind":"draft"
+            }),
+        )["version"]
+            .clone();
         let version_id = version["id"].as_str().unwrap();
-        call(&local, "POST", &["v1","module-versions",version_id,"languages"], "", json!({"language":"en"}));
-        let created_page = call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
-            "language":"en","content_hash":"page-hash","title":"Page 1","description":""
-        }))["page"].clone();
-        let pages = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "languages"],
+            "",
+            json!({"language":"en"}),
+        );
+        let created_page = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "pages"],
+            "",
+            json!({
+                "language":"en","content_hash":"page-hash","title":"Page 1","description":""
+            }),
+        )["page"]
+            .clone();
+        let pages = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(pages["pages"].as_array().unwrap().len(), 1);
-        let fallback = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=fr&base_languages=en,zh", json!({}));
+        let fallback = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=fr&base_languages=en,zh",
+            json!({}),
+        );
         assert_eq!(fallback["language"], "en");
         assert_eq!(fallback["fallback"], true);
-        let second_version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
-            "kind":"draft"
-        }))["version"].clone();
+        let second_version = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({
+                "kind":"draft"
+            }),
+        )["version"]
+            .clone();
         let second_id = second_version["id"].as_str().unwrap();
-        let shared = call(&local, "POST", &["v1","module-versions",second_id,"page-references"], "", json!({
-            "language":"en","page_id":created_page["id"]
-        }))["page"].clone();
-        assert_eq!(shared["id"], created_page["id"], "page reference must reuse the global entity");
-        assert_ne!(shared["reference_id"], created_page["reference_id"], "each placement has its own identity");
+        let shared = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", second_id, "page-references"],
+            "",
+            json!({
+                "language":"en","page_id":created_page["id"]
+            }),
+        )["page"]
+            .clone();
+        assert_eq!(
+            shared["id"], created_page["id"],
+            "page reference must reuse the global entity"
+        );
+        assert_ne!(
+            shared["reference_id"], created_page["reference_id"],
+            "each placement has its own identity"
+        );
 
         // Editing through the globally shared page ID changes the
         // single entity observed from every module-version placement.
-        call(&local, "PUT", &["v1","module-pages",created_page["id"].as_str().unwrap()], "", json!({
-            "content_hash":"edited-hash","title":"Edited globally","description":"shared edit"
-        }));
-        let first_after_edit = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
-        let second_after_edit = call(&local, "GET", &["v1","module-versions",second_id,"pages"], "language=en", json!({}));
+        call(
+            &local,
+            "PUT",
+            &["v1", "module-pages", created_page["id"].as_str().unwrap()],
+            "",
+            json!({
+                "content_hash":"edited-hash","title":"Edited globally","description":"shared edit"
+            }),
+        );
+        let first_after_edit = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
+        let second_after_edit = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", second_id, "pages"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(first_after_edit["pages"][0]["title"], "Edited globally");
         assert_eq!(second_after_edit["pages"][0]["title"], "Edited globally");
 
         // The same entity can occupy different positions in different
         // page groups; changing one group's order cannot reorder another.
-        let other_page = call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
-            "language":"en","content_hash":"other-hash","title":"Other page","description":""
-        }))["page"].clone();
-        call(&local, "POST", &["v1","module-versions",version_id,"pages","reorder"], "", json!({
-            "language":"en","ordered_reference_ids":[other_page["reference_id"],created_page["reference_id"]]
-        }));
-        let first_after_reorder = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
-        let second_after_reorder = call(&local, "GET", &["v1","module-versions",second_id,"pages"], "language=en", json!({}));
+        let other_page = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "pages"],
+            "",
+            json!({
+                "language":"en","content_hash":"other-hash","title":"Other page","description":""
+            }),
+        )["page"]
+            .clone();
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "pages", "reorder"],
+            "",
+            json!({
+                "language":"en","ordered_reference_ids":[other_page["reference_id"],created_page["reference_id"]]
+            }),
+        );
+        let first_after_reorder = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
+        let second_after_reorder = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", second_id, "pages"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(first_after_reorder["pages"][0]["id"], other_page["id"]);
         assert_eq!(second_after_reorder["pages"][0]["id"], created_page["id"]);
 
-        call(&local, "DELETE", &["v1","module-page-references",shared["reference_id"].as_str().unwrap()], "", json!({}));
+        call(
+            &local,
+            "DELETE",
+            &[
+                "v1",
+                "module-page-references",
+                shared["reference_id"].as_str().unwrap(),
+            ],
+            "",
+            json!({}),
+        );
         // The first version's group holds TWO pages at this point: the
         // shared page (its own reference) and the other page appended
         // above. Deleting the second version's placement removes only
         // that one reference (handover §7.2), so both pages of the first
         // group must survive — the expected count is 2, not 1.
         assert_eq!(
-            call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}))["pages"].as_array().unwrap().len(),
+            call(
+                &local,
+                "GET",
+                &["v1", "module-versions", version_id, "pages"],
+                "language=en",
+                json!({})
+            )["pages"]
+                .as_array()
+                .unwrap()
+                .len(),
             2,
             "deleting one placement must not delete another reference to the shared page"
         );
         assert_eq!(
-            call(&local, "GET", &["v1","module-versions",second_id,"pages"], "language=en", json!({}))["pages"].as_array().unwrap().len(),
+            call(
+                &local,
+                "GET",
+                &["v1", "module-versions", second_id, "pages"],
+                "language=en",
+                json!({})
+            )["pages"]
+                .as_array()
+                .unwrap()
+                .len(),
             0
         );
 
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Test index","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Test index","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_id = index["id"].as_str().unwrap();
-        let commit = call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
-            "message":"first","entries":[{
-                "version_id":version_id,"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"
-            }]
-        }));
+        let commit = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                index_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"first","entries":[{
+                    "version_id":version_id,"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"
+                }]
+            }),
+        );
         assert_eq!(commit["entries"].as_array().unwrap().len(), 1);
-        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+        let head = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", index_id, "branches", "main"],
+            "",
+            json!({}),
+        );
         assert_eq!(head["entries"].as_array().unwrap().len(), 1);
         drop(local);
         let _ = std::fs::remove_dir_all(root);
@@ -1122,13 +1896,39 @@ mod tests {
         let module_id = module["id"].as_str().unwrap();
         let mut formal_ids: Vec<String> = Vec::new();
         for hash in ["g3-p1", "g3-p2"] {
-            let draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+            let draft = call(
+                &local,
+                "POST",
+                &["v1", "modules", module_id, "versions"],
+                "",
+                json!({"kind":"draft"}),
+            )["version"]
+                .clone();
             let draft_id = draft["id"].as_str().unwrap();
-            call(&local, "POST", &["v1","module-versions",draft_id,"languages"], "", json!({"language":"zh"}));
-            call(&local, "POST", &["v1","module-versions",draft_id,"pages"], "", json!({
-                "language":"zh","content_hash":hash,"title":"Page","description":""
-            }));
-            let formal = call(&local, "POST", &["v1","module-versions",draft_id,"formalize"], "", json!({"increment":"patch"}))["version"].clone();
+            call(
+                &local,
+                "POST",
+                &["v1", "module-versions", draft_id, "languages"],
+                "",
+                json!({"language":"zh"}),
+            );
+            call(
+                &local,
+                "POST",
+                &["v1", "module-versions", draft_id, "pages"],
+                "",
+                json!({
+                    "language":"zh","content_hash":hash,"title":"Page","description":""
+                }),
+            );
+            let formal = call(
+                &local,
+                "POST",
+                &["v1", "module-versions", draft_id, "formalize"],
+                "",
+                json!({"increment":"patch"}),
+            )["version"]
+                .clone();
             formal_ids.push(formal["id"].as_str().unwrap().to_string());
         }
         let (v_old, v_new) = (formal_ids[0].clone(), formal_ids[1].clone());
@@ -1136,20 +1936,40 @@ mod tests {
         // The dialog's reads are local answers too.
         let modules = call_work_seat(&local, "GET", "/v1/modules", json!({}))
             .expect("module list is a local answer");
-        assert!(modules["modules"].as_array().unwrap().iter().any(|m| m["id"] == module_id));
-        call_work_seat(&local, "GET", &format!("/v1/modules/{module_id}"), json!({}))
-            .expect("module detail is a local answer");
+        assert!(
+            modules["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == module_id)
+        );
+        call_work_seat(
+            &local,
+            "GET",
+            &format!("/v1/modules/{module_id}"),
+            json!({}),
+        )
+        .expect("module detail is a local answer");
 
         // The create: the face's body — name + folder
         // landing, no group_id, no scope (ruling 2026-12-06
         // 11:00).
-        let created = call_work_seat(&local, "POST", "/v1/module-indexes", json!({
-            "name": "G3 验收索引", "folder_id": "g3-folder"
-        })).expect("the create is answered locally");
+        let created = call_work_seat(
+            &local,
+            "POST",
+            "/v1/module-indexes",
+            json!({
+                "name": "G3 验收索引", "folder_id": "g3-folder"
+            }),
+        )
+        .expect("the create is answered locally");
         let index = created["index"].clone();
         let index_id = index["id"].as_str().unwrap().to_string();
         assert_eq!(index["folder_id"], "g3-folder");
-        assert!(index.get("scope").is_none(), "a canonical index carries no scope");
+        assert!(
+            index.get("scope").is_none(),
+            "a canonical index carries no scope"
+        );
 
         // The first commit: the dialog's picks — the
         // module's latest slot plus a fixed slot on the
@@ -1165,14 +1985,30 @@ mod tests {
 
         // DB final state: the index stands in the local
         // library with both entries on its head.
-        let head = call_work_seat(&local, "GET", &format!("/v1/module-indexes/{index_id}/branches/main"), json!({}))
-            .expect("the head read is a local answer");
+        let head = call_work_seat(
+            &local,
+            "GET",
+            &format!("/v1/module-indexes/{index_id}/branches/main"),
+            json!({}),
+        )
+        .expect("the head read is a local answer");
         let stored = head["stored_entries"].as_array().unwrap();
         assert_eq!(stored.len(), 2);
-        assert!(stored.iter().any(|e| e["version_id"] == v_new && e["policy_json"] == "{\"mode\":\"latest\"}"));
-        assert!(stored.iter().any(|e| e["version_id"] == v_old && e["policy_json"] == "{\"mode\":\"locked\"}"));
+        assert!(
+            stored
+                .iter()
+                .any(|e| e["version_id"] == v_new && e["policy_json"] == "{\"mode\":\"latest\"}")
+        );
+        assert!(
+            stored
+                .iter()
+                .any(|e| e["version_id"] == v_old && e["policy_json"] == "{\"mode\":\"locked\"}")
+        );
         let listed = local.store.lock().unwrap().list_module_indexes().unwrap();
-        let mine: Vec<_> = listed.iter().filter(|ix| ix.name == "G3 验收索引").collect();
+        let mine: Vec<_> = listed
+            .iter()
+            .filter(|ix| ix.name == "G3 验收索引")
+            .collect();
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].folder_id, "g3-folder");
 
@@ -1181,16 +2017,29 @@ mod tests {
         // 02:15/02:19): two fresh rows claiming the module's
         // latest slot are refused, and the head does not
         // move.
-        let clash = call_work_seat(&local, "POST", &commit_path, json!({
-            "message": "撞槽",
-            "entries": [
-                { "version_id": v_new, "language": "zh", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}" },
-                { "version_id": v_new, "language": "zh", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}" }
-            ]
-        }));
-        assert!(clash.is_err(), "a duplicate slot must refuse the whole commit");
-        let head_after = call_work_seat(&local, "GET", &format!("/v1/module-indexes/{index_id}/branches/main"), json!({}))
-            .expect("the head read is a local answer");
+        let clash = call_work_seat(
+            &local,
+            "POST",
+            &commit_path,
+            json!({
+                "message": "撞槽",
+                "entries": [
+                    { "version_id": v_new, "language": "zh", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}" },
+                    { "version_id": v_new, "language": "zh", "policy_json": "{\"mode\":\"latest\"}", "entry_json": "{}" }
+                ]
+            }),
+        );
+        assert!(
+            clash.is_err(),
+            "a duplicate slot must refuse the whole commit"
+        );
+        let head_after = call_work_seat(
+            &local,
+            "GET",
+            &format!("/v1/module-indexes/{index_id}/branches/main"),
+            json!({}),
+        )
+        .expect("the head read is a local answer");
         assert_eq!(head_after["stored_entries"].as_array().unwrap().len(), 2);
 
         drop(local);
@@ -1209,47 +2058,111 @@ mod tests {
             "name":"Fallback module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
-        let version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
-            "kind":"draft"
-        }))["version"].clone();
+        let version = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({
+                "kind":"draft"
+            }),
+        )["version"]
+            .clone();
         let version_id = version["id"].as_str().unwrap();
         // The version carries Chinese and Japanese content only.
-        call(&local, "POST", &["v1","module-versions",version_id,"languages"], "", json!({"language":"zh"}));
-        call(&local, "POST", &["v1","module-versions",version_id,"languages"], "", json!({"language":"ja"}));
-        call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
-            "language":"zh","content_hash":"zh-hash","title":"Chinese page","description":""
-        }));
-        call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
-            "language":"ja","content_hash":"ja-hash","title":"Japanese page","description":""
-        }));
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "languages"],
+            "",
+            json!({"language":"zh"}),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "languages"],
+            "",
+            json!({"language":"ja"}),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "pages"],
+            "",
+            json!({
+                "language":"zh","content_hash":"zh-hash","title":"Chinese page","description":""
+            }),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", version_id, "pages"],
+            "",
+            json!({
+                "language":"ja","content_hash":"ja-hash","title":"Japanese page","description":""
+            }),
+        );
 
         // Persisted base order [zh, ja]: an English request falls
         // back to Chinese through the setting alone.
-        local.store.lock().unwrap()
-            .set_base_lang_order(&["zh".to_string(), "ja".to_string()]).unwrap();
-        let fell_back = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        local
+            .store
+            .lock()
+            .unwrap()
+            .set_base_lang_order(&["zh".to_string(), "ja".to_string()])
+            .unwrap();
+        let fell_back = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(fell_back["language"], "zh");
         assert_eq!(fell_back["fallback"], true);
         assert_eq!(fell_back["pages"].as_array().unwrap().len(), 1);
         assert_eq!(fell_back["pages"][0]["title"], "Chinese page");
         // Fallback is a read: it must not create an English group.
-        let languages = call(&local, "GET", &["v1","module-versions",version_id,"languages"], "", json!({}));
+        let languages = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "languages"],
+            "",
+            json!({}),
+        );
         assert_eq!(
-            languages["languages"].as_array().unwrap().len(), 2,
+            languages["languages"].as_array().unwrap().len(),
+            2,
             "fallback must not create the requested language"
         );
 
         // Reordering the persisted setting retargets the fallback.
-        local.store.lock().unwrap()
-            .set_base_lang_order(&["ja".to_string(), "zh".to_string()]).unwrap();
-        let reordered = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        local
+            .store
+            .lock()
+            .unwrap()
+            .set_base_lang_order(&["ja".to_string(), "zh".to_string()])
+            .unwrap();
+        let reordered = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(reordered["language"], "ja");
         assert_eq!(reordered["fallback"], true);
         assert_eq!(reordered["pages"][0]["title"], "Japanese page");
 
         // A language the version actually has is used directly,
         // with no fallback, whatever the setting says.
-        let direct = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=ja", json!({}));
+        let direct = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=ja",
+            json!({}),
+        );
         assert_eq!(direct["language"], "ja");
         assert_eq!(direct["fallback"], false);
 
@@ -1272,36 +2185,106 @@ mod tests {
             "name":"Entry language module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
-        let draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
         let draft_id = draft["id"].as_str().unwrap();
-        call(&local, "POST", &["v1","module-versions",draft_id,"languages"], "", json!({"language":"zh"}));
-        call(&local, "POST", &["v1","module-versions",draft_id,"languages"], "", json!({"language":"en"}));
-        call(&local, "POST", &["v1","module-versions",draft_id,"pages"], "", json!({
-            "language":"zh","content_hash":"zh-hash","title":"Chinese page","description":""
-        }));
-        call(&local, "POST", &["v1","module-versions",draft_id,"pages"], "", json!({
-            "language":"en","content_hash":"en-hash","title":"English page","description":""
-        }));
-        let formal = call(&local, "POST", &["v1","module-versions",draft_id,"formalize"], "", json!({"increment":"patch"}))["version"].clone();
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", draft_id, "languages"],
+            "",
+            json!({"language":"zh"}),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", draft_id, "languages"],
+            "",
+            json!({"language":"en"}),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", draft_id, "pages"],
+            "",
+            json!({
+                "language":"zh","content_hash":"zh-hash","title":"Chinese page","description":""
+            }),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", draft_id, "pages"],
+            "",
+            json!({
+                "language":"en","content_hash":"en-hash","title":"English page","description":""
+            }),
+        );
+        let formal = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", draft_id, "formalize"],
+            "",
+            json!({"increment":"patch"}),
+        )["version"]
+            .clone();
         let formal_id = formal["id"].as_str().unwrap();
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Entry language index","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Entry language index","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_id = index["id"].as_str().unwrap();
         // A fixed entry stored against Chinese.
-        call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
-            "message":"pin","entries":[{
-                "version_id":formal_id,"language":"zh","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"
-            }]
-        }));
+        call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                index_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"pin","entries":[{
+                    "version_id":formal_id,"language":"zh","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"
+                }]
+            }),
+        );
         // An English read reports the pinned version's English
         // landing, not the stored Chinese; the stored half of
         // the response keeps the stored truth verbatim.
-        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "language=en", json!({}));
+        let head = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", index_id, "branches", "main"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(head["entries"][0]["language"], "en");
         assert_eq!(head["stored_entries"][0]["language"], "zh");
         // A Chinese read reports Chinese.
-        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "language=zh", json!({}));
+        let head = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", index_id, "branches", "main"],
+            "language=zh",
+            json!({}),
+        );
         assert_eq!(head["entries"][0]["language"], "zh");
         drop(local);
         let _ = std::fs::remove_dir_all(root);
@@ -1316,63 +2299,185 @@ mod tests {
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
 
-        let draft_a = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let draft_b = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
-        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
+        let draft_a = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_b = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let formal_a = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_a["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
+        let formal_b = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_b["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
         assert_eq!(formal_a["number"], "1.0.0");
         assert_eq!(formal_b["number"], "1.0.1");
         for version in [&formal_a, &formal_b] {
-            call(&local, "POST", &["v1","module-versions",version["id"].as_str().unwrap(),"languages"], "", json!({"language":"en"}));
+            call(
+                &local,
+                "POST",
+                &[
+                    "v1",
+                    "module-versions",
+                    version["id"].as_str().unwrap(),
+                    "languages",
+                ],
+                "",
+                json!({"language":"en"}),
+            );
         }
 
         // The follow-latest entry and the locked entry live in
         // two indexes over the same module (a fixture shape from
         // line O's one-entry-per-module era, kept as-is); the
         // resolution behavior under test is unchanged.
-        let index_latest = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Resolution index (latest)","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index_latest = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Resolution index (latest)","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_latest_id = index_latest["id"].as_str().unwrap().to_string();
-        let index_locked = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Resolution index (locked)","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index_locked = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Resolution index (locked)","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_locked_id = index_locked["id"].as_str().unwrap().to_string();
-        let commit_latest = call(&local, "POST", &["v1","module-indexes",&index_latest_id,"branches","main","commits"], "", json!({
-            "message":"first","entries":[
-                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
-            ]
-        }));
+        let commit_latest = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                &index_latest_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"first","entries":[
+                    {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
+                ]
+            }),
+        );
         let commit_latest_id = commit_latest["commit"]["id"].as_str().unwrap().to_string();
-        let commit_locked = call(&local, "POST", &["v1","module-indexes",&index_locked_id,"branches","main","commits"], "", json!({
-            "message":"first","entries":[
-                {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
-            ]
-        }));
+        let commit_locked = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                &index_locked_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"first","entries":[
+                    {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
+                ]
+            }),
+        );
         let commit_locked_id = commit_locked["commit"]["id"].as_str().unwrap().to_string();
 
         // Follow-latest resolves to the greatest active formal number
         // (1.0.1); the locked entry still points at its own version.
-        let head_latest = call(&local, "GET", &["v1","module-indexes",&index_latest_id,"branches","main"], "", json!({}));
+        let head_latest = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_latest_id, "branches", "main"],
+            "",
+            json!({}),
+        );
         assert_eq!(head_latest["entries"][0]["version_id"], formal_b["id"]);
-        let head_locked = call(&local, "GET", &["v1","module-indexes",&index_locked_id,"branches","main"], "", json!({}));
+        let head_locked = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_locked_id, "branches", "main"],
+            "",
+            json!({}),
+        );
         assert_eq!(head_locked["entries"][0]["version_id"], formal_b["id"]);
 
         // Consume 1.0.1 into the 1.0.0 subject. Both indexes' branch
         // heads and historical commits now resolve every entry to the
         // survivor through the API; no stored reference is left
         // unresolvable.
-        call(&local, "POST", &["v1","module-versions","merge"], "", json!({
-            "subject_version_id":formal_a["id"],"consumed_version_ids":[formal_b["id"]]
-        }));
-        for (index_id, commit_id) in [(&index_latest_id, &commit_latest_id), (&index_locked_id, &commit_locked_id)] {
-            let head_after = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", "merge"],
+            "",
+            json!({
+                "subject_version_id":formal_a["id"],"consumed_version_ids":[formal_b["id"]]
+            }),
+        );
+        for (index_id, commit_id) in [
+            (&index_latest_id, &commit_latest_id),
+            (&index_locked_id, &commit_locked_id),
+        ] {
+            let head_after = call(
+                &local,
+                "GET",
+                &["v1", "module-indexes", index_id, "branches", "main"],
+                "",
+                json!({}),
+            );
             assert_eq!(head_after["entries"][0]["version_id"], formal_a["id"]);
-            let historical = call(&local, "GET", &["v1","module-indexes",index_id,"commits",commit_id], "", json!({}));
+            let historical = call(
+                &local,
+                "GET",
+                &["v1", "module-indexes", index_id, "commits", commit_id],
+                "",
+                json!({}),
+            );
             assert_eq!(historical["entries"][0]["version_id"], formal_a["id"]);
         }
 
@@ -1389,21 +2494,77 @@ mod tests {
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap().to_string();
 
-        let draft_a = call(&local, "POST", &["v1","modules",&module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let draft_b = call(&local, "POST", &["v1","modules",&module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
-        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
+        let draft_a = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_b = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let formal_a = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_a["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
+        let formal_b = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_b["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
         for version in [&formal_a, &formal_b] {
-            call(&local, "POST", &["v1","module-versions",version["id"].as_str().unwrap(),"languages"], "", json!({"language":"en"}));
+            call(
+                &local,
+                "POST",
+                &[
+                    "v1",
+                    "module-versions",
+                    version["id"].as_str().unwrap(),
+                    "languages",
+                ],
+                "",
+                json!({"language":"en"}),
+            );
         }
 
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Uniqueness index","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Uniqueness index","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_id = index["id"].as_str().unwrap().to_string();
 
         // Entry uniqueness is per version slot (rulings
@@ -1414,21 +2575,40 @@ mod tests {
         // commit the old rule rejected now lands — both
         // entries come back with distinct stable entry IDs
         // stamped into their payloads.
-        let commit = call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
-            "message":"first","entries":[
-                {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"},
-                {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
-            ]
-        }));
+        let commit = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                &index_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"first","entries":[
+                    {"version_id":formal_a["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"},
+                    {"version_id":formal_b["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"}
+                ]
+            }),
+        );
         assert_eq!(commit["entries"].as_array().unwrap().len(), 2);
         let mut stamped_ids = Vec::new();
         for entry in commit["entries"].as_array().unwrap() {
-            let payload: Value = serde_json::from_str(entry["entry_json"].as_str().unwrap()).unwrap();
-            let entry_id = payload["entry_id"].as_str().expect("entry_id stamped at commit");
+            let payload: Value =
+                serde_json::from_str(entry["entry_json"].as_str().unwrap()).unwrap();
+            let entry_id = payload["entry_id"]
+                .as_str()
+                .expect("entry_id stamped at commit");
             assert!(!entry_id.is_empty());
             stamped_ids.push(entry_id.to_string());
         }
-        assert_ne!(stamped_ids[0], stamped_ids[1], "each entry is born with its own ID");
+        assert_ne!(
+            stamped_ids[0], stamped_ids[1],
+            "each entry is born with its own ID"
+        );
 
         // Same-slot duplicates are still rejected whole, with
         // the module and the slot identified in the error:
@@ -1455,7 +2635,13 @@ mod tests {
         assert!(err.contains("more than one"), "{err}");
 
         // Both rejections left the head exactly as it was.
-        let head = call(&local, "GET", &["v1","module-indexes",&index_id,"branches","main"], "", json!({}));
+        let head = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "branches", "main"],
+            "",
+            json!({}),
+        );
         assert_eq!(head["entries"].as_array().unwrap().len(), 2);
 
         drop(local);
@@ -1466,35 +2652,67 @@ mod tests {
     fn local_module_index_update_carries_note_and_delete_removes_the_index() {
         let root = root();
         let local = LocalStore::open(&root).unwrap();
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Managed index","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Managed index","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_id = index["id"].as_str().unwrap().to_string();
         assert_eq!(index["note"], "", "a fresh index carries an empty note");
 
         // Rename + move + note in one PUT (line DF4, gap G4);
         // the response and the list read both carry the whole
         // record afterwards.
-        let updated = call(&local, "PUT", &["v1","module-indexes",index_id.as_str()], "", json!({
-            "name":"Managed index II","folder_id":"folder-9","note":"墙面备注"
-        }))["index"].clone();
+        let updated = call(
+            &local,
+            "PUT",
+            &["v1", "module-indexes", index_id.as_str()],
+            "",
+            json!({
+                "name":"Managed index II","folder_id":"folder-9","note":"墙面备注"
+            }),
+        )["index"]
+            .clone();
         assert_eq!(updated["name"], "Managed index II");
         assert_eq!(updated["folder_id"], "folder-9");
         assert_eq!(updated["note"], "墙面备注");
-        let listed = call(&local, "GET", &["v1","module-indexes"], "", json!({}));
+        let listed = call(&local, "GET", &["v1", "module-indexes"], "", json!({}));
         assert_eq!(listed["indexes"][0]["note"], "墙面备注");
 
         // DELETE removes the index outright: reads then fail,
         // the list is empty, and a second delete errors rather
         // than silently succeeding.
-        call(&local, "DELETE", &["v1","module-indexes",index_id.as_str()], "", json!({}));
-        let after = dispatch(&local, "GET", &["v1","module-indexes",index_id.as_str()], "", &json!({}))
-            .expect("canonical route is claimed");
+        call(
+            &local,
+            "DELETE",
+            &["v1", "module-indexes", index_id.as_str()],
+            "",
+            json!({}),
+        );
+        let after = dispatch(
+            &local,
+            "GET",
+            &["v1", "module-indexes", index_id.as_str()],
+            "",
+            &json!({}),
+        )
+        .expect("canonical route is claimed");
         assert!(after.is_err(), "a deleted index no longer reads");
-        let listed = call(&local, "GET", &["v1","module-indexes"], "", json!({}));
+        let listed = call(&local, "GET", &["v1", "module-indexes"], "", json!({}));
         assert_eq!(listed["indexes"].as_array().unwrap().len(), 0);
-        let again = dispatch(&local, "DELETE", &["v1","module-indexes",index_id.as_str()], "", &json!({}))
-            .expect("canonical route is claimed");
+        let again = dispatch(
+            &local,
+            "DELETE",
+            &["v1", "module-indexes", index_id.as_str()],
+            "",
+            &json!({}),
+        )
+        .expect("canonical route is claimed");
         assert!(again.is_err(), "deleting a missing index errors");
 
         drop(local);
@@ -1510,41 +2728,133 @@ mod tests {
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
 
-        let draft_a = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let draft_b = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-        let formal_a = call(&local, "POST", &["v1","module-versions",draft_a["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
-        let formal_b = call(&local, "POST", &["v1","module-versions",draft_b["id"].as_str().unwrap(),"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
+        let draft_a = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_b = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let formal_a = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_a["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
+        let formal_b = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                draft_b["id"].as_str().unwrap(),
+                "formalize",
+            ],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
         assert_eq!(formal_a["number"], "1.0.0");
         assert_eq!(formal_b["number"], "1.0.1");
         // 1.0.0 carries Chinese and English; the newer 1.0.1 is
         // Chinese only.
         for language in ["zh", "en"] {
-            call(&local, "POST", &["v1","module-versions",formal_a["id"].as_str().unwrap(),"languages"], "", json!({"language":language}));
+            call(
+                &local,
+                "POST",
+                &[
+                    "v1",
+                    "module-versions",
+                    formal_a["id"].as_str().unwrap(),
+                    "languages",
+                ],
+                "",
+                json!({"language":language}),
+            );
         }
-        call(&local, "POST", &["v1","module-versions",formal_b["id"].as_str().unwrap(),"languages"], "", json!({"language":"zh"}));
+        call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-versions",
+                formal_b["id"].as_str().unwrap(),
+                "languages",
+            ],
+            "",
+            json!({"language":"zh"}),
+        );
 
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Per-language index","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Per-language index","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_id = index["id"].as_str().unwrap();
-        call(&local, "POST", &["v1","module-indexes",index_id,"branches","main","commits"], "", json!({
-            "message":"first","entries":[
-                {"version_id":formal_a["id"],"language":"zh","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
-            ]
-        }));
+        call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                index_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"first","entries":[
+                    {"version_id":formal_a["id"],"language":"zh","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
+                ]
+            }),
+        );
 
         // No requested language: the entry's stored language (zh)
         // rules, and the Chinese latest is the newer 1.0.1.
-        let head = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "", json!({}));
+        let head = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", index_id, "branches", "main"],
+            "",
+            json!({}),
+        );
         assert_eq!(head["entries"][0]["version_id"], formal_b["id"]);
         assert_eq!(head["entries"][0]["language"], "zh");
         // An explicit English read resolves per language instead:
         // the English latest is still 1.0.0, its only carrier.
-        let head_en = call(&local, "GET", &["v1","module-indexes",index_id,"branches","main"], "language=en", json!({}));
+        let head_en = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", index_id, "branches", "main"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(head_en["entries"][0]["version_id"], formal_a["id"]);
         assert_eq!(head_en["entries"][0]["language"], "en");
 
@@ -1564,28 +2874,64 @@ mod tests {
             "name":"Wall module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap().to_string();
-        let draft = call(&local, "POST", &["v1","modules",&module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
+        let draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
         let draft_id = draft["id"].as_str().unwrap().to_string();
-        call(&local, "POST", &["v1","module-versions",&draft_id,"languages"], "", json!({"language":"zh"}));
-        call(&local, "POST", &["v1","module-versions",&draft_id,"pages"], "", json!({
-            "language":"zh","content_hash":"wall-hash","title":"Wall page","description":""
-        }));
-        let formal = call(&local, "POST", &["v1","module-versions",&draft_id,"formalize"], "", json!({"increment":"patch"}))["version"].clone();
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &draft_id, "languages"],
+            "",
+            json!({"language":"zh"}),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &draft_id, "pages"],
+            "",
+            json!({
+                "language":"zh","content_hash":"wall-hash","title":"Wall page","description":""
+            }),
+        );
+        let formal = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &draft_id, "formalize"],
+            "",
+            json!({"increment":"patch"}),
+        )["version"]
+            .clone();
         assert_eq!(formal["number"], "1.0.0");
 
         let other = call(&local, "POST", &["v1","modules"], "", json!({
             "name":"Draft only","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let other_id = other["id"].as_str().unwrap().to_string();
-        call(&local, "POST", &["v1","modules",&other_id,"versions"], "", json!({"kind":"draft"}));
+        call(
+            &local,
+            "POST",
+            &["v1", "modules", &other_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        );
 
         // Without a language the payload stays the bare records.
-        let bare = call(&local, "GET", &["v1","modules"], "", json!({}));
-        let bare_row = bare["modules"].as_array().unwrap().iter()
-            .find(|m| m["id"] == module["id"]).unwrap();
+        let bare = call(&local, "GET", &["v1", "modules"], "", json!({}));
+        let bare_row = bare["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == module["id"])
+            .unwrap();
         assert!(bare_row.get("latest_resolution").is_none());
 
-        let list = call(&local, "GET", &["v1","modules"], "language=zh", json!({}));
+        let list = call(&local, "GET", &["v1", "modules"], "language=zh", json!({}));
         let modules = list["modules"].as_array().unwrap();
         assert_eq!(modules.len(), 2);
         let row = modules.iter().find(|m| m["id"] == module["id"]).unwrap();
@@ -1628,24 +2974,180 @@ mod tests {
         }
         assert_ne!(module_ids[0], module_ids[1]);
         for module_id in &module_ids {
-            let imported = call(&local, "POST", &["v1","modules",module_id,"import-pptx"], "", json!({
-                "filename":"季度汇报.pptx","data_base64":encoded
-            }));
+            let imported = call(
+                &local,
+                "POST",
+                &["v1", "modules", module_id, "import-pptx"],
+                "",
+                json!({
+                    "filename":"季度汇报.pptx","data_base64":encoded
+                }),
+            );
             assert_eq!(imported["page_count"], 2);
             assert_eq!(imported["version"]["kind"], "draft");
         }
         let first = module_ids[0].as_str();
-        let again = call(&local, "POST", &["v1","modules",first,"import-pptx"], "", json!({
-            "filename":"季度汇报.pptx","data_base64":encoded
-        }));
+        let again = call(
+            &local,
+            "POST",
+            &["v1", "modules", first, "import-pptx"],
+            "",
+            json!({
+                "filename":"季度汇报.pptx","data_base64":encoded
+            }),
+        );
         assert_eq!(again["version"]["kind"], "draft");
-        let detail = call(&local, "GET", &["v1","modules",first], "", json!({}));
-        let drafts = detail["versions"].as_array().unwrap().iter()
-            .filter(|v| v["kind"] == "draft").count();
+        let detail = call(&local, "GET", &["v1", "modules", first], "", json!({}));
+        let drafts = detail["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["kind"] == "draft")
+            .count();
         assert_eq!(drafts, 2);
         let second = module_ids[1].as_str();
-        let detail_b = call(&local, "GET", &["v1","modules",second], "", json!({}));
+        let detail_b = call(&local, "GET", &["v1", "modules", second], "", json!({}));
         assert_eq!(detail_b["versions"].as_array().unwrap().len(), 1);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn canonical_thumb_channel_resolves_renders_and_invalidates_on_edit() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Thumb module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let deck = deck_bytes_multi(&["封面页", "第二页"]);
+        let encoded = b64_encode(&deck);
+        let imported = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "import-pptx"],
+            "",
+            json!({
+                "filename":"封面.pptx","data_base64":encoded
+            }),
+        );
+        assert_eq!(imported["page_count"], 2);
+        let version_id = imported["version"]["id"].as_str().unwrap().to_string();
+
+        // The version's own language, read off the languages
+        // route — every resolution below is pinned against it.
+        let languages = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", &version_id, "languages"],
+            "",
+            json!({}),
+        );
+        let own_lang = languages["languages"][0]["language"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Resolution: an exact-language request lands on the
+        // first page; with the base order pinned to that
+        // language, an absent language and the bare preference
+        // default fall back onto the same group — the unified
+        // chain, never the legacy version tables.
+        let (page_id, language, hash) = local
+            .module_version_page(&version_id, 0, Some(&own_lang))
+            .expect("the imported version resolves its cover page");
+        assert_eq!(language, own_lang);
+        assert!(!page_id.is_empty());
+        assert!(!hash.is_empty());
+        {
+            let store = local.store.lock().unwrap();
+            store
+                .set_base_lang_order(std::slice::from_ref(&own_lang))
+                .unwrap();
+        }
+        let fell_back = local
+            .module_version_page(&version_id, 0, Some("fr"))
+            .expect("an absent language falls back through the base order");
+        assert_eq!(fell_back, (page_id.clone(), own_lang.clone(), hash.clone()));
+        let defaulted = local
+            .module_version_page(&version_id, 0, None)
+            .expect("the preference default resolves through the same chain");
+        assert_eq!(defaulted.0, page_id);
+        // Unknown ids and out-of-range pages resolve nothing.
+        assert!(local.module_version_page("mv-missing", 0, None).is_none());
+        assert!(local.module_version_page(&version_id, 9, None).is_none());
+
+        // Render: the channel produces a real PNG, a second
+        // read returns the same bytes (disk-cache hit), and
+        // the dispatch arm serves those very bytes.
+        let png = crate::local_render::module_page_thumb(&local, &version_id, 0, None)
+            .expect("the canonical thumb renders");
+        assert!(
+            png.starts_with(&[0x89, b'P', b'N', b'G']),
+            "the thumb is a PNG"
+        );
+        let cached = crate::local_render::module_page_thumb(&local, &version_id, 0, None)
+            .expect("the cached thumb reads back");
+        assert_eq!(cached, png);
+        let served = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", &version_id, "thumb"],
+            "",
+            json!({}),
+        );
+        let served_bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            served["image_base64"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(served_bytes, png);
+        // local_thumb — the in-process leg App::thumb walks —
+        // answers the canonical id through the same channel.
+        let via_thumb = crate::local_render::local_thumb(&local, &version_id, 0)
+            .expect("local_thumb answers a canonical cover id");
+        assert_eq!(via_thumb, png);
+        // The arm answers an unknown version with an honest
+        // local not_found, never a fallthrough.
+        let miss = dispatch(
+            &local,
+            "GET",
+            &["v1", "module-versions", "mv-missing", "thumb"],
+            "",
+            &json!({}),
+        )
+        .expect("the thumb route is claimed");
+        assert!(miss.unwrap_err().contains("not_found"));
+
+        // A content edit moves the page's content hash: the
+        // resolution reports the new hash and the render
+        // publishes under the new cache key instead of
+        // serving stale pixels.
+        let edited = deck_bytes_multi(&["改过的封面"]);
+        let edited_b64 = b64_encode(&edited);
+        call(
+            &local,
+            "PUT",
+            &["v1", "module-pages", &page_id],
+            "",
+            json!({
+                "data_base64": edited_b64, "fingerprint": "", "title": "", "description": ""
+            }),
+        );
+        let (_, _, new_hash) = local
+            .module_version_page(&version_id, 0, Some(&own_lang))
+            .expect("the edited page still resolves");
+        assert_ne!(new_hash, hash);
+        let rendered = crate::local_render::module_page_thumb(&local, &version_id, 0, None)
+            .expect("the edited page re-renders");
+        assert!(rendered.starts_with(&[0x89, b'P', b'N', b'G']));
+        let new_key = format!("mvthumb-{version_id}-{own_lang}-{page_id}-{new_hash}");
+        let new_file = qimu_render::epoch_dir(&local.thumb_cache_dir(&new_key)).join("0.png");
+        assert!(
+            new_file.exists(),
+            "the re-render published under the new content key"
+        );
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
@@ -1665,14 +3167,30 @@ mod tests {
         // Open: nothing is written, the default plan for a
         // sectionless deck is a single whole-deck block, and
         // no page is known yet.
-        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
-            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
-        }));
+        let opened = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "open"],
+            "",
+            json!({
+                "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+            }),
+        );
         assert_eq!(opened["plan"].as_array().unwrap().len(), 1);
         assert_eq!(opened["plan"][0]["pages"].as_array().unwrap().len(), 3);
         assert_eq!(opened["opened"]["known_pages"], 0);
-        let detail = call(&local, "GET", &["v1","modules",module_id.as_str()], "", json!({}));
-        assert_eq!(detail["versions"].as_array().unwrap().len(), 0, "open writes nothing");
+        let detail = call(
+            &local,
+            "GET",
+            &["v1", "modules", module_id.as_str()],
+            "",
+            json!({}),
+        );
+        assert_eq!(
+            detail["versions"].as_array().unwrap().len(),
+            0,
+            "open writes nothing"
+        );
 
         // The caller splits the plan by hand (the propose
         // shape) and commits it: one draft per block.
@@ -1680,23 +3198,41 @@ mod tests {
             {"name":"上半","pages":[0,1],"form":null,"lang":null},
             {"name":"下半","pages":[2],"form":null,"lang":null}
         ]);
-        let landed = call(&local, "POST", &["v1","modules",module_id.as_str(),"import-pptx"], "", json!({
-            "filename":"计划.pptx","data_base64":encoded,
-            "opened":opened["opened"].clone(),"plan":plan
-        }));
+        let landed = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id.as_str(), "import-pptx"],
+            "",
+            json!({
+                "filename":"计划.pptx","data_base64":encoded,
+                "opened":opened["opened"].clone(),"plan":plan
+            }),
+        );
         assert_eq!(landed["page_count"], 3);
         let versions = landed["versions"].as_array().unwrap();
         assert_eq!(versions.len(), 2);
         assert_eq!(versions[0]["page_count"], 2);
         assert_eq!(versions[1]["page_count"], 1);
         assert_eq!(versions[0]["version"]["kind"], "draft");
-        let detail = call(&local, "GET", &["v1","modules",module_id.as_str()], "", json!({}));
+        let detail = call(
+            &local,
+            "GET",
+            &["v1", "modules", module_id.as_str()],
+            "",
+            json!({}),
+        );
         assert_eq!(detail["versions"].as_array().unwrap().len(), 2);
 
         // Reopening the same deck now reports every page known.
-        let reopened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
-            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
-        }));
+        let reopened = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "open"],
+            "",
+            json!({
+                "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+            }),
+        );
         assert_eq!(reopened["opened"]["known_pages"], 3);
 
         drop(local);
@@ -1709,18 +3245,30 @@ mod tests {
         let local = LocalStore::open(&root).unwrap();
         let deck = deck_bytes_multi(&["第一页", "第二页", "第三页"]);
         let encoded = b64_encode(&deck);
-        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
-            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
-        }));
+        let opened = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "open"],
+            "",
+            json!({
+                "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+            }),
+        );
         let plan = json!([
             {"name":"上半","pages":[0,1],"form":null,"lang":null},
             {"name":"下半","pages":[2],"form":null,"lang":null}
         ]);
-        let landed = call(&local, "POST", &["v1","module-imports","commit"], "", json!({
-            "filename":"计划.pptx","data_base64":encoded,
-            "opened":opened["opened"].clone(),"plan":plan,
-            "group_id":local.default_group_id.clone(),"folder_id":""
-        }));
+        let landed = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "commit"],
+            "",
+            json!({
+                "filename":"计划.pptx","data_base64":encoded,
+                "opened":opened["opened"].clone(),"plan":plan,
+                "group_id":local.default_group_id.clone(),"folder_id":""
+            }),
+        );
         assert_eq!(landed["page_count"], 3);
         let modules = landed["modules"].as_array().unwrap();
         assert_eq!(modules.len(), 2, "one new module per block");
@@ -1728,7 +3276,7 @@ mod tests {
         assert_eq!(modules[1]["module"]["name"], "下半");
         assert_eq!(modules[0]["page_count"], 2);
         assert_eq!(modules[1]["page_count"], 1);
-        let listed = call(&local, "GET", &["v1","modules"], "", json!({}));
+        let listed = call(&local, "GET", &["v1", "modules"], "", json!({}));
         assert_eq!(listed["modules"].as_array().unwrap().len(), 2);
 
         drop(local);
@@ -1747,37 +3295,74 @@ mod tests {
         let local = LocalStore::open(&root).unwrap();
         let deck = deck_bytes_multi(&["第一页", "第二页", "第三页"]);
         let encoded = b64_encode(&deck);
-        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
-            "filename":"计划.pptx","data_base64":encoded,"language":"zh"
-        }));
+        let opened = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "open"],
+            "",
+            json!({
+                "filename":"计划.pptx","data_base64":encoded,"language":"zh"
+            }),
+        );
         let plan = json!([
             {"name":"上半","pages":[0,1],"form":null,"lang":null},
             {"name":"下半","pages":[2],"form":null,"lang":null}
         ]);
-        let landed = call(&local, "POST", &["v1","module-imports","commit"], "", json!({
-            "filename":"计划.pptx","data_base64":encoded,
-            "opened":opened["opened"].clone(),"plan":plan,
-            "group_id":local.default_group_id.clone(),"folder_id":""
-        }));
-        let index_id = landed["index_id"].as_str().expect("auto-index reported").to_string();
+        let landed = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "commit"],
+            "",
+            json!({
+                "filename":"计划.pptx","data_base64":encoded,
+                "opened":opened["opened"].clone(),"plan":plan,
+                "group_id":local.default_group_id.clone(),"folder_id":""
+            }),
+        );
+        let index_id = landed["index_id"]
+            .as_str()
+            .expect("auto-index reported")
+            .to_string();
         assert_eq!(landed["index_name"], "计划");
         assert_eq!(landed["index_warning"], Value::Null);
         assert_eq!(landed["index_failure_id"], Value::Null);
 
-        let branch = call(&local, "GET", &["v1","module-indexes",index_id.as_str(),"branches","main"], "", json!({}));
+        let branch = call(
+            &local,
+            "GET",
+            &[
+                "v1",
+                "module-indexes",
+                index_id.as_str(),
+                "branches",
+                "main",
+            ],
+            "",
+            json!({}),
+        );
         assert_eq!(branch["head"]["message"], "导入自 计划.pptx");
         let stored = branch["stored_entries"].as_array().unwrap();
         assert_eq!(stored.len(), 2, "one entry per block, in plan order");
         let modules = landed["modules"].as_array().unwrap();
         assert_eq!(stored[0]["version_id"], modules[0]["version"]["id"]);
         assert_eq!(stored[1]["version_id"], modules[1]["version"]["id"]);
-        assert!(stored.iter().all(|e| e["policy_json"] == "{\"mode\":\"latest\"}"));
+        assert!(
+            stored
+                .iter()
+                .all(|e| e["policy_json"] == "{\"mode\":\"latest\"}")
+        );
         // Resolved, the entries present the drafts just imported.
         let resolved = branch["entries"].as_array().unwrap();
         assert_eq!(resolved[0]["version_id"], modules[0]["version"]["id"]);
 
         // No failure is recorded for a clean build.
-        let failures = call(&local, "GET", &["v1","module-imports","index-failures"], "", json!({}));
+        let failures = call(
+            &local,
+            "GET",
+            &["v1", "module-imports", "index-failures"],
+            "",
+            json!({}),
+        );
         assert_eq!(failures["failures"].as_array().unwrap().len(), 0);
 
         drop(local);
@@ -1795,18 +3380,39 @@ mod tests {
         let local = LocalStore::open(&root).unwrap();
         let deck = deck_bytes_multi(&["第一页", "第二页"]);
         let encoded = b64_encode(&deck);
-        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
-            "filename":"落位.pptx","data_base64":encoded,"language":"zh"
-        }));
+        let opened = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "open"],
+            "",
+            json!({
+                "filename":"落位.pptx","data_base64":encoded,"language":"zh"
+            }),
+        );
         let plan = opened["plan"].clone();
-        let landed = call(&local, "POST", &["v1","module-imports","commit"], "", json!({
-            "filename":"落位.pptx","data_base64":encoded,
-            "opened":opened["opened"].clone(),"plan":plan,
-            "group_id":local.default_group_id.clone(),"folder_id":"",
-            "index_folder_id":"idx-folder-9"
-        }));
-        let index_id = landed["index_id"].as_str().expect("auto-index reported").to_string();
-        let index = call(&local, "GET", &["v1","module-indexes",index_id.as_str()], "", json!({}));
+        let landed = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "commit"],
+            "",
+            json!({
+                "filename":"落位.pptx","data_base64":encoded,
+                "opened":opened["opened"].clone(),"plan":plan,
+                "group_id":local.default_group_id.clone(),"folder_id":"",
+                "index_folder_id":"idx-folder-9"
+            }),
+        );
+        let index_id = landed["index_id"]
+            .as_str()
+            .expect("auto-index reported")
+            .to_string();
+        let index = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", index_id.as_str()],
+            "",
+            json!({}),
+        );
         assert_eq!(index["index"]["folder_id"], "idx-folder-9");
 
         drop(local);
@@ -1821,67 +3427,141 @@ mod tests {
             "name":"Ref ops module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap().to_string();
-        let v1 = call(&local, "POST", &["v1","modules",module_id.as_str(),"versions"], "", json!({"kind":"draft"}))["version"]["id"].as_str().unwrap().to_string();
-        let v2 = call(&local, "POST", &["v1","modules",module_id.as_str(),"versions"], "", json!({"kind":"draft"}))["version"]["id"].as_str().unwrap().to_string();
+        let v1 = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id.as_str(), "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let v2 = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id.as_str(), "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let add = |version: &str, title: &str| -> Value {
             call(&local, "POST", &["v1","module-versions",version,"pages"], "", json!({
                 "language":"en","content_hash":format!("hash-{title}"),"title":title,"description":""
             }))["page"].clone()
         };
         let page_titles = |version: &str| -> Vec<String> {
-            let listed = call(&local, "GET", &["v1","module-versions",version,"pages"], "language=en", json!({}));
-            listed["pages"].as_array().unwrap().iter()
-                .map(|p| p["title"].as_str().unwrap().to_string()).collect()
+            let listed = call(
+                &local,
+                "GET",
+                &["v1", "module-versions", version, "pages"],
+                "language=en",
+                json!({}),
+            );
+            listed["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["title"].as_str().unwrap().to_string())
+                .collect()
         };
         let a = add(&v1, "A");
         let b = add(&v1, "B");
         let x = add(&v2, "X");
 
         // Copy A into v2 behind X through the unified service.
-        let copied = call(&local, "POST", &["v1","page-ref-ops","copy"], "", json!({
-            "source_reference_ids":[a["reference_id"].clone()],
-            "anchor":{"group_id":x["group_id"].clone(),"before_reference_id":x["reference_id"].clone(),"after_reference_id":null}
-        }));
-        let copied_ref = copied["inserted"][0]["reference_id"].as_str().unwrap().to_string();
+        let copied = call(
+            &local,
+            "POST",
+            &["v1", "page-ref-ops", "copy"],
+            "",
+            json!({
+                "source_reference_ids":[a["reference_id"].clone()],
+                "anchor":{"group_id":x["group_id"].clone(),"before_reference_id":x["reference_id"].clone(),"after_reference_id":null}
+            }),
+        );
+        let copied_ref = copied["inserted"][0]["reference_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_ne!(copied_ref, a["reference_id"].as_str().unwrap());
         assert_eq!(page_titles(&v2), vec!["X", "A"]);
-        assert_eq!(page_titles(&v1), vec!["A", "B"], "copy leaves the source in place");
+        assert_eq!(
+            page_titles(&v1),
+            vec!["A", "B"],
+            "copy leaves the source in place"
+        );
 
         // Move B from v1 to the tail of v2 (anchor named by the
         // version language instead of a raw group ID).
-        let moved = call(&local, "POST", &["v1","page-ref-ops","move"], "", json!({
-            "source_reference_ids":[b["reference_id"].clone()],
-            "anchor":{"version_id":v2.clone(),"language":"en","before_reference_id":copied_ref.clone(),"after_reference_id":null}
-        }));
-        assert_eq!(moved["removed"][0]["reference_id"], b["reference_id"].clone());
+        let moved = call(
+            &local,
+            "POST",
+            &["v1", "page-ref-ops", "move"],
+            "",
+            json!({
+                "source_reference_ids":[b["reference_id"].clone()],
+                "anchor":{"version_id":v2.clone(),"language":"en","before_reference_id":copied_ref.clone(),"after_reference_id":null}
+            }),
+        );
+        assert_eq!(
+            moved["removed"][0]["reference_id"],
+            b["reference_id"].clone()
+        );
         assert_eq!(page_titles(&v1), vec!["A"]);
         assert_eq!(page_titles(&v2), vec!["X", "A", "B"]);
 
         // Reorder v2 wholesale through the service.
-        let listed = call(&local, "GET", &["v1","module-versions",v2.as_str(),"pages"], "language=en", json!({}));
-        let mut ids: Vec<Value> = listed["pages"].as_array().unwrap().iter()
-            .map(|p| p["reference_id"].clone()).collect();
+        let listed = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", v2.as_str(), "pages"],
+            "language=en",
+            json!({}),
+        );
+        let mut ids: Vec<Value> = listed["pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["reference_id"].clone())
+            .collect();
         ids.reverse();
-        call(&local, "POST", &["v1","page-ref-ops","reorder"], "", json!({
-            "group_id":x["group_id"].clone(),"ordered_reference_ids":ids
-        }));
+        call(
+            &local,
+            "POST",
+            &["v1", "page-ref-ops", "reorder"],
+            "",
+            json!({
+                "group_id":x["group_id"].clone(),"ordered_reference_ids":ids
+            }),
+        );
         assert_eq!(page_titles(&v2), vec!["B", "A", "X"]);
 
         // Delete the copied reference; a missing source fails cleanly.
-        call(&local, "POST", &["v1","page-ref-ops","delete"], "", json!({
-            "reference_ids":[copied_ref.clone()]
-        }));
+        call(
+            &local,
+            "POST",
+            &["v1", "page-ref-ops", "delete"],
+            "",
+            json!({
+                "reference_ids":[copied_ref.clone()]
+            }),
+        );
         assert_eq!(page_titles(&v2), vec!["B", "X"]);
         let failed = dispatch(&local, "POST", &["v1","page-ref-ops","copy"], "", &json!({
             "source_reference_ids":["pref-missing"],
             "anchor":{"group_id":x["group_id"].clone(),"before_reference_id":null,"after_reference_id":null}
         })).expect("page-ref-ops route is claimed");
-        assert!(failed.is_err(), "a missing source reference must fail the whole copy");
+        assert!(
+            failed.is_err(),
+            "a missing source reference must fail the whole copy"
+        );
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }
-
 
     #[test]
     fn local_page_merge_routes_merge_and_unmerge() {
@@ -1891,39 +3571,89 @@ mod tests {
             "name":"Merge module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap().to_string();
-        let v1 = call(&local, "POST", &["v1","modules",module_id.as_str(),"versions"], "", json!({"kind":"draft"}))["version"]["id"].as_str().unwrap().to_string();
+        let v1 = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id.as_str(), "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let add = |title: &str| -> Value {
             call(&local, "POST", &["v1","module-versions",v1.as_str(),"pages"], "", json!({
                 "language":"en","content_hash":format!("hash-{title}"),"title":title,"description":""
             }))["page"].clone()
         };
         let page_ids = |local: &LocalStore| -> Vec<String> {
-            let listed = call(local, "GET", &["v1","module-versions",v1.as_str(),"pages"], "language=en", json!({}));
-            listed["pages"].as_array().unwrap().iter()
-                .map(|p| p["id"].as_str().unwrap().to_string()).collect()
+            let listed = call(
+                local,
+                "GET",
+                &["v1", "module-versions", v1.as_str(), "pages"],
+                "language=en",
+                json!({}),
+            );
+            listed["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_str().unwrap().to_string())
+                .collect()
         };
         let w = add("W");
         let l = add("L");
         // Merging a page into itself is refused by the route.
-        let failed = dispatch(&local, "POST", &["v1","module-pages","merge"], "", &json!({
-            "winner_id": w["id"].clone(), "loser_id": w["id"].clone()
-        })).expect("merge route is claimed");
+        let failed = dispatch(
+            &local,
+            "POST",
+            &["v1", "module-pages", "merge"],
+            "",
+            &json!({
+                "winner_id": w["id"].clone(), "loser_id": w["id"].clone()
+            }),
+        )
+        .expect("merge route is claimed");
         assert!(failed.is_err());
-        let merged = call(&local, "POST", &["v1","module-pages","merge"], "", json!({
-            "winner_id": w["id"].clone(), "loser_id": l["id"].clone(), "author": "tester"
-        }));
+        let merged = call(
+            &local,
+            "POST",
+            &["v1", "module-pages", "merge"],
+            "",
+            json!({
+                "winner_id": w["id"].clone(), "loser_id": l["id"].clone(), "author": "tester"
+            }),
+        );
         assert_eq!(merged["record"]["winner_id"], w["id"].clone());
         assert_eq!(merged["record"]["loser_id"], l["id"].clone());
-        assert_eq!(merged["record"]["reference_ids"][0], l["reference_id"].clone());
+        assert_eq!(
+            merged["record"]["reference_ids"][0],
+            l["reference_id"].clone()
+        );
         assert_eq!(merged["affected_module_ids"][0], module_id.clone());
         // Both rows now present the winner entity.
-        assert_eq!(page_ids(&local), vec![w["id"].as_str().unwrap(), w["id"].as_str().unwrap()]);
+        assert_eq!(
+            page_ids(&local),
+            vec![w["id"].as_str().unwrap(), w["id"].as_str().unwrap()]
+        );
         let merge_id = merged["record"]["id"].as_str().unwrap().to_string();
-        let undone = call(&local, "POST", &["v1","module-pages","unmerge"], "", json!({
-            "merge_id": merge_id
-        }));
-        assert_eq!(undone["restored_reference_ids"][0], l["reference_id"].clone());
-        assert_eq!(page_ids(&local), vec![w["id"].as_str().unwrap(), l["id"].as_str().unwrap()]);
+        let undone = call(
+            &local,
+            "POST",
+            &["v1", "module-pages", "unmerge"],
+            "",
+            json!({
+                "merge_id": merge_id
+            }),
+        );
+        assert_eq!(
+            undone["restored_reference_ids"][0],
+            l["reference_id"].clone()
+        );
+        assert_eq!(
+            page_ids(&local),
+            vec![w["id"].as_str().unwrap(), l["id"].as_str().unwrap()]
+        );
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1934,12 +3664,24 @@ mod tests {
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut out = String::new();
         for chunk in bytes.chunks(3) {
-            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
             let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
             out.push(ALPHABET[(n >> 18) as usize & 63] as char);
             out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-            out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-            out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+            out.push(if chunk.len() > 1 {
+                ALPHABET[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                ALPHABET[n as usize & 63] as char
+            } else {
+                '='
+            });
         }
         out
     }
@@ -2031,7 +3773,7 @@ mod tests {
     fn deck_bytes_multi(texts: &[&str]) -> Vec<u8> {
         let n = texts.len();
         let mut ct = String::from(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>             <Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>             <Default Extension=\"xml\" ContentType=\"application/xml\"/>",
         );
         ct.push_str(
             "<Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>"
@@ -2051,8 +3793,16 @@ mod tests {
             "slideMasters/slideMaster1.xml".into(),
         )];
         for i in 1..=n {
-            sld_ids.push_str(&format!("<p:sldId id=\"{}\" r:id=\"rId{}\"/>", 255 + i, i + 1));
-            pres_rels.push((format!("rId{}", i + 1), "slide".into(), format!("slides/slide{i}.xml")));
+            sld_ids.push_str(&format!(
+                "<p:sldId id=\"{}\" r:id=\"rId{}\"/>",
+                255 + i,
+                i + 1
+            ));
+            pres_rels.push((
+                format!("rId{}", i + 1),
+                "slide".into(),
+                format!("slides/slide{i}.xml"),
+            ));
         }
         let pres = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n             <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"              xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">             <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>             <p:sldIdLst>{sld_ids}</p:sldIdLst>             <p:sldSz cx=\"9144000\" cy=\"5143500\"/></p:presentation>"
@@ -2063,9 +3813,15 @@ mod tests {
             .collect();
         let mut parts: Vec<(String, Vec<u8>)> = vec![
             ("[Content_Types].xml".into(), ct.into_bytes()),
-            ("_rels/.rels".into(), rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")]).into_bytes()),
+            (
+                "_rels/.rels".into(),
+                rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")]).into_bytes(),
+            ),
             ("ppt/presentation.xml".into(), pres.into_bytes()),
-            ("ppt/_rels/presentation.xml.rels".into(), rels_xml(&pres_rels_refs).into_bytes()),
+            (
+                "ppt/_rels/presentation.xml.rels".into(),
+                rels_xml(&pres_rels_refs).into_bytes(),
+            ),
         ];
         for (i, text) in texts.iter().enumerate() {
             let slide = format!(
@@ -2074,12 +3830,15 @@ mod tests {
             parts.push((format!("ppt/slides/slide{}.xml", i + 1), slide.into_bytes()));
             parts.push((
                 format!("ppt/slides/_rels/slide{}.xml.rels", i + 1),
-                rels_xml(&[("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")]).into_bytes(),
+                rels_xml(&[("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")])
+                    .into_bytes(),
             ));
         }
         parts.push((
             "ppt/slideLayouts/slideLayout1.xml".into(),
-            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>".as_bytes().to_vec(),
+            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
         ));
         parts.push((
             "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
@@ -2087,7 +3846,9 @@ mod tests {
         ));
         parts.push((
             "ppt/slideMasters/slideMaster1.xml".into(),
-            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>".as_bytes().to_vec(),
+            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
         ));
         parts.push((
             "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
@@ -2095,7 +3856,9 @@ mod tests {
         ));
         parts.push((
             "ppt/theme/theme1.xml".into(),
-            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>".as_bytes().to_vec(),
+            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
         ));
         build_zip(&parts)
     }
@@ -2114,57 +3877,158 @@ mod tests {
         let module_id = module["id"].as_str().unwrap();
         let mut formal_ids: Vec<String> = Vec::new();
         for _ in 0..2 {
-            let draft = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({"kind":"draft"}))["version"].clone();
-            call(&local, "POST", &["v1","module-versions",draft["id"].as_str().unwrap(),"languages"], "", json!({"language":"zh"}));
-            let formal = call(&local, "POST", &["v1","module-versions",draft["id"].as_str().unwrap(),"formalize"], "", json!({
-                "increment":"patch"
-            }))["version"].clone();
+            let draft = call(
+                &local,
+                "POST",
+                &["v1", "modules", module_id, "versions"],
+                "",
+                json!({"kind":"draft"}),
+            )["version"]
+                .clone();
+            call(
+                &local,
+                "POST",
+                &[
+                    "v1",
+                    "module-versions",
+                    draft["id"].as_str().unwrap(),
+                    "languages",
+                ],
+                "",
+                json!({"language":"zh"}),
+            );
+            let formal = call(
+                &local,
+                "POST",
+                &[
+                    "v1",
+                    "module-versions",
+                    draft["id"].as_str().unwrap(),
+                    "formalize",
+                ],
+                "",
+                json!({
+                    "increment":"patch"
+                }),
+            )["version"]
+                .clone();
             formal_ids.push(formal["id"].as_str().unwrap().to_string());
         }
         let (v1, v2) = (formal_ids[0].clone(), formal_ids[1].clone());
 
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"Pin index","group_id":local.default_group_id,"folder_id":""
-        }))["index"].clone();
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"Pin index","group_id":local.default_group_id,"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_id = index["id"].as_str().unwrap().to_string();
-        let commit = call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
-            "message":"first","entries":[{
-                "version_id":v1,"language":"zh","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"
-            }]
-        }));
+        let commit = call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                &index_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"first","entries":[{
+                    "version_id":v1,"language":"zh","policy_json":"{\"mode\":\"locked\"}","entry_json":"{}"
+                }]
+            }),
+        );
         let commit_id = commit["commit"]["id"].as_str().unwrap().to_string();
 
         // The branch-head read pairs stored truth with the resolved
         // read: stored policy/version are the commit base, resolved
         // rows are the presentation.
-        let head = call(&local, "GET", &["v1","module-indexes",&index_id,"branches","main"], "language=zh", json!({}));
+        let head = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "branches", "main"],
+            "language=zh",
+            json!({}),
+        );
         assert_eq!(head["stored_entries"][0]["version_id"], v1);
-        assert_eq!(head["stored_entries"][0]["policy_json"], "{\"mode\":\"locked\"}");
+        assert_eq!(
+            head["stored_entries"][0]["policy_json"],
+            "{\"mode\":\"locked\"}"
+        );
         assert_eq!(head["entries"][0]["version_id"], v1);
 
         // Publish: the board freezes the presented identity (v1).
-        let published = call(&local, "POST", &["v1","module-indexes",&index_id,"pins"], "", json!({
-            "commit_id": commit_id
-        }));
+        let published = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes", &index_id, "pins"],
+            "",
+            json!({
+                "commit_id": commit_id
+            }),
+        );
         assert_eq!(published["pin_set"]["pins"][0]["version_id"], v1);
         assert_eq!(published["pin_set"]["commit_id"], commit_id);
-        let board = call(&local, "GET", &["v1","module-indexes",&index_id,"pins"], "language=zh", json!({}));
+        let board = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "pins"],
+            "language=zh",
+            json!({}),
+        );
         assert_eq!(board["entries"][0]["version_id"], v1);
 
         // Trash the pinned version. The historical commit read and
         // the published board land on the same survivor (v2, the
         // latest active formal) — one chain, both faces.
-        call(&local, "DELETE", &["v1","module-versions",&v1], "", json!({}));
-        let history = call(&local, "GET", &["v1","module-indexes",&index_id,"commits",&commit_id], "language=zh", json!({}));
+        call(
+            &local,
+            "DELETE",
+            &["v1", "module-versions", &v1],
+            "",
+            json!({}),
+        );
+        let history = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "commits", &commit_id],
+            "language=zh",
+            json!({}),
+        );
         assert_eq!(history["entries"][0]["version_id"], v2);
-        let board_after = call(&local, "GET", &["v1","module-indexes",&index_id,"pins"], "language=zh", json!({}));
+        let board_after = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "pins"],
+            "language=zh",
+            json!({}),
+        );
         assert_eq!(board_after["entries"][0]["version_id"], v2);
         // The frozen board still records what was published.
         assert_eq!(board_after["pin_set"]["pins"][0]["version_id"], v1);
 
         // Unpublish empties the board; the index itself is intact.
-        call(&local, "DELETE", &["v1","module-indexes",&index_id,"pins"], "", json!({}));
-        let cleared = call(&local, "GET", &["v1","module-indexes",&index_id,"pins"], "language=zh", json!({}));
+        call(
+            &local,
+            "DELETE",
+            &["v1", "module-indexes", &index_id, "pins"],
+            "",
+            json!({}),
+        );
+        let cleared = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "pins"],
+            "language=zh",
+            json!({}),
+        );
         assert_eq!(cleared["pin_set"], Value::Null);
         assert_eq!(cleared["entries"].as_array().unwrap().len(), 0);
 
@@ -2184,9 +4048,16 @@ mod tests {
             "name":"Notes module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap();
-        let version = call(&local, "POST", &["v1","modules",module_id,"versions"], "", json!({
-            "kind":"draft"
-        }))["version"].clone();
+        let version = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({
+                "kind":"draft"
+            }),
+        )["version"]
+            .clone();
         let version_id = version["id"].as_str().unwrap();
         let encoded = b64_encode(b"single-page-package");
         let created = call(&local, "POST", &["v1","module-versions",version_id,"pages"], "", json!({
@@ -2195,21 +4066,53 @@ mod tests {
         assert_eq!(created["notes_text"], "route notes");
         let page_id = created["id"].as_str().unwrap().to_string();
 
-        let listed = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        let listed = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(listed["pages"][0]["notes_text"], "route notes");
 
-        call(&local, "PUT", &["v1","module-pages",&page_id], "", json!({
-            "content_hash":created["content_hash"],"title":"Noted page","description":"","notes_text":"edited notes"
-        }));
-        let after_edit = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
+        call(
+            &local,
+            "PUT",
+            &["v1", "module-pages", &page_id],
+            "",
+            json!({
+                "content_hash":created["content_hash"],"title":"Noted page","description":"","notes_text":"edited notes"
+            }),
+        );
+        let after_edit = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
         assert_eq!(after_edit["pages"][0]["notes_text"], "edited notes");
 
-        call(&local, "PUT", &["v1","module-pages",&page_id], "", json!({
-            "content_hash":created["content_hash"],"title":"Renamed page","description":""
-        }));
-        let after_plain_edit = call(&local, "GET", &["v1","module-versions",version_id,"pages"], "language=en", json!({}));
-        assert_eq!(after_plain_edit["pages"][0]["notes_text"], "edited notes",
-            "an edit without the notes field must not clear the recorded notes");
+        call(
+            &local,
+            "PUT",
+            &["v1", "module-pages", &page_id],
+            "",
+            json!({
+                "content_hash":created["content_hash"],"title":"Renamed page","description":""
+            }),
+        );
+        let after_plain_edit = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
+        assert_eq!(
+            after_plain_edit["pages"][0]["notes_text"], "edited notes",
+            "an edit without the notes field must not clear the recorded notes"
+        );
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);
@@ -2229,36 +4132,75 @@ mod tests {
             "name":"源模块","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let module_id = module["id"].as_str().unwrap().to_string();
-        let imported = call(&local, "POST", &["v1","modules",&module_id,"import-pptx"], "", json!({
-            "filename":"季度汇报.pptx","language":"zh","data_base64":encoded
-        }));
+        let imported = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "import-pptx"],
+            "",
+            json!({
+                "filename":"季度汇报.pptx","language":"zh","data_base64":encoded
+            }),
+        );
         let draft_id = imported["version"]["id"].as_str().unwrap().to_string();
-        let formal = call(&local, "POST", &["v1","module-versions",&draft_id,"formalize"], "", json!({
-            "increment":"patch"
-        }))["version"].clone();
+        let formal = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &draft_id, "formalize"],
+            "",
+            json!({
+                "increment":"patch"
+            }),
+        )["version"]
+            .clone();
         let formal_id = formal["id"].as_str().unwrap().to_string();
 
         // An index over the formal version — the shape the
         // auto-index port (line P5-5) will produce from an
         // import: one follow-latest entry on the module.
-        let index = call(&local, "POST", &["v1","module-indexes"], "", json!({
-            "name":"季度索引","group_id":local.default_group_id.clone(),"folder_id":""
-        }))["index"].clone();
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({
+                "name":"季度索引","group_id":local.default_group_id.clone(),"folder_id":""
+            }),
+        )["index"]
+            .clone();
         let index_id = index["id"].as_str().unwrap().to_string();
-        call(&local, "POST", &["v1","module-indexes",&index_id,"branches","main","commits"], "", json!({
-            "message":"entries",
-            "entries":[{
-                "version_id":formal_id,"language":"zh",
-                "policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"
-            }]
-        }));
+        call(
+            &local,
+            "POST",
+            &[
+                "v1",
+                "module-indexes",
+                &index_id,
+                "branches",
+                "main",
+                "commits",
+            ],
+            "",
+            json!({
+                "message":"entries",
+                "entries":[{
+                    "version_id":formal_id,"language":"zh",
+                    "policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"
+                }]
+            }),
+        );
 
         // Opening the same deck again reports the duplicate
         // with the existing index's identity — and the open
         // itself commits nothing.
-        let opened = call(&local, "POST", &["v1","module-imports","open"], "", json!({
-            "filename":"季度汇报.pptx","language":"zh","data_base64":encoded
-        }));
+        let opened = call(
+            &local,
+            "POST",
+            &["v1", "module-imports", "open"],
+            "",
+            json!({
+                "filename":"季度汇报.pptx","language":"zh","data_base64":encoded
+            }),
+        );
         let duplicate = &opened["duplicate"];
         assert_eq!(duplicate["index_id"], index_id);
         assert_eq!(duplicate["index_name"], "季度索引");
@@ -2272,10 +4214,16 @@ mod tests {
             "name":"目标模块","description":"","group_id":local.default_group_id.clone(),"folder_id":""
         }))["module"].clone();
         let other_id = other["id"].as_str().unwrap().to_string();
-        let committed = call(&local, "POST", &["v1","modules",&other_id,"import-pptx"], "", json!({
-            "filename":"季度汇报.pptx","data_base64":encoded,
-            "opened":opened["opened"].clone(),"plan":opened["plan"].clone()
-        }));
+        let committed = call(
+            &local,
+            "POST",
+            &["v1", "modules", &other_id, "import-pptx"],
+            "",
+            json!({
+                "filename":"季度汇报.pptx","data_base64":encoded,
+                "opened":opened["opened"].clone(),"plan":opened["plan"].clone()
+            }),
+        );
         assert_eq!(committed["page_count"], 2);
         assert_eq!(committed["versions"].as_array().unwrap().len(), 1);
         assert_eq!(committed["versions"][0]["version"]["kind"], "draft");
