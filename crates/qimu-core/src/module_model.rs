@@ -1343,6 +1343,336 @@ pub fn unmerge_pages(conn: &mut Connection, merge_id: &str) -> rusqlite::Result<
     Ok(outcome)
 }
 
+/// One side of the canonical manual page-merge confirmation
+/// (line VI, VG item 24): the entity's label, its first
+/// registration, its live reference count, the modules that
+/// reference it, and a thumbnail anchor — one referencing
+/// module version plus the page's slot in that version's
+/// language group, the address the UA thumbnail channel
+/// resolves. Serialized in the shape the client's merge
+/// dialog was written against, so the dialog body carries
+/// over unchanged from the legacy store's preview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulePageMergeSide {
+    pub id: String,
+    pub title: String,
+    pub desc: String,
+    pub created_ms: i64,
+    pub ref_count: i64,
+    pub containers: Vec<String>,
+    pub thumb_version_id: String,
+    pub thumb_pos: usize,
+    pub unit_name: String,
+}
+
+/// The canonical merge confirmation's data: both sides (each
+/// id first resolved through the merge chain — pointing at
+/// an already-merged page means pointing at its winner),
+/// the recommended winner (the standing rule from the legacy
+/// preview: the more-referenced page; ties go to the
+/// earlier registration; a full tie keeps the first page),
+/// and the published-pin guard's verdict — the name of an
+/// index whose resolved pin board presents either page,
+/// when one does (the merge itself refuses those pages; see
+/// `merge_pages`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModulePageMergePreview {
+    pub a: ModulePageMergeSide,
+    pub b: ModulePageMergeSide,
+    pub default_winner: String,
+    pub pinned_by: Option<String>,
+}
+
+/// One side of a suspected same-page pair in the canonical
+/// model: the entity plus the module anchor the client's
+/// after-import filter matches on (the module of the side's
+/// thumbnail-anchor version).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleSuspectedPairSide {
+    pub page_id: String,
+    pub title: String,
+    pub thumb_version_id: String,
+    pub thumb_pos: usize,
+    pub module_id: String,
+}
+
+/// A suspected same-page pair in the canonical model (line
+/// VI): two distinct live page entities carrying different
+/// content fingerprints that share a loose signal. A hint
+/// only — the pair becomes one page only through the manual
+/// merge and its own guards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleSuspectedPair {
+    pub a: ModuleSuspectedPairSide,
+    pub b: ModuleSuspectedPairSide,
+}
+
+/// One page entity's thumbnail anchor: the first referencing
+/// (module version, group slot, module) in version-id order
+/// — the address the UA thumbnail channel resolves a
+/// canonical page through. `None` when nothing references
+/// the page.
+fn module_page_anchor(
+    conn: &Connection,
+    page_id: &str,
+) -> rusqlite::Result<Option<(String, i64, String, String)>> {
+    conn.query_row(
+        "SELECT l.version_id, r.position, v.module_id, m.name FROM module_page_references r
+         JOIN module_page_groups g ON g.id=r.group_id
+         JOIN module_language_contents l ON l.id=g.language_content_id
+         JOIN module_versions v ON v.id=l.version_id
+         JOIN modules m ON m.id=v.module_id
+         WHERE r.page_id=?1 ORDER BY l.version_id, r.position, r.id LIMIT 1",
+        params![page_id],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
+    )
+    .optional()
+}
+
+/// The merge-confirmation facts of one canonical page
+/// entity. `None` when the entity does not exist.
+fn module_page_merge_side(
+    conn: &Connection,
+    page_id: &str,
+) -> rusqlite::Result<Option<ModulePageMergeSide>> {
+    let row = conn
+        .query_row(
+            "SELECT title, description, created_ms FROM module_pages WHERE id=?1",
+            params![page_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((title, desc, created_ms)) = row else {
+        return Ok(None);
+    };
+    let ref_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM module_page_references WHERE page_id=?1",
+        params![page_id],
+        |r| r.get(0),
+    )?;
+    let mut containers: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT m.name FROM module_page_references r
+             JOIN module_page_groups g ON g.id=r.group_id
+             JOIN module_language_contents l ON l.id=g.language_content_id
+             JOIN module_versions v ON v.id=l.version_id
+             JOIN modules m ON m.id=v.module_id
+             WHERE r.page_id=?1 ORDER BY m.name",
+        )?;
+        let rows = stmt.query_map(params![page_id], |r| r.get::<_, String>(0))?;
+        for name in rows {
+            containers.push(name?);
+        }
+    }
+    containers.truncate(3);
+    let (thumb_version_id, thumb_pos, unit_name) = match module_page_anchor(conn, page_id)? {
+        Some((version_id, position, _module_id, module_name)) => {
+            (version_id, position.max(0) as usize, module_name)
+        }
+        None => (String::new(), 0, String::new()),
+    };
+    Ok(Some(ModulePageMergeSide {
+        id: page_id.to_string(),
+        title,
+        desc,
+        created_ms,
+        ref_count,
+        containers,
+        thumb_version_id,
+        thumb_pos,
+        unit_name,
+    }))
+}
+
+/// The name of an index whose resolved pin board presents
+/// this page entity, when one does — the canonical form of
+/// the merge preview's live-pin verdict. Mirrors
+/// `pinned_page_ids`' resolution walk, per index, so the
+/// verdict can name its source; the merge's own guard uses
+/// the set form and stays the authority.
+fn module_page_pin_source(
+    conn: &Connection,
+    page_id: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<Option<String>> {
+    let indexes: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, name FROM module_indexes ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    for (index_id, name) in &indexes {
+        let mut version_ids: Vec<String> = Vec::new();
+        for entry in read_index_pins_resolved_for_language(conn, index_id, None, base_languages)? {
+            if !version_ids.contains(&entry.version_id) {
+                version_ids.push(entry.version_id);
+            }
+        }
+        for version_id in &version_ids {
+            let hit: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM module_page_references r
+                 JOIN module_page_groups g ON g.id=r.group_id
+                 JOIN module_language_contents l ON l.id=g.language_content_id
+                 WHERE l.version_id=?1 AND r.page_id=?2)",
+                params![version_id, page_id],
+                |r| r.get(0),
+            )?;
+            if hit {
+                return Ok(Some(name.clone()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The canonical page-merge confirmation's data (line VI):
+/// both ids resolve through the merge chain first, and two
+/// ids resolving to the same entity are refused here with
+/// the reason the dialog would have shown.
+pub fn module_page_merge_preview(
+    conn: &Connection,
+    a_id: &str,
+    b_id: &str,
+    base_languages: &[String],
+) -> rusqlite::Result<ModulePageMergePreview> {
+    let a_resolved = resolve_page_merge_winner(conn, a_id)?;
+    let b_resolved = resolve_page_merge_winner(conn, b_id)?;
+    if a_resolved == b_resolved {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "the two pages already resolve to one page entity".into(),
+        ));
+    }
+    let a =
+        module_page_merge_side(conn, &a_resolved)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let b =
+        module_page_merge_side(conn, &b_resolved)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let default_winner = if a.ref_count != b.ref_count {
+        if a.ref_count > b.ref_count {
+            a.id.clone()
+        } else {
+            b.id.clone()
+        }
+    } else if a.created_ms != b.created_ms {
+        if a.created_ms < b.created_ms {
+            a.id.clone()
+        } else {
+            b.id.clone()
+        }
+    } else {
+        a.id.clone()
+    };
+    let pinned_by = match module_page_pin_source(conn, &a.id, base_languages)? {
+        Some(name) => Some(name),
+        None => module_page_pin_source(conn, &b.id, base_languages)?,
+    };
+    Ok(ModulePageMergePreview {
+        a,
+        b,
+        default_winner,
+        pinned_by,
+    })
+}
+
+/// Suspected same-page pairs over canonical page entities
+/// (line VI, the loose-signal derivation of VG item 24):
+/// entities with different content fingerprints sharing a
+/// loose signal — the same normalized text fingerprint, or
+/// the same loose fingerprint (the same slide modulo
+/// serialization drift: a re-save). The legacy store's third
+/// signal, thumbnail perceptual hashes, has no canonical
+/// counterpart (no such column exists on canonical content
+/// records) and is not carried over. A hint only — nothing
+/// here merges or rewrites anything. Pairs are offered only
+/// for live, unconsumed entities: a merge loser keeps its
+/// content record, so the signal join alone would keep
+/// offering already-merged pairs, and an entity with no
+/// reference has no thumbnail anchor to show.
+pub fn suspected_module_page_pairs(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<ModuleSuspectedPair>> {
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    // Equality on a stored loose-signal column (normalized
+    // text, loose content). The column names come from this
+    // fixed list, never from input.
+    for col in ["text_fp", "loose_fp"] {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT a.page_id, b.page_id FROM module_page_contents a
+             JOIN module_page_contents b ON a.{col} = b.{col} AND a.page_id < b.page_id
+             WHERE a.{col} <> '' AND a.fingerprint <> b.fingerprint
+             ORDER BY a.page_id, b.page_id LIMIT 200"
+        ))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (x, y) = row?;
+            if seen.insert((x.clone(), y.clone())) {
+                candidates.push((x, y));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (x, y) in candidates {
+        let mut sides = Vec::new();
+        for page_id in [&x, &y] {
+            let consumed: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM module_page_merges WHERE loser_id=?1)",
+                params![page_id],
+                |r| r.get(0),
+            )?;
+            if consumed {
+                sides.clear();
+                break;
+            }
+            let title: Option<String> = conn
+                .query_row(
+                    "SELECT title FROM module_pages WHERE id=?1",
+                    params![page_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(title) = title else {
+                sides.clear();
+                break;
+            };
+            let Some((version_id, position, module_id, _module_name)) =
+                module_page_anchor(conn, page_id)?
+            else {
+                sides.clear();
+                break;
+            };
+            sides.push(ModuleSuspectedPairSide {
+                page_id: page_id.clone(),
+                title,
+                thumb_version_id: version_id,
+                thumb_pos: position.max(0) as usize,
+                module_id,
+            });
+        }
+        if sides.len() == 2 {
+            let b = sides.pop().unwrap();
+            let a = sides.pop().unwrap();
+            out.push(ModuleSuspectedPair { a, b });
+        }
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// The speaker notes (讲稿) recorded on a page entity's canonical
 /// content record. `None` when the entity has no canonical content
 /// record at all (record-less stock); `Some("")` when a record
@@ -8027,6 +8357,70 @@ mod tests {
     }
 
     #[test]
+    fn page_merge_preview_and_suspected_pairs_read_the_canonical_model() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let module = create_module(&conn, "M", "").unwrap();
+        let other = create_module(&conn, "N", "").unwrap();
+        let v1 = create_version(&conn, &module.id, VersionKind::Draft, None).unwrap();
+        let v2 = create_version(&conn, &other.id, VersionKind::Draft, None).unwrap();
+        // X and Y: different exact fingerprints, one shared
+        // loose signal (a re-save of the same slide) — the
+        // suspected pair. Z shares nothing and never pairs.
+        let x = append_page_with_content_full(
+            &mut conn, &v1.id, "zh", "hash-x", "fp-x", "text-1", "loose-1", "X", "", "",
+        )
+        .unwrap();
+        let y = append_page_with_content_full(
+            &mut conn, &v1.id, "zh", "hash-y", "fp-y", "text-2", "loose-1", "Y", "", "",
+        )
+        .unwrap();
+        let _z = append_page_with_content_full(
+            &mut conn, &v1.id, "zh", "hash-z", "fp-z", "text-3", "loose-3", "Z", "", "",
+        )
+        .unwrap();
+        // Y is referenced from a second module too: it is the
+        // more-referenced side, so the preview recommends it.
+        let _y_other = reference_page(&mut conn, &v2.id, "zh", &y.id).unwrap();
+
+        let pairs = suspected_module_page_pairs(&conn).unwrap();
+        assert_eq!(pairs.len(), 1);
+        let mut pair_ids = vec![pairs[0].a.page_id.clone(), pairs[0].b.page_id.clone()];
+        pair_ids.sort();
+        let mut expected_ids = vec![x.id.clone(), y.id.clone()];
+        expected_ids.sort();
+        assert_eq!(pair_ids, expected_ids);
+        for side in [&pairs[0].a, &pairs[0].b] {
+            assert!(side.module_id == module.id || side.module_id == other.id);
+            assert!(side.thumb_version_id == v1.id || side.thumb_version_id == v2.id);
+        }
+        let y_side = [&pairs[0].a, &pairs[0].b]
+            .into_iter()
+            .find(|s| s.page_id == y.id)
+            .unwrap();
+        assert_eq!(y_side.title, "Y");
+
+        let preview = module_page_merge_preview(&conn, &x.id, &y.id, &[]).unwrap();
+        assert_eq!(preview.a.id, x.id);
+        assert_eq!(preview.b.id, y.id);
+        assert_eq!(preview.a.ref_count, 1);
+        assert_eq!(preview.b.ref_count, 2);
+        assert_eq!(preview.b.containers, vec!["M".to_string(), "N".to_string()]);
+        assert_eq!(preview.b.thumb_version_id, v1.id);
+        assert_eq!(preview.default_winner, y.id);
+        assert_eq!(preview.pinned_by, None);
+
+        // After the merge the pair is consumed: the suspected
+        // list no longer offers it, and a preview pointed at
+        // the loser resolves to the winner — the same pair is
+        // refused as already one page.
+        merge_pages(&mut conn, &y.id, &x.id, "tester", &[]).unwrap();
+        assert!(suspected_module_page_pairs(&conn).unwrap().is_empty());
+        let err = module_page_merge_preview(&conn, &x.id, &y.id, &[]).unwrap_err();
+        assert!(err.to_string().contains("already resolve to one"), "{err}");
+    }
+
+    #[test]
     fn page_merge_admission_rules() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
@@ -9248,6 +9642,27 @@ impl crate::store::Store {
     /// Read one recorded page merge by its record ID.
     pub fn get_module_page_merge(&self, merge_id: &str) -> Result<Option<PageMergeRecord>, String> {
         get_page_merge(&self.conn, merge_id).map_err(|e| e.to_string())
+    }
+
+    /// The canonical page-merge confirmation's data for two
+    /// page entities (line VI): both sides resolved through
+    /// the merge chain, the recommended winner, and the
+    /// published-pin verdict. See `module_page_merge_preview`.
+    pub fn module_page_merge_preview(
+        &self,
+        a_id: &str,
+        b_id: &str,
+    ) -> Result<ModulePageMergePreview, String> {
+        let order = self.base_lang_order();
+        module_page_merge_preview(&self.conn, a_id, b_id, &order).map_err(|e| e.to_string())
+    }
+
+    /// Suspected same-page pairs over canonical page
+    /// entities (line VI): different content fingerprints
+    /// sharing a loose signal. Hint only. See
+    /// `suspected_module_page_pairs`.
+    pub fn suspected_module_page_pairs(&self) -> Result<Vec<ModuleSuspectedPair>, String> {
+        suspected_module_page_pairs(&self.conn).map_err(|e| e.to_string())
     }
 
     pub fn create_module_index_branch(

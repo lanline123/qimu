@@ -960,6 +960,8 @@ async fn main() {
         .route("/v1/module-versions/merge", post(merge_module_versions_v2))
         .route("/v1/modules/merge", post(merge_modules_v2))
         .route("/v1/module-pages/merge", post(merge_module_pages_v2))
+        .route("/v1/module-pages/merge-preview", post(merge_preview_module_pages_v2))
+        .route("/v1/module-pages/suspected-pairs", get(suspected_module_page_pairs_v2))
         .route("/v1/module-pages/unmerge", post(unmerge_module_pages_v2))
         .route("/v1/modules/:module_id/import-pptx", post(import_module_pptx_v2))
         .route("/v1/module-imports/open", post(open_module_import_v2))

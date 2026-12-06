@@ -1027,6 +1027,22 @@ pub(super) fn dispatch(
                 let outcome = store.unmerge_module_pages(merge_id)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
+            // The merge confirmation's data and the suspected
+            // pair list, canonical form (line VI): the same
+            // core derivations as the server routes. Read-only;
+            // the merge arm above stays the only writer.
+            ("POST", ["v1", "module-pages", "merge-preview"]) => {
+                let a_id = body.get("a_id").and_then(Value::as_str).unwrap_or_default();
+                let b_id = body.get("b_id").and_then(Value::as_str).unwrap_or_default();
+                let store = local.store.lock().unwrap();
+                let preview = store.module_page_merge_preview(a_id, b_id)?;
+                Ok(serde_json::to_value(preview).map_err(|e| e.to_string())?)
+            }
+            ("GET", ["v1", "module-pages", "suspected-pairs"]) => {
+                let store = local.store.lock().unwrap();
+                let pairs = store.suspected_module_page_pairs()?;
+                Ok(json!({ "pairs": serde_json::to_value(pairs).map_err(|e| e.to_string())? }))
+            }
             ("POST", ["v1", "modules", module_id, "versions", "delete-batch"]) => {
                 let ids = body
                     .as_array()
@@ -4013,6 +4029,65 @@ mod tests {
             page_ids(&local),
             vec![w["id"].as_str().unwrap(), l["id"].as_str().unwrap()]
         );
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_page_merge_preview_and_suspected_pairs_routes() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Preview module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let v1 = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id.as_str(), "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let add = |title: &str| -> Value {
+            call(&local, "POST", &["v1","module-versions",v1.as_str(),"pages"], "", json!({
+                "language":"en","content_hash":format!("hash-{title}"),"title":title,"description":""
+            }))["page"].clone()
+        };
+        let w = add("W");
+        let l = add("L");
+        // The preview arm serves both sides with their
+        // reference counts and a recommended winner; the two
+        // pages tie at one reference each, so the earlier
+        // registration (W) is recommended.
+        let preview = call(
+            &local,
+            "POST",
+            &["v1", "module-pages", "merge-preview"],
+            "",
+            json!({ "a_id": w["id"].clone(), "b_id": l["id"].clone() }),
+        );
+        assert_eq!(preview["a"]["id"], w["id"].clone());
+        assert_eq!(preview["b"]["id"], l["id"].clone());
+        assert_eq!(preview["a"]["ref_count"], 1);
+        assert_eq!(preview["a"]["containers"][0], "Preview module");
+        assert_eq!(preview["a"]["thumb_version_id"], v1.clone());
+        assert_eq!(preview["default_winner"], w["id"].clone());
+        assert!(preview["pinned_by"].is_null());
+        // The suspected-pairs arm is claimed and answers in
+        // the pairs shape (route-created pages carry no loose
+        // signals, so the list is empty here; the derivation
+        // itself is covered by the core test).
+        let suspected = call(
+            &local,
+            "GET",
+            &["v1", "module-pages", "suspected-pairs"],
+            "",
+            json!({}),
+        );
+        assert_eq!(suspected["pairs"], json!([]));
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }

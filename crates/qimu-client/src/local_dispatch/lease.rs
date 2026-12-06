@@ -141,6 +141,7 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("PATCH", ["v1", "units", _])
             | ("POST", ["v1", "units", _, "split-out-line"])
             | ("POST", ["v1", "pages", "merge-preview"])
+            | ("POST", ["v1", "module-pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
             | ("POST", ["v1", "units", _, "publish"])

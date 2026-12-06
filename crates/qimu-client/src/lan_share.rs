@@ -693,7 +693,9 @@ impl App {
                             &name,
                             &bytes,
                         )
-                        .map(|detail| format!("已保存局域网分享「{title}」：{detail}"))
+                        .map(|(detail, landed)| {
+                            (format!("已保存局域网分享「{title}」：{detail}"), landed)
+                        })
                         .map_err(|e| format!("导入失败：{e}"));
                         let _ = tx.send(ImportEvent::Done(gen, done));
                         if let Some(ctx) = &wake {

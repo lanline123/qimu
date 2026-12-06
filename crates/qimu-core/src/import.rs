@@ -663,6 +663,29 @@ pub struct ModuleLazySplitOutcome {
     pub index_warning: Option<String>,
     #[serde(default)]
     pub index_failure_id: Option<String>,
+    /// The modules this import lands into (the target module
+    /// of the into-module carrier, else the per-block modules
+    /// the open created), read off the pending record at every
+    /// step — the client filters its after-import
+    /// suspected-duplicate hint by this set (line VI).
+    #[serde(default)]
+    pub module_ids: Vec<String>,
+}
+
+/// The modules a lazy import lands into, read off its
+/// pending record: the target module of the into-module
+/// carrier, else the per-block modules the open created.
+fn lazy_outcome_module_ids(rec: &crate::module_model::ModulePendingImport) -> Vec<String> {
+    if !rec.target_module_id.is_empty() {
+        return vec![rec.target_module_id.clone()];
+    }
+    let mut ids = Vec::new();
+    for block in &rec.blocks {
+        if !ids.contains(&block.module_id) {
+            ids.push(block.module_id.clone());
+        }
+    }
+    ids
 }
 
 /// One page landed by a showroom clipboard paste (line
@@ -1931,6 +1954,7 @@ impl Store {
             index_name: None,
             index_warning: None,
             index_failure_id: None,
+            module_ids: lazy_outcome_module_ids(&rec),
         };
         if rec.state == "failed" {
             outcome.failed = true;
@@ -2207,6 +2231,7 @@ impl Store {
             index_name: None,
             index_warning: None,
             index_failure_id: None,
+            module_ids: lazy_outcome_module_ids(rec),
         };
         if rec.state != "splitting" {
             return Ok(outcome);

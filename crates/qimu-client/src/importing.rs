@@ -17,7 +17,11 @@ use super::*;
 /// computed from the import payload, Err the failure wording.
 pub(super) enum ImportEvent {
     Opened(u64, String, Vec<String>),
-    Done(u64, Result<String, String>),
+    /// Terminal beat: the completion message plus the
+    /// modules the import landed into (line VI) — the drain
+    /// filters the after-import suspected-duplicate hint by
+    /// that module set.
+    Done(u64, Result<(String, Vec<String>), String>),
     /// A canonical module import opened a deck whose plan
     /// splits it into several blocks (line P5-3): nothing has
     /// been written yet and `importing` stays set while the
@@ -252,16 +256,17 @@ pub(super) struct PageMergeDialog {
     pub(super) pinned_by: Option<String>,
 }
 
-/// One page of a suspected near-duplicate pair (phase 3,
-/// design §6), parsed from the store's suspected-pairs
-/// payload.
+/// One page of a suspected near-duplicate pair, parsed from
+/// the canonical suspected-pairs payload (line VI): the
+/// entity plus the module anchor the after-import filter
+/// matches on.
 #[derive(Clone)]
 pub(super) struct PairPageView {
     pub(super) page_id: String,
     pub(super) title: String,
     pub(super) thumb_version_id: String,
     pub(super) thumb_pos: usize,
-    pub(super) unit_id: Option<String>,
+    pub(super) module_id: Option<String>,
 }
 
 impl PairPageView {
@@ -272,8 +277,8 @@ impl PairPageView {
             title: s(&v, "title"),
             thumb_version_id: s(&v, "thumb_version_id"),
             thumb_pos: i(&v, "thumb_pos").max(0) as usize,
-            unit_id: v
-                .get("unit_id")
+            module_id: v
+                .get("module_id")
                 .and_then(|u| u.as_str())
                 .filter(|u| !u.is_empty())
                 .map(str::to_string),
@@ -321,6 +326,9 @@ fn module_import_per_page_plan(open_value: &Value) -> Option<Value> {
 /// one new module per block. Without one, an existing-module
 /// import takes the standing one-shot route unchanged, while
 /// a new-module import commits the opened default plan.
+/// Returns the completion message and the modules the
+/// import landed into (line VI: the after-import
+/// suspected-duplicate hint's filter set).
 fn module_import_commit_call(
     local: &Option<std::sync::Arc<local_store::LocalStore>>,
     server: &str,
@@ -330,7 +338,7 @@ fn module_import_commit_call(
     bytes: &[u8],
     opened_value: &Value,
     plan_json: Option<Value>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     match target {
         ModulePlanTarget::ExistingModule(module_id) => {
             let path = format!("/v1/modules/{module_id}/import-pptx");
@@ -354,8 +362,9 @@ fn module_import_commit_call(
                         .unwrap_or(0);
                     let pages =
                         value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
-                    Ok(format!(
-                        "导入完成：已按计划创建 {versions} 个正式版本，共 {pages} 页"
+                    Ok((
+                        format!("导入完成：已按计划创建 {versions} 个正式版本，共 {pages} 页"),
+                        vec![module_id.clone()],
                     ))
                 }
                 None => {
@@ -372,7 +381,10 @@ fn module_import_commit_call(
                     } else {
                         "模块版本"
                     };
-                    Ok(format!("导入完成：已创建{label}，包含 {pages} 页"))
+                    Ok((
+                        format!("导入完成：已创建{label}，包含 {pages} 页"),
+                        vec![module_id.clone()],
+                    ))
                 }
             }
         }
@@ -412,6 +424,11 @@ fn module_import_commit_call(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let landed_module_ids: Vec<String> = modules
+                .iter()
+                .filter_map(|m| m.get("module").map(|module| s(module, "id")))
+                .filter(|id| !id.is_empty())
+                .collect();
             let pages = value.get("page_count").and_then(Value::as_u64).unwrap_or(0);
             let mut message = if modules.len() == 1 {
                 let module_name = modules[0]
@@ -442,7 +459,7 @@ fn module_import_commit_call(
                     message.push_str(&format!("，已自动创建索引「{index_name}」"));
                 }
             }
-            Ok(message)
+            Ok((message, landed_module_ids))
         }
     }
 }
@@ -482,7 +499,7 @@ fn module_import_lazy_call(
     bytes: &[u8],
     opened_value: &Value,
     plan_json: Option<Value>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let plan = plan_json.unwrap_or_else(|| {
         opened_value
             .get("plan")
@@ -587,7 +604,20 @@ fn module_import_lazy_call(
             message.push_str(&format!("，已自动创建索引「{index_name}」"));
         }
     }
-    Ok(message)
+    // The completing split outcome names the modules the
+    // import landed into (the pending record's carriers,
+    // mirrored onto the outcome by the core).
+    let landed_module_ids: Vec<String> = last
+        .get("module_ids")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok((message, landed_module_ids))
 }
 
 /// The canonical import funnel's in-memory entry (line
@@ -603,7 +633,7 @@ fn module_import_lazy_call(
 /// the canonical form of the automatic section grouping the
 /// staged LAN save used to run. Large decks take the same
 /// lazy road as any other entry. Returns the commit's
-/// completion message.
+/// completion message and landed module set.
 pub(super) fn module_import_bytes_thread(
     local: &Option<std::sync::Arc<local_store::LocalStore>>,
     server: &str,
@@ -611,7 +641,7 @@ pub(super) fn module_import_bytes_thread(
     target: &ModulePlanTarget,
     name: &str,
     bytes: &[u8],
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let body = json!({ "filename": name, "data_base64": b64e(bytes) });
     let value = work_call_thread(
         local,
@@ -1621,18 +1651,19 @@ impl App {
         }
     }
 
-    /// Open the page-merge confirmation for two page
-    /// entities (fingerprint dedup phase 2, design §5.5):
-    /// fetch the store's preview — both sides' labels and
-    /// reference counts, the recommended winner, the
-    /// live-pin verdict — and show the dialog. A refusal
-    /// (the two ids already resolve to one page) lands as a
-    /// plain message: that is the answer when the pair was
-    /// merged moments ago.
+    /// Open the page-merge confirmation for two canonical
+    /// page entities (fingerprint dedup phase 2, design
+    /// §5.5; canonical rewiring line VI): fetch the
+    /// canonical preview — both sides' labels and reference
+    /// counts, the recommended winner, the published-pin
+    /// verdict — and show the dialog. A refusal (the two
+    /// ids already resolve to one page) lands as a plain
+    /// message: that is the answer when the pair was merged
+    /// moments ago.
     pub(super) fn open_page_merge(&mut self, a_id: &str, b_id: &str) {
         match self.call_work(
             "POST",
-            "/v1/pages/merge-preview",
+            "/v1/module-pages/merge-preview",
             Some(json!({ "a_id": a_id, "b_id": b_id })),
         ) {
             Ok(v) => {
@@ -1657,11 +1688,12 @@ impl App {
     /// title, source containers, first registration,
     /// reference count — with the surviving page chosen
     /// between them (the preview's recommendation
-    /// preselected, flippable). The merged-away page stays
-    /// as the winner's historical variant; every reference
-    /// resolves to the winner from then on. A live-showroom
-    /// pin on either page blocks the confirm here with its
-    /// reason, before anything is attempted.
+    /// preselected, flippable). The canonical merge repoints
+    /// every reference to the winner and keeps the
+    /// merged-away entity as the traceable variant behind
+    /// its merge record. A published pin on either page
+    /// blocks the confirm here with its reason, before
+    /// anything is attempted.
     pub(super) fn page_merge_window(&mut self, ui: &mut egui::Ui) {
         let Some(d) = self.page_merge.clone() else {
             return;
@@ -1747,7 +1779,7 @@ impl App {
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(
-                        "合并后：所有模块与索引中的引用都指向主页面；被合并的页面不删除，作为主页面的历史版本保留，可在页面详情里还原为独立页。",
+                        "合并后：所有模块与索引中的引用都指向主页面；被合并的页面不删除，实体保留，合并留有记录可撤销。",
                     )
                     .size(13.5)
                     .color(palette_color(TEXT_MAIN)),
@@ -1756,7 +1788,7 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(format!(
-                            "该页正被演示《{t}》钉为正式版引用，请先更新该演示或将其下架，再进行合并。"
+                            "该页正被索引《{t}》的发布钉版引用，请先更新该演示或将其下架，再进行合并。"
                         ))
                         .size(13.5)
                         .color(palette_color(ROSE)),
@@ -1790,13 +1822,14 @@ impl App {
             };
             match self.call_work(
                 "POST",
-                "/v1/pages/merge",
+                "/v1/module-pages/merge",
                 Some(json!({ "winner_id": d.winner, "loser_id": loser })),
             ) {
                 Ok(_) => {
                     self.thumbs.clear();
                     self.msg = "已合并为同一页".into();
                     self.changed(Change::Units);
+                    self.changed(Change::Indexes);
                 }
                 Err(e) => self.msg = format!("合并失败：{e}"),
             }
@@ -1804,17 +1837,19 @@ impl App {
     }
 
     /// Phase-3 suspected-duplicate check at an import's
-    /// completion beat (design §6): fetch the store's
+    /// completion beat (design §6): fetch the canonical
     /// suspected pairs and keep only those involving a page
     /// this import brought in (matched through the pair
-    /// side's wrapper unit). A non-empty result opens the
-    /// pair list; the check stays silent otherwise and on
-    /// any failure — it is a hint channel, never a blocker.
-    pub(super) fn check_suspected_after_import(&mut self, unit_ids: &[String]) {
-        if unit_ids.is_empty() || self.suspected_prompt.is_some() {
+    /// side's module anchor against the modules the import
+    /// landed into, carried by the Done event — line VI).
+    /// A non-empty result opens the pair list; the check
+    /// stays silent otherwise and on any failure — it is a
+    /// hint channel, never a blocker.
+    pub(super) fn check_suspected_after_import(&mut self, module_ids: &[String]) {
+        if module_ids.is_empty() || self.suspected_prompt.is_some() {
             return;
         }
-        let Ok(v) = self.call_work("GET", "/v1/pages/suspected-pairs", None) else {
+        let Ok(v) = self.call_work("GET", "/v1/module-pages/suspected-pairs", None) else {
             return;
         };
         let mut hits: Vec<(PairPageView, PairPageView)> = Vec::new();
@@ -1823,9 +1858,9 @@ impl App {
                 let a = PairPageView::from_json(pair.get("a"));
                 let b = PairPageView::from_json(pair.get("b"));
                 let involved = [&a, &b].iter().any(|side| {
-                    side.unit_id
+                    side.module_id
                         .as_ref()
-                        .is_some_and(|u| unit_ids.iter().any(|x| x == u))
+                        .is_some_and(|u| module_ids.iter().any(|x| x == u))
                 });
                 if involved {
                     hits.push((a, b));

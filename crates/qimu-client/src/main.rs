@@ -2424,11 +2424,10 @@ impl eframe::App for App {
                     // is what made every page appear at once).
                     break;
                 }
-                ImportEvent::Done(g, Ok(m)) => {
+                ImportEvent::Done(g, Ok((m, landed_modules))) => {
                     if g == self.import_gen {
                         self.importing = None;
                         self.open_refresh_pending = false;
-                        let opened_units = std::mem::take(&mut self.import_open_units);
                         self.say(m);
                         // Phase-1 (design §3.1 point 3): the
                         // event payload carries no new-index id
@@ -2444,9 +2443,12 @@ impl eframe::App for App {
                             self.prune_wall_selection();
                         }
                         // Phase-3 suspected-duplicate hint
-                        // for the pages this import opened
-                        // (design §6).
-                        self.check_suspected_after_import(&opened_units);
+                        // for the pages this import landed
+                        // (design §6): the Done payload names
+                        // the modules it landed into, and the
+                        // check keeps the pairs anchored in
+                        // them (line VI).
+                        self.check_suspected_after_import(&landed_modules);
                     }
                     // A LAN share save that imported cleanly
                     // leaves 待保存 (lan_share.rs).

@@ -816,6 +816,56 @@ pub(crate) async fn merge_module_pages_v2(
     Ok(Json(json!({ "outcome": outcome })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ModulePageMergePreviewReq {
+    a_id: String,
+    b_id: String,
+}
+
+/// POST /v1/module-pages/merge-preview — the canonical
+/// page-merge confirmation's data (line VI): both sides
+/// resolved through the merge chain, the recommended
+/// winner and the published-pin verdict. Read-only, the
+/// same posture as the legacy preview: the merge route
+/// itself runs the all-affected-modules publish checks
+/// before any write.
+pub(crate) async fn merge_preview_module_pages_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ModulePageMergePreviewReq>,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let preview = st
+        .store
+        .lock()
+        .unwrap()
+        .module_page_merge_preview(&req.a_id, &req.b_id)
+        .map_err(bad)?;
+    Ok(Json(serde_json::to_value(preview).unwrap_or(Value::Null)))
+}
+
+/// GET /v1/module-pages/suspected-pairs — suspected
+/// same-page pairs over canonical page entities (line VI):
+/// different content fingerprints sharing a loose signal
+/// (normalized text or loose content fingerprint). Hint
+/// only; nothing merges from this list without the manual
+/// merge's own guards.
+pub(crate) async fn suspected_module_page_pairs_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+) -> Api<Value> {
+    let _user = auth(&st, &headers)?;
+    let pairs = st
+        .store
+        .lock()
+        .unwrap()
+        .suspected_module_page_pairs()
+        .map_err(bad)?;
+    Ok(Json(
+        json!({ "pairs": serde_json::to_value(pairs).unwrap_or(Value::Null) }),
+    ))
+}
+
 pub(crate) async fn unmerge_module_pages_v2(
     State(st): State<St>,
     headers: HeaderMap,
