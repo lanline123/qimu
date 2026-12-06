@@ -4786,6 +4786,77 @@ pub fn delete_language(conn: &mut Connection, version_id: &str, language: &str) 
     tx.commit()
 }
 
+/// Revise the language of a module's only page group (user
+/// ruling 2026-12-06 23:35): a manual correction of a page
+/// set's language attribution, gated on the module holding
+/// exactly ONE active version and that version holding
+/// exactly ONE language page group — with two or more groups
+/// there is no single "the page set" whose language could be
+/// revised, and with several versions the correction is a
+/// per-version matter, not a module-card one. Both counts
+/// are re-validated here, inside the one transaction, so no
+/// caller-side gate can widen the rule. The revision renames
+/// the language content in place: the group, its references
+/// and their positions do not move, page entities and their
+/// fingerprints are untouched, and every reference in the
+/// group is stamped 'manual' provenance — the group's
+/// language now stands by a human decision, so no automatic
+/// recheck may route placements over it (the V2 §5 caliber
+/// the unified move service stamps on its landings).
+/// Renaming to the language the group already wears is a
+/// no-op. Index entries are not rewritten: their stored
+/// language is not a resolution source (see
+/// `read_index_entries_resolved_for_language`), so
+/// resolution simply lands on the renamed group.
+pub fn revise_language(
+    conn: &mut Connection,
+    version_id: &str,
+    new_language: &str,
+) -> rusqlite::Result<LanguageContent> {
+    let normalized = new_language.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName("language is required".into()));
+    }
+    let tx = conn.transaction()?;
+    let version = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if resolve_version_id(&tx, version_id)? != version_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot revise the language of a consumed version".into(),
+        ));
+    }
+    if version.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot revise the language of a version in the recycle bin".into(),
+        ));
+    }
+    if list_versions(&tx, &version.module_id)?.len() != 1 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "language revision requires a module with exactly one version".into(),
+        ));
+    }
+    let languages = list_languages(&tx, version_id)?;
+    if languages.len() != 1 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "language revision requires a version with exactly one language page group".into(),
+        ));
+    }
+    let current = languages.into_iter().next().expect("one language checked above");
+    if current.language == normalized {
+        tx.commit()?;
+        return Ok(current);
+    }
+    tx.execute(
+        "UPDATE module_language_contents SET language=?2 WHERE id=?1",
+        params![current.id, normalized],
+    )?;
+    tx.execute(
+        "UPDATE module_page_references SET provenance='manual' WHERE group_id=?1",
+        params![current.page_group_id],
+    )?;
+    tx.commit()?;
+    Ok(LanguageContent { language: normalized, ..current })
+}
+
 /// When versions move into the recycle bin, every fixed (non-latest)
 /// entry in an active branch head that points at one of them converts
 /// to the follow-latest policy inside the same transaction (ruling
@@ -6019,6 +6090,60 @@ mod tests {
         assert!(!conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='ja-only')", [], |r| r.get::<_, bool>(0)).unwrap());
         assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='shared')", [], |r| r.get::<_, bool>(0)).unwrap());
         assert!(conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id='en-only')", [], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
+    #[test]
+    fn revising_language_renames_the_only_group_and_stamps_manual() {
+        let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1,0)", []).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('zh-lc','v','zh')", []).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('zh-pg','zh-lc')", []).unwrap();
+        conn.execute("INSERT INTO module_pages(id,title) VALUES('p1','one'),('p2','two')", []).unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position,provenance) VALUES
+            ('r1','zh-pg','p1',0,'auto'),('r2','zh-pg','p2',1,'explicit')", []).unwrap();
+
+        // Revising to the language the group already wears is
+        // a no-op that still succeeds.
+        let same = revise_language(&mut conn, "v", "zh").unwrap();
+        assert_eq!(same.language, "zh");
+
+        let revised = revise_language(&mut conn, "v", "EN").unwrap();
+        assert_eq!(revised.id, "zh-lc");
+        assert_eq!(revised.language, "en");
+        assert_eq!(revised.page_group_id, "zh-pg");
+        // The group and its references did not move: same
+        // language content, same group, same pages in the
+        // same order — only the attribution changed, and
+        // every reference now stands by a human decision.
+        let languages = list_languages(&conn, "v").unwrap();
+        assert_eq!(languages.len(), 1);
+        assert_eq!(languages[0].language, "en");
+        let pages = list_pages(&conn, "v", "en").unwrap();
+        assert_eq!(pages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["p1", "p2"]);
+        let mut stmt = conn.prepare("SELECT provenance FROM module_page_references ORDER BY position").unwrap();
+        let provenances = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(provenances, vec!["manual", "manual"]);
+
+        // A second version in the module closes the gate.
+        conn.execute("INSERT INTO module_versions VALUES('v2','m','draft',NULL,2,1)", []).unwrap();
+        assert!(revise_language(&mut conn, "v", "ja").is_err());
+        assert_eq!(list_languages(&conn, "v").unwrap()[0].language, "en");
+    }
+
+    #[test]
+    fn revising_language_refuses_a_version_with_two_language_groups() {
+        let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('v','m','draft',NULL,1,0)", []).unwrap();
+        conn.execute("INSERT INTO module_language_contents VALUES('zh-lc','v','zh'),('ja-lc','v','ja')", []).unwrap();
+        conn.execute("INSERT INTO module_page_groups VALUES('zh-pg','zh-lc'),('ja-pg','ja-lc')", []).unwrap();
+        // Two page sets: there is no single set to revise.
+        assert!(revise_language(&mut conn, "v", "en").is_err());
+        // An empty target language never lands either.
+        assert!(revise_language(&mut conn, "v", "  ").is_err());
+        assert_eq!(list_languages(&conn, "v").unwrap().len(), 2);
     }
 
     #[test]
@@ -8747,6 +8872,16 @@ impl crate::store::Store {
 
     pub fn delete_module_language(&mut self, version_id: &str, language: &str) -> Result<(), String> {
         delete_language(&mut self.conn, version_id, language).map_err(|e| e.to_string())
+    }
+
+    /// Revise the language of a module's only page group
+    /// (user ruling 2026-12-06 23:35). See `revise_language`.
+    pub fn revise_module_language(
+        &mut self,
+        version_id: &str,
+        new_language: &str,
+    ) -> Result<LanguageContent, String> {
+        revise_language(&mut self.conn, version_id, new_language).map_err(|e| e.to_string())
     }
 
 

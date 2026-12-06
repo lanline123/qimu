@@ -119,6 +119,29 @@ pub(super) fn dispatch(
                     } else {
                         Value::Null
                     };
+                    // The #30 card's 修订语言 gate (user ruling
+                    // 2026-12-06 23:35): the menu item arms only
+                    // when the module holds exactly one version
+                    // and that version holds exactly one language
+                    // page group; the payload then names the
+                    // version and the language its group wears
+                    // now. Display gate only — the revise
+                    // route's core call re-validates both counts
+                    // inside its transaction.
+                    let language_revision = if versions.len() == 1 {
+                        let languages = store.list_module_languages(&versions[0].id)?;
+                        if languages.len() == 1 {
+                            json!({
+                                "version_id": versions[0].id.clone(),
+                                "language": languages[0].language.clone()
+                            })
+                        } else {
+                            Value::Null
+                        }
+                    } else {
+                        Value::Null
+                    };
+                    value["language_revision"] = language_revision;
                     value["formal_count"] = json!(formal_count);
                     value["draft_count"] = json!(draft_count);
                     value["latest_resolution"] = resolution;
@@ -637,6 +660,21 @@ pub(super) fn dispatch(
                 let mut store = local.store.lock().unwrap();
                 store.delete_module_language(version_id, language)?;
                 Ok(json!({ "ok": true }))
+            }
+            ("POST", ["v1", "module-versions", version_id, "revise-language"]) => {
+                // Whole-group language revision (user ruling
+                // 2026-12-06 23:35): the #30 module card's
+                // 修订语言 lands here — one core call, one
+                // transaction; the core re-validates the
+                // one-version / one-language-group gate, so a
+                // stale wall payload can never widen it.
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let revised = store.revise_module_language(version_id, language)?;
+                Ok(json!({ "language": revised }))
             }
             ("GET", ["v1", "module-versions", version_id, "pages"]) => {
                 let requested_language = query_value(query, "language").unwrap_or_default();
@@ -3093,10 +3131,18 @@ mod tests {
         // A module with a formal resolution never lends a
         // draft cover (line UH).
         assert_eq!(row["draft_cover"], Value::Null);
+        // The 修订语言 gate (ruling 2026-12-06 23:35): one
+        // version wearing one language group arms the item
+        // and names both.
+        assert_eq!(row["language_revision"]["version_id"], formal["id"]);
+        assert_eq!(row["language_revision"]["language"], "zh");
         let other_row = modules.iter().find(|m| m["id"] == other["id"]).unwrap();
         assert_eq!(other_row["latest_resolution"], Value::Null);
         assert_eq!(other_row["formal_count"], 0);
         assert_eq!(other_row["draft_count"], 1);
+        // One version but no language group at all: no set
+        // to revise, the gate stays closed.
+        assert_eq!(other_row["language_revision"], Value::Null);
         // A draft with no language group at all has nothing
         // to lend: the cover stays null and the card keeps
         // its text-only summary.
@@ -3105,11 +3151,109 @@ mod tests {
         assert_eq!(imported_row["latest_resolution"], Value::Null);
         assert_eq!(imported_row["formal_count"], 0);
         assert_eq!(imported_row["draft_count"], 2);
+        // Two versions: the gate stays closed however few
+        // languages each one wears.
+        assert_eq!(imported_row["language_revision"], Value::Null);
         let cover = &imported_row["draft_cover"];
         assert_eq!(cover["version_id"].as_str().unwrap(), newest_imported_draft);
         assert_eq!(cover["language"], "zh");
         assert_eq!(cover["fell_back"], false);
         assert_eq!(cover["page_count"], 2);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_revise_language_route_renames_the_only_group() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Revise","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let version = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let version_id = version["id"].as_str().unwrap().to_string();
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "languages"],
+            "",
+            json!({"language":"zh"}),
+        );
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "pages"],
+            "",
+            json!({
+                "language":"zh","content_hash":"revise-0","title":"Page","description":""
+            }),
+        );
+
+        let revised = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "revise-language"],
+            "",
+            json!({"language":"en"}),
+        );
+        assert_eq!(revised["language"]["language"], "en");
+        assert_eq!(revised["language"]["version_id"], version_id);
+        let languages = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", &version_id, "languages"],
+            "",
+            json!({}),
+        );
+        assert_eq!(languages["languages"].as_array().unwrap().len(), 1);
+        assert_eq!(languages["languages"][0]["language"], "en");
+        // The page followed its group to the new language.
+        let pages = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", &version_id, "pages"],
+            "language=en",
+            json!({}),
+        );
+        assert_eq!(pages["pages"].as_array().unwrap().len(), 1);
+
+        // The wall payload's gate follows the rename.
+        let list = call(&local, "GET", &["v1", "modules"], "language=en", json!({}));
+        let row = list["modules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == module["id"])
+            .unwrap();
+        assert_eq!(row["language_revision"]["language"], "en");
+
+        // A second language group closes the gate at the
+        // route too — the core re-validates, not the payload.
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "languages"],
+            "",
+            json!({"language":"ja"}),
+        );
+        let refused = dispatch(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "revise-language"],
+            "",
+            &json!({"language":"ko"}),
+        )
+        .expect("revise-language route is claimed");
+        assert!(refused.is_err());
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

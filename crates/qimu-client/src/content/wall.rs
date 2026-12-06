@@ -214,6 +214,23 @@ impl App {
         }
     }
 
+    /// Revise the language of a module's only page group
+    /// (user ruling 2026-12-06 23:35): the card menu's
+    /// 修订语言 lands on the one canonical route — the core
+    /// renames the group in a single transaction and
+    /// re-validates the one-version / one-group gate there,
+    /// so the menu's payload gate is only the display half.
+    fn module_revise_language(&mut self, version_id: &str, language: &str) {
+        match self.call_work(
+            "POST",
+            &format!("/v1/module-versions/{version_id}/revise-language"),
+            Some(json!({ "language": language })),
+        ) {
+            Ok(_) => self.msg = format!("页面集语言已修订为「{language}」"),
+            Err(e) => self.msg = format!("修订语言失败：{e}"),
+        }
+    }
+
     /// The #30 wall (line UF): the original wall's form —
     /// folder sections under the shared #30 group headers,
     /// the standard-card grid, covers through the canonical
@@ -358,6 +375,11 @@ impl App {
             .collect();
         let merge_source_now = self.content.module_merge_module_source.clone();
         let modules_len = modules.len();
+        // The 修订语言 menu's candidates (user ruling
+        // 2026-12-06 23:35): the configured content
+        // languages — the same universe the translate flow
+        // picks its targets from — as (code, name) pairs.
+        let lang_options = self.lang_options.clone();
 
         // No version panel on this wall (user ruling
         // 2026-12-06 22:47): version management lives on
@@ -370,6 +392,7 @@ impl App {
             listed,
             sections: &sections,
             folder_menu: &folder_menu,
+            lang_options: &lang_options,
             merge_source_now: merge_source_now.as_deref(),
             modules_len,
             released,
@@ -441,6 +464,9 @@ impl App {
                 }
                 ModuleWallAct::MoveFolder(id, folder) => {
                     self.module_move_to_folder(&id, &folder);
+                }
+                ModuleWallAct::ReviseLanguage(version_id, language) => {
+                    self.module_revise_language(&version_id, &language);
                 }
                 ModuleWallAct::MergeSource(id) => {
                     self.content.module_merge_module_source = Some(id);
@@ -987,6 +1013,19 @@ impl App {
                                                     ));
                                                 }
                                             }
+                                            // The 修订语言 gate rides
+                                            // the list payload (user
+                                            // ruling 2026-12-06
+                                            // 23:35): Some only for a
+                                            // one-version module whose
+                                            // version wears exactly
+                                            // one language page group,
+                                            // naming the version and
+                                            // the group's language.
+                                            let revise_gate = module
+                                                .get("language_revision")
+                                                .filter(|v| v.is_object())
+                                                .map(|v| (s(v, "version_id"), s(v, "language")));
                                             card_resp.context_menu(|ui| {
                                                 ui.set_min_width(160.0);
                                                 if ui.button("打开详情").clicked() {
@@ -1021,6 +1060,79 @@ impl App {
                                                         }
                                                     }
                                                 });
+                                                // 修订语言 (user ruling
+                                                // 2026-12-06 23:35):
+                                                // the whole page set's
+                                                // language, offered only
+                                                // where the gate stands
+                                                // open — a module with
+                                                // several versions, or
+                                                // a version with several
+                                                // page sets, shows the
+                                                // item greyed, never
+                                                // armed. The current
+                                                // language stands
+                                                // disabled in the list:
+                                                // picking it would be a
+                                                // no-op anyway.
+                                                match &revise_gate {
+                                                    Some((version_id, current)) => {
+                                                        ui.menu_button("修订语言", |ui| {
+                                                            for (code, _name) in ctx.lang_options {
+                                                                let is_current = code == current;
+                                                                let label = if is_current {
+                                                                    format!("{code} · 当前")
+                                                                } else {
+                                                                    code.clone()
+                                                                };
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        !is_current,
+                                                                        egui::Button::new(label),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    ctx.acts.push(
+                                                                        ModuleWallAct::ReviseLanguage(
+                                                                            version_id.clone(),
+                                                                            code.clone(),
+                                                                        ),
+                                                                    );
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                            // The current
+                                                            // language
+                                                            // always
+                                                            // stands in
+                                                            // the list,
+                                                            // even when
+                                                            // the
+                                                            // configured
+                                                            // list does
+                                                            // not carry
+                                                            // it.
+                                                            if !ctx
+                                                                .lang_options
+                                                                .iter()
+                                                                .any(|(code, _)| code == current)
+                                                            {
+                                                                ui.add_enabled(
+                                                                    false,
+                                                                    egui::Button::new(format!(
+                                                                        "{current} · 当前"
+                                                                    )),
+                                                                );
+                                                            }
+                                                        });
+                                                    }
+                                                    None => {
+                                                        ui.add_enabled(
+                                                            false,
+                                                            egui::Button::new("修订语言"),
+                                                        );
+                                                    }
+                                                }
                                                 ui.separator();
                                                 if ctx.merge_source_now == Some(id.as_str()) {
                                                     ui.label("待合并来源");
@@ -1076,6 +1188,7 @@ struct ModuleWallRenderCtx<'a> {
     listed: usize,
     sections: &'a [ModuleSection],
     folder_menu: &'a [(String, String)],
+    lang_options: &'a [(String, String)],
     merge_source_now: Option<&'a str>,
     modules_len: usize,
     released: bool,
@@ -1103,6 +1216,7 @@ enum ModuleWallAct {
     Open(String),
     Rename(String, String, String),
     MoveFolder(String, String),
+    ReviseLanguage(String, String),
     MergeSource(String),
     MergeInto(String),
     CancelMergeSource,
