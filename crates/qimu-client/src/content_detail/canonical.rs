@@ -1640,7 +1640,9 @@ impl App {
     /// After a history replay changed page references under
     /// the canonical faces, refresh the face in front (the
     /// #31 snapshot reloads; the #30 wall re-reads its list
-    /// every frame already).
+    /// every frame already; the #20 index workspace re-reads
+    /// its heads on every frame and action, so an entry-set
+    /// replay needs no reload there either).
     pub(crate) fn refresh_after_page_ref_history(&mut self) {
         let unit_id = match self.content.stack.top() {
             ContentFrame::Unit(st) if st.canonical.is_some() => {
@@ -1655,12 +1657,18 @@ impl App {
 
     /// Whether the face in front is a canonical
     /// page-reference face (the key dispatch of line W): the
-    /// #31 canonical unit detail, or the #30 canonical
-    /// module wall. On these faces Ctrl+Z / Ctrl+Y belong to
-    /// the page-reference history; everywhere else the old
+    /// #31 canonical unit detail, the #30 canonical
+    /// module wall, or the #20 canonical index workspace
+    /// (line G9 — its entry operations record into the same
+    /// history, so the chords belong to the same stack there).
+    /// On these faces Ctrl+Z / Ctrl+Y belong to the
+    /// app-level history; everywhere else the old
     /// session stacks keep the chords — the two systems
     /// never mix on one face (§9.5).
     pub(crate) fn page_ref_face_active(&self) -> bool {
+        if self.page == Page::Index && self.index.canonical_workspace {
+            return true;
+        }
         match self.content.stack.top() {
             ContentFrame::Unit(st) => {
                 st.canonical.as_ref().is_some_and(|cu| cu.found)

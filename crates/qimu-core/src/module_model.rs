@@ -2406,6 +2406,39 @@ pub fn commit_index_entries_tx(
     message: &str,
     entries: &[ModuleIndexEntry],
 ) -> rusqlite::Result<String> {
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false)
+}
+
+/// The history-restore form of [`commit_index_entries_tx`]
+/// (line G9): identical validations, but an incoming entry ID
+/// is honoured even when the parent head no longer holds it --
+/// the entry left the head (it was deleted, or moved out) and
+/// a history replay is bringing it back with its own ID, the
+/// index-entry analogue of `restore_module_page_references`.
+/// Only the history layer's restore entry point
+/// ([`restore_index_entry_sets`]) may use this form; ordinary
+/// commits keep the parent-head rule, so a hand-written or
+/// foreign ID still earns a fresh one there.
+pub fn commit_index_entries_restoring_tx(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+) -> rusqlite::Result<String> {
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, true)
+}
+
+fn commit_index_entries_tx_impl(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+    honor_restored_ids: bool,
+) -> rusqlite::Result<String> {
     let parent: Option<String> = conn.query_row(
         "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
         params![index_id, branch],
@@ -2502,7 +2535,15 @@ pub fn commit_index_entries_tx(
         object.insert("language".into(), serde_json::Value::String(language.clone()));
         let entry_id = object.get("entry_id")
             .and_then(|value| value.as_str()).map(str::to_string)
-            .filter(|id| parent_entry_ids.contains(id) && !claimed_entry_ids.contains(id))
+            // Ordinary commits honour an incoming ID only when
+            // the parent head holds it; a history restore
+            // (honor_restored_ids) also honours an ID the head
+            // no longer holds -- that is precisely the deleted
+            // or moved-out entry coming back. An ID claimed by
+            // an earlier entry of this same commit is never
+            // honoured in either mode.
+            .filter(|id| !claimed_entry_ids.contains(id)
+                && (honor_restored_ids || parent_entry_ids.contains(id)))
             .unwrap_or_else(|| crate::auth::new_id("ie"));
         claimed_entry_ids.insert(entry_id.clone());
         committed_slots.push((entry_id.clone(), version.module_id.clone(),
@@ -2553,6 +2594,48 @@ pub fn commit_index_entries_tx(
         params![index_id, branch, commit_id],
     )?;
     Ok(commit_id)
+}
+
+/// One index head a history restore rewrites (line G9): the
+/// branch's full stored entry set, recorded entry IDs included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexEntrySetRestore {
+    pub index_id: String,
+    pub branch: String,
+    pub entries: Vec<ModuleIndexEntry>,
+}
+
+/// History restore of index entry sets (line G9): rewrite
+/// every named branch head to its recorded entry set in ONE
+/// transaction -- a cross-index move therefore undoes (and
+/// redoes) atomically, all sets or none. Each set goes through
+/// the restoring commit form: recorded entry IDs are honoured
+/// verbatim, while every other commit-time validation applies
+/// unchanged (version slots, fixed purity, language existence),
+/// so a restore whose set would collide with the head state a
+/// later change produced fails whole, exactly as a forward
+/// commit of the same set would. Returns the new commit IDs,
+/// in set order.
+pub fn restore_index_entry_sets(
+    conn: &mut Connection,
+    author: &str,
+    message: &str,
+    sets: &[IndexEntrySetRestore],
+) -> rusqlite::Result<Vec<String>> {
+    let tx = conn.transaction()?;
+    let mut commit_ids = Vec::with_capacity(sets.len());
+    for set in sets {
+        commit_ids.push(commit_index_entries_restoring_tx(
+            &tx,
+            &set.index_id,
+            &set.branch,
+            author,
+            message,
+            &set.entries,
+        )?);
+    }
+    tx.commit()?;
+    Ok(commit_ids)
 }
 
 
@@ -8813,6 +8896,19 @@ impl crate::store::Store {
         entries: &[ModuleIndexEntry],
     ) -> Result<String, String> {
         commit_index_entries(&mut self.conn, index_id, branch, author, message, entries)
+            .map_err(|e| e.to_string())
+    }
+
+    /// History restore of index entry sets (line G9): see
+    /// `restore_index_entry_sets`. All sets land in one
+    /// transaction, with their recorded entry IDs honoured.
+    pub fn restore_module_index_entry_sets(
+        &mut self,
+        author: &str,
+        message: &str,
+        sets: &[IndexEntrySetRestore],
+    ) -> Result<Vec<String>, String> {
+        restore_index_entry_sets(&mut self.conn, author, message, sets)
             .map_err(|e| e.to_string())
     }
 

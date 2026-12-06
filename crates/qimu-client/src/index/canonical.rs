@@ -281,6 +281,20 @@ pub(super) fn canonical_commit_row(entry: &Value) -> Value {
     })
 }
 
+/// One stored entry in the history layer's shape (line G9):
+/// the same four fields the commit row carries, as the core
+/// struct the entry-set records hold.
+pub(super) fn canonical_history_entry(
+    entry: &Value,
+) -> qimu_core::module_model::ModuleIndexEntry {
+    qimu_core::module_model::ModuleIndexEntry {
+        version_id: s(entry, "version_id"),
+        language: s(entry, "language"),
+        policy_json: s(entry, "policy_json"),
+        entry_json: s(entry, "entry_json"),
+    }
+}
+
 /// The clipboard form of one stored entry (line L4): the
 /// whole commit row's fields, so a later paste can rebuild
 /// the row verbatim (a move) or stripped of its identity (a
@@ -995,6 +1009,57 @@ impl App {
                 false
             }
         }
+    }
+
+    /// The stored entries of one branch head, read without
+    /// this face's presentation-language shaping (the plain
+    /// branch GET the cross-index move's source verification
+    /// already uses). After a commit this is the head as it
+    /// actually landed — the entry IDs the core minted are in
+    /// it — which is what a history record must carry.
+    fn canonical_stored_entries_on(&mut self, index_id: &str, branch: &str) -> Vec<Value> {
+        let head = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{index_id}/branches/{branch}"),
+                None,
+            )
+            .ok();
+        head.as_ref()
+            .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Record one landed entry operation in the app-level
+    /// history (line G9): `changes` are (index, branch, before
+    /// rows, after rows) in stored-entry shape, the after rows
+    /// re-read from the head as committed. One call per user
+    /// operation — a cross-index move passes both sets and
+    /// becomes ONE history entry on the shared stack, next to
+    /// the page-reference records; there is no second history.
+    /// A change whose before equals its after is not recorded.
+    fn canonical_record_entry_history(
+        &self,
+        changes: Vec<(String, String, Vec<Value>, Vec<Value>)>,
+    ) {
+        let sets: Vec<crate::page_history::IndexEntrySetChange> = changes
+            .into_iter()
+            .map(|(index_id, branch, before, after)| {
+                crate::page_history::IndexEntrySetChange {
+                    index_id,
+                    branch,
+                    before: before.iter().map(canonical_history_entry).collect(),
+                    after: after.iter().map(canonical_history_entry).collect(),
+                }
+            })
+            .collect();
+        if sets.iter().all(|set| set.before == set.after) {
+            return;
+        }
+        crate::page_history::PAGE_REF_HISTORY
+            .lock()
+            .unwrap()
+            .record(crate::page_history::RefOpRecord::Entries { sets });
     }
 
     pub(super) fn canonical_index_workspace_ui(&mut self, ui: &mut egui::Ui) {
@@ -2796,7 +2861,16 @@ impl App {
                     let pairs = canonical_pair_entries(&stored, &resolved);
                     let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
                     rows[i] = canonical_toggled_entry(&pairs[i].0, &pairs[i].1);
-                    self.canonical_commit_entries(&index_id, rows, "切换条目策略");
+                    if self.canonical_commit_entries(&index_id, rows, "切换条目策略") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                    }
                 }
                 CanonicalAction::MoveEntry(i, up) => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
@@ -2810,7 +2884,16 @@ impl App {
                     } else {
                         rows.swap(i, i + 1);
                     }
-                    self.canonical_commit_entries(&index_id, rows, "调整条目顺序");
+                    if self.canonical_commit_entries(&index_id, rows, "调整条目顺序") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                    }
                 }
                 CanonicalAction::DeleteEntry(i) => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
@@ -2822,6 +2905,14 @@ impl App {
                     let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
                     rows.remove(i);
                     if self.canonical_commit_entries(&index_id, rows, "删除条目") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
                         let list = self.canonical_list_id();
                         self.page_ref.target.reference_deleted(&list, &removed_id);
                     }
@@ -3025,6 +3116,14 @@ impl App {
                         continue;
                     }
                     if self.canonical_commit_entries(&index_id, rows, "插入条目") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
                         // A successful insert consumes the
                         // insertion position (spec SS3.5).
                         self.index.canonical_pick_open = false;
@@ -3070,6 +3169,14 @@ impl App {
                     let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
                     rows[pos] = row;
                     if self.canonical_commit_entries(&index_id, rows, "更换条目模块") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
                         self.index.canonical_replace_for = None;
                     }
                 }
@@ -3101,6 +3208,14 @@ impl App {
                     let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
                     rows[pos] = row;
                     if self.canonical_commit_entries(&index_id, rows, "更换条目版本") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
                         self.index.canonical_version_for = None;
                     }
                 }
@@ -3446,6 +3561,14 @@ impl App {
         let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
         let rows = canonical_spliced_rows(&rows, at, &new_rows);
         if self.canonical_commit_entries(index_id, rows, "粘贴版本为条目") {
+            let branch = self.index.canonical_branch.clone();
+            let after = self.canonical_stored_entries_on(index_id, &branch);
+            self.canonical_record_entry_history(vec![(
+                index_id.to_string(),
+                branch,
+                stored.to_vec(),
+                after,
+            )]);
             // Downgrade bookkeeping (SS4.5/SS5.2): a cut
             // pasted here executed as a copy — reporting
             // CutDowngradedToIndex is exactly what keeps the
@@ -3510,6 +3633,14 @@ impl App {
                 let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
                 let rows = canonical_spliced_rows(&rows, at, &new_rows);
                 if self.canonical_commit_entries(index_id, rows, "粘贴条目（复制）") {
+                    let branch = self.index.canonical_branch.clone();
+                    let after = self.canonical_stored_entries_on(index_id, &branch);
+                    self.canonical_record_entry_history(vec![(
+                        index_id.to_string(),
+                        branch,
+                        stored.to_vec(),
+                        after,
+                    )]);
                     self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
                     self.msg = format!("已粘贴 {} 条新条目", entries.len());
                 } else {
@@ -3582,6 +3713,14 @@ impl App {
         let rows: Vec<Value> = remaining.iter().map(canonical_commit_row).collect();
         let rows = canonical_spliced_rows(&rows, at, &moved);
         if self.canonical_commit_entries(index_id, rows, "移动条目") {
+            let branch = self.index.canonical_branch.clone();
+            let after = self.canonical_stored_entries_on(index_id, &branch);
+            self.canonical_record_entry_history(vec![(
+                index_id.to_string(),
+                branch,
+                stored.to_vec(),
+                after,
+            )]);
             self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
             self.msg = format!("已移动 {} 条条目", entries.len());
         } else {
@@ -3654,6 +3793,17 @@ impl App {
             self.page_ref.on_paste_outcome(PasteOutcome::Failed);
             return;
         }
+        // The target half has landed, so its history change is
+        // already certain, whatever the source half does next
+        // (line G9).
+        let target_branch = self.index.canonical_branch.clone();
+        let target_after = self.canonical_stored_entries_on(index_id, &target_branch);
+        let mut changes = vec![(
+            index_id.to_string(),
+            target_branch,
+            stored.to_vec(),
+            target_after,
+        )];
         // The target exists; now the source removal (SS7.3's
         // second half), through a branch-explicit commit that
         // does not depend on this face's current selection.
@@ -3669,9 +3819,23 @@ impl App {
             source_rows,
             "移出条目（移动到其他索引）",
         ) {
+            // Both halves landed: ONE history entry carrying
+            // both sets, so one undo restores both heads.
+            let source_after = self.canonical_stored_entries_on(source_index, source_branch);
+            changes.push((
+                source_index.to_string(),
+                source_branch.to_string(),
+                source_stored,
+                source_after,
+            ));
+            self.canonical_record_entry_history(changes);
             self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
             self.msg = format!("已移动 {} 条条目到本索引", entries.len());
         } else {
+            // The honest split (SS7.3): record only the half
+            // that landed -- the target insert -- so undo can
+            // still take it back out.
+            self.canonical_record_entry_history(changes);
             self.msg = "条目已粘贴到本索引，但来源索引的移除失败——剪切状态已保留，请核对来源索引".to_string();
         }
     }
