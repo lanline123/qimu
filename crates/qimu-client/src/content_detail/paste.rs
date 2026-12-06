@@ -173,15 +173,6 @@ impl App {
                 self.msg = format!("插入页面失败：{e}");
             }
         }
-        // The copy split's binding line rides the insert's
-        // own line (user ruling 2026-12-02 23:28): the two
-        // streams are one gesture, so its outcome is spoken
-        // whole — on an insert failure the bindings that
-        // landed are still reported, never hidden behind
-        // the failure.
-        if !split_note.is_empty() {
-            self.msg = format!("{} · {}", self.msg, split_note);
-        }
     }
 
     /// Birth version(s) at a version seam from a fragment,
