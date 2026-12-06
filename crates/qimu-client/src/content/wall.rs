@@ -1233,9 +1233,11 @@ impl App {
                                                 // list, even when the
                                                 // configured list does
                                                 // not carry it.
+                                                let mut lang_labels: Vec<String> =
+                                                    Vec::new();
                                                 match &revise_gate {
                                                     Some((_version_id, current)) => {
-                                                        let mut lang_labels: Vec<String> = ctx
+                                                        lang_labels = ctx
                                                             .lang_options
                                                             .iter()
                                                             .map(|(code, _name)| {
