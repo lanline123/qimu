@@ -16,6 +16,32 @@ use super::*;
 /// 不属于标准卡。
 /// ============================================================
 
+/// ============================================================
+/// 统一卡片样式令牌（card style tokens, line UV, user ruling
+/// 2026-12-06 21:55: 「卡片采用统一的样式」）: the geometry
+/// every card in the client shares — one corner radius, one
+/// stroke width, the accent as the one selected-state colour,
+/// one grid gap. The walls' standard card below is built from
+/// them; the drill-in faces' cards take their frames from
+/// `detail_card_frame` (the #20.1.1 entry cards) or stand in
+/// the same values by hand where a face's standing caliber
+/// fixes its own surface pairing (the #31 face: PANEL_BG fill
+/// / LINE_34 border / 10px padding — its old face's values,
+/// reconciled with these tokens in line UV's report: radius,
+/// stroke width and the selected colour are the tokens';
+/// the surface pairing and padding are the old face's).
+/// ============================================================
+
+/// The one card corner radius (the standard card's 6px).
+pub(super) const CARD_RADIUS: u8 = 6;
+/// The one card stroke width (user ruling 2026-11-27: a
+/// constant 1.5px in every state — state shows in the stroke
+/// COLOUR only, never the width).
+pub(super) const CARD_STROKE_W: f32 = 1.5;
+/// The one card grid gap: 12px between cards, both axes —
+/// the walls' grid spacing and the drill faces' row gap.
+pub(super) const CARD_GRID_GAP: f32 = 12.0;
+
 /// The one standard card: a raised dark surface over the --bg
 /// canvas, a 1.5px --line hairline as the only finish (user
 /// ruling 2026-11-27: card borders are a constant 1.5px in
@@ -27,8 +53,8 @@ use super::*;
 pub(super) fn card_frame() -> egui::Frame {
     egui::Frame::NONE
         .fill(palette_color(CARD_BG))
-        .stroke(egui::Stroke::new(1.5, palette_color(CARD_BORDER)))
-        .corner_radius(egui::CornerRadius::same(6))
+        .stroke(egui::Stroke::new(CARD_STROKE_W, palette_color(CARD_BORDER)))
+        .corner_radius(egui::CornerRadius::same(CARD_RADIUS))
         .inner_margin(egui::Margin {
             left: 12,
             right: 12,
@@ -47,7 +73,103 @@ pub(super) fn card_frame() -> egui::Frame {
 /// other card under the prototype's tightening layer; kept as a
 /// named variant for its call site.
 pub(super) fn card_frame_square() -> egui::Frame {
-    card_frame().corner_radius(egui::CornerRadius::same(6))
+    card_frame().corner_radius(egui::CornerRadius::same(CARD_RADIUS))
+}
+
+/// The in-page card frame of the drill-in faces (line UV):
+/// the standard card's tokens — CARD_BG fill, a 1.5px
+/// CARD_BORDER stroke, the 6px radius, the standard padding,
+/// no shadow — with the accent stroke while `selected`. The
+/// #20.1.1 entry cards and the work face's session panels
+/// stand in it, in place of egui's default group frame, whose
+/// gray border and default radius read as a different
+/// component family next to the walls' standard cards.
+pub(super) fn detail_card_frame(selected: bool) -> egui::Frame {
+    let mut frame = card_frame();
+    if selected {
+        frame = frame.stroke(egui::Stroke::new(CARD_STROKE_W, ACCENT));
+    }
+    frame
+}
+
+/// Hand-drawn dashed rounded-rect border (the old #31 face's
+/// helper, carried into the card family by line UV): the
+/// prototype's draft cards carry a DASHED border, and egui
+/// frame strokes cannot dash, so a dashed card's frame keeps
+/// a transparent stroke of the SAME width (identical
+/// geometry) and the dashes are painted over its rect
+/// afterwards — dashed_rule's segment technique carried
+/// around a rounded path (5px on, 3.5px off). `width` is the
+/// border width: cards pass CARD_STROKE_W (user ruling
+/// 2026-11-27: card borders are a constant 1.5px in every
+/// state).
+pub(super) fn dashed_card_border(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    color: egui::Color32,
+    width: f32,
+) {
+    let rect = rect.shrink(width * 0.5);
+    let rad = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let (min, max) = (rect.min, rect.max);
+    let mut path: Vec<egui::Pos2> = Vec::new();
+    // Clockwise from the top edge's left end: straight,
+    // corner arc, straight, … closing back at the start.
+    path.push(egui::pos2(min.x + rad, min.y));
+    path.push(egui::pos2(max.x - rad, min.y));
+    let corners = [
+        (
+            egui::pos2(max.x - rad, min.y + rad),
+            -std::f32::consts::FRAC_PI_2,
+        ),
+        (egui::pos2(max.x - rad, max.y - rad), 0.0),
+        (
+            egui::pos2(min.x + rad, max.y - rad),
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (egui::pos2(min.x + rad, min.y + rad), std::f32::consts::PI),
+    ];
+    let straights = [
+        egui::pos2(max.x, max.y - rad),
+        egui::pos2(min.x + rad, max.y),
+        egui::pos2(min.x, min.y + rad),
+        egui::pos2(min.x + rad, min.y),
+    ];
+    for (idx, (c, a0)) in corners.iter().enumerate() {
+        for k in 1..=6 {
+            let a = a0 + (k as f32) * (std::f32::consts::FRAC_PI_2 / 6.0);
+            path.push(*c + egui::vec2(rad * a.cos(), rad * a.sin()));
+        }
+        path.push(straights[idx]);
+    }
+    let stroke = egui::Stroke::new(width, color);
+    let period = 8.5f32;
+    let mut phase = 0.0f32;
+    for w in 0..path.len() {
+        let a = path[w];
+        let b = path[(w + 1) % path.len()];
+        let seg = b - a;
+        let len = seg.length();
+        if len <= 0.0 {
+            continue;
+        }
+        let dir = seg / len;
+        let mut t = 0.0f32;
+        while t < len {
+            let cyc = (phase + t) % period;
+            let step = if cyc < 5.0 {
+                (5.0 - cyc).min(len - t)
+            } else {
+                (period - cyc).min(len - t)
+            };
+            if cyc < 5.0 && step > 0.0 {
+                painter.line_segment([a + dir * t, a + dir * (t + step)], stroke);
+            }
+            t += step.max(0.01);
+        }
+        phase = (phase + len) % period;
+    }
 }
 
 /// Small tinted pill for statuses (version policy, excerpt, version no).

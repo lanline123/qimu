@@ -1633,6 +1633,14 @@ impl App {
             }
         }
         if let Some(index_id) = selected_id.clone() {
+          // The drill page stands in the same 20px page margin
+          // as its wall (line UV modernization, user ruling
+          // 2026-12-06 21:55): the wall branch above carries
+          // Margin::same(20) since line UM; the workspace
+          // branch rendered edge-to-edge until now.
+          egui::Frame::new()
+            .inner_margin(egui::Margin::same(20))
+            .show(ui, |ui| {
             // No way back at the workspace's head: the drill's
             // return is the bottom bar's back button, whose
             // Index arm clears this selection with the same
@@ -1652,25 +1660,25 @@ impl App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.small_button("重命名").clicked() {
+                    if btn_default(ui, "重命名").clicked() {
                         actions.push(CanonicalAction::OpenIndexManage {
                             index_id: index_id.clone(),
                             kind: CanonicalIndexManageKind::Rename,
                         });
                     }
-                    if ui.small_button("编辑备注").clicked() {
+                    if btn_default(ui, "编辑备注").clicked() {
                         actions.push(CanonicalAction::OpenIndexManage {
                             index_id: index_id.clone(),
                             kind: CanonicalIndexManageKind::Note,
                         });
                     }
-                    if ui.small_button("移动到文件夹").clicked() {
+                    if btn_default(ui, "移动到文件夹").clicked() {
                         actions.push(CanonicalAction::OpenIndexManage {
                             index_id: index_id.clone(),
                             kind: CanonicalIndexManageKind::MoveFolder,
                         });
                     }
-                    if ui.small_button("删除索引").clicked() {
+                    if btn_default(ui, "删除索引").clicked() {
                         actions.push(CanonicalAction::OpenIndexManage {
                             index_id: index_id.clone(),
                             kind: CanonicalIndexManageKind::Delete,
@@ -1701,7 +1709,7 @@ impl App {
                     actions.push(CanonicalAction::OpenPinsFace);
                 }
             });
-            ui.separator();
+            ui.add_space(10.0);
             if self.index.canonical_pins_open {
                 self.canonical_pins_face(ui, &index_id, &module_names, &mut actions);
             } else if self.index.canonical_history.is_some() {
@@ -1709,6 +1717,7 @@ impl App {
             } else {
                 self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions);
             }
+            });
         }
 
 
@@ -2122,17 +2131,20 @@ impl App {
             // (line L2): named here for orientation, switched only
             // from the toolbar — this face offers no switch
             // of its own.
-            ui.label(format!(
+            ui.label(title_note_text(format!(
                 "呈现语言：{}（全局偏好）",
                 if lang.is_empty() { "默认".to_string() } else { lang.clone() }
-            ));
+            )));
             ui.add_space(12.0);
-            ui.label(format!("分支 {branch}"));
+            ui.label(title_note_text(format!("分支 {branch}")));
             if !head_commit_id.is_empty() {
-                ui.label(format!("头部 {}", &head_commit_id[..head_commit_id.len().min(8)]));
+                ui.label(title_note_text(format!(
+                    "头部 {}",
+                    &head_commit_id[..head_commit_id.len().min(8)]
+                )));
             }
         });
-        ui.separator();
+        ui.add_space(10.0);
 
         // Precompute card data (reads happen here, not in closures).
         let pairs = canonical_pair_entries(&stored_entries, &resolved_entries);
@@ -2200,17 +2212,17 @@ impl App {
             }
         };
         ui.horizontal(|ui| {
-            ui.label(target_text);
-            if ui.button("粘贴").clicked() {
+            ui.label(title_note_text(target_text));
+            if btn_default(ui, "粘贴").clicked() {
                 actions.push(CanonicalAction::Paste);
             }
             if *self.page_ref.target.current() != crate::page_ref_state::ActivationTarget::None
-                && ui.button("清除目标").clicked()
+                && btn_default(ui, "清除目标").clicked()
             {
                 actions.push(CanonicalAction::ClearTarget);
             }
         });
-        ui.separator();
+        ui.add_space(10.0);
 
         // Pickers render above the list; opening or cancelling
         // them never touches the target (spec SS3.5).
@@ -2252,7 +2264,7 @@ impl App {
                         self.page_ref.target.current(),
                         crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
                     );
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    detail_card_frame(is_active_card).show(ui, |ui| {
                         // Header row (line UE, the original
                         // entry card's chip order): position
                         // chip, the missing-translation mark
@@ -2386,10 +2398,7 @@ impl App {
                                 &card.stored,
                                 &card.resolved,
                             );
-                            let toggle = ui.add_enabled(
-                                toggle_block.is_none(),
-                                egui::Button::new(policy_label),
-                            );
+                            let toggle = btn_default_enabled(ui, toggle_block.is_none(), policy_label);
                             let toggle = match toggle_block {
                                 Some(reason) => toggle.on_disabled_hover_text(reason),
                                 None => toggle,
@@ -2397,33 +2406,36 @@ impl App {
                             if toggle.clicked() {
                                 actions.push(CanonicalAction::TogglePolicy(i));
                             }
-                            if ui.small_button("↑").clicked() {
+                            if btn_default(ui, "↑").clicked() {
                                 actions.push(CanonicalAction::MoveEntry(i, true));
                             }
-                            if ui.small_button("↓").clicked() {
+                            if btn_default(ui, "↓").clicked() {
                                 actions.push(CanonicalAction::MoveEntry(i, false));
                             }
-                            if ui.button("模块更换").clicked() {
+                            if btn_default(ui, "模块更换").clicked() {
                                 actions.push(CanonicalAction::OpenReplace(entry_id.clone()));
                             }
-                            if ui.button("更换版本").clicked() {
+                            if btn_default(ui, "更换版本").clicked() {
                                 actions.push(CanonicalAction::OpenVersion(entry_id.clone()));
                             }
-                            if ui.button("复制").clicked() {
+                            if btn_default(ui, "复制").clicked() {
                                 actions.push(CanonicalAction::CopyEntry(entry_id.clone()));
                             }
-                            if ui.button("剪切").clicked() {
+                            if btn_default(ui, "剪切").clicked() {
                                 actions.push(CanonicalAction::CutEntry(entry_id.clone()));
                             }
-                            if ui.button("删除").clicked() {
+                            if btn_default(ui, "删除").clicked() {
                                 actions.push(CanonicalAction::DeleteEntry(i));
                             }
                         });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
                 }
                 if cards.is_empty() {
-                    ui.label("暂无条目：点击任意插入缝上的 ＋ 选择模块加入。");
+                    ui.label(
+                        egui::RichText::new("暂无条目：点击任意插入缝上的 ＋ 选择模块加入。")
+                            .color(palette_color(TEXT_WEAK)),
+                    );
                 }
             });
     }
@@ -2551,7 +2563,7 @@ impl App {
             .iter()
             .map(canonical_stored_entry_slot)
             .collect();
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        detail_card_frame(false).show(ui, |ui| {
             let heading = if for_new_index {
                 "选择要放入新索引的模块与版本（按点击顺序）"
             } else {
@@ -2658,7 +2670,7 @@ impl App {
             .filter(|e| canonical_entry_id(e) != entry_id)
             .map(canonical_stored_entry_slot)
             .collect();
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        detail_card_frame(false).show(ui, |ui| {
             ui.label(panel_title_text("模块更换（单选）"));
             for module in modules {
                 let module_id = s(module, "id");
@@ -2753,7 +2765,7 @@ impl App {
             .filter(|e| canonical_entry_id(e) != entry_id)
             .map(canonical_stored_entry_slot)
             .collect();
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        detail_card_frame(false).show(ui, |ui| {
             ui.label(panel_title_text("更换版本（正式版）"));
             if let Some(detail) = self
                 .call_work("GET", &format!("/v1/modules/{module_id}"), None)
@@ -2842,14 +2854,14 @@ impl App {
             // No back link here: the fold back to the list
             // is the bottom bar's back button (back
             // convergence, user ruling 2026-12-06 17:50).
-            if ui.button("发布此提交到钉板").clicked() {
+            if btn_default(ui, "发布此提交到钉板").clicked() {
                 actions.push(CanonicalAction::PublishPins(open.clone()));
             }
-            if ui.button("推送此提交到演示厅").clicked() {
+            if btn_default(ui, "推送此提交到演示厅").clicked() {
                 actions.push(CanonicalAction::PushShowroom(Some(open.clone())));
             }
         });
-        ui.separator();
+        ui.add_space(10.0);
         let mut path = format!("/v1/module-indexes/{index_id}/commits/{open}");
         if !lang.is_empty() {
             path.push_str(&format!("?language={lang}"));
@@ -2912,17 +2924,19 @@ impl App {
             .and_then(|p| p.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
         if pin_set.is_null() {
-            ui.label("尚未发布到钉板。");
+            ui.label(
+                egui::RichText::new("尚未发布到钉板。").color(palette_color(TEXT_WEAK)),
+            );
             let branch = self.index.canonical_branch.clone();
             let head_commit_id = self
                 .call_work("GET", &format!("/v1/module-indexes/{index_id}/branches/{branch}"), None)
                 .ok()
                 .and_then(|h| h.get("head").map(|c| s(c, "id")))
                 .unwrap_or_default();
-            if !head_commit_id.is_empty() && ui.button("发布当前头部").clicked() {
+            if !head_commit_id.is_empty() && btn_default(ui, "发布当前头部").clicked() {
                 actions.push(CanonicalAction::PublishPins(head_commit_id.clone()));
             }
-            if !head_commit_id.is_empty() && ui.button("推送到演示厅").clicked() {
+            if !head_commit_id.is_empty() && btn_default(ui, "推送到演示厅").clicked() {
                 actions.push(CanonicalAction::PushShowroom(None));
             }
             return;
@@ -2933,14 +2947,14 @@ impl App {
                 "钉板提交 {}",
                 &commit_id[..commit_id.len().min(8)]
             ));
-            if ui.button("清除钉板").clicked() {
+            if btn_default(ui, "清除钉板").clicked() {
                 actions.push(CanonicalAction::ClearPins);
             }
-            if ui.button("推送到演示厅").clicked() {
+            if btn_default(ui, "推送到演示厅").clicked() {
                 actions.push(CanonicalAction::PushShowroom(Some(commit_id.clone())));
             }
         });
-        ui.separator();
+        ui.add_space(10.0);
         let frozen = pin_set
             .get("pins")
             .and_then(Value::as_array)

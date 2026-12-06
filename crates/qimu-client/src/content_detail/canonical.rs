@@ -1902,6 +1902,37 @@ impl App {
 // CanonicalActs; unit_101_body executes them after the draw.
 // ----------------------------------------------------------------
 
+/// The #31 face's section title (line UV, alignment to the
+/// old #31 face on the pre-merge main): 16px strong — the
+/// size the old face's section heads （页面缩略图 / 版本管理）
+/// stood at. The site-wide section_title_text tier (15px)
+/// is not this face's caliber; the old face is.
+fn canonical_section_title(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).size(16.0).strong()
+}
+
+/// The old #31 face's in-card button form (its vh_btn,
+/// carried here by line UV): 12px strong text on the hover
+/// surface, a 1px field border, the 6px card radius, a 24px
+/// minimum height — the compact form the old version cards'
+/// head-row buttons stood in. The canonical face's
+/// version-card and page-brick action rows take it; buttons
+/// outside cards keep their standing forms.
+fn canonical_card_btn(ui: &mut egui::Ui, label: impl AsRef<str>) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(label.as_ref())
+                .size(12.0)
+                .strong()
+                .color(palette_color(TEXT_MAIN)),
+        )
+        .fill(palette_color(HOVER_BG))
+        .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
+        .corner_radius(CARD_RADIUS)
+        .min_size(egui::vec2(0.0, 24.0)),
+    )
+}
+
 impl App {
     pub(crate) fn unit_canonical_body(
         &mut self,
@@ -1941,7 +1972,7 @@ impl App {
 
         // ---- version wall ----
         ui.horizontal(|ui| {
-            ui.label(section_title_text(tr("版本")));
+            ui.label(canonical_section_title(tr("版本")));
             if ui.button(tr("新建草稿")).clicked() {
                 acts.push(CanonicalAct::CreateDraft);
             }
@@ -1969,7 +2000,7 @@ impl App {
                 ui.label(format!("{} {marked}", tr("已标记")));
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(10.0);
         let order: Vec<String> = cu.versions.iter().map(|v| v.id.clone()).collect();
         let selected_id = cu.selected_version.clone().unwrap_or_default();
         // The module's in-use version, for the card mark
@@ -1986,29 +2017,45 @@ impl App {
         // seat order and the act it always had, in the row
         // under the facts. Presentation only: no act, no
         // runner, no route changes here.
+        let (_, version_cell_w) = showroom_columns(ui, 280.0);
+        let version_card_w = (version_cell_w - 22.0).max(180.0);
         let prev_spacing = ui.spacing().item_spacing;
-        ui.spacing_mut().item_spacing = egui::vec2(10.0, 10.0);
+        ui.spacing_mut().item_spacing = egui::vec2(CARD_GRID_GAP, CARD_GRID_GAP);
         ui.horizontal_wrapped(|ui| {
             for (idx, v) in cu.versions.iter().enumerate() {
                 let vid = v.id.clone();
                 let is_selected = vid == selected_id;
                 let is_in_use = in_use_id.as_deref() == Some(vid.as_str());
-                egui::Frame::NONE
+                let version_card_resp = egui::Frame::NONE
                     .fill(palette_color(PANEL_BG))
                     .stroke(egui::Stroke::new(
-                        1.5,
-                        if is_selected {
+                        CARD_STROKE_W,
+                        if !v.is_formal() {
+                            // Drafts wear the old face's
+                            // dashed amber border: the frame
+                            // stroke stays transparent at the
+                            // same width (identical geometry)
+                            // and the dashes are painted over
+                            // the frame rect below.
+                            egui::Color32::TRANSPARENT
+                        } else if is_selected {
                             ACCENT
                         } else {
                             palette_color(LINE_34)
                         },
                     ))
-                    .corner_radius(6)
-                    .inner_margin(egui::Margin::same(8))
+                    .corner_radius(CARD_RADIUS)
+                    .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        ui.set_width(224.0);
+                        ui.set_width(version_card_w);
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
+                                // The old face's card-head row
+                                // stood at the tag height
+                                // (interact floor 20, its
+                                // VH_TAG_H): the label and the
+                                // chips share that one height.
+                                ui.spacing_mut().interact_size.y = 20.0;
                                 let label = if is_selected {
                                     egui::RichText::new(v.label()).strong()
                                 } else {
@@ -2063,7 +2110,7 @@ impl App {
                             ui.label(
                                 egui::RichText::new(overview)
                                     .size(11.0)
-                                    .color(egui::Color32::GRAY),
+                                    .color(palette_color(TEXT_FAINT)),
                             );
                             ui.horizontal(|ui| {
                                 // Clipboard mark (line L4):
@@ -2080,7 +2127,7 @@ impl App {
                                     Some(pos) => format!("✓{}", pos + 1),
                                     None => "▢".to_string(),
                                 };
-                                if ui.button(mark_label).clicked() {
+                                if canonical_card_btn(ui, &mark_label).clicked() {
                                     match mark_pos {
                                         Some(pos) => {
                                             cu.clip_version_selection.remove(pos);
@@ -2090,14 +2137,14 @@ impl App {
                                     }
                                 }
                                 if !v.is_formal() {
-                                    if ui.button(tr("转正…")).clicked() {
+                                    if canonical_card_btn(ui, tr("转正…")).clicked() {
                                         dialog_set =
                                             Some(CanonicalDialog::Formalize {
                                                 version_id: vid.clone(),
                                             });
                                     }
                                 }
-                                if ui.button("↑").clicked() && idx > 0 {
+                                if canonical_card_btn(ui, "↑").clicked() && idx > 0 {
                                     let mut ids = order.clone();
                                     ids.swap(idx, idx - 1);
                                     if v.is_formal() {
@@ -2113,7 +2160,7 @@ impl App {
                                         });
                                     }
                                 }
-                                if ui.button("↓").clicked() && idx + 1 < order.len() {
+                                if canonical_card_btn(ui, "↓").clicked() && idx + 1 < order.len() {
                                     let mut ids = order.clone();
                                     ids.swap(idx, idx + 1);
                                     if v.is_formal() {
@@ -2129,17 +2176,17 @@ impl App {
                                         });
                                     }
                                 }
-                                if ui.button(tr("合并到…")).clicked() {
+                                if canonical_card_btn(ui, tr("合并到…")).clicked() {
                                     dialog_set = Some(CanonicalDialog::MergePick {
                                         consumed_id: vid.clone(),
                                     });
                                 }
-                                if ui.button(tr("复制")).clicked() {
+                                if canonical_card_btn(ui, tr("复制")).clicked() {
                                     acts.push(CanonicalAct::CopyVersion {
                                         source_id: vid.clone(),
                                     });
                                 }
-                                if ui.button(tr("删除")).clicked() {
+                                if canonical_card_btn(ui, tr("删除")).clicked() {
                                     acts.push(CanonicalAct::TrashVersion(
                                         vid.clone(),
                                     ));
@@ -2147,11 +2194,27 @@ impl App {
                             });
                         });
                     });
+                if !v.is_formal() {
+                    dashed_card_border(
+                        ui.painter(),
+                        version_card_resp.response.rect,
+                        CARD_RADIUS as f32,
+                        if is_selected {
+                            ACCENT
+                        } else {
+                            palette_color(CHIP_ORANGE_FG)
+                        },
+                        CARD_STROKE_W,
+                    );
+                }
             }
         });
         ui.spacing_mut().item_spacing = prev_spacing;
         if cu.versions.is_empty() {
-            ui.label(tr("这个模块还没有版本。"));
+            ui.label(
+                egui::RichText::new(tr("这个模块还没有版本。"))
+                    .color(palette_color(TEXT_WEAK)),
+            );
         }
 
         // ---- dialogs (inline panels) ----
@@ -2294,8 +2357,8 @@ impl App {
 
         // ---- recycle bin ----
         if !cu.trashed.is_empty() {
-            ui.add_space(10.0);
-            ui.label(section_title_text(tr("回收站")));
+            ui.add_space(20.0);
+            ui.label(canonical_section_title(tr("回收站")));
             for v in cu.trashed.iter() {
                 let vid = v.id.clone();
                 ui.horizontal(|ui| {
@@ -2331,9 +2394,9 @@ impl App {
             }
             return;
         };
-        ui.add_space(12.0);
+        ui.add_space(20.0);
         ui.horizontal(|ui| {
-            ui.label(section_title_text(format!(
+            ui.label(canonical_section_title(format!(
                 "{} · {}",
                 tr("页面"),
                 version.label()
@@ -2360,7 +2423,7 @@ impl App {
                     cu.pages_language
                 ))
                 .size(11.0)
-                .color(egui::Color32::GRAY),
+                .color(palette_color(TEXT_FAINT)),
             );
         }
         // View entries for the shown group (line UD, gap
@@ -2723,14 +2786,14 @@ impl App {
                         egui::Frame::NONE
                             .fill(palette_color(PANEL_BG))
                             .stroke(egui::Stroke::new(
-                                1.5,
+                                CARD_STROKE_W,
                                 if sel_pos.is_some() {
                                     ACCENT
                                 } else {
                                     palette_color(LINE_34)
                                 },
                             ))
-                            .corner_radius(6)
+                            .corner_radius(CARD_RADIUS)
                             .inner_margin(egui::Margin::same(0))
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
@@ -2758,10 +2821,10 @@ impl App {
                                     }
                                     egui::Frame::NONE
                                         .inner_margin(egui::Margin {
-                                            left: 8,
-                                            right: 8,
-                                            top: 6,
-                                            bottom: 8,
+                                            left: 10,
+                                            right: 10,
+                                            top: 8,
+                                            bottom: 10,
                                         })
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
@@ -2771,7 +2834,8 @@ impl App {
                                                     }
                                                     None => "▢".to_string(),
                                                 };
-                                                if ui.button(toggle_label).clicked()
+                                                if canonical_card_btn(ui, &toggle_label)
+                                                    .clicked()
                                                 {
                                                     ref_toggles.push(
                                                         page.reference_id.clone(),
@@ -2792,11 +2856,11 @@ impl App {
                                                         tr("处")
                                                     ))
                                                     .size(11.0)
-                                                    .color(egui::Color32::GRAY),
+                                                    .color(palette_color(TEXT_FAINT)),
                                                 );
                                             }
                                             ui.horizontal(|ui| {
-                                                if ui.button("↑").clicked()
+                                                if canonical_card_btn(ui, "↑").clicked()
                                                     && slot > 0
                                                 {
                                                     let mut ids = refs.clone();
@@ -2813,7 +2877,7 @@ impl App {
                                                         },
                                                     );
                                                 }
-                                                if ui.button("↓").clicked()
+                                                if canonical_card_btn(ui, "↓").clicked()
                                                     && slot + 1 < refs.len()
                                                 {
                                                     let mut ids = refs.clone();
@@ -2830,7 +2894,7 @@ impl App {
                                                         },
                                                     );
                                                 }
-                                                if ui.button(tr("编辑…")).clicked() {
+                                                if canonical_card_btn(ui, tr("编辑…")).clicked() {
                                                     acts.push(
                                                         CanonicalAct::OpenPageEditor {
                                                             page_id: page
@@ -2839,7 +2903,8 @@ impl App {
                                                         },
                                                     );
                                                 }
-                                                if ui.button(tr("移除引用")).clicked()
+                                                if canonical_card_btn(ui, tr("移除引用"))
+                                                    .clicked()
                                                 {
                                                     acts.push(
                                                         CanonicalAct::RemoveReference(
@@ -2865,7 +2930,10 @@ impl App {
                 }
             }
             if cu.pages.is_empty() {
-                ui.label(tr("这个语言页面组还没有页面。"));
+                ui.label(
+                    egui::RichText::new(tr("这个语言页面组还没有页面。"))
+                        .color(palette_color(TEXT_WEAK)),
+                );
             }
         }
 
