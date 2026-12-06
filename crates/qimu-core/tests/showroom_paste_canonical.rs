@@ -82,11 +82,17 @@ fn paste_lands_only_canonical_rows_and_reuses_by_fingerprint() {
     let group = store.list_module_pages(&landing.version_id, "zh").unwrap();
     assert_eq!(group.len(), 2);
     assert_eq!(group[0].id, page_b_id);
+    // References carry no version column of their own: a
+    // reference belongs to a version through its page group
+    // (group -> language content -> version).
     let provenance: Vec<String> = {
         let mut stmt = conn
             .prepare(
-                "SELECT provenance FROM module_page_references \
-                 WHERE version_id=?1 ORDER BY position",
+                "SELECT r.provenance FROM module_page_references r \
+                 JOIN module_page_groups g ON g.id = r.group_id \
+                 JOIN module_language_contents lc \
+                   ON lc.id = g.language_content_id \
+                 WHERE lc.version_id=?1 ORDER BY r.position",
             )
             .unwrap();
         stmt.query_map(params![landing.version_id], |r| r.get(0))
