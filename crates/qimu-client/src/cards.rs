@@ -234,6 +234,18 @@ pub(super) struct CardTags {
     /// 页数: the presented page count; drawn only when
     /// > 0, as the row has always drawn it.
     pub pages: Option<i64>,
+    /// 多语言条目 (line VF, the #31 version cards): one
+    /// (language, page count) pair per language group of
+    /// the version the card presents, in the caller's
+    /// stable language order. When non-empty, the pairs
+    /// take the 语言 / 页数 seats of the row — a version's
+    /// languages are many, and the single language/count
+    /// pair cannot carry them; the single `language` /
+    /// `pages` fields then stay empty. A pair's count is
+    /// None while the caller's count read has not landed
+    /// for that group: the language chip then stands
+    /// alone, as the old overview printed the code alone.
+    pub lang_pages: Vec<(String, Option<i64>)>,
     /// 缺译: the presentation fell back from the
     /// requested language (the one shared fallback mark).
     pub missing: bool,
@@ -251,6 +263,7 @@ impl Default for CardTags {
             draft: false,
             language: String::new(),
             pages: None,
+            lang_pages: Vec::new(),
             missing: false,
             show_draft: true,
             show_pages: true,
@@ -262,7 +275,12 @@ impl Default for CardTags {
 /// （草稿 → 语言 → 页数 → 缺译）, in the tag row's chip
 /// vocabulary: the state tag 草稿 wears the orange status
 /// pair, the fact tags 语言 / 页数 the neutral gray pair,
-/// and 缺译 keeps its established white-on-red.
+/// and 缺译 keeps its established white-on-red. A card
+/// whose facts are many-language (line VF: the #31
+/// version cards) fills `lang_pages` instead of the
+/// single pair: the pairs then ride the same two seats,
+/// pair by pair, in the caller's stable language order —
+/// the order and the vocabulary do not change.
 pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
     if tags.draft && tags.show_draft {
         chip(
@@ -272,23 +290,39 @@ pub(super) fn card_tags(ui: &mut egui::Ui, tags: &CardTags) {
             CHIP_ORANGE_BG,
         );
     }
-    if !tags.language.is_empty() {
-        chip(
-            ui,
-            &tags.language,
-            palette_color(CHIP_GRAY_FG),
-            CHIP_GRAY_BG,
-        );
-    }
-    if tags.show_pages {
-        if let Some(n) = tags.pages {
-            if n > 0 {
-                chip(
-                    ui,
-                    &craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
-                    palette_color(CHIP_GRAY_FG),
-                    CHIP_GRAY_BG,
-                );
+    if !tags.lang_pages.is_empty() {
+        for (lang, count) in &tags.lang_pages {
+            chip(ui, lang, palette_color(CHIP_GRAY_FG), CHIP_GRAY_BG);
+            if tags.show_pages {
+                if let Some(n) = count {
+                    chip(
+                        ui,
+                        &craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
+                        palette_color(CHIP_GRAY_FG),
+                        CHIP_GRAY_BG,
+                    );
+                }
+            }
+        }
+    } else {
+        if !tags.language.is_empty() {
+            chip(
+                ui,
+                &tags.language,
+                palette_color(CHIP_GRAY_FG),
+                CHIP_GRAY_BG,
+            );
+        }
+        if tags.show_pages {
+            if let Some(n) = tags.pages {
+                if n > 0 {
+                    chip(
+                        ui,
+                        &craft_i18n::fmt(tr("{n} 页"), &[("n", &n.to_string())]),
+                        palette_color(CHIP_GRAY_FG),
+                        CHIP_GRAY_BG,
+                    );
+                }
             }
         }
     }

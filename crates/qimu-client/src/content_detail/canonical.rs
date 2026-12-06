@@ -47,9 +47,10 @@ pub(crate) struct CanonicalVersion {
     pub position: i64,
     pub languages: Vec<CanonicalLanguage>,
     /// Page count per language group, as the version detail
-    /// read carried it (line UD — the version cards show the
-    /// group overview with its counts). Empty until that
-    /// read lands (the versions list itself carries none).
+    /// read carried it (line UD — the version cards' tag
+    /// row pairs each group with its count, line VF).
+    /// Empty until that read lands (the versions list
+    /// itself carries none).
     pub page_counts: Vec<(String, usize)>,
     /// The version's review mark source ("machine" /
     /// "manual"), as the version detail read carried it
@@ -2798,6 +2799,21 @@ impl App {
         // uses — the greatest active formal number, else
         // the first version in wall order.
         let in_use_id = canonical_default_version(&cu.versions);
+        // The language this face presents (line VF, the
+        // version cards' 缺译 tag): the global
+        // content-language preference — the face keeps no
+        // language of its own (line L2); when no
+        // preference is known, the face's own resolved
+        // landing stands, the loader's last-resort
+        // caliber.
+        let presented_lang = {
+            let pref = self.pref_lang();
+            if !pref.is_empty() {
+                pref
+            } else {
+                cu.pages_language.clone()
+            }
+        };
         // Version cards (line VB): the versions as
         // standard cards — the component's skeleton, the
         // cover the version's first page through the UA
@@ -2812,7 +2828,10 @@ impl App {
         // arms the merge confirmation for that pair (the
         // drop itself never merges). Every management
         // action keeps the seat and the act it always
-        // had, in the card body under the facts.
+        // had, in the card body under the facts (line VF:
+        // the language facts ride the card's tag row —
+        // draft, per-language pairs, 缺译 — in the seat
+        // the overview text line held).
         let versions_snapshot = cu.versions.clone();
         let (_, version_cell_w) = showroom_columns(ui, 280.0);
         let prev_spacing = ui.spacing().item_spacing;
@@ -2825,31 +2844,32 @@ impl App {
                 let is_in_use = in_use_id.as_deref() == Some(vid.as_str());
                 let is_draft = !v.is_formal();
                 let title = v.label();
-                // Language-group overview: one segment per
-                // group — the code and its page count (the
-                // code alone until the count read lands).
-                let overview = if v.languages.is_empty() {
-                    tr("无语言组").to_string()
-                } else {
-                    v.languages
-                        .iter()
-                        .map(|l| {
-                            match v
-                                .page_counts
-                                .iter()
-                                .find(|(lang, _)| lang == &l.language)
-                            {
-                                Some((_, count)) => format!(
-                                    "{} {count}{}",
-                                    l.language,
-                                    tr("页")
-                                ),
-                                None => l.language.clone(),
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" · ")
+                // The version's merged tags (line VF, on
+                // the VC tag caliber): the draft state,
+                // one language/count chip pair per
+                // language group in stable language order
+                // (the code alone until the count read
+                // lands), and 缺译 when the version holds
+                // no group in the language this face
+                // presents. The tag row in the card body
+                // carries them; the per-language overview
+                // text line gives way to it.
+                let mut version_tags = CardTags {
+                    draft: is_draft,
+                    missing: !presented_lang.is_empty()
+                        && !v.languages.iter().any(|l| l.language == presented_lang),
+                    ..Default::default()
                 };
+                let mut groups: Vec<&CanonicalLanguage> = v.languages.iter().collect();
+                groups.sort_by(|a, b| a.language.cmp(&b.language));
+                for l in groups {
+                    let count = v
+                        .page_counts
+                        .iter()
+                        .find(|(lang, _)| lang == &l.language)
+                        .map(|(_, count)| *count as i64);
+                    version_tags.lang_pages.push((l.language.clone(), count));
+                }
                 let resp = self.std_card(
                     ui,
                     StdCard {
@@ -2884,11 +2904,7 @@ impl App {
                                 }
                             });
                         }
-                        ui.label(
-                            egui::RichText::new(overview)
-                                .size(11.0)
-                                .color(palette_color(TEXT_FAINT)),
-                        );
+                        card_tag_row(ui, &version_tags, |_| {});
                         ui.horizontal(|ui| {
                             // Clipboard mark (line L4): the
                             // number is the version's place
