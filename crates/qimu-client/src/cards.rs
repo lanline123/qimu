@@ -767,9 +767,13 @@ pub(super) enum CardMenuNode<'a> {
         label: &'a str,
         enabled: bool,
     },
-    /// A text submenu of further nodes.
+    /// A text submenu of further nodes. `enabled: false`
+    /// greys the whole submenu (the #31 version card's
+    /// move seats at the wall's ends, its merge seat on a
+    /// one-version wall).
     Submenu {
         label: &'a str,
+        enabled: bool,
         items: Vec<CardMenuNode<'a>>,
     },
     /// A non-clickable text row (a state line, e.g. the
@@ -796,7 +800,23 @@ impl<'a> CardMenuNode<'a> {
     }
 
     pub(super) fn submenu(label: &'a str, items: Vec<CardMenuNode<'a>>) -> Self {
-        CardMenuNode::Submenu { label, items }
+        CardMenuNode::Submenu {
+            label,
+            enabled: true,
+            items,
+        }
+    }
+
+    pub(super) fn submenu_enabled(
+        label: &'a str,
+        enabled: bool,
+        items: Vec<CardMenuNode<'a>>,
+    ) -> Self {
+        CardMenuNode::Submenu {
+            label,
+            enabled,
+            items,
+        }
     }
 }
 
@@ -835,8 +855,14 @@ fn card_menu_nodes(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut O
                     *picked = Some(*id);
                 }
             }
-            CardMenuNode::Submenu { label, items } => {
-                ui.menu_button(*label, |ui| card_menu_nodes(ui, items, picked));
+            CardMenuNode::Submenu {
+                label,
+                enabled,
+                items,
+            } => {
+                ui.add_enabled_ui(*enabled, |ui| {
+                    ui.menu_button(*label, |ui| card_menu_nodes(ui, items, picked));
+                });
             }
             CardMenuNode::Label(text) => {
                 ui.label(*text);

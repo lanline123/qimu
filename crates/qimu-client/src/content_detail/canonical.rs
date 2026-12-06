@@ -2714,47 +2714,92 @@ impl App {
                     // exactly two distinct selected
                     // entities; the two input operations
                     // open the group-input modal.
-                    resp.response.context_menu(|ui| {
-                        ui.set_min_width(160.0);
-                        ui.menu_button(tr("标记语言"), |ui| {
-                            for lang in mark_languages.iter() {
-                                let is_current =
-                                    lang == &cu.pages_language;
-                                let has_group =
-                                    active_languages.contains(lang);
-                                let lang_name = lang_display_name(lang);
-                                let label = if is_current {
-                                    format!("{lang_name} · {}", tr("当前"))
-                                } else if has_group {
-                                    lang_name
-                                } else {
-                                    format!("{lang_name} · {}", tr("新建组"))
-                                };
-                                if ui
-                                    .add_enabled(
-                                        !is_current,
-                                        egui::Button::new(label),
-                                    )
-                                    .clicked()
-                                {
-                                    ref_acts.push(
-                                        CanonicalRefAct::MoveRefToLanguage {
-                                            reference_id: page
-                                                .reference_id
-                                                .clone(),
-                                            language: lang.clone(),
-                                            create_group: !has_group,
-                                        },
-                                    );
-                                    ui.close();
+                    let lang_labels: Vec<String> = mark_languages
+                        .iter()
+                        .map(|lang| {
+                            let lang_name = lang_display_name(lang);
+                            if lang == &cu.pages_language {
+                                format!("{lang_name} · {}", tr("当前"))
+                            } else if active_languages.contains(lang) {
+                                lang_name
+                            } else {
+                                format!("{lang_name} · {}", tr("新建组"))
+                            }
+                        })
+                        .collect();
+                    let lang_nodes: Vec<CardMenuNode> = mark_languages
+                        .iter()
+                        .enumerate()
+                        .map(|(n, lang)| {
+                            CardMenuNode::item_enabled(
+                                n,
+                                &lang_labels[n],
+                                lang != &cu.pages_language,
+                            )
+                        })
+                        .collect();
+                    // Manual page merge (line P5-7,
+                    // design V2 §2): arms only when
+                    // the selection names exactly two
+                    // DISTINCT entities — the same
+                    // entity referenced twice is one
+                    // page, not a merge pair. The pick
+                    // itself is answered in the
+                    // standard modal below (the panel
+                    // this gesture used to arm never
+                    // rendered; menu + modal are its
+                    // working form, line WV).
+                    let distinct_sel: Vec<String> = {
+                        let mut ids: Vec<String> = Vec::new();
+                        for rid in cu.selected_refs.iter() {
+                            if let Some(p) = cu
+                                .pages
+                                .iter()
+                                .find(|p| &p.reference_id == rid)
+                            {
+                                if !ids.contains(&p.id) {
+                                    ids.push(p.id.clone());
                                 }
                             }
-                        });
-                        ui.separator();
-                        if ui
-                            .add_enabled(slot > 0, egui::Button::new(tr("上移")))
-                            .clicked()
-                        {
+                        }
+                        ids
+                    };
+                    let page_nodes: Vec<CardMenuNode> = vec![
+                        CardMenuNode::submenu(tr("标记语言"), lang_nodes),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item_enabled(100, tr("上移"), slot > 0),
+                        CardMenuNode::item_enabled(
+                            101,
+                            tr("下移"),
+                            slot + 1 < refs.len(),
+                        ),
+                        CardMenuNode::item(102, tr("编辑…")),
+                        CardMenuNode::item(103, tr("移除引用")),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item_enabled(
+                            104,
+                            tr("合并所选两页"),
+                            distinct_sel.len() == 2,
+                        ),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item(105, tr("新建页面…")),
+                        CardMenuNode::item(106, tr("引用已有页面…")),
+                    ];
+                    match card_context_menu(&resp.response, 160.0, &page_nodes) {
+                        Some(n) if n < 100 => {
+                            let lang = &mark_languages[n];
+                            ref_acts.push(
+                                CanonicalRefAct::MoveRefToLanguage {
+                                    reference_id: page
+                                        .reference_id
+                                        .clone(),
+                                    language: lang.clone(),
+                                    create_group: !active_languages
+                                        .contains(lang),
+                                },
+                            );
+                        }
+                        Some(100) => {
                             let mut ids = refs.clone();
                             ids.swap(slot, slot - 1);
                             acts.push(CanonicalAct::ReorderPages {
@@ -2762,15 +2807,8 @@ impl App {
                                 language: cu.pages_language.clone(),
                                 ordered_reference_ids: ids,
                             });
-                            ui.close();
                         }
-                        if ui
-                            .add_enabled(
-                                slot + 1 < refs.len(),
-                                egui::Button::new(tr("下移")),
-                            )
-                            .clicked()
-                        {
+                        Some(101) => {
                             let mut ids = refs.clone();
                             ids.swap(slot, slot + 1);
                             acts.push(CanonicalAct::ReorderPages {
@@ -2778,72 +2816,33 @@ impl App {
                                 language: cu.pages_language.clone(),
                                 ordered_reference_ids: ids,
                             });
-                            ui.close();
                         }
-                        if ui.button(tr("编辑…")).clicked() {
+                        Some(102) => {
                             acts.push(CanonicalAct::OpenPageEditor {
                                 page_id: page.id.clone(),
                             });
-                            ui.close();
                         }
-                        if ui.button(tr("移除引用")).clicked() {
+                        Some(103) => {
                             acts.push(CanonicalAct::RemoveReference(
                                 page.reference_id.clone(),
                             ));
-                            ui.close();
                         }
-                        ui.separator();
-                        // Manual page merge (line P5-7,
-                        // design V2 §2): arms only when
-                        // the selection names exactly two
-                        // DISTINCT entities — the same
-                        // entity referenced twice is one
-                        // page, not a merge pair. The pick
-                        // itself is answered in the
-                        // standard modal below (the panel
-                        // this gesture used to arm never
-                        // rendered; menu + modal are its
-                        // working form, line WV).
-                        let distinct_sel: Vec<String> = {
-                            let mut ids: Vec<String> = Vec::new();
-                            for rid in cu.selected_refs.iter() {
-                                if let Some(p) = cu
-                                    .pages
-                                    .iter()
-                                    .find(|p| &p.reference_id == rid)
-                                {
-                                    if !ids.contains(&p.id) {
-                                        ids.push(p.id.clone());
-                                    }
-                                }
-                            }
-                            ids
-                        };
-                        if ui
-                            .add_enabled(
-                                distinct_sel.len() == 2,
-                                egui::Button::new(tr("合并所选两页")),
-                            )
-                            .clicked()
-                        {
+                        Some(104) => {
                             cu.page_merge_pick = Some((
                                 distinct_sel[0].clone(),
                                 distinct_sel[1].clone(),
                             ));
-                            ui.close();
                         }
-                        ui.separator();
-                        if ui.button(tr("新建页面…")).clicked() {
+                        Some(105) => {
                             cu.group_input =
                                 Some(CanonicalGroupInput::NewPage);
-                            ui.close();
                         }
-                        if ui.button(tr("引用已有页面…")).clicked() {
+                        Some(106) => {
                             cu.group_input =
                                 Some(CanonicalGroupInput::ReferencePage);
-                            ui.close();
                         }
-                    });
+                        _ => {}
+                    }
                 }
             });
             ui.spacing_mut().item_spacing = prev_spacing;
@@ -3314,156 +3313,195 @@ impl App {
                 // drafts, the move seats grey at the
                 // wall's ends, and each item fires the
                 // same act or dialog its button fired.
-                resp.response.context_menu(|ui| {
-                    ui.set_min_width(160.0);
-                    if let Some(pos) = mark_pos {
-                        if ui.button(tr("取消标记")).clicked() {
-                            cu.clip_version_selection.remove(pos);
-                            ui.close();
-                        }
-                    } else if ui.button(tr("标记")).clicked() {
-                        cu.clip_version_selection.push(vid.clone());
-                        ui.close();
-                    }
-                    if !v.is_formal() {
-                        // The three-tier increment pick
-                        // rides the item as a submenu (line
-                        // WV — the inline panel this
-                        // replaces asked the same three
-                        // tiers; the act fired is the
-                        // panel's own Formalize).
-                        ui.menu_button(tr("转正"), |ui| {
-                            for (label, inc) in [
-                                (tr("小修改"), "patch"),
-                                (tr("大修改"), "minor"),
-                                (tr("新版本"), "major"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    acts.push(CanonicalAct::Formalize {
-                                        version_id: vid.clone(),
-                                        increment: inc,
-                                    });
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                    if v.is_formal() {
-                        // A formal move renumbers (move !=
-                        // merge, handover §4.5): the
-                        // increment pick rides the item as
-                        // a submenu (line WV — the panel
-                        // this replaces asked the same
-                        // three tiers after the seat was
-                        // chosen; the submenu asks them on
-                        // the seat itself, and the act is
-                        // the panel's own MoveVersion
-                        // payload — swap is remove +
-                        // insert for an adjacent target).
-                        // The seats grey at the wall's
-                        // ends, as the buttons did.
-                        ui.add_enabled_ui(idx > 0, |ui| {
-                            ui.menu_button(tr("上移"), |ui| {
-                                for (label, inc) in [
-                                    (tr("小修改"), "patch"),
-                                    (tr("大修改"), "minor"),
-                                    (tr("新版本"), "major"),
-                                ] {
-                                    if ui.button(label).clicked() {
-                                        let mut ids = order.clone();
-                                        ids.swap(idx, idx - 1);
-                                        acts.push(CanonicalAct::MoveVersion {
-                                            version_id: vid.clone(),
-                                            ordered_ids: ids,
-                                            increment: Some(inc),
-                                        });
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_enabled_ui(idx + 1 < order.len(), |ui| {
-                            ui.menu_button(tr("下移"), |ui| {
-                                for (label, inc) in [
-                                    (tr("小修改"), "patch"),
-                                    (tr("大修改"), "minor"),
-                                    (tr("新版本"), "major"),
-                                ] {
-                                    if ui.button(label).clicked() {
-                                        let mut ids = order.clone();
-                                        ids.swap(idx, idx + 1);
-                                        acts.push(CanonicalAct::MoveVersion {
-                                            version_id: vid.clone(),
-                                            ordered_ids: ids,
-                                            increment: Some(inc),
-                                        });
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
+                let tier_labels = [tr("小修改"), tr("大修改"), tr("新版本")];
+                const TIERS: [&str; 3] = ["patch", "minor", "major"];
+                let mut version_nodes: Vec<CardMenuNode> = Vec::new();
+                version_nodes.push(CardMenuNode::item(
+                    0,
+                    if mark_pos.is_some() {
+                        tr("取消标记")
                     } else {
-                        if ui
-                            .add_enabled(idx > 0, egui::Button::new(tr("上移")))
-                            .clicked()
-                        {
-                            let mut ids = order.clone();
-                            ids.swap(idx, idx - 1);
-                            acts.push(CanonicalAct::MoveVersion {
-                                version_id: vid.clone(),
-                                ordered_ids: ids,
-                                increment: None,
-                            });
-                            ui.close();
-                        }
-                        if ui
-                            .add_enabled(
-                                idx + 1 < order.len(),
-                                egui::Button::new(tr("下移")),
-                            )
-                            .clicked()
-                        {
-                            let mut ids = order.clone();
-                            ids.swap(idx, idx + 1);
-                            acts.push(CanonicalAct::MoveVersion {
-                                version_id: vid.clone(),
-                                ordered_ids: ids,
-                                increment: None,
-                            });
-                            ui.close();
+                        tr("标记")
+                    },
+                ));
+                if !v.is_formal() {
+                    // The three-tier increment pick
+                    // rides the item as a submenu (line
+                    // WV — the inline panel this
+                    // replaces asked the same three
+                    // tiers; the act fired is the
+                    // panel's own Formalize).
+                    version_nodes.push(CardMenuNode::submenu(
+                        tr("转正"),
+                        tier_labels
+                            .iter()
+                            .enumerate()
+                            .map(|(n, label)| {
+                                CardMenuNode::item(100 + n, *label)
+                            })
+                            .collect(),
+                    ));
+                }
+                if v.is_formal() {
+                    // A formal move renumbers (move !=
+                    // merge, handover §4.5): the
+                    // increment pick rides the item as
+                    // a submenu (line WV — the panel
+                    // this replaces asked the same
+                    // three tiers after the seat was
+                    // chosen; the submenu asks them on
+                    // the seat itself, and the act is
+                    // the panel's own MoveVersion
+                    // payload — swap is remove +
+                    // insert for an adjacent target).
+                    // The seats grey at the wall's
+                    // ends, as the buttons did.
+                    version_nodes.push(CardMenuNode::submenu_enabled(
+                        tr("上移"),
+                        idx > 0,
+                        tier_labels
+                            .iter()
+                            .enumerate()
+                            .map(|(n, label)| {
+                                CardMenuNode::item(200 + n, *label)
+                            })
+                            .collect(),
+                    ));
+                    version_nodes.push(CardMenuNode::submenu_enabled(
+                        tr("下移"),
+                        idx + 1 < order.len(),
+                        tier_labels
+                            .iter()
+                            .enumerate()
+                            .map(|(n, label)| {
+                                CardMenuNode::item(300 + n, *label)
+                            })
+                            .collect(),
+                    ));
+                } else {
+                    version_nodes.push(CardMenuNode::item_enabled(
+                        210,
+                        tr("上移"),
+                        idx > 0,
+                    ));
+                    version_nodes.push(CardMenuNode::item_enabled(
+                        310,
+                        tr("下移"),
+                        idx + 1 < order.len(),
+                    ));
+                }
+                // The merge pick (line WV): the
+                // subjects ride the item as a submenu,
+                // and the pick arms the standard
+                // confirmation modal below — the
+                // same seat a version-card drop arms.
+                // Merging never asks an increment
+                // (§5.3) and never fires from the
+                // pick unconfirmed.
+                let merge_rows: Vec<(usize, String)> = versions_snapshot
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, other)| other.id != vid)
+                    .map(|(n, other)| (n, other.label()))
+                    .collect();
+                let merge_nodes: Vec<CardMenuNode> = merge_rows
+                    .iter()
+                    .map(|(n, label)| CardMenuNode::item(400 + n, label))
+                    .collect();
+                version_nodes.push(CardMenuNode::submenu_enabled(
+                    tr("合并到"),
+                    order.len() > 1,
+                    merge_nodes,
+                ));
+                version_nodes.push(CardMenuNode::item(500, tr("复制")));
+                version_nodes.push(CardMenuNode::item(501, tr("全屏编辑")));
+                version_nodes.push(CardMenuNode::item(502, tr("删除")));
+                version_nodes.push(CardMenuNode::Separator);
+                // Language-group seats (line WV —
+                // the thumbnail section's retired
+                // input row): the add names its
+                // target version on this very card
+                // (its text field rides the
+                // group-input modal below); the
+                // remove names the face's shown
+                // group, so it stands only on the
+                // ACTIVE version's card, while a
+                // group is shown.
+                version_nodes.push(CardMenuNode::item(503, tr("添加语言组…")));
+                let drop_lang_label = format!(
+                    "{}「{}」",
+                    tr("删除语言组"),
+                    cu.pages_language
+                );
+                if vid == selected_id && !cu.pages_language.is_empty() {
+                    version_nodes.push(CardMenuNode::item(
+                        504,
+                        &drop_lang_label,
+                    ));
+                }
+                match card_context_menu(&resp.response, 160.0, &version_nodes) {
+                    Some(0) => {
+                        if let Some(pos) = mark_pos {
+                            cu.clip_version_selection.remove(pos);
+                        } else {
+                            cu.clip_version_selection.push(vid.clone());
                         }
                     }
-                    // The merge pick (line WV): the
-                    // subjects ride the item as a submenu,
-                    // and the pick arms the standard
-                    // confirmation modal below — the
-                    // same seat a version-card drop arms.
-                    // Merging never asks an increment
-                    // (§5.3) and never fires from the
-                    // pick unconfirmed.
-                    ui.add_enabled_ui(order.len() > 1, |ui| {
-                        ui.menu_button(tr("合并到"), |ui| {
-                            for other in versions_snapshot.iter() {
-                                if other.id == vid {
-                                    continue;
-                                }
-                                if ui.button(other.label()).clicked() {
-                                    cu.merge_confirm = Some((
-                                        other.id.clone(),
-                                        vid.clone(),
-                                    ));
-                                    ui.close();
-                                }
-                            }
+                    Some(n) if (100..103).contains(&n) => {
+                        acts.push(CanonicalAct::Formalize {
+                            version_id: vid.clone(),
+                            increment: TIERS[n - 100],
                         });
-                    });
-                    if ui.button(tr("复制")).clicked() {
+                    }
+                    Some(n) if (200..203).contains(&n) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx - 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: Some(TIERS[n - 200]),
+                        });
+                    }
+                    Some(210) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx - 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: None,
+                        });
+                    }
+                    Some(n) if (300..303).contains(&n) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx + 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: Some(TIERS[n - 300]),
+                        });
+                    }
+                    Some(310) => {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx + 1);
+                        acts.push(CanonicalAct::MoveVersion {
+                            version_id: vid.clone(),
+                            ordered_ids: ids,
+                            increment: None,
+                        });
+                    }
+                    Some(n) if n >= 400 && n < 500 => {
+                        let other = &versions_snapshot[n - 400];
+                        cu.merge_confirm = Some((
+                            other.id.clone(),
+                            vid.clone(),
+                        ));
+                    }
+                    Some(500) => {
                         acts.push(CanonicalAct::CopyVersion {
                             source_id: vid.clone(),
                         });
-                        ui.close();
                     }
-                    if ui.button(tr("全屏编辑")).clicked() {
+                    Some(501) => {
                         // #106 on this version (line
                         // VN): the editor opens on the
                         // version's presented language
@@ -3474,48 +3512,25 @@ impl App {
                         acts.push(CanonicalAct::OpenFullEditor {
                             version_id: vid.clone(),
                         });
-                        ui.close();
                     }
-                    if ui.button(tr("删除")).clicked() {
+                    Some(502) => {
                         acts.push(CanonicalAct::TrashVersion(vid.clone()));
-                        ui.close();
                     }
-                    ui.separator();
-                    // Language-group seats (line WV —
-                    // the thumbnail section's retired
-                    // input row): the add names its
-                    // target version on this very card
-                    // (its text field rides the
-                    // group-input modal below); the
-                    // remove names the face's shown
-                    // group, so it stands only on the
-                    // ACTIVE version's card, while a
-                    // group is shown.
-                    if ui.button(tr("添加语言组…")).clicked() {
+                    Some(503) => {
                         cu.group_input = Some(
                             CanonicalGroupInput::AddLanguage {
                                 version_id: vid.clone(),
                             },
                         );
-                        ui.close();
                     }
-                    if vid == selected_id && !cu.pages_language.is_empty() {
-                        if ui
-                            .button(format!(
-                                "{}「{}」",
-                                tr("删除语言组"),
-                                cu.pages_language
-                            ))
-                            .clicked()
-                        {
-                            acts.push(CanonicalAct::RemoveLanguage {
-                                version_id: vid.clone(),
-                                language: cu.pages_language.clone(),
-                            });
-                            ui.close();
-                        }
+                    Some(504) => {
+                        acts.push(CanonicalAct::RemoveLanguage {
+                            version_id: vid.clone(),
+                            language: cu.pages_language.clone(),
+                        });
                     }
-                });
+                    _ => {}
+                }
             }
         });
         ui.spacing_mut().item_spacing = prev_spacing;
