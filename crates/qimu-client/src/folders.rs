@@ -127,11 +127,22 @@ impl App {
         // index-tree caller inherits it; the moment the
         // session ends, the same clicks land as everywhere
         // else.
+        //
+        // The build-an-index session (line XN-1, ruling
+        // 2026-12-07 03:32) widens the exception to the
+        // Content tree: the session lives on #30 and drills
+        // into #31, where the Content arm's landing would
+        // pop the very frame being drilled in and lose the
+        // session's context (gap G9). While it stands, both
+        // folder trees are inert; both resume the moment it
+        // is spent or cancelled.
         if gestured
-            && domain == TreeDomain::Index
-            && (self.index.canonical_pick_open
-                || self.index.canonical_replace_for.is_some()
-                || self.index.canonical_version_for.is_some())
+            && ((domain == TreeDomain::Index
+                && (self.index.canonical_pick_open
+                    || self.index.canonical_replace_for.is_some()
+                    || self.index.canonical_version_for.is_some()))
+                || (self.build_index.is_some()
+                    && matches!(domain, TreeDomain::Content | TreeDomain::Index)))
         {
             return;
         }

@@ -2,44 +2,49 @@
 //!
 //! 旧总览墙与旧详情栈已于六阶段批次 2 整批删除（线 I-2）：
 //! 本文件只剩两个活函数——`act_new_index`（全入口共用的新建
-//! 索引动作，落 canonical 一步建索引对话框）与 `ix_main_body`
+//! 索引动作，落 #30 的建索引会话，线 XN-1）与 `ix_main_body`
 //! （页面主体分发，恒 canonical 面）。
 
 use super::*;
 
 impl App {
     /// 新建索引 (the index page's pill button, also its toolbar
-    /// slot): open the canonical face's one-step create dialog
-    /// on #20 (line G3 — name + folder landing + the two-stage
-    /// module pick, one confirm). A new index is a LOCAL
-    /// object (user ruling 2026-12-06 11:00): it is born in
-    /// the local library, inside the index module only —
+    /// slot): open the build-an-index session on the #30
+    /// wall (line XN-1, user ruling 2026-12-07 03:32) —
+    /// the user picks modules on the wall, orders them in
+    /// the session's top bar, drills into #31 to pin
+    /// versions, and the bar's finish runs the standing
+    /// create write path. A new index is a LOCAL object
+    /// (user ruling 2026-12-06 11:00): it is born in the
+    /// local library, inside the index module only —
     /// never in the organization, never on a server — and
-    /// the dialog carries no scope or visibility control
+    /// the session carries no scope or visibility control
     /// (sharing is the later, explicit showroom push; the
     /// scope is chosen at publish time, ruling 2026-12-06
     /// 11:03). Every live entry to this function — the #20
-    /// toolbar slot, the file menu, the index menu, the home
-    /// launcher — now lands on that dialog.
+    /// toolbar slot, the file menu, the index menu, the
+    /// home launcher — now lands on that session; the
+    /// one-step create dialog it used to open is retired
+    /// by line XN-4.
     pub(crate) fn act_new_index(&mut self) {
         if !self.need_identity_local("新建索引") {
             return;
         }
-        // The dialog's folder landing defaults to the folder
-        // the user was standing in (a create started from
-        // inside a folder keeps that folder — user ruling
-        // 2026-11-24): the canonical face's seat (line DF3);
-        // 全部 / 未分类 (None / Some("")) fall through to the
-        // root landing. The entry context IS the default; the
-        // dialog still lets the user change it before
-        // confirming.
+        // The session's folder landing defaults to the
+        // folder the user was standing in (a create started
+        // from inside a folder keeps that folder — user
+        // ruling 2026-11-24): the canonical face's seat
+        // (line DF3); 全部 / 未分类 (None / Some("")) fall
+        // through to the root landing. The entry context IS
+        // the default; the session's top bar still lets the
+        // user change it before finishing.
         let seat = self
             .index
             .canonical_folder
             .clone()
             .filter(|f| !f.is_empty());
-        self.navigate_to(Page::Index);
-        self.canonical_open_create_index(seat);
+        self.navigate_to(Page::Content);
+        self.build_index_open(seat, Vec::new());
     }
 
     /// Index page body: the canonical index surface is the

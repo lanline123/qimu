@@ -12,6 +12,7 @@
 
 use super::*;
 
+mod build_session;
 mod canonical;
 mod overview;
 
@@ -29,6 +30,166 @@ mod overview;
 pub(super) struct CanonicalPick {
     pub(super) module_id: String,
     pub(super) version_id: Option<String>,
+}
+
+/// The build-an-index session (line XN-1): the state of
+/// the create-index flow as ruled 2026-12-07 03:32 —
+/// clicking 新建索引 lands on the #30 wall in a picking
+/// posture, plain clicks toggle modules into `picks`, a
+/// top bar (line XN-2) carries the name, the folder
+/// landing and the pick order, and a drill into #31
+/// (line XN-3) pins one module's version before the
+/// bar's 完成 runs the standing create write path. The
+/// session is mounted on the App (beside the index
+/// state) because three faces read it: the #30 wall, the
+/// #31 drill, and the sidebar landing guard (folders.rs),
+/// which holds the Content and Index folder trees inert
+/// while it stands (the pick-session exception of
+/// 2026-12-05, widened per gap G9).
+///
+/// The picks are the panel's own CanonicalPick values
+/// and the slot discipline is untouched (rulings
+/// 2026-12-06 02:15 / 02:19 / 03:26): this session only
+/// changes WHERE a slot is chosen — a wall click and a
+/// #31 confirm instead of the create dialog's chips
+/// (the dialog face itself is retired by line XN-4).
+/// Two points the ruling left open, settled at line
+/// XN-1 on the XN plan's recommendation: the name lives
+/// in the session (the top bar edits it; an empty name
+/// is refused at finish, exactly the dialog's standing
+/// validation), and one module contributes ONE pick in
+/// this flow — a wall click starts it at follow-latest
+/// and a #31 confirm re-pins that same pick to the
+/// chosen formal version. Latest + fixed pairs for one
+/// module stay available afterwards through the #20.1.1
+/// insert panel, whose slot space is unchanged.
+///
+/// The session also survives leaving #30 mid-flow
+/// (plan Q3): it is spent only by finishing, by
+/// cancelling, or by a display-context rebuild for a
+/// content-language change (refresh.rs — a pick session
+/// over the old display set retires with the rest, per
+/// the language spec 2026-12-06 §五).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct BuildIndexSession {
+    /// The picks so far, in pick order: the finish writes
+    /// them as the new index's first commit in exactly
+    /// this order (the top bar's reorder edits this Vec
+    /// and nothing else).
+    pub(super) picks: Vec<CanonicalPick>,
+    /// The new index's name draft (the top bar's field).
+    /// Validated at finish: empty after trim refuses.
+    pub(super) name: String,
+    /// The folder the new index is born into ("" =
+    /// unfiled). Seeded at open from the caller's seat
+    /// and changeable from the top bar.
+    pub(super) folder: String,
+    /// The module whose version is being pinned in the
+    /// #31 drill, while that drill stands (line XN-3):
+    /// the drill's confirm bar keys off this field, and
+    /// leaving #31 without confirming clears it without
+    /// touching the module's pick.
+    pub(super) drill_module: Option<String>,
+}
+
+impl BuildIndexSession {
+    /// Toggle one module's pick from a #30 wall click
+    /// (line XN-2's gesture): a module with a pick loses
+    /// it whole — the pick panel's whole-module toggle
+    /// semantics, moved onto the card; a module without
+    /// one gains the follow-latest pick. One module, one
+    /// pick (see the type's note): there is no second
+    /// slot to fall back to in this flow.
+    pub(super) fn toggle_module(&mut self, module_id: &str) {
+        if self.picks.iter().any(|p| p.module_id == module_id) {
+            self.picks.retain(|p| p.module_id != module_id);
+        } else {
+            self.picks.push(CanonicalPick {
+                module_id: module_id.to_string(),
+                version_id: None,
+            });
+        }
+    }
+
+    /// Pin one module's pick to a formal version (the
+    /// #31 drill's confirm, line XN-3): the module's
+    /// existing pick is re-pinned in place — its place in
+    /// the pick order does not move — or, for a module
+    /// drilled into before it was ever clicked, the fixed
+    /// pick is appended.
+    pub(super) fn pin_module_fixed(&mut self, module_id: &str, version_id: &str) {
+        if let Some(pick) = self.picks.iter_mut().find(|p| p.module_id == module_id) {
+            pick.version_id = Some(version_id.to_string());
+        } else {
+            self.picks.push(CanonicalPick {
+                module_id: module_id.to_string(),
+                version_id: Some(version_id.to_string()),
+            });
+        }
+    }
+
+    /// The module's current pick, if it has one.
+    pub(super) fn pick_for(&self, module_id: &str) -> Option<&CanonicalPick> {
+        self.picks.iter().find(|p| p.module_id == module_id)
+    }
+}
+
+#[cfg(test)]
+mod build_index_session_tests {
+    use super::*;
+
+    fn session_with(picks: Vec<(&str, Option<&str>)>) -> BuildIndexSession {
+        BuildIndexSession {
+            picks: picks
+                .into_iter()
+                .map(|(m, v)| CanonicalPick {
+                    module_id: m.to_string(),
+                    version_id: v.map(str::to_string),
+                })
+                .collect(),
+            name: String::new(),
+            folder: String::new(),
+            drill_module: None,
+        }
+    }
+
+    #[test]
+    fn wall_click_toggles_whole_module_starting_at_latest() {
+        let mut s = session_with(vec![]);
+        s.toggle_module("m1");
+        assert_eq!(
+            s.pick_for("m1").map(|p| p.version_id.clone()),
+            Some(None),
+            "a fresh toggle starts at the follow-latest slot"
+        );
+        s.toggle_module("m2");
+        s.toggle_module("m1");
+        assert!(s.pick_for("m1").is_none(), "a second click removes the pick whole");
+        assert!(s.pick_for("m2").is_some());
+        assert_eq!(s.picks.len(), 1);
+    }
+
+    #[test]
+    fn drill_confirm_repins_in_place_without_moving_order() {
+        let mut s = session_with(vec![("m1", None), ("m2", None)]);
+        s.pin_module_fixed("m1", "v9");
+        assert_eq!(s.picks.len(), 2, "re-pinning replaces, never appends a second pick");
+        assert_eq!(s.picks[0].module_id, "m1");
+        assert_eq!(s.picks[0].version_id.as_deref(), Some("v9"));
+        assert_eq!(s.picks[1].module_id, "m2");
+        assert_eq!(s.picks[1].version_id, None);
+    }
+
+    #[test]
+    fn drill_confirm_on_unclicked_module_appends_fixed_pick() {
+        let mut s = session_with(vec![("m1", None)]);
+        s.pin_module_fixed("m3", "v2");
+        assert_eq!(s.picks.len(), 2);
+        assert_eq!(
+            s.pick_for("m3").and_then(|p| p.version_id.as_deref()),
+            Some("v2")
+        );
+    }
 }
 
 /// Which index-level management dialog stands open on the

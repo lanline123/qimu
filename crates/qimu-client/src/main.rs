@@ -974,6 +974,12 @@ struct App {
     rendering_unit: Option<String>,
     pending_unit_reload: Option<String>,
     index: IndexState,
+    /// 新建索引会话（线 XN-1，用户裁定 2026-12-07 03:32）：
+    /// Some 时一场建索引会话存续——#30 墙读它进会话分支、
+    /// #31 下钻读它的 drill_module、侧栏落点守卫在它存续时
+    /// 对 Content/Index 两域惰性。状态本体与生命周期在
+    /// index 域（BuildIndexSession / build_session.rs）。
+    build_index: Option<index::BuildIndexSession>,
     /// 页面引用操作的应用级状态（规范 §十一；线 S4 建状态层、
     /// 线 L4 挂载）：激活目标（Target Manager）与应用级剪贴板
     /// （Clipboard Manager）的唯一持有者。各工作面一律从这里
@@ -1466,6 +1472,7 @@ impl App {
             rendering_unit: None,
             pending_unit_reload: None,
             index: IndexState::default(),
+            build_index: None,
             page_ref: page_ref_state::PageRefState::new(),
             settings: SettingsState {
                 grant_subject_type: "dept".into(),

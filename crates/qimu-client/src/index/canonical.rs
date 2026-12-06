@@ -1082,6 +1082,114 @@ impl App {
         }
     }
 
+    /// THE create-an-index write path, shared by both of
+    /// its callers (operation-layer rule: same end effect,
+    /// one implementation): the create dialog's confirm
+    /// (until line XN-4 retires that face) and the build
+    /// session's finish (line XN-1). The name is the
+    /// caller's already-validated draft; `picks` are
+    /// prepared one by one BEFORE any write — the module's
+    /// versions, then the landing language the pick's
+    /// anchor version resolves to (the global preference
+    /// through the base-language chain; the version's
+    /// first group only when the chain resolves to no
+    /// group at all) — and the pure build then validates
+    /// the WHOLE selection at once: a slot collision
+    /// inside it, or a pick that builds no row, fails the
+    /// creation with nothing written anywhere.
+    ///
+    /// The create itself carries name + folder landing
+    /// only — no group, no scope (ruling 2026-12-06
+    /// 11:00). The local dispatch answers it in the local
+    /// library; with the library closed the seat refuses
+    /// it in local words. It never lands on a server.
+    ///
+    /// Returns true when the index stands created (the
+    /// caller then retires its own draft state); a first
+    /// commit that fails after the create still returns
+    /// true — the empty index stands locally and can be
+    /// filled from its own face, and the message says
+    /// exactly that.
+    pub(super) fn canonical_perform_create_index(
+        &mut self,
+        name: &str,
+        folder: &str,
+        picks: &[CanonicalPick],
+    ) -> bool {
+        let mut prepared: Vec<(CanonicalPick, Vec<Value>, String)> =
+            Vec::with_capacity(picks.len());
+        for pick in picks {
+            let detail = self
+                .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                .ok();
+            let versions = detail
+                .as_ref()
+                .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            let anchor = match &pick.version_id {
+                Some(version_id) => Some(version_id.clone()),
+                None => canonical_latest_formal(&versions),
+            };
+            let mut language = anchor
+                .as_deref()
+                .map(|a| self.canonical_resolved_landing_language(a))
+                .unwrap_or_default();
+            if language.is_empty() {
+                if let Some(anchor) = &anchor {
+                    language = self
+                        .call_work("GET", &format!("/v1/module-versions/{anchor}"), None)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("languages")
+                                .and_then(Value::as_array)
+                                .and_then(|ls| ls.first())
+                                .map(|l| s(l, "language"))
+                        })
+                        .unwrap_or_default();
+                }
+            }
+            prepared.push((pick.clone(), versions, language));
+        }
+        let rows = match canonical_create_entries(&prepared) {
+            Ok(rows) => rows,
+            Err(e) => {
+                self.msg = format!("创建失败：{e}");
+                return false;
+            }
+        };
+        let body = canonical_create_index_body(name, folder);
+        match self.call_work("POST", "/v1/module-indexes", Some(body)) {
+            Ok(v) => {
+                let id = v.get("index").map(|ix| s(ix, "id")).unwrap_or_default();
+                if id.is_empty() {
+                    self.msg = "索引已创建".to_string();
+                    return true;
+                }
+                self.index.canonical_wall_selected_id = Some(id.clone());
+                self.index.canonical_selected_id = Some(id.clone());
+                self.page_ref.target.leave_workspace();
+                if rows.is_empty() {
+                    self.msg = "索引已创建".to_string();
+                } else if self.canonical_commit_entries(&id, rows, "创建索引") {
+                    self.msg = "索引已创建".to_string();
+                } else {
+                    // The create landed; only the first
+                    // commit failed. The empty index stands
+                    // locally and can be filled from its own
+                    // face — say exactly that (the commit
+                    // helper already named the failure; this
+                    // is the state it left behind).
+                    self.msg = "索引已创建（暂无条目）：条目提交失败，可在索引中继续添加".to_string();
+                }
+                true
+            }
+            Err(e) => {
+                self.msg = format!("创建索引失败：{e}");
+                false
+            }
+        }
+    }
+
     /// The stored entries of one branch head, read without
     /// this face's presentation-language shaping (the plain
     /// branch GET the cross-index move's source verification
@@ -1970,22 +2078,20 @@ impl App {
 
 
         // The empty-folder placeholder's buttons, spent now
-        // that the render is done. 新建索引 stands the face
-        // in the clicked folder first — the seat IS the
-        // create landing (CreateIndex files there, below) —
-        // and arms focus for the dialog's name field; 导入 PPT runs
-        // the index-landing picker import for it, the very
-        // canonical funnel a drop on this folder in #20
-        // runs (line P5-8).
+        // that the render is done. 新建索引 joins every
+        // other create entry on the build-session road
+        // (line XN-1, ruling 2026-12-07 03:32): the face
+        // stands in the clicked folder first — the seat IS
+        // the session's landing, the folder the new index
+        // is born in — and the session opens over on #30;
+        // 导入 PPT runs the index-landing picker import
+        // for it, the very canonical funnel a drop on this
+        // folder in #20 runs (line P5-8).
         if let Some((fid, label)) = empty_new {
             self.index.canonical_folder = Some(fid.clone());
-            self.index.canonical_name_focus = true;
-            // The placeholder's folder becomes the create
-            // dialog's default landing (line G3): the seat
-            // the button stood in is the folder the new
-            // index is born in, preselected in the dialog.
-            self.canonical_open_create_index(Some(fid));
-            self.msg = format!("新索引将建在「{label}」，请在对话框中填写名称");
+            self.build_index_open(Some(fid), Vec::new());
+            self.navigate_to(Page::Content);
+            self.msg = format!("新索引将建在「{label}」：在 #30 点选模块，顶部横条里填名后点完成即建");
         }
         if let Some(fid) = empty_import {
             self.act_import_ppt_for_index(fid);
@@ -3770,102 +3876,20 @@ impl App {
                         self.msg = "请先填写索引名称".to_string();
                         continue;
                     }
-                    // Prepare every pick BEFORE any write —
-                    // the insert confirm's per-pick reads: the
-                    // module's versions, then the landing
-                    // language the pick's anchor version
-                    // resolves to (the global preference
-                    // through the base-language chain; the
-                    // version's first group only when the
-                    // chain resolves to no group at all). The
-                    // pure build below then validates the
-                    // WHOLE selection at once: a slot
-                    // collision inside it, or a pick that
-                    // builds no row, fails the creation with
-                    // nothing written anywhere.
+                    // The write path itself is the shared
+                    // one (canonical_perform_create_index —
+                    // the build session's finish runs the
+                    // same road, line XN-1); this arm only
+                    // retires the dialog's own draft state
+                    // once the index stands created. On a
+                    // refusal the dialog keeps its picks and
+                    // its name, as it always has.
                     let picks = self.index.canonical_pick_selection.clone();
-                    let mut prepared: Vec<(CanonicalPick, Vec<Value>, String)> =
-                        Vec::with_capacity(picks.len());
-                    for pick in picks {
-                        let detail = self
-                            .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
-                            .ok();
-                        let versions = detail
-                            .as_ref()
-                            .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
-                            .unwrap_or_default();
-                        let anchor = match &pick.version_id {
-                            Some(version_id) => Some(version_id.clone()),
-                            None => canonical_latest_formal(&versions),
-                        };
-                        let mut language = anchor
-                            .as_deref()
-                            .map(|a| self.canonical_resolved_landing_language(a))
-                            .unwrap_or_default();
-                        if language.is_empty() {
-                            if let Some(anchor) = &anchor {
-                                language = self
-                                    .call_work("GET", &format!("/v1/module-versions/{anchor}"), None)
-                                    .ok()
-                                    .and_then(|v| {
-                                        v.get("languages")
-                                            .and_then(Value::as_array)
-                                            .and_then(|ls| ls.first())
-                                            .map(|l| s(l, "language"))
-                                    })
-                                    .unwrap_or_default();
-                            }
-                        }
-                        prepared.push((pick, versions, language));
-                    }
-                    let rows = match canonical_create_entries(&prepared) {
-                        Ok(rows) => rows,
-                        Err(e) => {
-                            self.msg = format!("创建失败：{e}");
-                            continue;
-                        }
-                    };
-                    // The create itself: name + folder
-                    // landing only — no group, no scope
-                    // (ruling 2026-12-06 11:00). The local
-                    // dispatch answers this in the local
-                    // library; with the library closed the
-                    // seat refuses it in local words. It
-                    // never lands on a server.
-                    let body = canonical_create_index_body(
-                        &name,
-                        &self.index.canonical_create_folder.clone(),
-                    );
-                    match self.call_work("POST", "/v1/module-indexes", Some(body)) {
-                        Ok(v) => {
-                            let id = v.get("index").map(|ix| s(ix, "id")).unwrap_or_default();
-                            self.index.canonical_new_name.clear();
-                            self.index.canonical_create_open = false;
-                            self.index.canonical_pick_selection.clear();
-                            if id.is_empty() {
-                                self.msg = "索引已创建".to_string();
-                                continue;
-                            }
-                            self.index.canonical_wall_selected_id = Some(id.clone());
-                            self.index.canonical_selected_id = Some(id.clone());
-                            self.page_ref.target.leave_workspace();
-                            if rows.is_empty() {
-                                self.msg = "索引已创建".to_string();
-                            } else if self.canonical_commit_entries(&id, rows, "创建索引") {
-                                self.msg = "索引已创建".to_string();
-                            } else {
-                                // The create landed; only the
-                                // first commit failed. The
-                                // empty index stands locally
-                                // and can be filled from its
-                                // own face — say exactly that
-                                // (the commit helper already
-                                // named the failure; this is
-                                // the state it left behind).
-                                self.msg = "索引已创建（暂无条目）：条目提交失败，可在索引中继续添加".to_string();
-                            }
-                        }
-                        Err(e) => self.msg = format!("创建索引失败：{e}"),
+                    let folder = self.index.canonical_create_folder.clone();
+                    if self.canonical_perform_create_index(&name, &folder, &picks) {
+                        self.index.canonical_new_name.clear();
+                        self.index.canonical_create_open = false;
+                        self.index.canonical_pick_selection.clear();
                     }
                 }
                 CanonicalAction::OpenWorkFace => {

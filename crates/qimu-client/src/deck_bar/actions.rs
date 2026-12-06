@@ -157,9 +157,9 @@ impl App {
         // selected module's in-use version (the §4.5
         // (module, version) payload, resolved by the same
         // seat read the toolbar seats use, line UB) and
-        // combine-into-index (which seeds the canonical
-        // create dialog's picks and lands on the index face —
-        // the G3 flow itself is untouched). The version read
+        // combine-into-index (which seeds the build-an-index
+        // session's picks in place on this wall — line XN-1,
+        // ruling 2026-12-07 03:32). The version read
         // runs only in exactly that posture.
         let wall_sel: Vec<String> = if self.page == Page::Content
             && matches!(self.content.stack.top(), ContentFrame::Wall(_))
@@ -1331,13 +1331,17 @@ impl App {
             self.deckbar_placeholder(ui, ChromeIcon::Cut, "剪切到 PPT 剪贴板");
         }
         self.deckbar_placeholder(ui, ChromeIcon::Split, "解除组合：将多页模块拆为单页块");
-        // Combine-into-index (line UF, gap G-U8): lit on the
-        // content wall with modules selected — it seeds the
-        // canonical create dialog (line G3) with the selected
-        // modules as follow-latest picks and lands on the
-        // index face, where the name is given and the one
-        // confirm creates the index; the create flow itself
-        // is the dialog's own, unchanged.
+        // Combine-into-index (line UF, gap G-U8; rerouted by
+        // line XN-1): lit on the content wall with modules
+        // selected — it opens the build-an-index session in
+        // place on this wall (user ruling 2026-12-07 03:32)
+        // with the selected modules preset as follow-latest
+        // picks; the session's top bar takes the name and
+        // the order, a drill into #31 pins versions, and
+        // its finish creates the index through the standing
+        // write path. The seat's lighting gate (a selection
+        // stands) is unchanged; only the landing moved off
+        // the retired-at-XN-4 create dialog.
         if !wall_sel.is_empty() {
             if ChromeIcons
                 .tool(
@@ -1355,22 +1359,17 @@ impl App {
                     .canonical_folder
                     .clone()
                     .filter(|f| !f.is_empty());
-                self.index.canonical_create_folder = seat.unwrap_or_default();
-                self.index.canonical_create_open = true;
-                self.index.canonical_pick_open = false;
-                self.index.canonical_replace_for = None;
-                self.index.canonical_version_for = None;
-                self.index.canonical_pick_selection = wall_sel
+                let preset: Vec<crate::index::CanonicalPick> = wall_sel
                     .iter()
                     .map(|id| crate::index::CanonicalPick {
                         module_id: id.clone(),
                         version_id: None,
                     })
                     .collect();
-                self.page = Page::Index;
+                let count = preset.len();
+                self.build_index_open(seat, preset);
                 self.msg = format!(
-                    "已带 {} 个模块到新建索引：填名确认即建",
-                    wall_sel.len()
+                    "已带 {count} 个模块进入新建索引：在顶部横条里调整顺序、填名后点完成即建"
                 );
             }
         } else {

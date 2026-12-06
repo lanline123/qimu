@@ -552,6 +552,12 @@ impl App {
     pub(super) fn rebuild_display_context_for_language_change(&mut self) {
         self.page_ref.target.clear();
         self.index.clear_canonical_pick_session();
+        // The build-an-index session (line XN-1) is a pick
+        // session over the old display set like the ones
+        // above: it retires with the rebuild, picks and
+        // name draft discarded with it (§五: unsaved edits
+        // die with the switch, unconfirmed).
+        self.build_index = None;
         let mut unit_ids: Vec<String> = Vec::new();
         for frame in self.content.stack.iter_mut() {
             match frame {
