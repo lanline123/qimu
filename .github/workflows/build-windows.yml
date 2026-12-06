@@ -100,10 +100,25 @@ jobs:
       # 2026-11-30 补 cache-all-crates: 默认只缓存 crates.io 依赖,
       # vendor 路径依赖 (DeckCraft/craft-libs) 与 git 依赖 (pdfcraft)
       # 的产物会被清掉, 每轮白重编 ~33 个 crate (实测占编译大头)。
-      - name: Rust cache
+      # 2026-12-06 VU 缓存治理 (用户批准 VS 清单第 3 条): 原先全仓
+      # 缓存总量 10.8GB 已超 GitHub 10GB 配额, LRU 淘汰下本线的大
+      # 缓存偶被整条挤掉 (实测一轮 Rust cache 恢复 0 秒、全冷编译
+      # 736 秒、出 15 分钟离群轮)。治理 = 清陈旧条目 (已做, 见
+      # VU-REPORT) + 本线缓存拆两条 key: deps 条只存 crates.io
+      # 依赖 (cache-all-crates 关), vendor 条存全量 (含路径/git
+      # 依赖)。两条各自独立 LRU: 全量条被淘汰时 deps 条多半还在,
+      # 最坏只重编 ~33 个 vendor crate + 自有 crate, 不再全冷。
+      # 红线: vendor 条 (cache-all-crates: true) 不许再收窄 —
+      # 收掉就退回每轮重编 33 个 vendor crate 的老状态。
+      - name: Rust cache (registry deps)
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: qimu-build-windows
+          shared-key: qimu-build-deps
+
+      - name: Rust cache (vendor + git deps)
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-build-vendor
           cache-all-crates: true
 
       - name: Build client only (staging profile, windows-gnu)

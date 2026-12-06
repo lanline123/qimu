@@ -22,6 +22,15 @@
 #   路径不触发。另保留 workflow_dispatch，各线收尾需要逐名 ok
 #   时可手动指定分支跑一轮。
 #
+# 2026-12-06 VU 提速（用户批准 VS 清单第 2 条）：四个 job 原先全无
+# cargo 缓存，每轮全冷编译整棵依赖树（qimu-core 被重复编四遍）。
+# 现各 job 加 Swatinem/rust-cache，按包分 shared-key
+# （qimu-test-<pkg>），与 check-rust / build-windows 的 key 分开，
+# 不互抢配额；cache-all-crates 开（client 的 DeckCraft 路径依赖栈
+# 不在工作区内，不开则每轮白重编）。client job 的 apt 步同
+# check-rust 法套 deb 下载缓存（独立前缀 qimu-apt-test-v1-）。
+# 首轮建缓存不省时，第二轮起命中。
+#
 # 落仓须知：本文件经 PAT Contents API 写入（GitHub App 无 workflows
 # 写权限）。check-rust 工作流与本文件无关，不受此次改造影响。
 
@@ -49,6 +58,11 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-test-core
+          cache-all-crates: true
       - name: Test qimu-core
         run: cargo test -p qimu-core --no-fail-fast
 
@@ -64,6 +78,11 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-test-server
+          cache-all-crates: true
       - name: Test qimu-server
         run: cargo test -p qimu-server --no-fail-fast
 
@@ -75,10 +94,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      # apt deb 下载缓存（与 check-rust 同法治：把 apt 的 deb 下载
+      # 目录指到 ~/apt-debs 并滚动缓存，缓存只省下载、不决定装
+      # 什么；独立前缀，不与 check/build 的 deb 集合串味）。
+      - name: Cache apt debs (client test deps)
+        uses: actions/cache@v4
+        with:
+          path: ~/apt-debs
+          key: qimu-apt-test-v1-${{ github.run_id }}
+          restore-keys: |
+            qimu-apt-test-v1-
       - name: Install Linux link dependencies (client test binary)
         run: |
+          mkdir -p "$HOME/apt-debs/partial"
+          sudo chown -R _apt "$HOME/apt-debs" 2>/dev/null || true
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y -o Dir::Cache::Archives="$HOME/apt-debs" \
             libgtk-3-dev \
             libasound2-dev \
             libwayland-dev \
@@ -87,10 +118,17 @@ jobs:
             libxcb-shape0-dev \
             libxcb-xfixes0-dev \
             libfontconfig1-dev
+          sudo rm -f "$HOME/apt-debs/lock"
+          sudo rm -rf "$HOME/apt-debs/partial"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.95"
           components: rustfmt
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-test-client
+          cache-all-crates: true
       - name: Test qimu-client
         run: cargo test -p qimu-client --no-fail-fast
 
@@ -106,5 +144,10 @@ jobs:
         with:
           toolchain: "1.95"
           components: rustfmt
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qimu-test-cli
+          cache-all-crates: true
       - name: Test qimu-cli
         run: cargo test -p qimu-cli --no-fail-fast
