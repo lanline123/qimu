@@ -16,25 +16,33 @@
 //!     `apply_media_derivatives`).
 //!   * ORIGINAL (kept at the user's explicit request beside
 //!     the derivative line): the image bytes inside page
-//!     fragments are rewritten and every reference migrates.
-//!     It is IRREVERSIBLE, so it lives behind its own entry
-//!     points (`media_original_impact` /
+//!     content packages are rewritten in place through the
+//!     canonical content-edit chain. It is IRREVERSIBLE, so
+//!     it lives behind its own entry points
+//!     (`media_original_impact` /
 //!     `compress_media_original`) and nothing defaults into
-//!     it. Published versions are never rewritten in place:
-//!     a page that only published versions reference gains a
-//!     NEW working draft carrying the compressed page instead
-//!     (see `compress_media_original`'s contract).
+//!     it. A page entity is one global shared object, so the
+//!     rewrite moves the entity's content record and every
+//!     referencing version — draft and formal alike —
+//!     presents the compressed image afterwards (see
+//!     `compress_media_original`'s contract).
 //!
 //! The library has no per-image asset layer (DESIGN §1):
-//! images live as parts inside page fragment packages, so the
-//! inventory is derived by scanning fragments and aggregating
-//! parts by content SHA-256. The scan is cached per fragment
-//! in `fragment_media`, keyed by the fragment's CAS hash — a
-//! content address, so a cache row can never go stale: a
-//! changed fragment is a different hash and is scanned fresh,
-//! a vanished fragment's rows are pruned.
+//! images live as parts inside page content packages, so the
+//! inventory is derived by scanning those packages and
+//! aggregating parts by content SHA-256. The scan sources
+//! are the canonical page contents
+//! (`module_page_contents.content_hash` — the canonical
+//! material store); the legacy sources (old `pages` rows and
+//! never-entity-split `versions` fragments) were retired
+//! with the old model (VG item 22, line VO). The scan is
+//! cached per fragment in `fragment_media`, keyed by the
+//! fragment's CAS hash — a content address, so a cache row
+//! can never go stale: a changed fragment is a different
+//! hash and is scanned fresh, a vanished fragment's rows are
+//! pruned.
 
-use crate::auth::{new_id, now_ms};
+use crate::auth::now_ms;
 use crate::pptx::{
     described_part, parse_rels, parse_xml, rels_xml, resolve_target, serialize_xml, slides, Package,
 };
@@ -145,13 +153,14 @@ pub struct MediaItem {
     pub bytes: i64,
     pub width: i64,
     pub height: i64,
-    /// Fragments whose closure contains the image: page
-    /// entities, plus legacy version fragments that were
-    /// never entity-split (DESIGN §4.2's scan scope). For an
-    /// entity-backed library this is the referencing page
-    /// count; layout/master images count every page whose
+    /// Page entities whose canonical content package's
+    /// closure contains the image — the referencing page
+    /// count. Layout/master images count every page whose
     /// scaffold carries them — the closure fact, stated on
-    /// the tin.
+    /// the tin. Every entity counts, referenced or not:
+    /// content lives on the entity, and the material layer's
+    /// standing rule is that no reference class (working,
+    /// published, trash-held) is invisible to the inventory.
     pub ref_fragments: i64,
     /// Largest display size (EMU) at which any containing
     /// fragment shows the image; layout/master placements
@@ -795,43 +804,39 @@ const INPLACE_COLS: &str =
 
 impl Store {
     /// Bring the scan cache up to date and report what
-    /// happened. Sources are the library's page entities and
-    /// its legacy (never entity-split) version fragments;
-    /// un-split pending imports are out of scope for phase 1
-    /// (DESIGN §4.2) — their media enters the inventory once
-    /// the import splits them into page entities. Incremental
-    /// by construction: a fragment hash the cache already
-    /// holds is never re-read, and rows of fragments the
-    /// library no longer holds are pruned.
+    /// happened. The one scan source is the canonical
+    /// material store: the content package of every canonical
+    /// page entity (`module_page_contents.content_hash`).
+    /// Entities carry their content regardless of which
+    /// versions reference them, so the inventory covers the
+    /// whole canonical stock — working, published and
+    /// trash-held references alike (the material layer's
+    /// standing rule: reclamation-grade strictness, nothing
+    /// referenced is invisible). The legacy sources — the old
+    /// `pages` table and never-entity-split `versions`
+    /// fragments — were retired with the old model (VG item
+    /// 22, line VO): cache rows keyed by their hashes are
+    /// pruned by the source-set pass below, so after one scan
+    /// the old sources stand at zero. Un-split pending
+    /// imports are out of scope — their media enters the
+    /// inventory once the import lands them as page entities.
+    /// Incremental by construction: a fragment hash the cache
+    /// already holds is never re-read, and rows of fragments
+    /// the library no longer holds are pruned.
     pub fn scan_media(&self) -> SResult<MediaScanStats> {
         let mut sources: Vec<String> = Vec::new();
         {
             let mut stmt = self
                 .conn
-                .prepare("SELECT hash FROM pages WHERE hash <> ''")
+                .prepare(
+                    "SELECT DISTINCT content_hash FROM module_page_contents WHERE content_hash <> ''",
+                )
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
                 .map_err(db_err)?;
             for row in rows {
                 sources.push(row.map_err(db_err)?);
-            }
-        }
-        {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT fragment_hash, pages_json FROM versions WHERE fragment_hash <> ''")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-                .map_err(db_err)?;
-            for row in rows {
-                let (hash, pages_json) = row.map_err(db_err)?;
-                let pages: Vec<PageInfo> = serde_json::from_str(&pages_json).unwrap_or_default();
-                let entity_backed = !pages.is_empty() && pages.iter().all(|p| !p.id.is_empty());
-                if !entity_backed {
-                    sources.push(hash);
-                }
             }
         }
         sources.sort();
@@ -925,12 +930,36 @@ impl Store {
     /// the answer is never older than the library.
     pub fn list_media(&self) -> SResult<Vec<MediaItem>> {
         self.scan_media()?;
+        // Referencing page entities per image: the scan's
+        // fragment hashes are canonical content hashes, so the
+        // referencing set is the content records carrying one
+        // of them — entities, not fragments (two entities can
+        // share one content package; both reference the image).
+        let mut entity_refs: HashMap<String, i64> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT fm.media_hash, COUNT(DISTINCT c.page_id) \
+                     FROM fragment_media fm \
+                     JOIN module_page_contents c ON c.content_hash = fm.fragment_hash \
+                     WHERE fm.media_hash <> '' GROUP BY fm.media_hash",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(db_err)?;
+            for row in rows {
+                let (hash, n) = row.map_err(db_err)?;
+                entity_refs.insert(hash, n);
+            }
+        }
         let mut raw: Vec<(String, String, i64, i64, i64, i64, i64, i64)> = Vec::new();
         {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT media_hash, format, bytes, width, height, COUNT(DISTINCT fragment_hash), MAX(max_disp_w_emu), MAX(max_disp_h_emu) \
+                    "SELECT media_hash, format, bytes, width, height, 0, MAX(max_disp_w_emu), MAX(max_disp_h_emu) \
                      FROM fragment_media WHERE media_hash <> '' GROUP BY media_hash ORDER BY bytes DESC, media_hash",
                 )
                 .map_err(db_err)?;
@@ -984,7 +1013,7 @@ impl Store {
         Ok(raw
             .into_iter()
             .map(
-                |(hash, format, bytes, width, height, refs, disp_w, disp_h)| {
+                |(hash, format, bytes, width, height, _frag_refs, disp_w, disp_h)| {
                     let redundancy = if width > 0 && height > 0 && disp_w > 0 && disp_h > 0 {
                         let need = (disp_w as f64 / 914_400.0 * 150.0)
                             * (disp_h as f64 / 914_400.0 * 150.0);
@@ -993,6 +1022,7 @@ impl Store {
                         0.0
                     };
                     let compressible = format == "png" || format == "jpeg";
+                    let ref_entities = entity_refs.get(&hash).copied().unwrap_or(0);
                     MediaItem {
                         derivatives: derivs.remove(&hash).unwrap_or_default(),
                         inplace: inplaces.remove(&hash),
@@ -1001,7 +1031,7 @@ impl Store {
                         bytes,
                         width,
                         height,
-                        ref_fragments: refs,
+                        ref_fragments: ref_entities,
                         max_disp_w_emu: disp_w,
                         max_disp_h_emu: disp_h,
                         redundancy,
@@ -1023,7 +1053,7 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
-        let (frag, part) = found.ok_or_else(|| "未找到该图片（不在任何页面片段中）".to_string())?;
+        let (frag, part) = found.ok_or_else(|| "未找到该图片（不在任何页面内容中）".to_string())?;
         let bytes = self.file_get(&frag)?;
         let pkg = Package::load(&bytes)?;
         pkg.get(&part)
@@ -1099,7 +1129,7 @@ impl Store {
         self.scan_media()?;
         let (format, _bytes, disp_w, disp_h) = self
             .media_aggregate(orig_hash)?
-            .ok_or_else(|| "未找到该图片（不在任何页面片段中）".to_string())?;
+            .ok_or_else(|| "未找到该图片（不在任何页面内容中）".to_string())?;
         if format != "png" && format != "jpeg" {
             return Err(format!("格式 {format} 不可压缩"));
         }
@@ -1315,37 +1345,42 @@ pub fn apply_media_derivative_plan(pkg: &mut Package, plan: &MediaDerivativePlan
 
 /// What `compress_media_original` would do to one image,
 /// computed before anything is written — the confirmation
-/// dialog's data (压前受影响范围）. Counts are plan-level:
-/// a page the engine later finds already at target is
-/// skipped at execution and reported in the outcome's
+/// dialog's data （压前受影响范围）. Counts are plan-level:
+/// a page entity the engine later finds already at target
+/// is skipped at execution and reported in the outcome's
 /// `pages_skipped_noop`, so treat `page_count` as an upper
 /// bound.
 #[derive(Debug, Clone, Serialize)]
 pub struct MediaOriginalImpact {
     pub media_hash: String,
     pub tier: String,
+    /// Page entities whose canonical content package carries
+    /// the image — the pages whose content record the
+    /// execution rewrites.
     pub page_count: i64,
-    /// Draft / working versions whose fragments and page
-    /// sequences will be rewritten in place (they are the
-    /// mutable working faces; rewriting them is their normal
-    /// edit path).
+    /// Distinct module versions of draft kind referencing an
+    /// affected page entity (trash-held versions included —
+    /// their references stand). Informational: a version
+    /// holds references, never a content copy.
     pub draft_versions: i64,
-    /// Published-class versions (normal / recalled /
-    /// rejected) referencing an affected page. NEVER
-    /// rewritten — the count is informational: these keep
-    /// resolving the original page.
+    /// Distinct module versions of formal kind referencing
+    /// an affected page entity. NOT an exemption count: a
+    /// page entity is one global shared object, so formal
+    /// versions present the compressed content after the
+    /// edit exactly like drafts do — the count is stated
+    /// plainly so the confirmation dialog can say so.
     pub published_versions: i64,
-    /// New unnumbered working drafts that will be seeded so
-    /// renditions whose current published head carries an
-    /// affected page gain a working face with the compressed
-    /// page.
+    /// Legacy field, kept for shape compatibility: the
+    /// canonical line seeds no working drafts (there is no
+    /// per-version content to carry the compressed page),
+    /// always 0.
     pub seeded_drafts: i64,
-    /// True when no published-class version references any
-    /// affected page: each old entity then retires into the
-    /// new entity's variant list with an alias, merge-style.
+    /// Legacy field: page identity never migrates in the
+    /// canonical model — the entity id is stable, only its
+    /// content record changes — always false.
     pub full_migration: bool,
-    /// Rendition labels that need a working state but cannot
-    /// take one (reason included in each string).
+    /// Legacy field: no referencing version can be blocked
+    /// in the canonical line — always empty.
     pub blocked_renditions: Vec<String>,
     pub pages: Vec<MediaOriginalPageImpact>,
 }
@@ -1366,13 +1401,20 @@ pub struct MediaOriginalPageImpact {
 pub struct MediaOriginalOutcome {
     pub media_hash: String,
     /// Content hash of the compressed image (uniform across
-    /// pages: every fragment is compressed against the same
-    /// global largest display size, so one input yields one
-    /// output).
+    /// pages: every content package is compressed against
+    /// the same global largest display size, so one input
+    /// yields one output).
     pub new_media_hash: String,
     pub tier: String,
+    /// Page entities whose content record now carries the
+    /// compressed image.
     pub pages_migrated: i64,
     pub pages_skipped_noop: i64,
+    /// Legacy counters of the retired per-version rewrite
+    /// mechanics. The canonical line rewrites no version
+    /// rows (references resolve the shared entity), seeds
+    /// no drafts, retires no entities and spares no
+    /// published version — all four are always 0.
     pub draft_versions_rewritten: i64,
     pub drafts_seeded: i64,
     pub entities_retired: i64,
@@ -1380,185 +1422,138 @@ pub struct MediaOriginalOutcome {
 }
 
 #[derive(Debug, Clone)]
-struct VersionHit {
-    version_id: String,
-    rendition_id: String,
-    status: String,
-    unit_name: String,
-}
-
-impl VersionHit {
-    fn mutable(&self) -> bool {
-        self.status == "draft" || self.status == "working"
-    }
-}
-
-#[derive(Debug, Clone)]
-struct SeedPlan {
-    rendition_id: String,
-    source_version_id: String,
-}
-
-#[derive(Debug, Clone)]
-struct PagePlan {
+struct CanonPagePlan {
     page_id: String,
     title: String,
-    frag_hash: String,
-    fp: String,
-    desc: String,
-    text_fp: String,
-    loose_fp: String,
-    created_ms: i64,
-    hits: Vec<VersionHit>,
-    blocked: Vec<String>,
-    notes: Vec<String>,
+    description: String,
+    content_hash: String,
+    draft_version_ids: Vec<String>,
+    formal_version_ids: Vec<String>,
     // Execution products (build plans only).
     noop: bool,
     new_hash: String,
-    new_fp: String,
-    new_id: String,
-    resolved_id: String,
-    insert_entity: bool,
+    new_fingerprint: String,
     new_text_fp: String,
     new_loose_fp: String,
 }
 
-struct OriginalPlan {
+struct CanonOriginalPlan {
     orig_bytes: i64,
-    pages: Vec<PagePlan>,
-    seeds: Vec<SeedPlan>,
+    pages: Vec<CanonPagePlan>,
     engine: Option<CompressedImage>,
     new_media_hash: String,
 }
 
 impl Store {
-    /// Every version whose page sequence references a page:
-    /// the `page_ref_slots` scan widened with the version's
-    /// status and rendition, trash overlay NOT applied (a
-    /// trashed version is restorable, so the migration must
-    /// keep it consistent too).
-    fn media_version_hits(&self, page_id: &str) -> SResult<Vec<VersionHit>> {
-        let pat = format!("%\"id\":\"{page_id}\"%");
+    /// The versions referencing one page entity, split by
+    /// kind: (draft ids, formal ids). The walk is references
+    /// → page groups → language contents → versions; a
+    /// version referencing the entity from several groups
+    /// counts once. Trash-held versions are included: their
+    /// references stand, a restore presents the same shared
+    /// entity, and the material layer's standing rule is
+    /// that every reference counts.
+    fn media_entity_version_ids(&self, page_id: &str) -> SResult<(Vec<String>, Vec<String>)> {
+        let mut draft: Vec<String> = Vec::new();
+        let mut formal: Vec<String> = Vec::new();
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT v.id, v.rendition_id, v.status, v.pages_json, u.name \
-                 FROM versions v \
-                 JOIN renditions r ON r.id = v.rendition_id \
-                 JOIN units u ON u.id = r.unit_id \
-                 WHERE v.pages_json LIKE ?1",
+                "SELECT DISTINCT v.id, v.kind FROM module_page_references r \
+                 JOIN module_page_groups g ON g.id = r.group_id \
+                 JOIN module_language_contents lc ON lc.id = g.language_content_id \
+                 JOIN module_versions v ON v.id = lc.version_id \
+                 WHERE r.page_id = ?1",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(params![pat], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
+            .query_map(params![page_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .map_err(db_err)?;
-        let mut out = Vec::new();
         for row in rows {
-            let (version_id, rendition_id, status, pages_json, unit_name) = row.map_err(db_err)?;
-            let pages: Vec<PageInfo> = serde_json::from_str(&pages_json).unwrap_or_default();
-            if pages.iter().any(|p| p.id == page_id) {
-                out.push(VersionHit {
-                    version_id,
-                    rendition_id,
-                    status,
-                    unit_name,
-                });
+            let (id, kind) = row.map_err(db_err)?;
+            match kind.as_str() {
+                "draft" => draft.push(id),
+                "formal" => formal.push(id),
+                _ => {}
             }
         }
-        Ok(out)
+        Ok((draft, formal))
     }
 
-    /// Plan an original-line compression. With `build` set,
-    /// the compressed page packages are also produced (their
-    /// CAS writes are the plan's only side effect — content
-    /// addressed and idempotent, they commit nothing).
+    /// Plan an original-line compression over the canonical
+    /// page entities carrying the image. With `build` set,
+    /// the compressed content packages are also produced
+    /// (their CAS writes are the plan's only side effect —
+    /// content addressed and idempotent, they commit
+    /// nothing).
     fn plan_original(
         &self,
         media_hash: &str,
         tier: MediaTier,
         build: bool,
-    ) -> SResult<OriginalPlan> {
+    ) -> SResult<CanonOriginalPlan> {
         self.scan_media()?;
         let (format, orig_bytes, disp_w, disp_h) = self
             .media_aggregate(media_hash)?
-            .ok_or_else(|| "未找到该图片（不在任何页面片段中）".to_string())?;
+            .ok_or_else(|| "未找到该图片（不在任何页面内容中）".to_string())?;
         if format != "png" && format != "jpeg" {
             return Err(format!("格式 {format} 不可压缩"));
         }
-        let frags: Vec<String> = {
+        // The entities carrying the image: the scan's
+        // fragment hashes ARE canonical content hashes, and
+        // each content record names the entity owning it.
+        // Two entities sharing one content package are both
+        // planned — each holds its own content record.
+        let mut pages: Vec<CanonPagePlan> = Vec::new();
+        {
             let mut stmt = self
                 .conn
-                .prepare("SELECT DISTINCT fragment_hash FROM fragment_media WHERE media_hash=?1")
+                .prepare(
+                    "SELECT c.page_id, p.title, p.description, c.content_hash \
+                     FROM fragment_media fm \
+                     JOIN module_page_contents c ON c.content_hash = fm.fragment_hash \
+                     JOIN module_pages p ON p.id = c.page_id \
+                     WHERE fm.media_hash = ?1 \
+                     GROUP BY c.page_id ORDER BY c.page_id",
+                )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![media_hash], |r| r.get::<_, String>(0))
+                .query_map(params![media_hash], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
                 .map_err(db_err)?;
-            let mut out = Vec::new();
             for row in rows {
-                out.push(row.map_err(db_err)?);
-            }
-            out
-        };
-        let mut pages: Vec<PagePlan> = Vec::new();
-        for frag in &frags {
-            let row: Option<(String, String, String, String, String, String, String, i64)> =
-                self.conn
-                    .query_row(
-                        "SELECT id, fp, hash, title, desc, text_fp, loose_fp, created_ms FROM pages WHERE hash=?1",
-                        params![frag],
-                        |r| {
-                            Ok((
-                                r.get(0)?,
-                                r.get(1)?,
-                                r.get(2)?,
-                                r.get(3)?,
-                                r.get(4)?,
-                                r.get(5)?,
-                                r.get(6)?,
-                                r.get(7)?,
-                            ))
-                        },
-                    )
-                    .ok();
-            if let Some((id, fp, hash, title, desc, text_fp, loose_fp, created_ms)) = row {
-                pages.push(PagePlan {
-                    page_id: id,
+                let (page_id, title, description, content_hash) = row.map_err(db_err)?;
+                pages.push(CanonPagePlan {
+                    page_id,
                     title,
-                    frag_hash: hash,
-                    fp,
-                    desc,
-                    text_fp,
-                    loose_fp,
-                    created_ms,
-                    hits: Vec::new(),
-                    blocked: Vec::new(),
-                    notes: Vec::new(),
+                    description,
+                    content_hash,
+                    draft_version_ids: Vec::new(),
+                    formal_version_ids: Vec::new(),
                     noop: false,
                     new_hash: String::new(),
-                    new_fp: String::new(),
-                    new_id: String::new(),
-                    resolved_id: String::new(),
-                    insert_entity: false,
+                    new_fingerprint: String::new(),
                     new_text_fp: String::new(),
                     new_loose_fp: String::new(),
                 });
             }
         }
         if pages.is_empty() {
-            return Err("该图片只存在于未实体化的版本片段中，原件压缩按页迁移，无法处理".into());
+            return Err("该图片不在任何页面内容中，原件压缩无法处理".into());
         }
         for p in pages.iter_mut() {
-            p.hits = self.media_version_hits(&p.page_id)?;
+            let (draft, formal) = self.media_entity_version_ids(&p.page_id)?;
+            p.draft_version_ids = draft;
+            p.formal_version_ids = formal;
         }
-        let seeds = self.plan_original_seeds(&mut pages)?;
         let (engine, new_media_hash) = if build {
             let bytes = self.media_part_bytes(media_hash)?;
             let out = compress_image_bytes(&bytes, &format, disp_w, disp_h, tier)?;
@@ -1574,168 +1569,44 @@ impl Store {
                     p.noop = true;
                     continue;
                 }
-                let frag_bytes = self.file_get(&p.frag_hash)?;
+                let frag_bytes = self.file_get(&p.content_hash)?;
                 let mut pkg = Package::load(&frag_bytes)?;
                 if swap_media_parts(&mut pkg, media_hash, &out.bytes, &out.format)? == 0 {
                     p.noop = true;
                     continue;
                 }
                 let new_bytes = pkg.to_bytes()?;
-                p.new_hash = self.file_put(&new_bytes)?;
-                let slide_part = slides(&pkg)?
-                    .first()
-                    .ok_or_else(|| "页面片段缺少幻灯片".to_string())?
-                    .part
-                    .clone();
-                p.new_fp = crate::pptx::page_fingerprint(&pkg, &slide_part);
-                p.new_id = page_id_for_fp(&p.new_fp);
-                if p.new_id == p.page_id {
-                    p.noop = true;
-                    continue;
+                // The canonical content-edit chain's shape
+                // (Store::update_module_page_content): the
+                // content package must be exactly one slide,
+                // and every fingerprint is recomputed from
+                // the very bytes being stored. A package that
+                // fails this is a data error and fails the
+                // whole operation loudly — landing with a
+                // stale fingerprint is the divergence design
+                // V2 §1.3 forbids, and a missing or unreadable
+                // package errors here rather than being
+                // silently skipped.
+                let slide_refs = slides(&pkg)?;
+                if slide_refs.len() != 1 {
+                    return Err(format!(
+                        "页面 {} 的内容包必须恰好包含一页（实际 {} 页），拒绝写入",
+                        p.page_id,
+                        slide_refs.len()
+                    ));
                 }
+                p.new_fingerprint = slide_refs[0].fingerprint.clone();
                 p.new_text_fp = page_text_fp(&new_bytes);
                 p.new_loose_fp = page_loose_fp(&new_bytes);
-                match self.get_page(&p.new_id)? {
-                    Some(rec) if rec.id == p.page_id => {
-                        // The compressed content was once
-                        // merged into this very page as a
-                        // variant: the new id only reaches it
-                        // through that alias, whose live
-                        // package is the UNcompressed one.
-                        // Landing here would silently keep
-                        // the original bytes — skip the page
-                        // instead (its impact stays visible).
-                        p.noop = true;
-                        continue;
-                    }
-                    Some(rec) => {
-                        p.resolved_id = rec.id.clone();
-                        p.insert_entity = false;
-                    }
-                    None => {
-                        p.resolved_id = p.new_id.clone();
-                        p.insert_entity = true;
-                    }
-                }
+                p.new_hash = self.file_put(&new_bytes)?;
             }
         }
-        Ok(OriginalPlan {
+        Ok(CanonOriginalPlan {
             orig_bytes,
             pages,
-            seeds,
             engine,
             new_media_hash,
         })
-    }
-
-    /// Rendition-level seed planning: a rendition whose
-    /// published versions carry an affected page but whose
-    /// working faces do not gets ONE seeded working draft
-    /// (from its newest published version carrying such a
-    /// page), shared by every affected page of the rendition.
-    /// Renditions that cannot take a working draft — one
-    /// already exists without the page, or a numbered draft
-    /// is the head — are reported on the affected pages as
-    /// blocked, with the reason; renditions whose current
-    /// published head no longer carries the page are noted
-    /// as historical-only (their history keeps the original,
-    /// which is the point of history).
-    fn plan_original_seeds(&self, pages: &mut [PagePlan]) -> SResult<Vec<SeedPlan>> {
-        let mut rids: Vec<String> = Vec::new();
-        for p in pages.iter() {
-            for h in &p.hits {
-                if !rids.contains(&h.rendition_id) {
-                    rids.push(h.rendition_id.clone());
-                }
-            }
-        }
-        let mut seeds = Vec::new();
-        for rid in &rids {
-            let any_immutable = pages.iter().any(|p| {
-                p.hits
-                    .iter()
-                    .any(|h| &h.rendition_id == rid && !h.mutable())
-            });
-            if !any_immutable {
-                continue;
-            }
-            let any_mutable = pages
-                .iter()
-                .any(|p| p.hits.iter().any(|h| &h.rendition_id == rid && h.mutable()));
-            if any_mutable {
-                continue;
-            }
-            let label = {
-                let unit = pages
-                    .iter()
-                    .flat_map(|p| p.hits.iter())
-                    .find(|h| &h.rendition_id == rid)
-                    .map(|h| h.unit_name.clone())
-                    .unwrap_or_default();
-                let lang = self.get_rendition(rid).map(|r| r.lang).unwrap_or_default();
-                format!("《{unit}》{lang}")
-            };
-            let live = self.list_versions(rid)?;
-            let Some(src) = live.iter().find(|v| v.status == "normal").cloned() else {
-                // No live published head at all (only
-                // recalled / rejected history): nothing to
-                // seed from, history keeps the original.
-                for p in pages.iter_mut() {
-                    if p.hits
-                        .iter()
-                        .any(|h| &h.rendition_id == rid && !h.mutable())
-                    {
-                        p.notes.push(format!(
-                            "{label}：仅历史版本引用，现行版本已不含此页，历史原件保留"
-                        ));
-                    }
-                }
-                continue;
-            };
-            let carried: Vec<usize> = pages
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| src.pages.iter().any(|sp| sp.id == p.page_id))
-                .map(|(i, _)| i)
-                .collect();
-            if carried.is_empty() {
-                for p in pages.iter_mut() {
-                    if p.hits
-                        .iter()
-                        .any(|h| &h.rendition_id == rid && !h.mutable())
-                    {
-                        p.notes.push(format!(
-                            "{label}：仅历史版本引用，现行版本已不含此页，历史原件保留"
-                        ));
-                    }
-                }
-                continue;
-            }
-            if self.working_version(rid)?.is_some() {
-                for &i in &carried {
-                    pages[i]
-                        .blocked
-                        .push(format!("{label}：已有未定号草稿且不含此页，无法另建工作态"));
-                }
-                continue;
-            }
-            match self.latest_version(rid)? {
-                Some(head) if head.status == "normal" => {
-                    seeds.push(SeedPlan {
-                        rendition_id: rid.clone(),
-                        source_version_id: src.id.clone(),
-                    });
-                }
-                _ => {
-                    for &i in &carried {
-                        pages[i]
-                            .blocked
-                            .push(format!("{label}：已有草稿版本在先，无法建立未定号草稿"));
-                    }
-                }
-            }
-        }
-        Ok(seeds)
     }
 
     /// The pre-compression impact report (see
@@ -1749,33 +1620,22 @@ impl Store {
         let plan = self.plan_original(media_hash, tier, false)?;
         let mut draft_ids: HashSet<&str> = HashSet::new();
         let mut published_ids: HashSet<&str> = HashSet::new();
-        let mut blocked_all: Vec<String> = Vec::new();
         let mut page_impacts = Vec::new();
         for p in &plan.pages {
-            let mut d = 0i64;
-            let mut b = 0i64;
-            for h in &p.hits {
-                if h.mutable() {
-                    d += 1;
-                    draft_ids.insert(h.version_id.as_str());
-                } else {
-                    b += 1;
-                    published_ids.insert(h.version_id.as_str());
-                }
+            for id in &p.draft_version_ids {
+                draft_ids.insert(id.as_str());
             }
-            for s in &p.blocked {
-                if !blocked_all.contains(s) {
-                    blocked_all.push(s.clone());
-                }
+            for id in &p.formal_version_ids {
+                published_ids.insert(id.as_str());
             }
             page_impacts.push(MediaOriginalPageImpact {
                 page_id: p.page_id.clone(),
                 title: p.title.clone(),
-                draft_versions: d,
-                published_versions: b,
-                full_migration: b == 0,
-                blocked: p.blocked.clone(),
-                notes: p.notes.clone(),
+                draft_versions: p.draft_version_ids.len() as i64,
+                published_versions: p.formal_version_ids.len() as i64,
+                full_migration: false,
+                blocked: Vec::new(),
+                notes: Vec::new(),
             });
         }
         Ok(MediaOriginalImpact {
@@ -1784,68 +1644,50 @@ impl Store {
             page_count: plan.pages.len() as i64,
             draft_versions: draft_ids.len() as i64,
             published_versions: published_ids.len() as i64,
-            seeded_drafts: plan.seeds.len() as i64,
-            full_migration: published_ids.is_empty(),
-            blocked_renditions: blocked_all,
+            seeded_drafts: 0,
+            full_migration: false,
+            blocked_renditions: Vec::new(),
             pages: page_impacts,
         })
     }
 
     /// Compress one image IN PLACE (the original line —
     /// IRREVERSIBLE, kept at the user's explicit request;
-    /// nothing calls this by default). The final semantics,
-    /// exactly as executed:
+    /// nothing calls this by default). The canonical
+    /// semantics, exactly as executed:
     ///
-    ///   * A new page entity is registered for each affected
-    ///     page's compressed fragment (identity derives from
-    ///     the new fingerprint, as always).
-    ///   * DRAFT and WORKING versions referencing an affected
-    ///     page are rewritten in place — page sequence (ids
-    ///     and fingerprints) and fragment materialization
-    ///     together — the same in-place edit those faces
-    ///     accept from every other working-surface operation.
-    ///     Legacy (never entity-split) draft fragments get
-    ///     the media swap inside their own fragment instead.
-    ///   * PUBLISHED-class versions (normal / recalled /
-    ///     rejected) are NEVER rewritten — neither their page
-    ///     sequence nor their fragment bytes. They keep
-    ///     resolving the original page entity.
-    ///   * A rendition whose published head carries an
-    ///     affected page but which has no working face
-    ///     carrying it gains a seeded unnumbered working
-    ///     draft (the `seed_working_draft` birth shape) whose
-    ///     sequence carries the compressed page — the
-    ///     rendition's current working pointer thus lands on
-    ///     the compressed content while its published history
-    ///     stands untouched. Renditions that cannot take a
-    ///     working draft are skipped and reported by
-    ///     `media_original_impact` as blocked.
-    ///   * When NO published-class version references an
-    ///     affected page, the migration completes merge-style:
-    ///     the old entity's record moves into the new
-    ///     entity's variant list (the original page survives
-    ///     as a restorable historical variant), an alias
-    ///     points the old id at the new entity, and aliases /
-    ///     variants / binding page hints that named the old
-    ///     entity follow. Index commits are history and are
-    ///     never rewritten by either branch — their excerpt
-    ///     tokens keep naming the old id, which resolves
-    ///     through the alias after a full migration and
-    ///     through the still-live original entity otherwise.
-    ///   * Binding page-id hints follow the versions that
-    ///     were rewritten; hints naming a fully migrated page
-    ///     follow the alias.
-    ///
-    /// Atomicity: every database change lands in ONE
-    /// transaction (any failure rolls the whole migration
-    /// back); CAS writes (new page packages, rebuilt draft
-    /// fragments) happen before it and are content-addressed,
-    /// so a rolled-back migration leaves only unreferenced
-    /// bytes, never a dangling reference. The original image
-    /// bytes themselves remain in the CAS and in every
-    /// untouched fragment — "irreversible" here means no
-    /// operation re-points the migrated references back, not
-    /// that the bytes are destroyed.
+    ///   * Every page entity whose content package carries
+    ///     the image gets a new content package with the
+    ///     compressed image swapped in, landed through the
+    ///     canonical content-edit chain: the entity row
+    ///     (`module_pages`) and its content record
+    ///     (`module_page_contents`) move together in ONE
+    ///     transaction, and all three fingerprints are
+    ///     recomputed from the very bytes stored (design V2
+    ///     §1.3) — never a stale fingerprint left behind.
+    ///   * The entity's ID never changes and no reference is
+    ///     touched. A page is one global shared object, so
+    ///     every referencing version — draft and formal
+    ///     alike — presents the compressed content
+    ///     afterwards; there is no per-version copy to
+    ///     rewrite, seed or spare. That is the honest price
+    ///     of the shared-entity model, and
+    ///     `media_original_impact` states the formal count
+    ///     plainly so the confirmation can say it before
+    ///     the user commits.
+    ///   * CAS writes (the new content packages) happen
+    ///     before the transaction and are content-addressed,
+    ///     so a rolled-back operation leaves only
+    ///     unreferenced bytes, never a dangling reference.
+    ///     The original image bytes themselves remain in the
+    ///     CAS and inside any derivative registration —
+    ///     "irreversible" means no operation re-points the
+    ///     content records back, not that bytes are
+    ///     destroyed. The audit row (`media_inplace_log`)
+    ///     lands in the same transaction, and the blob GC's
+    ///     mark set counts the canonical content columns, so
+    ///     the superseded package stays protected while any
+    ///     history or trash reference still names it.
     pub fn compress_media_original(
         &self,
         media_hash: &str,
@@ -1855,15 +1697,7 @@ impl Store {
         let tier = MediaTier::parse(tier_s).ok_or_else(|| format!("未知压缩档位：{tier_s}"))?;
         let plan = self.plan_original(media_hash, tier, true)?;
         let engine = plan.engine.as_ref().expect("engine built with build=true");
-        let active: Vec<&PagePlan> = plan.pages.iter().filter(|p| !p.noop).collect();
-        let mut published_ids: HashSet<&str> = HashSet::new();
-        for p in &plan.pages {
-            for h in &p.hits {
-                if !h.mutable() {
-                    published_ids.insert(h.version_id.as_str());
-                }
-            }
-        }
+        let active: Vec<&CanonPagePlan> = plan.pages.iter().filter(|p| !p.noop).collect();
         let mut outcome = MediaOriginalOutcome {
             media_hash: media_hash.to_string(),
             new_media_hash: plan.new_media_hash.clone(),
@@ -1873,296 +1707,31 @@ impl Store {
             draft_versions_rewritten: 0,
             drafts_seeded: 0,
             entities_retired: 0,
-            published_versions_untouched: published_ids.len() as i64,
+            published_versions_untouched: 0,
         };
         if active.is_empty() {
             return Ok(outcome);
         }
-        let active_map: HashMap<&str, &PagePlan> =
-            active.iter().map(|p| (p.page_id.as_str(), *p)).collect();
-
-        // ---- precompute version rewrites (CAS writes only) ----
-        struct Rewrite {
-            version_id: String,
-            pages_json: Option<String>,
-            frag_hash: String,
-        }
-        let mut rewrites: Vec<Rewrite> = Vec::new();
-        let mut binding_updates: Vec<(String, String, String)> = Vec::new();
-        let mut mutable_ids: Vec<String> = Vec::new();
-        for p in &active {
-            for h in &p.hits {
-                if h.mutable() && !mutable_ids.contains(&h.version_id) {
-                    mutable_ids.push(h.version_id.clone());
-                }
-            }
-        }
-        for vid in &mutable_ids {
-            let ver = self.get_version(vid)?;
-            let entity_backed = !ver.pages.is_empty() && ver.pages.iter().all(|p| !p.id.is_empty());
-            if entity_backed {
-                let mut singles = self.version_page_packages(&ver)?;
-                let mut new_pages = ver.pages.clone();
-                let mut touched = false;
-                for (i, info) in new_pages.iter_mut().enumerate() {
-                    if let Some(pp) = active_map.get(info.id.as_str()) {
-                        singles[i] = Package::load(&self.file_get(&pp.new_hash)?)?;
-                        info.id = pp.resolved_id.clone();
-                        info.fp = pp.new_fp.clone();
-                        binding_updates.push((
-                            vid.clone(),
-                            pp.page_id.clone(),
-                            pp.resolved_id.clone(),
-                        ));
-                        touched = true;
-                    }
-                }
-                if !touched {
-                    continue;
-                }
-                let frag = crate::pptx::reassemble(&singles)?;
-                let frag_hash = self.file_put(&frag.to_bytes()?)?;
-                rewrites.push(Rewrite {
-                    version_id: vid.clone(),
-                    pages_json: Some(serde_json::to_string(&new_pages).unwrap_or_default()),
-                    frag_hash,
-                });
-            } else {
-                if ver.fragment_hash.is_empty() {
-                    continue;
-                }
-                let bytes = self.file_get(&ver.fragment_hash)?;
-                let mut pkg = Package::load(&bytes)?;
-                if swap_media_parts(&mut pkg, media_hash, &engine.bytes, &engine.format)? == 0 {
-                    continue;
-                }
-                let frag_hash = self.file_put(&pkg.to_bytes()?)?;
-                rewrites.push(Rewrite {
-                    version_id: vid.clone(),
-                    pages_json: None,
-                    frag_hash,
-                });
-            }
-        }
-
-        // ---- precompute seeded drafts (CAS writes only) ----
-        struct SeedInsert {
-            rendition_id: String,
-            basis_revision: i64,
-            pages_json: String,
-            text_all: String,
-            scripts_json: String,
-            frag_hash: String,
-            page_count: i64,
-            lang: String,
-        }
-        let mut seed_inserts: Vec<SeedInsert> = Vec::new();
-        for seed in &plan.seeds {
-            let src = self.get_version(&seed.source_version_id)?;
-            let mut singles = self.version_page_packages(&src)?;
-            let mut new_pages = src.pages.clone();
-            for (i, info) in new_pages.iter_mut().enumerate() {
-                if let Some(pp) = active_map.get(info.id.as_str()) {
-                    singles[i] = Package::load(&self.file_get(&pp.new_hash)?)?;
-                    info.id = pp.resolved_id.clone();
-                    info.fp = pp.new_fp.clone();
-                }
-            }
-            let frag = crate::pptx::reassemble(&singles)?;
-            let frag_hash = self.file_put(&frag.to_bytes()?)?;
-            let text_all: String = self
-                .conn
-                .query_row(
-                    "SELECT text_all FROM versions WHERE id=?1",
-                    params![src.id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            // Birth language stamp (per-version language
-            // model, user ruling 2026-12-03): the seeded
-            // draft follows the language of the source
-            // version it was seeded from — decision point
-            // 4, the same read as seed_working_draft's
-            // src.lang (src above is that source version's
-            // VersionRec). Fallback chain: an empty source
-            // lang falls back to the rendition's birth
-            // language (read directly here; the
-            // store_units helper is module-private); if
-            // that is empty too the stamp stays empty and
-            // the Store::open backfill heals it — never a
-            // wrong language.
-            let birth_lang = if src.lang.is_empty() {
-                self.get_rendition(&seed.rendition_id)
-                    .map(|r| r.lang)
-                    .unwrap_or_default()
-            } else {
-                src.lang.clone()
-            };
-            seed_inserts.push(SeedInsert {
-                rendition_id: seed.rendition_id.clone(),
-                basis_revision: src.basis_revision,
-                pages_json: serde_json::to_string(&new_pages).unwrap_or_default(),
-                text_all,
-                scripts_json: serde_json::to_string(&src.scripts).unwrap_or_default(),
-                frag_hash,
-                page_count: new_pages.len() as i64,
-                lang: birth_lang,
-            });
-        }
-
-        // Alias targets of fully migrating pages, resolved
-        // through any same-operation retirement so aliases
-        // never chain (the merge invariant).
-        let retire_target: HashMap<String, String> = active
-            .iter()
-            .filter(|p| p.hits.iter().all(|h| h.mutable()))
-            .map(|p| (p.page_id.clone(), p.resolved_id.clone()))
-            .collect();
-        let final_target = |id: &str| -> String {
-            let mut cur = id.to_string();
-            let mut guard = 0;
-            while let Some(next) = retire_target.get(&cur) {
-                if *next == cur {
-                    break;
-                }
-                cur = next.clone();
-                guard += 1;
-                if guard > 16 {
-                    break;
-                }
-            }
-            cur
-        };
-
         // ---- the one transaction ----
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         for p in &active {
-            if p.insert_entity {
-                tx.execute(
-                    "INSERT OR IGNORE INTO pages(id, fp, hash, title, desc, text_fp, loose_fp, created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![
-                        p.new_id,
-                        p.new_fp,
-                        p.new_hash,
-                        p.title,
-                        p.desc,
-                        p.new_text_fp,
-                        p.new_loose_fp,
-                        p.created_ms
-                    ],
-                )
-                .map_err(db_err)?;
-            }
-        }
-        for rw in &rewrites {
-            match &rw.pages_json {
-                Some(pj) => {
-                    tx.execute(
-                        "UPDATE versions SET pages_json=?2, fragment_hash=?3 WHERE id=?1",
-                        params![rw.version_id, pj, rw.frag_hash],
-                    )
-                    .map_err(db_err)?;
-                }
-                None => {
-                    tx.execute(
-                        "UPDATE versions SET fragment_hash=?2 WHERE id=?1",
-                        params![rw.version_id, rw.frag_hash],
-                    )
-                    .map_err(db_err)?;
-                }
-            }
-            outcome.draft_versions_rewritten += 1;
-        }
-        for (vid, old, new) in &binding_updates {
-            if old == new {
-                continue;
-            }
-            tx.execute(
-                "UPDATE page_bindings SET from_page_id=?3 WHERE from_page_id=?2 AND from_version_id=?1",
-                params![vid, old, new],
+            crate::module_model::update_page(
+                &tx,
+                &p.page_id,
+                &p.new_hash,
+                &p.title,
+                &p.description,
             )
             .map_err(db_err)?;
-            tx.execute(
-                "UPDATE page_bindings SET to_page_id=?3 WHERE to_page_id=?2 AND to_version_id=?1",
-                params![vid, old, new],
+            crate::module_model::set_page_content_full(
+                &tx,
+                &p.page_id,
+                &p.new_hash,
+                &p.new_fingerprint,
+                &p.new_text_fp,
+                &p.new_loose_fp,
             )
             .map_err(db_err)?;
-        }
-        for s in &seed_inserts {
-            tx.execute(
-                "INSERT INTO versions(id, rendition_id, semver, major, minor, patch, basis_revision, author, note, created_ms, fragment_hash, page_count, pages_json, text_all, status, scripts_json, lang) VALUES(?1,?2,'',-1,-1,-1,?3,?4,'',?5,?6,?7,?8,?9,'working',?10,?11)",
-                params![
-                    new_id("ver"),
-                    s.rendition_id,
-                    s.basis_revision,
-                    author,
-                    now_ms(),
-                    s.frag_hash,
-                    s.page_count,
-                    s.pages_json,
-                    s.text_all,
-                    s.scripts_json,
-                    s.lang
-                ],
-            )
-            .map_err(db_err)?;
-            outcome.drafts_seeded += 1;
-        }
-        for p in &active {
-            if !p.hits.iter().all(|h| h.mutable()) {
-                continue;
-            }
-            let target = final_target(&p.resolved_id);
-            let origin = p
-                .hits
-                .first()
-                .map(|h| h.unit_name.clone())
-                .unwrap_or_default();
-            tx.execute(
-                "INSERT INTO page_variants(id, page_id, fp, hash, title, desc, origin, created_ms, text_fp, loose_fp, orig_created_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    new_id("pgv"),
-                    target,
-                    p.fp,
-                    p.frag_hash,
-                    p.title,
-                    p.desc,
-                    origin,
-                    now_ms(),
-                    p.text_fp,
-                    p.loose_fp,
-                    p.created_ms
-                ],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "UPDATE page_variants SET page_id=?2 WHERE page_id=?1",
-                params![p.page_id, target],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "UPDATE page_aliases SET winner_id=?2 WHERE winner_id=?1",
-                params![p.page_id, target],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "INSERT INTO page_aliases(loser_id, winner_id, author, created_ms, note) VALUES(?1,?2,?3,?4,?5)",
-                params![p.page_id, target, author, now_ms(), "媒体压缩：原件迁移"],
-            )
-            .map_err(db_err)?;
-            tx.execute("DELETE FROM pages WHERE id=?1", params![p.page_id])
-                .map_err(db_err)?;
-            tx.execute(
-                "UPDATE page_bindings SET from_page_id=?2 WHERE from_page_id=?1",
-                params![p.page_id, target],
-            )
-            .map_err(db_err)?;
-            tx.execute(
-                "UPDATE page_bindings SET to_page_id=?2 WHERE to_page_id=?1",
-                params![p.page_id, target],
-            )
-            .map_err(db_err)?;
-            outcome.entities_retired += 1;
         }
         tx.execute(
             "INSERT OR REPLACE INTO media_inplace_log(orig_hash, new_hash, tier, quality, orig_bytes, new_bytes, created_ms, author) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",

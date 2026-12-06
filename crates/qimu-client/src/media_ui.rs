@@ -2,13 +2,14 @@
 //! 16:03 定形态、16:11 定语义）：设置「高级功能与备份」加
 //! 「媒体压缩」行 + 打开按钮跳入本页。左固定栏 = 状态/格式
 //! 过滤与合计；右侧 body_frame 标准框 = 档位 segctl + 全库
-//! 图片表（扫描片段派生清单，按内容哈希去重）。
+//! 图片表（扫描 canonical 页面内容包派生清单，按内容哈希
+//! 去重；旧 pages/versions 扫描源已随旧模型退役，VG #22）。
 //!
 //! 压缩双语义并存（用户 2026-12-02 16:11 裁定）：默认压衍生
 //! ——生成压缩衍生并登记，原件、页面指纹与已发布版本零改
 //! 动，删登记即回退；同时保留直接压原件——执行前先查受影
-//! 响范围，确认框逐字明示受影响页/稿数与「原图将被替换、
-//! 不可恢复」，用户确认后才走核心的原件压缩通路。
+//! 响范围，确认框逐字明示受影响页/版本数与「原图将被替
+//! 换、不可恢复」，用户确认后才走核心的原件压缩通路。
 //!
 //! 本页不直算指纹、不碰片段字节：数据面全部经下方「核心
 //! 对接面」一节的适配函数走 qimu-core 的 Store 方法。对接
@@ -46,9 +47,8 @@ pub(super) struct MediaRowUi {
     pub(super) bytes: i64,
     pub(super) width: i64,
     pub(super) height: i64,
-    /// 引用数：核心 ref_fragments —— 片段闭包含此图的片
-    /// 段数。页实体库里即引用页数；存量未实体化整稿片段
-    /// 按一份计（含经版式/母版间接引用，口径在表头下注
+    /// 引用数：核心 ref_fragments —— 内容含此图的页面
+    /// 实体数（含经版式/母版间接引用，口径在表头下注
     /// 明）。
     pub(super) ref_pages: i64,
     pub(super) max_disp_w_emu: i64,
@@ -230,11 +230,14 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 //   Store::media_original_impact(&self, hash, tier)
 //       -> SResult<MediaOriginalImpact>
 //       压原件受影响范围（计划级计数，页数为上限）：
-//       page_count / draft_versions / published_versions /
-//       seeded_drafts / full_migration /
-//       blocked_renditions: Vec<String> / pages 逐页明细。
-//       核心无「模块数」「索引引用数」字段：确认框文案
-//       已按核心可给的量降级（见 REPORT 文案新旧对照）。
+//       page_count（内容含此图的页面实体数）/
+//       draft_versions / published_versions（引用这些实体
+//       的草稿 / 正式模块版本数）/ pages 逐页明细。页面是
+//       全局共享实体：正式版本同样呈现压缩后的内容，确
+//       认框据此明示，不再有旧模型的「已发布永不改写」
+//       与新建工作草稿语义。seeded_drafts /
+//       blocked_renditions 为核心的旧模型遗留字段，
+//       canonical 线恒 0 / 空，本页不读。
 //   Store::compress_media_original(&self, hash, tier, author)
 //       -> SResult<MediaOriginalOutcome>
 //       压原件全链（片段重写→指纹/实体迁移→inplace 登记），
@@ -244,16 +247,13 @@ pub(super) fn media_short_hash(hash: &str) -> String {
 
 pub(super) struct MediaImpactUi {
     pub(super) pages: i64,
-    /// 受影响版本总数（草稿/工作版本 + 已发布版本，核心
-    /// 两侧均为去重后的版本行数）。
+    /// 受影响版本总数（草稿 + 正式，核心两侧均为去重后
+    /// 的版本行数）。
     pub(super) versions: i64,
-    /// 其中已发布版本数（永不改写，仅告知）。
+    /// 其中正式版本数。页面是全局共享实体，正式版本与
+    /// 草稿一样会呈现压缩后的内容——此数仅供确认框明示
+    /// 影响面，不是豁免数。
     pub(super) published_versions: i64,
-    /// 将新建的未定号工作草稿数（承载压缩页）。
-    pub(super) seeded_drafts: i64,
-    /// 无法落工作态的 rendition 说明（逐条含原因）；这些
-    /// 引用页会跳过本次原件压缩，确认框单独注明。
-    pub(super) blocked: Vec<String>,
 }
 
 pub(super) struct MediaOutcomeUi {
@@ -369,8 +369,6 @@ fn core_media_original_impact(
         pages: v.page_count,
         versions: v.draft_versions + v.published_versions,
         published_versions: v.published_versions,
-        seeded_drafts: v.seeded_drafts,
-        blocked: v.blocked_renditions,
     })
 }
 
@@ -1739,7 +1737,7 @@ impl App {
                 if super::modal_kit::choice_row(
                     ui,
                     tr("压原件"),
-                    tr("直接替换库内原图，库体积随之变小；原图不可恢复，受影响页面的指纹与标识会更新。下一步先核查受影响范围。"),
+                    tr("直接替换库内原图，库体积随之变小；原图不可恢复，受影响页面的指纹会更新（页面标识不变）。下一步先核查受影响范围。"),
                     dlg.original,
                 ) {
                     dlg.original = true;
@@ -1823,19 +1821,11 @@ impl App {
                         );
                     });
                 } else {
-                    let (mut pages, mut versions, mut published, mut seeded) =
-                        (0i64, 0i64, 0i64, 0i64);
-                    let mut blocked: Vec<String> = Vec::new();
+                    let (mut pages, mut versions, mut published) = (0i64, 0i64, 0i64);
                     for (_, v) in &dlg.items {
                         pages += v.pages;
                         versions += v.versions;
                         published += v.published_versions;
-                        seeded += v.seeded_drafts;
-                        for b in &v.blocked {
-                            if !blocked.contains(b) {
-                                blocked.push(b.clone());
-                            }
-                        }
                     }
                     ui.label(
                         egui::RichText::new(craft_i18n::fmt(
@@ -1849,37 +1839,21 @@ impl App {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(craft_i18n::fmt(
-                            tr("受影响范围：{pages} 个页面 · {versions} 个版本（其中已发布 {published} 个，永不改写） · 将新建 {seeded} 个工作草稿承载压缩页。"),
+                            tr("受影响范围：{pages} 个页面 · {versions} 个版本引用这些页面（其中正式版本 {published} 个）。页面是全局共享实体，压缩后所有引用版本——正式版本在内——都会呈现压缩后的图片。"),
                             &[
                                 ("pages", pages.to_string().as_str()),
                                 ("versions", versions.to_string().as_str()),
                                 ("published", published.to_string().as_str()),
-                                ("seeded", seeded.to_string().as_str()),
                             ],
                         ))
                         .size(12.5)
                         .line_height(Some(12.5 * 1.45))
                         .color(palette_color(TEXT_MAIN)),
                     );
-                    if !blocked.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(craft_i18n::fmt(
-                                tr("另有 {n} 处无法建立工作草稿，其引用页将跳过本次原件压缩：{reasons}"),
-                                &[
-                                    ("n", blocked.len().to_string().as_str()),
-                                    ("reasons", blocked.join("；").as_str()),
-                                ],
-                            ))
-                            .size(12.0)
-                            .line_height(Some(12.0 * 1.45))
-                            .color(palette_color(TEXT_WEAK)),
-                        );
-                    }
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(tr(
-                            "原图将被替换、不可恢复：压缩后的图片成为新的原件，引用它的页面指纹与标识随之更新；此操作不能撤销。",
+                            "原图将被替换、不可恢复：压缩后的图片成为新的原件，引用它的页面指纹随之更新；此操作不能撤销。",
                         ))
                         .size(12.5)
                         .line_height(Some(12.5 * 1.45))
