@@ -2683,19 +2683,6 @@ impl Store {
         self.set_object_name("index", id, name, lang)
     }
 
-    /// Set (or clear, with an empty string) the index's note
-    /// （备注）, edited in place in the detail page's backbar.
-    pub fn set_index_note(&self, id: &str, note: &str) -> SResult<()> {
-        let n = self
-            .conn
-            .execute("UPDATE indexes_tbl SET note=?2 WHERE id=?1", params![id, note])
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("索引不存在".into());
-        }
-        Ok(())
-    }
-
     /// Create an index. `folder_id` None means the index's home is
     /// 未分类 — the system collection of folder-less indexes
     /// (indexes_tbl.folder_id IS NULL), and it is the default home
@@ -2847,52 +2834,6 @@ impl Store {
         if inserted == 0 {
             return Err("来源分支不存在".into());
         }
-        Ok(())
-    }
-
-    /// `create_branch` with an explicit fork point (the
-    /// lineage face's 「从此派生」 on a version node): the new
-    /// branch's head is the given commit instead of the
-    /// source branch's current head, and the recorded fork
-    /// point is that commit, so the relationship graph groups
-    /// the branch under the version it forked from. The
-    /// commit must belong to the source branch. Without a
-    /// commit this is exactly `create_branch`. The stored
-    /// seq_fp is recomputed for the new head (refresh absorbs
-    /// its own failures, as after a commit).
-    pub fn create_branch_at(
-        &self,
-        index_id: &str,
-        name: &str,
-        from_branch: &str,
-        from_commit: Option<&str>,
-        author: &str,
-    ) -> SResult<()> {
-        let Some(commit) = from_commit else {
-            return self.create_branch(index_id, name, from_branch, author);
-        };
-        let belongs = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM index_commits WHERE id=?1 AND index_id=?2 AND branch=?3",
-                params![commit, index_id, from_branch],
-                |r| r.get::<_, i64>(0),
-            )
-            .map_err(db_err)?
-            > 0;
-        if !belongs {
-            return Err("分叉提交不存在或不属于来源分支".into());
-        }
-        let inserted = self.conn.execute(
-            "INSERT INTO index_branches(index_id, name, head_commit, source_index_id, source_branch, fork_commit_id, seq_fp, seq_page_count, created_ms, created_by)
-             SELECT index_id, ?2, ?4, index_id, name, ?4, '', 0, ?5, ?6
-             FROM index_branches WHERE index_id=?1 AND name=?3",
-            params![index_id, name, from_branch, commit, now_ms(), author],
-        ).map_err(db_err)?;
-        if inserted == 0 {
-            return Err("来源分支不存在".into());
-        }
-        let _ = self.refresh_branch_seq(index_id, name);
         Ok(())
     }
 

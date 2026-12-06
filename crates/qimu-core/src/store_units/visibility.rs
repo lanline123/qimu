@@ -168,31 +168,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn list_unit_publications(&self, unit_id: &str) -> SResult<Vec<UnitPublicationRec>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, unit_id, version_id, page_id, scope, owner_id, decided_by, decided_ms, state FROM unit_publications WHERE unit_id=?1 ORDER BY decided_ms, id")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![unit_id], |r| {
-                Ok(UnitPublicationRec {
-                    id: r.get(0)?,
-                    unit_id: r.get(1)?,
-                    version_id: r.get(2)?,
-                    page_id: r.get(3)?,
-                    scope: r.get(4)?,
-                    owner_id: r.get(5)?,
-                    decided_by: r.get(6)?,
-                    decided_ms: r.get(7)?,
-                    state: r.get(8)?,
-                })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
-
     fn live_unit_publications(&self) -> SResult<Vec<UnitPublicationRec>> {
         let mut stmt = self
             .conn

@@ -191,11 +191,6 @@ impl Store {
         }
     }
 
-    /// One sweep pass at the current time.
-    pub fn sweep_orphan_files(&self) -> SResult<FileGcReport> {
-        self.sweep_orphan_files_at(now_ms())
-    }
-
     /// One sweep pass at an explicit clock (the open-time
     /// trigger uses the real clock; tests drive this).
     /// Deletes only candidates that have been

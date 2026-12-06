@@ -279,54 +279,6 @@ impl Store {
         Ok(rows)
     }
 
-    /// Every binding row that CONCERNS one unit: the rows it
-    /// owns (list_page_bindings) plus the rows owned by other
-    /// units that name one of this unit's versions at either
-    /// end. A cross-unit binding is filed under its SOURCE
-    /// unit, so the target unit's own list never shows it and
-    /// the target's faces read as if the link did not exist.
-    /// This is the read the label surfaces consume — the
-    /// target unit's page cards, version cards and the
-    /// bound-language digest all read both directions of a
-    /// link. READ EXPANSION ONLY: writes stay scoped to the
-    /// owning unit (delete_page_binding / set_page_binding_lang
-    /// match the owner in their WHERE, the add paths file new
-    /// rows under the acting unit), so a foreign row surfaced
-    /// here can be displayed but never mutated through this
-    /// unit. Internal write-side consumers keep reading
-    /// list_page_bindings (owned rows) exactly as before.
-    pub fn list_related_page_bindings(
-        &self,
-        unit_id: &str,
-    ) -> SResult<Vec<PageBindingRec>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, unit_id, from_version_id, from_slot, to_version_id, to_slot, kind, author, created_ms, from_page_id, to_page_id, lang, sort FROM page_bindings WHERE unit_id=?1 OR from_version_id IN (SELECT v.id FROM versions v JOIN renditions r ON r.id=v.rendition_id WHERE r.unit_id=?1) OR to_version_id IN (SELECT v.id FROM versions v JOIN renditions r ON r.id=v.rendition_id WHERE r.unit_id=?1) ORDER BY created_ms")
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![unit_id], |r| {
-                Ok(PageBindingRec {
-                    id: r.get(0)?,
-                    unit_id: r.get(1)?,
-                    from_version_id: r.get(2)?,
-                    from_slot: r.get(3)?,
-                    to_version_id: r.get(4)?,
-                    to_slot: r.get(5)?,
-                    kind: r.get(6)?,
-                    author: r.get(7)?,
-                    created_ms: r.get(8)?,
-                    from_page_id: r.get(9)?,
-                    to_page_id: r.get(10)?,
-                    lang: r.get(11)?,
-                    sort: r.get(12)?,
-                })
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
-
     /// The bound-language digest of one unit (version-set
     /// model, user ruling 2026-12-05 15:56): for every
     /// NUMBERED version of the unit, the languages of the
@@ -501,65 +453,6 @@ impl Store {
         })
     }
 
-    /// The 「简单绑定」 combo (user ruling 2026-12-05
-    /// 16:19): merge + formalize + set-join chained as
-    /// ONE explicit action on #30 — no new mechanism:
-    /// `merge_unit_into_target` moves the source's
-    /// single version into the target as a draft (the
-    /// source dissolves, entries follow the row by
-    /// identity), `publish_draft` with the set anchor
-    /// as its match partner formalizes that same row
-    /// straight onto the set's number, which IS the
-    /// set-join under the version-set model. The whole
-    /// chain runs under one transaction guard (both
-    /// steps join an open transaction by their own
-    /// guards), so any failure — an unlandable entry
-    /// refusing the merge by its standing invariant, a
-    /// numbering conflict at the formalize — rolls the
-    /// whole combo back. Eligibility is re-checked
-    /// inside the call: a stale offer never runs.
-    pub fn merge_simple_bind(
-        &self,
-        target_id: &str,
-        source_id: &str,
-        author: &str,
-    ) -> SResult<(
-        crate::store::SimpleBindInfo,
-        Vec<VersionRec>,
-        Vec<RenditionRec>,
-        crate::store::MergeRebinds,
-        VersionRec,
-    )> {
-        let info = self
-            .simple_bind_check(target_id, source_id)
-            .ok_or_else(|| "不满足简单绑定条件".to_string())?;
-        let tx = if self.conn.is_autocommit() {
-            Some(self.conn.unchecked_transaction().map_err(db_err)?)
-        } else {
-            None
-        };
-        let outcome = (|| {
-            let (moved, rends, rebinds) =
-                self.merge_unit_into_target(target_id, source_id, author)?;
-            let published = self.publish_draft(
-                &info.source_version_id,
-                None,
-                author,
-                None,
-                Some(&info.anchor_version_id),
-            )?;
-            Ok((info.clone(), moved, rends, rebinds, published))
-        })();
-        match (outcome, tx) {
-            (Ok(v), Some(tx)) => {
-                tx.commit().map_err(db_err)?;
-                Ok(v)
-            }
-            (Ok(v), None) => Ok(v),
-            (Err(e), _) => Err(e),
-        }
-    }
-
     pub fn set_page_binding_lang(
         &self,
         unit_id: &str,
@@ -596,51 +489,6 @@ impl Store {
             .into_iter()
             .find(|b| b.id == binding_id)
             .ok_or_else(|| "页绑定不存在".to_string())
-    }
-
-    /// The binding's effective language group in #105 (user
-    /// ruling 2026-12-02): the row's own attribution
-    /// (`lang`) when set — grouping reads the
-    /// attribution, never the page's mark — and the bound
-    /// page's own language (its version's rendition lang)
-    /// while the attribution is unset (rows written before
-    /// the field existed, or by a path that left it empty).
-    /// Empty only when neither resolves.
-    pub fn binding_group_lang(&self, b: &PageBindingRec) -> String {
-        if !b.lang.is_empty() {
-            return b.lang.clone();
-        }
-        self.get_version(&b.to_version_id)
-            .and_then(|v| self.get_rendition(&v.rendition_id))
-            .map(|r| r.lang)
-            .unwrap_or_default()
-    }
-
-    /// Rewrite a binding row's #105 maintenance fields in
-    /// place — the re-bind / re-order write (user ruling
-    /// 2026-12-02): `lang` moves the row to another
-    /// language group （换绑）, `sort` re-orders it inside
-    /// its group. The row's identity and its page pairing
-    /// never change, and no page's own language mark is
-    /// touched — attribution is a property of the binding
-    /// alone. A None field is left as it stands.
-    pub fn update_page_binding_meta(
-        &self,
-        unit_id: &str,
-        binding_id: &str,
-        lang: Option<&str>,
-        sort: Option<i64>,
-    ) -> SResult<PageBindingRec> {
-        let cur = self.get_page_binding(unit_id, binding_id)?;
-        let lang = lang.unwrap_or(&cur.lang);
-        let sort = sort.unwrap_or(cur.sort);
-        self.conn
-            .execute(
-                "UPDATE page_bindings SET lang=?1, sort=?2 WHERE id=?3 AND unit_id=?4",
-                params![lang, sort, binding_id, unit_id],
-            )
-            .map_err(db_err)?;
-        self.get_page_binding(unit_id, binding_id)
     }
 
     fn block_versions(&self, unit_id: &str) -> Vec<(VersionRec, String)> {

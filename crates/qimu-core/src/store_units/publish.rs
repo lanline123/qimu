@@ -494,32 +494,6 @@ impl Store {
         Ok(versions)
     }
 
-    /// Write a full display order for the rendition's line
-    /// (history-card drag). The id set must be exactly the
-    /// line's current numbered versions — a stale order from
-    /// an out-of-date page is refused, never half-applied.
-    pub fn set_version_line_order(
-        &self,
-        rendition_id: &str,
-        version_ids: &[String],
-    ) -> SResult<()> {
-        let current = self.version_line_order(rendition_id)?;
-        if version_ids.len() != current.len()
-            || !current.iter().all(|v| version_ids.contains(&v.id))
-        {
-            return Err("版本线顺序与当前版本不一致，请刷新后重试".into());
-        }
-        for (pos, vid) in version_ids.iter().enumerate() {
-            self.conn
-                .execute(
-                    "UPDATE versions SET line_pos=?2 WHERE id=?1 AND rendition_id=?3",
-                    params![vid, pos as i64, rendition_id],
-                )
-                .map_err(db_err)?;
-        }
-        Ok(())
-    }
-
     /// Reorder versions and reassign the existing semver pool
     /// in descending display order. IDs and content stay put;
     /// every changed number is recorded in the renumber ledger.

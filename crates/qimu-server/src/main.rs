@@ -1016,7 +1016,6 @@ async fn main() {
             "/v1/versions/:id/scripts",
             axum::routing::put(put_version_scripts),
         )
-        .route("/v1/search", get(search))
         .route("/v1/indexes", get(list_indexes))
         .route("/v1/indexes/:id/rename", post(rename_index))
         .route("/v1/indexes/:id", get(get_index))

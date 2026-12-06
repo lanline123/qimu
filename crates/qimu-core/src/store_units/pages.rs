@@ -171,31 +171,6 @@ impl Store {
 
     // ---------- version tags (collaborative tagging, spec §3.6) ----------
 
-    pub fn add_version_tag(
-        &self,
-        version_id: &str,
-        dim: &str,
-        value: &str,
-        strength: &str,
-        author: &str,
-    ) -> SResult<VerTagRec> {
-        let id = new_id("vtg");
-        self.conn
-            .execute(
-                "INSERT INTO version_tags(id, version_id, dim, value, strength, author) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![id, version_id, dim, value, strength, author],
-            )
-            .map_err(db_err)?;
-        Ok(VerTagRec {
-            id,
-            version_id: version_id.into(),
-            dim: dim.into(),
-            value: value.into(),
-            strength: strength.into(),
-            author: author.into(),
-        })
-    }
-
     pub fn list_version_tags(&self, version_id: &str) -> SResult<Vec<VerTagRec>> {
         let mut stmt = self
             .conn

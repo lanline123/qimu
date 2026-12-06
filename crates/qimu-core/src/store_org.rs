@@ -339,16 +339,6 @@ impl Store {
         Ok(Some(s))
     }
 
-    pub fn user_by_token(&self, token: &str) -> SResult<UserRec> {
-        let s = self
-            .session_by_token(token)?
-            .ok_or_else(|| "未登录".to_string())?;
-        // A guest session is not a user session: its NULL user_id
-        // must not open any named-identity door.
-        let uid = s.user_id.ok_or_else(|| "未登录".to_string())?;
-        self.user_by_id(&uid)
-    }
-
     /// Issue an anonymous guest session (org-model G1): the client
     /// presents only the server address it connects to; the server
     /// hands back an opaque token whose row remembers the issuing
@@ -370,18 +360,6 @@ impl Store {
             )
             .map_err(db_err)?;
         Ok(token)
-    }
-
-    /// Revoke every guest session issued to one IP (the abuse
-    /// response the guest surface is governed by; named sessions
-    /// are revoked per user — see set_user_disabled).
-    pub fn delete_guest_sessions_for_ip(&self, ip: &str) -> SResult<usize> {
-        self.conn
-            .execute(
-                "DELETE FROM sessions WHERE kind='guest' AND client_ip=?1",
-                params![ip],
-            )
-            .map_err(db_err)
     }
 
     /// The seeded owner of a standalone installation: the first

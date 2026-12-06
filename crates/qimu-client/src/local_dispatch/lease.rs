@@ -114,8 +114,7 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
     let seg: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
     matches!(
         (method, seg.as_slice()),
-        ("POST", ["v1", "import", "open"])
-            | ("POST", ["v1", "modules"])
+        ("POST", ["v1", "modules"])
             | ("PUT", ["v1", "modules", _])
             | ("POST", ["v1", "modules", _, "versions"])
             | ("POST", ["v1", "modules", _, "import-pptx"])

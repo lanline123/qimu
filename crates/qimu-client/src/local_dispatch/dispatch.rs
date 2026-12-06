@@ -4,7 +4,7 @@ use super::deck::{
     payload_with_names, query_param, resolved_entries, trash_cover,
     trash_origin, unit_detail_extras,
 };
-use super::lease::{edit_lock_gate, edit_lock_row_live};
+use super::lease::edit_lock_gate;
 use super::payload::{b64_field, bool_field, opt_str_field, str_field, NOT_FOUND};
 
 /// The nine heavy dispatch arms of the phase-1 measurement plan
@@ -348,15 +348,6 @@ impl LocalStore {
                         store.undo_page_merge(&str_field(&body, "loser_id").unwrap_or_default())?;
                     Ok(json!({ "page": serde_json::to_value(&rec).unwrap_or(Value::Null) }))
                 }
-                ("GET", ["v1", "pages", "suspected-pairs"]) => {
-                    // Phase-3 suspected near-duplicates
-                    // (design §6): same normalized text,
-                    // same aspect ratio, different content
-                    // fingerprints. Hint only.
-                    let store = self.store.lock().unwrap();
-                    let pairs = store.suspected_duplicate_pairs()?;
-                    Ok(json!({ "pairs": serde_json::to_value(&pairs).unwrap_or(Value::Null) }))
-                }
                 ("GET", ["v1", "pages", id, "variants"]) => {
                     // A page's historical variants (design
                     // §5.5): pages merged into it, each
@@ -531,24 +522,6 @@ impl LocalStore {
                         "version": serde_json::to_value(&ver).unwrap_or(Value::Null)
                     }))
                 }
-                ("GET", ["v1", "edit-locks"]) => {
-                    // Page edit lock visibility (phase 2):
-                    // the lock rows that still stand — the
-                    // #31 version cards' 「编辑中」 badge reads
-                    // them. The gate's liveness rule filters,
-                    // so a crashed holder's badge clears with
-                    // its lock instead of lingering.
-                    let store = self.store.lock().unwrap();
-                    let now = qimu_core::auth::now_ms();
-                    let locks: Vec<Value> = store
-                        .list_edit_locks()
-                        .unwrap_or_default()
-                        .iter()
-                        .filter(|h| edit_lock_row_live(h, now))
-                        .map(|h| serde_json::to_value(h).unwrap_or(Value::Null))
-                        .collect();
-                    Ok(json!({ "locks": locks }))
-                }
                 ("POST", ["v1", "versions", id, "edit-lock"]) => {
                     // Page edit lock claim / heartbeat (phase
                     // 1, design ~/workspace/qimu-pagelock):
@@ -700,11 +673,6 @@ impl LocalStore {
                         &str_field(&body, "name").unwrap_or_default(),
                         str_field(&body, "lang").as_deref(),
                     )?;
-                    Ok(json!({ "ok": true }))
-                }
-                ("POST", ["v1", "folders", id, "note"]) => {
-                    let store = self.store.lock().unwrap();
-                    store.set_folder_note(id, &str_field(&body, "note").unwrap_or_default())?;
                     Ok(json!({ "ok": true }))
                 }
                 ("POST", ["v1", "folders", id, "move"]) => {
@@ -1111,69 +1079,6 @@ impl LocalStore {
                         &self.owner.display_name,
                     )?;
                     Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "trash", "purge-all"]) => {
-                    let store = self.store.lock().unwrap();
-                    let rows = store.trash_list()?;
-                    let mut purged = 0usize;
-                    let mut failed: Vec<Value> = Vec::new();
-                    for row in rows {
-                        match store.trash_purge(&row.id) {
-                            Ok(_) => purged += 1,
-                            Err(e) => failed.push(json!({
-                                "id": row.id,
-                                "kind": row.kind,
-                                "title": row.title,
-                                "error": e,
-                            })),
-                        }
-                    }
-                    // The failures ride along by name and
-                    // reason: the caller (EmptyTrash) reports
-                    // which rows stayed and why instead of
-                    // announcing an empty bin over rows the
-                    // pin guard kept (trash-delete diagnosis
-                    // 2026-12-03).
-                    Ok(json!({ "purged": purged, "failed": failed }))
-                }
-                ("POST", ["v1", "trash", id, "restore"]) => {
-                    let store = self.store.lock().unwrap();
-                    if store.trash_get(id).is_err() {
-                        // Not one of this library's rows — an
-                        // organization row the server owns.
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let rec = store.trash_restore(id)?;
-                    Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "trash", id, "purge"]) => {
-                    let store = self.store.lock().unwrap();
-                    if store.trash_get(id).is_err() {
-                        return Err(UNHANDLED.to_string());
-                    }
-                    let rec = store.trash_purge(id)?;
-                    Ok(serde_json::to_value(&rec).unwrap_or(Value::Null))
-                }
-                // ---- search ----
-                ("GET", ["v1", "search"]) => {
-                    let query = query_param(q, "q").unwrap_or_default();
-                    let store = self.store.lock().unwrap();
-                    let hits = store.search(&query, None)?;
-                    let out: Vec<Value> = hits
-                        .iter()
-                        .map(|(u, v)| {
-                            json!({
-                                "unit": payload_with_names(
-                                    &store,
-                                    "unit",
-                                    &u.id,
-                                    json!(u),
-                                ),
-                                "version": v,
-                            })
-                        })
-                        .collect();
-                    Ok(json!({ "hits": out }))
                 }
                 // ---- indexes ----
                 ("GET", ["v1", "indexes", id]) => {
@@ -1596,12 +1501,6 @@ impl LocalStore {
                     let items = store.list_local_messages(&user)?;
                     Ok(json!({ "items": serde_json::to_value(&items).unwrap_or_default() }))
                 }
-                ("GET", ["v1", "local-messages", "unread"]) => {
-                    let user = query_param(q, "user").unwrap_or_default();
-                    let store = self.store.lock().unwrap();
-                    let count = store.count_local_unread(&user)?;
-                    Ok(json!({ "count": count }))
-                }
                 // One of this machine's own operation-feedback
                 // messages, recorded by the toast path. The
                 // optional `kind` / `ref_kind` / `ref_id` fields
@@ -1896,18 +1795,6 @@ impl LocalStore {
                         "personal",
                     )?;
                     Ok(serde_json::to_value(&f).unwrap_or(Value::Null))
-                }
-                ("POST", ["v1", "product-folders", id, "delete"]) => {
-                    let store = self.store.lock().unwrap();
-                    let f = match store.get_product_folder(id) {
-                        Ok(f) => f,
-                        Err(_) => return Err(UNHANDLED.to_string()),
-                    };
-                    if f.owner_id != self.owner.id {
-                        return Err(NOT_FOUND.to_string());
-                    }
-                    store.delete_product_folder(id)?;
-                    Ok(json!({ "ok": true }))
                 }
                 _ => Err(NOROUTE.to_string()),
             }

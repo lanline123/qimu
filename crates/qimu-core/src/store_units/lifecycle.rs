@@ -284,40 +284,6 @@ impl Store {
         Ok(cand)
     }
 
-    /// The numbers held by the OTHER renditions of the
-    /// module that owns `rendition_id` — the numbers a
-    /// numbering cascade inside this rendition must never
-    /// land on now that numbers are module-unique. The
-    /// rendition's own rows are excluded: a cascade moves
-    /// those itself and parks them on temporary numbers
-    /// while it works.
-    pub(crate) fn unit_foreign_numbers(
-        &self,
-        rendition_id: &str,
-    ) -> SResult<HashSet<SemVer>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT v.major, v.minor, v.patch FROM versions v JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = (SELECT unit_id FROM renditions WHERE id = ?1) AND v.rendition_id <> ?1 AND v.major >= 0",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![rendition_id], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                ))
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows
-            .into_iter()
-            .map(|(a, b, c)| SemVer::new(a as u64, b as u64, c as u64))
-            .collect())
-    }
-
     pub fn list_versions(&self, rendition_id: &str) -> SResult<Vec<VersionRec>> {
         let mut stmt = self
             .conn
@@ -362,30 +328,6 @@ impl Store {
             // version is closed business like a recalled one.
             v.status != "recalled" && v.status != "working" && v.status != "rejected"
         }))
-    }
-
-    pub fn set_version_status(&self, id: &str, status: &str) -> SResult<()> {
-        // A first transition into 'normal' is a publish: stamp
-        // published_ms with it (the as-of snapshot resolution
-        // keys on the stamp). First stamp wins — a later
-        // recall/restore cycle must not move the moment the
-        // version first became published content. Every other
-        // transition leaves the stamp untouched.
-        // (The pre-transition status used to be read here
-        // for the provisional settle; the mechanism retired
-        // with the 2026-12-05 merge model — entries pin the
-        // draft itself, so a formalization moves nothing.)
-        let n = self
-            .conn
-            .execute(
-                "UPDATE versions SET status=?2, published_ms=CASE WHEN ?2='normal' AND published_ms=0 THEN ?3 ELSE published_ms END WHERE id=?1",
-                params![id, status, now_ms()],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("版本不存在".into());
-        }
-        Ok(())
     }
 
     pub fn delete_version(&self, id: &str) -> SResult<()> {
@@ -483,25 +425,4 @@ impl Store {
         Ok(())
     }
 
-    pub fn renumber_version(&self, id: &str, semver: SemVer) -> SResult<()> {
-        let cur = self.get_version(id)?;
-        self.check_semver_free(&cur.rendition_id, semver, Some(id))?;
-        let n = self
-            .conn
-            .execute(
-                "UPDATE versions SET semver=?2, major=?3, minor=?4, patch=?5 WHERE id=?1",
-                params![
-                    id,
-                    semver.to_string(),
-                    semver_part(semver.major),
-                    semver_part(semver.minor),
-                    semver_part(semver.patch)
-                ],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("版本不存在".into());
-        }
-        Ok(())
-    }
 }

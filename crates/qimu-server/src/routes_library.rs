@@ -1310,56 +1310,6 @@ pub(crate) async fn put_version_scripts(
     Ok(Json(json!({ "ok": true })))
 }
 
-#[derive(Deserialize)]
-pub(crate) struct SearchQuery {
-    q: String,
-}
-
-pub(crate) async fn search(
-    State(st): State<St>,
-    headers: HeaderMap,
-    Query(qp): Query<SearchQuery>,
-) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let hits = if user.role == "super" {
-        store.search(&qp.q, None).map_err(bad)?
-    } else {
-        // Search is its own read funnel (DESIGN §1.3): retain
-        // by work-face grant (group ∪ share) ∪ the derived
-        // version set, so a derived-visible version is
-        // findable and nothing beyond either grant leaks.
-        let groups = store.visible_groups(&user).map_err(bad)?;
-        let vis = store.derived_module_vis(&user).map_err(bad)?;
-        let mut all = store.search(&qp.q, None).map_err(bad)?;
-        all.retain(|(unit, v)| {
-            groups
-                .as_ref()
-                .map(|g| g.contains(&unit.group_id))
-                .unwrap_or(true)
-                || store
-                    .share_reaches_user(&user, "unit", &unit.id)
-                    .unwrap_or(false)
-                || vis
-                    .versions
-                    .get(&unit.id)
-                    .map(|s| s.contains(&v.id))
-                    .unwrap_or(false)
-        });
-        all
-    };
-    let out: Vec<Value> = hits
-        .iter()
-        .map(|(u, v)| {
-            json!({
-                "unit": payload_with_names(&store, "unit", &u.id, json!(u)),
-                "version": v,
-            })
-        })
-        .collect();
-    Ok(Json(json!({ "hits": out })))
-}
-
 
 #[cfg(test)]
 mod derived_prune_tests {

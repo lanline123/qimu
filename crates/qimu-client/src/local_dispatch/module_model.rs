@@ -25,8 +25,8 @@ pub(super) fn dispatch(
                 // as first-class hits (core
                 // `search_module_model`). The legacy
                 // /v1/search arm in the sibling dispatcher
-                // keeps serving the old store for its
-                // remaining readers and is NOT consulted
+                // was retired with the old search chain
+                // (line WZ) and is NOT consulted
                 // here. `language` is the caller's
                 // presentation language: it resolves each
                 // module hit's cover the way the #30 wall
@@ -566,43 +566,9 @@ pub(super) fn dispatch(
                         .map_err(|e| format!("懒拆结果序列化失败：{e}"))?,
                 )
             }
-            ("POST", ["v1", "module-imports", pending_id, "dup-decision"]) => {
-                // The whole-deck duplicate decision for a held
-                // lazy import: proceed releases it to
-                // splitting; abandon deletes the record and
-                // its still-empty placeholders.
-                let proceed = body
-                    .get("proceed")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let mut store = local.store.lock().unwrap();
-                let state = store.resolve_module_lazy_duplicate(pending_id, proceed)?;
-                Ok(serde_json::to_value(state).map_err(|e| format!("懒拆状态序列化失败：{e}"))?)
-            }
-            ("POST", ["v1", "module-imports", pending_id, "fail"]) => {
-                // A split worker whose step errored past its
-                // retry cap marks the import failed here
-                // instead of spinning on it; the record and
-                // everything landed stay for the user.
-                let error = body
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let mut store = local.store.lock().unwrap();
-                let state = store.fail_module_lazy_import(pending_id, error)?;
-                Ok(serde_json::to_value(state).map_err(|e| format!("懒拆状态序列化失败：{e}"))?)
-            }
-            ("POST", ["v1", "module-imports", pending_id, "dismiss"]) => {
-                // Dismiss a lazy import: only its pending
-                // record is deleted — placeholders and landed
-                // pages are the user's content by then.
-                let mut store = local.store.lock().unwrap();
-                store.dismiss_module_lazy_import(pending_id)?;
-                Ok(json!({ "ok": true }))
-            }
             ("DELETE", ["v1", "module-imports", pending_id]) => {
-                // The design §8.1 spelling of the dismissal
-                // above; same handler semantics.
+                // The design §8.1 spelling of the dismissal;
+                // the handler semantics live here.
                 let mut store = local.store.lock().unwrap();
                 store.dismiss_module_lazy_import(pending_id)?;
                 Ok(json!({ "ok": true }))
@@ -1212,30 +1178,6 @@ pub(super) fn dispatch(
                 let store = local.store.lock().unwrap();
                 let pairs = store.suspected_module_page_pairs()?;
                 Ok(json!({ "pairs": serde_json::to_value(pairs).map_err(|e| e.to_string())? }))
-            }
-            ("POST", ["v1", "modules", module_id, "versions", "delete-batch"]) => {
-                let ids = body
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                let mut store = local.store.lock().unwrap();
-                store.delete_module_versions(&ids)?;
-                Ok(json!({ "ok": true, "deleted_count": ids.len() }))
-            }
-            ("POST", ["v1", "modules", module_id, "versions", "purge-batch"]) => {
-                let ids = body
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect::<Vec<_>>();
-                let mut store = local.store.lock().unwrap();
-                store.purge_module_versions(&ids)?;
-                Ok(json!({ "ok": true, "purged_count": ids.len() }))
             }
             ("GET", ["v1", "modules", module_id, "trashed-versions"]) => {
                 let store = local.store.lock().unwrap();
