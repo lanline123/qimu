@@ -150,14 +150,6 @@ pub(super) enum OrgShape {
     /// ANY failure (or refusal) writes the local mapping
     /// instead — the synchronous seat's two branches.
     PlazaFolder { item_id: String, folder_id: String },
-    /// Admin in-place deck rename (relay model, user
-    /// ruling 2026-12-04): the rename flies straight at the
-    /// server row (the local dispatch's rename arm never
-    /// falls through, so this write rides the REST channel
-    /// by construction); success writes the new title into
-    /// every in-memory clone, failure speaks the standing
-    /// rename-failure line.
-    AdminDeckRename { item_id: String, name: String },
     /// Language-list save (manager card): BOTH outcomes
     /// re-read the list — the re-read is the write's own
     /// verification tail (a refused write must show the
@@ -427,22 +419,6 @@ impl App {
                 match outcome {
                     Ok(_) => self.plaza_folder_apply_server(&item_id, &folder_id),
                     Err(_) => self.plaza_folder_apply_local(&item_id, &folder_id),
-                }
-            }
-            OrgShape::AdminDeckRename {
-                ref item_id,
-                ref name,
-            } => {
-                let (item_id, name) = (item_id.clone(), name.clone());
-                match outcome {
-                    Ok(_) => {
-                        self.apply_deck_title(&item_id, &name);
-                        self.msg = "已重命名".into();
-                    }
-                    Err(e) => {
-                        self.msg =
-                            format!("重命名失败：{}", e.into_string());
-                    }
                 }
             }
             OrgShape::ShareCreate { valid_days, group } => match outcome {

@@ -235,6 +235,75 @@ impl Store {
         })
     }
 
+    /// Copy a canonical presentation into a NEW index in the
+    /// same store (line VZ, VG item 11): the source anchor's
+    /// entry sequence — read through the same unified
+    /// resolution chain `read_canon_presentation` serves, so
+    /// the copy presents exactly what the source presents —
+    /// is committed verbatim into a fresh index. The copy is
+    /// references only: it names the same modules, versions
+    /// and page entities (nothing is duplicated), each entry
+    /// keeps its policy (follow-latest stays follow-latest,
+    /// fixed stays fixed on the version it resolves to today)
+    /// and receives a fresh entry ID from the commit itself
+    /// (an incoming ID is honoured only against the new
+    /// index's own parent head, which is empty). Pin-board
+    /// provenance keys in a copied payload are dropped — the
+    /// copy is a working index, not a pin board. The commit's
+    /// standing validation is the gate: an entry whose fixed
+    /// target can no longer be committed (consumed, trashed
+    /// or demoted since the source was written) fails the
+    /// whole copy with that reason, and the just-created
+    /// index is deleted again — a failed copy leaves nothing
+    /// behind (the create and the commit each run in their
+    /// own transaction, so the delete is the rollback).
+    pub fn copy_canon_presentation(
+        &mut self,
+        source_index_id: &str,
+        source_commit_id: Option<&str>,
+        new_name: &str,
+        group_id: &str,
+        author: &str,
+    ) -> Result<(String, String), String> {
+        let resolved = self.read_showroom_canon_entries(
+            source_index_id,
+            source_commit_id,
+            None,
+        )?;
+        if resolved.is_empty() {
+            return Err("这份演示没有可复制的条目".to_string());
+        }
+        let mut entries = Vec::with_capacity(resolved.len());
+        for mut entry in resolved {
+            if let Ok(mut payload) =
+                serde_json::from_str::<serde_json::Value>(&entry.entry_json)
+            {
+                if let Some(object) = payload.as_object_mut() {
+                    object.remove("pinned_version_id");
+                    object.remove("pin_commit_id");
+                    entry.entry_json = payload.to_string();
+                }
+            }
+            entries.push(entry);
+        }
+        let index =
+            self.create_module_index_in_group(new_name, group_id, "")?;
+        let commit = self.commit_module_index_entries(
+            &index.id,
+            "main",
+            author,
+            "复制演示",
+            &entries,
+        );
+        match commit {
+            Ok(commit_id) => Ok((index.id, commit_id)),
+            Err(e) => {
+                let _ = self.delete_module_index(&index.id);
+                Err(e)
+            }
+        }
+    }
+
     /// Build the fetch bundle of one canonical presentation:
     /// the presentation as a format-2 canonical manifest plus
     /// the page bytes it names, keyed by the SHA-256 of each

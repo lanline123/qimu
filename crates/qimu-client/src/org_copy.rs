@@ -350,6 +350,96 @@ impl App {
         }
     }
 
+    /// Land an organization presentation into this library
+    /// (line VZ, VG item 12): the member-side channel VP
+    /// built, driven end to end — the fetch bundle rides one
+    /// TM production flight (produce.rs's CanonLand job: the
+    /// fetch GET, the wire decode, core's single-transaction
+    /// landing, the local item minted over the landed
+    /// index); the finish speaks and refreshes. The source
+    /// is never written back: the landed copy is local stock
+    /// from birth, edited and re-published from here. The
+    /// detail face's 落地到本地库 seat calls this.
+    pub(super) fn land_presentation(&mut self, item: &Value) {
+        let item_id = s(item, "id");
+        let title = s(item, "title");
+        let title = if title.is_empty() {
+            "演示稿".to_string()
+        } else {
+            title
+        };
+        match self.submit_produce(
+            RemoteKind::ProduceCanonLand,
+            &format!("canon-land:{item_id}"),
+            ProduceJob::CanonLand {
+                item_id: item_id.clone(),
+                title: title.clone(),
+            },
+            ProduceCtx::CanonLand {
+                title,
+                copy: false,
+            },
+        ) {
+            Ok(()) => {}
+            Err(f) => self.msg = format!("落地失败：{}", f.into_string()),
+        }
+    }
+
+    /// Copy a presentation into a NEW local presentation
+    /// (line VZ, VG item 11): the entry sequence is copied
+    /// BY REFERENCE on the canonical presentation object —
+    /// no module, version or page entity is duplicated. A
+    /// deck this library holds copies in-process through
+    /// core (`LocalStore::copy_canonical_presentation`); an
+    /// organization deck's copy IS its landing (the landing
+    /// mints fresh local stock presenting the same sequence,
+    /// which is an independent local presentation by
+    /// construction), flown as the same CanonLand production
+    /// with the copy's name. The detail face's 复制为新演示
+    /// seat calls this.
+    pub(super) fn copy_presentation(&mut self, item: &Value) {
+        let item_id = s(item, "id");
+        let title = s(item, "title");
+        let title = if title.is_empty() {
+            "演示稿".to_string()
+        } else {
+            title
+        };
+        if self.showroom_is_local(&item_id) {
+            let Some(local) = self.local.clone() else {
+                self.msg = "复制失败：本地库未打开".into();
+                return;
+            };
+            match local.copy_canonical_presentation(&item_id) {
+                Ok(copy) => {
+                    self.refresh_local();
+                    self.msg = format!(
+                        "已复制为新演示「{}」，在演示厅「我的」· 本地演示",
+                        s(&copy, "title")
+                    );
+                }
+                Err(e) => self.msg = format!("复制失败：{e}"),
+            }
+            return;
+        }
+        let copy_title = format!("{title} 副本");
+        match self.submit_produce(
+            RemoteKind::ProduceCanonLand,
+            &format!("canon-land:{item_id}"),
+            ProduceJob::CanonLand {
+                item_id: item_id.clone(),
+                title: copy_title.clone(),
+            },
+            ProduceCtx::CanonLand {
+                title: copy_title,
+                copy: true,
+            },
+        ) {
+            Ok(()) => {}
+            Err(f) => self.msg = format!("复制失败：{}", f.into_string()),
+        }
+    }
+
     /// The one front door for modifying a showroom deck
     /// (user ruling 2026-12-02): returns the id the pending
     /// modification must land on — the item itself when this
@@ -849,16 +939,17 @@ pub(super) enum CopyDrive {
 }
 
 impl App {
-    /// Relay-model role split (user ruling 2026-12-04): an
-    /// admin account manages org-layer content IN PLACE —
-    /// the materialization machinery in this file exists
-    /// only for the employee cross-layer channel (收进我的库
-    /// and the modify-a-copy rule). Every admin branch keys
-    /// on this one predicate; employee paths keep their
-    /// exact standing behavior.
-    pub(super) fn org_admin_in_place(&self) -> bool {
-        self.user.is_some() && self.role() == "super"
-    }
+    /// (The relay-model role split that let an admin account
+    /// manage org-layer content IN PLACE — the
+    /// `org_admin_in_place` predicate and its four branches
+    /// in this file and cards.rs — was retired by line VZ,
+    /// VG item 13, user approval 2026-12-06: the write-back
+    /// road is offline. Every role now takes the
+    /// materialization path in this file: edit the local
+    /// copy, then re-publish through the approval chain.
+    /// The org-write lane keeps carrying org MANAGEMENT
+    /// writes — structure, membership, settings — which were
+    /// never content write-back.)
 
     /// The sync front door's fast paths as a gate (see the
     /// section head). Mirrors `ensure_org_materialized`
@@ -1208,12 +1299,11 @@ impl App {
         if self.org_local_version(version_id).is_some() {
             return CopyDrive::Done(Ok(()));
         }
-        // Admin in place (relay model): no copy is minted —
-        // the caller proceeds against the server version
-        // itself (its writes ride the REST fallthrough).
-        if self.org_admin_in_place() {
-            return CopyDrive::Done(Ok(()));
-        }
+        // (No admin shortcut stands here any more: the
+        // in-place branch that let an admin proceed against
+        // the server version itself was the write-back road,
+        // retired by line VZ / VG item 13 — every role
+        // materializes the copy first.)
         match self.org_item_holding("", &[version_id]) {
             Some(item_id) => match self.org_mat_gate(&item_id) {
                 MatGate::Ready(_) => {
@@ -1269,14 +1359,11 @@ impl App {
         if job.mode == ResolveMode::Unit {
             let fast = match self.local.as_ref() {
                 None => true,
-                // Admin in place (relay model): the unit
-                // header edit lands on the server unit
-                // itself — the completion's PATCH falls
-                // through to REST.
-                Some(local) => {
-                    local.has_local_unit(&job.unit_id)
-                        || self.org_admin_in_place()
-                }
+                // (The admin disjunct that used to stand
+                // here — a unit header edit landing on the
+                // server unit itself — was the write-back
+                // road, retired by line VZ / VG item 13.)
+                Some(local) => local.has_local_unit(&job.unit_id),
             };
             if fast {
                 let uid = job.unit_id.clone();
@@ -1474,31 +1561,25 @@ impl App {
                         return NotesDrive::Settled(cont, Err(e))
                     }
                     MatGate::Needed(it) => {
-                        // Admin in place (relay model): the
-                        // deck gate is not a copy errand — the
-                        // save proceeds against the server
-                        // deck's versions (stage 2's drive
-                        // answers the same way, and stage 3's
-                        // wire id stays the server version).
-                        // Setting deck_done lets the stage-1
-                        // block close and stage 2 run.
-                        if self.org_admin_in_place() {
-                            cont.deck_done = true;
-                        } else {
-                            match self.org_mat_submit(
-                                &it,
-                                MatCont::Notes(Box::new(cont)),
-                            ) {
-                                Ok(()) => return NotesDrive::Parked,
-                                Err((back, e)) => {
-                                    if let MatCont::Notes(c) = back {
-                                        return NotesDrive::Settled(
-                                            *c,
-                                            Err(e),
-                                        );
-                                    }
-                                    return NotesDrive::Parked;
+                        // (The admin branch that used to skip
+                        // this gate — the notes save proceeding
+                        // against the server deck's own versions
+                        // — was the write-back road, retired by
+                        // line VZ / VG item 13: the deck
+                        // materializes first, for every role.)
+                        match self.org_mat_submit(
+                            &it,
+                            MatCont::Notes(Box::new(cont)),
+                        ) {
+                            Ok(()) => return NotesDrive::Parked,
+                            Err((back, e)) => {
+                                if let MatCont::Notes(c) = back {
+                                    return NotesDrive::Settled(
+                                        *c,
+                                        Err(e),
+                                    );
                                 }
+                                return NotesDrive::Parked;
                             }
                         }
                     }

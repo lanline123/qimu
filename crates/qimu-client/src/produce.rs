@@ -91,6 +91,18 @@ pub(super) enum ProduceJob {
     /// the artifact write in the share cache; the import
     /// itself is the fill-in's.
     LinkClaim { token: String },
+    /// The canonical presentation landing (line VZ, VG
+    /// items 11/12): the member-side fetch GET for one
+    /// organization presentation, the wire decode, core's
+    /// single-transaction landing into the local library,
+    /// and the local showroom item minted over the landed
+    /// index under `title` — the source is read, never
+    /// written. Serves both the detail face's 落地 seat
+    /// (title = the source's) and its 复制 seat for an
+    /// organization deck (title carries the 副本 suffix:
+    /// for a deck this library does not hold, the landing
+    /// IS the copy).
+    CanonLand { item_id: String, title: String },
 }
 
 /// What a landed production feeds: the waiting entrance's
@@ -127,6 +139,11 @@ pub(super) enum ProduceCtx {
         /// shared).
         open: bool,
     },
+    /// The CanonLand production's finish: `copy` selects the
+    /// wording （落地 / 复制）; the landed deck itself already
+    /// stands in the local library when this runs — the
+    /// finish only speaks and refreshes.
+    CanonLand { title: String, copy: bool },
     ExtOpen { door: ExtDoor },
 }
 
@@ -397,6 +414,30 @@ impl App {
             ProduceCtx::ExtOpen { door } => {
                 self.finish_ext_open(door, &report);
             }
+            ProduceCtx::CanonLand { title, copy } => {
+                // The landing already committed in the
+                // worker (or failed there): the finish only
+                // speaks and refreshes the local faces.
+                if let Some(e) = err {
+                    self.msg = if copy {
+                        format!("复制失败：{e}")
+                    } else {
+                        format!("落地失败：{e}")
+                    };
+                    return;
+                }
+                self.refresh_local();
+                self.changed(Change::ShowroomLive);
+                self.msg = if copy {
+                    format!(
+                        "已复制为新演示「{title}」，在演示厅「我的」· 本地演示"
+                    )
+                } else {
+                    format!(
+                        "已落地到本地库「{title}」，在演示厅「我的」· 本地演示"
+                    )
+                };
+            }
         }
         let _ = kind;
     }
@@ -657,6 +698,12 @@ pub(super) async fn exec_produce(
 ) -> (bool, Result<Value, CallFail>) {
     let mut knocked = false;
     let report = match job {
+        ProduceJob::CanonLand { item_id, title } => {
+            match canon_land(&client, &snap, &item_id, &title).await {
+                Ok(rep) => rep,
+                Err(e) => json!({ "error": e }),
+            }
+        }
         ProduceJob::DeckPptx { item_id } => {
             match deck_bytes(&client, &snap, &item_id, true, &mut knocked).await {
                 Ok((bytes, pages)) => {
@@ -890,6 +937,40 @@ pub(super) async fn exec_produce(
         }
     };
     (knocked, Ok(report))
+}
+
+/// The canonical presentation landing's worker (line VZ):
+/// fetch the presentation's bundle from the member-side
+/// channel (line VP), decode it, land it into the local
+/// library in core's single transaction, and mint the
+/// local showroom item over the landed index under the
+/// caller's title. Every failure is the report's error
+/// string, in the wording of the layer that produced it —
+/// nothing lands halfway (the landing is one transaction,
+/// and the item is minted only after it commits).
+async fn canon_land(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    item_id: &str,
+    title: &str,
+) -> Result<Value, String> {
+    let local = snap
+        .local
+        .as_ref()
+        .ok_or_else(|| tr("本地库未打开，无法落地").to_string())?;
+    let path = crate::canon_present::presentation_fetch_path(item_id, "");
+    let payload = client
+        .call(&snap.server, snap.token.as_deref(), "GET", &path, None)
+        .await
+        .map_err(|f| f.into_string())?;
+    let (manifest, files) =
+        crate::canon_present::fetch_bundle_from_wire(&payload)?;
+    let landing = local.land_canon_presentation(&manifest, &files)?;
+    let row = local.save_canonical_showroom_copy(title, "", &landing.index_id)?;
+    Ok(json!({
+        "item_id": s(&row, "id"),
+        "title": s(&row, "title"),
+    }))
 }
 
 /// deck_pptx_bytes' port: the LocalStore assembly first

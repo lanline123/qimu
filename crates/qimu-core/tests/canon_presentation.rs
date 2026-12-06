@@ -251,6 +251,59 @@ fn landing_mints_local_stock_presenting_the_same_sequence() {
 }
 
 #[test]
+fn copy_presentation_clones_the_entry_sequence_by_reference() {
+    let mut src = seed_source("copy");
+    let before = src
+        .store
+        .read_canon_presentation(&src.index_id, Some(&src.commit_id), None)
+        .unwrap();
+    let (new_index, new_commit) = src
+        .store
+        .copy_canon_presentation(
+            &src.index_id,
+            Some(&src.commit_id),
+            "演示甲 副本",
+            "g1",
+            "tester",
+        )
+        .unwrap();
+    assert_ne!(new_index, src.index_id);
+    assert_ne!(new_commit, src.commit_id);
+    let copied = src
+        .store
+        .read_canon_presentation(&new_index, Some(&new_commit), None)
+        .unwrap();
+    assert_eq!(copied.index_name, "演示甲 副本");
+    // The copy presents the identical page sequence and keeps
+    // every entry's policy and follow-latest posture.
+    assert_eq!(
+        fingerprint_sequence(&copied),
+        fingerprint_sequence(&before)
+    );
+    assert_eq!(copied.entries.len(), before.entries.len());
+    for (source, copy) in before.entries.iter().zip(copied.entries.iter()) {
+        // References only: the same module and version
+        // identities — no module, version or page was minted.
+        assert_eq!(copy.module_id, source.module_id);
+        assert_eq!(copy.version_id, source.version_id);
+        assert_eq!(copy.policy_json, source.policy_json);
+        assert_eq!(copy.follow_latest, source.follow_latest);
+        // But the entries themselves are new: fresh stable IDs.
+        assert_ne!(copy.entry_id, source.entry_id);
+        assert!(!copy.entry_id.is_empty());
+    }
+    // An anchor with no entries has nothing to copy.
+    let empty = src
+        .store
+        .create_module_index_in_group("空索引", "g1", "")
+        .unwrap();
+    assert!(src
+        .store
+        .copy_canon_presentation(&empty.id, None, "空副本", "g1", "tester")
+        .is_err());
+}
+
+#[test]
 fn tampered_bundle_lands_nothing() {
     let src = seed_source("tamper");
     let (manifest, files_vec) = src

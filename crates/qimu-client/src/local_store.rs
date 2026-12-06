@@ -721,6 +721,45 @@ impl LocalStore {
         )
     }
 
+    /// Copy a canonical presentation THIS library holds into
+    /// a new local deck (line VZ, VG item 11): core clones
+    /// the item's anchored entry sequence by reference into
+    /// a fresh index (same modules / versions / page
+    /// entities, fresh entry IDs, policies carried), and the
+    /// copy stands up as a local showroom item through the
+    /// same composition every local copy uses
+    /// (`save_canonical_showroom_copy`, pin board frozen over
+    /// the new index's head). The copy is named after the
+    /// source item with the standing 副本 suffix — the
+    /// index carries the same name, so the two stay
+    /// traceable to each other. Returns the created row in
+    /// exactly the shape `list_local_showroom` feeds the
+    /// wall.
+    pub fn copy_canonical_presentation(
+        &self,
+        item_id: &str,
+    ) -> Result<Value, String> {
+        let (new_index_id, title) = {
+            let mut store = self.store.lock().unwrap();
+            let item = store
+                .get_showroom(item_id)?
+                .ok_or_else(|| "本地库中没有这份演示".to_string())?;
+            let index_id = item.canon_index_id.clone().ok_or_else(|| {
+                "该演示不是新版演示，没有可复制的条目序列".to_string()
+            })?;
+            let title = format!("{} 副本", item.title);
+            let (new_index_id, _commit_id) = store.copy_canon_presentation(
+                &index_id,
+                item.canon_commit_id.as_deref(),
+                &title,
+                &self.default_group_id,
+                &self.owner.display_name,
+            )?;
+            (new_index_id, title)
+        };
+        self.save_canonical_showroom_copy(&title, "", &new_index_id)
+    }
+
     /// The page group one landed version language lives in
     /// (line G7): a fragment landing's unified-clipboard
     /// source list is keyed by this group, the same identity

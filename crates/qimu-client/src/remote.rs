@@ -380,6 +380,11 @@ pub(super) enum RemoteKind {
     /// artifact write on the worker; the import runs in the
     /// fill-in.
     LinkClaim,
+    /// Canonical presentation landing (org_copy.rs's
+    /// land/copy seats, produce.rs's CanonLand job): the
+    /// fetch GET + the local landing on the worker; the
+    /// finish rides `App::produce_ctx`.
+    ProduceCanonLand,
     /// Share-code / true-link resolve probe (the share-fetch
     /// dialog): a read-only POST through the work channel;
     /// the dialog state rides `App::dialog_ctx`.
@@ -459,6 +464,7 @@ pub(super) fn is_produce_kind(kind: RemoteKind) -> bool {
             | RemoteKind::ShareLinkGen
             | RemoteKind::ShareExtOpen
             | RemoteKind::LinkClaim
+            | RemoteKind::ProduceCanonLand
     )
 }
 
@@ -1933,7 +1939,8 @@ impl App {
             | RemoteKind::ProduceBatchStep
             | RemoteKind::ShareLinkGen
             | RemoteKind::ShareExtOpen
-            | RemoteKind::LinkClaim => {
+            | RemoteKind::LinkClaim
+            | RemoteKind::ProduceCanonLand => {
                 self.on_produce_landed(ev.kind, ev.outcome, produce_ctx)
             }
             RemoteKind::ShareResolve | RemoteKind::ServerNameProbe => {

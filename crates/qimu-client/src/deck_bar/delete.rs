@@ -339,7 +339,8 @@ impl App {
         if !library_succeeded.is_empty() {
             self.reread_library();
         }
-        let (failures, removed_org) = self.trash_add_many(&targets);
+        let (failures, removed_org, published_down) =
+            self.trash_add_many(&targets);
         let failed: std::collections::HashSet<&str> =
             failures.iter().map(|(t, _)| t.id.as_str()).collect();
         let succeeded: Vec<&DelTarget> = targets
@@ -484,7 +485,20 @@ impl App {
             .filter(|t| removed_org_set.contains(t.id.as_str()))
             .copied()
             .collect();
-        let trash_succeeded = succeeded.len() - org_succeeded.len();
+        // One's own published decks taken down on the server
+        // (line VZ, VG item 14) word separately from both
+        // families above: they DID go to a recycle bin — the
+        // server's — and they are gone for everyone, not
+        // just removed from this machine.
+        let published_down_set: std::collections::HashSet<&str> =
+            published_down.iter().map(|id| id.as_str()).collect();
+        let down_succeeded: Vec<&DelTarget> = succeeded
+            .iter()
+            .filter(|t| published_down_set.contains(t.id.as_str()))
+            .copied()
+            .collect();
+        let trash_succeeded =
+            succeeded.len() - org_succeeded.len() - down_succeeded.len();
         let mut lines: Vec<String> = Vec::new();
         if trash_succeeded == 1 && failures.is_empty() {
             lines.push("已移入回收站，可随时恢复".to_string());
@@ -497,6 +511,14 @@ impl App {
             0 => {}
             1 => lines.push(format!("已从本地移除「{}」", org_succeeded[0].label)),
             n => lines.push(format!("已从本地移除 {n} 项")),
+        }
+        match down_succeeded.len() {
+            0 => {}
+            1 => lines.push(format!(
+                "已下架「{}」并移入服务器回收站",
+                down_succeeded[0].label
+            )),
+            n => lines.push(format!("已下架 {n} 项并移入服务器回收站")),
         }
         if !failures.is_empty() {
             let list = failures

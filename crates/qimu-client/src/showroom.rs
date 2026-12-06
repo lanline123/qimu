@@ -3071,6 +3071,40 @@ impl App {
         ) {
             self.save_showroom_to_library(&item);
         }
+        // Canonical presentation operations (line VZ, VG
+        // items 11/12): a canon-anchored deck can be copied
+        // into a new local presentation (its entry sequence
+        // copied by reference on the canonical object), and
+        // an organization deck can be LANDED into the local
+        // library (VP's member-side channel + core's
+        // single-transaction landing) — the landed copy is
+        // local stock, edited and re-published from here;
+        // the source is never written back. Legacy decks
+        // carry no canonical object: neither seat shows.
+        let canon_deck = showroom_is_canon(&item);
+        let local_deck = self.showroom_is_local(&item_id);
+        if canon_deck && !local_deck {
+            if self.tool_slot(
+                ui,
+                !switched && from_org,
+                false,
+                "落地到本地库",
+                ChromeIcon::Download,
+            ) {
+                self.land_presentation(&item);
+            }
+        }
+        if canon_deck {
+            if self.tool_slot(
+                ui,
+                !switched && (local_deck || self.org_online()),
+                false,
+                "复制为新演示",
+                ChromeIcon::CopyPpt,
+            ) {
+                self.copy_presentation(&item);
+            }
+        }
         if reorder_changed {
             if self.tool_slot(
                 ui,
