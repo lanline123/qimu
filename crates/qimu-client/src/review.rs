@@ -101,6 +101,23 @@ pub(super) struct ReviewState {
     /// review bar's reject action lands on the detail frame here;
     /// at the queue root a back row returns to the source page.
     pub(super) jump_source: Option<Page>,
+    /// Each review card's frame rect from the previous
+    /// render (line XF), keyed by the card's queue key
+    /// ("sub:…" / "item:…" / "rec:…") or "mine:<id>" for
+    /// the my-submissions cards. The standard card's
+    /// gesture signals are read over the WHOLE card, and
+    /// that read must be allocated before the card's own
+    /// buttons exist — the fork's hit test hands a click
+    /// to the last widget created over the point
+    /// (hit_test's tie rule), so a whole-card interact
+    /// allocated after the card would sit on top of
+    /// 通过 / 驳回 / 查看 (and the reject draft's text
+    /// field) and take their clicks. The previous
+    /// frame's rect is the seat — the same previous-pass
+    /// basis egui's own hit test reads — refreshed from
+    /// the card's frame response after every render and
+    /// pruned against each list as it renders.
+    pub(super) card_rects: std::collections::HashMap<String, egui::Rect>,
 }
 
 impl ReviewState {
@@ -113,6 +130,7 @@ impl ReviewState {
             records_leg_rows: Default::default(),
             records_pending: 0,
             jump_source: None,
+            card_rects: std::collections::HashMap::new(),
         }
     }
 }
@@ -639,6 +657,25 @@ impl App {
         let online = self.org_online();
         for sub in &subs {
             let state = s(sub, "state");
+            let sub_id = s(sub, "id");
+            let card_key = format!("mine:{sub_id}");
+            // The whole-card gesture read (line XF),
+            // allocated BEFORE the card so the card's own
+            // buttons keep their own rects in the hit
+            // test; the rect is the previous frame's
+            // (ReviewState::card_rects). This face reads
+            // no select/open signal — the read exists to
+            // carry the right-click menu below, which
+            // until now hung on the frame's hover-only
+            // response and could never open.
+            let signals = self.review.card_rects.get(&card_key).map(|rect| {
+                std_card_signals(
+                    ui,
+                    *rect,
+                    ui.id().with(("review_mine_card", sub_id.as_str())),
+                    egui::Sense::click(),
+                )
+            });
             let resp = standard_card_v(
                 ui,
                 false,
@@ -774,14 +811,26 @@ impl App {
                 nodes.push(CardMenuNode::item(1, tr("去演示厅查看")));
             }
             if !nodes.is_empty() {
-                match card_context_menu(&resp.response, 160.0, &nodes) {
-                    Some(0) => withdraw = Some(s(sub, "id")),
-                    Some(1) => goto_showroom = true,
-                    _ => {}
+                if let Some(signals) = &signals {
+                    match card_context_menu(&signals.response, 160.0, &nodes) {
+                        Some(0) => withdraw = Some(s(sub, "id")),
+                        Some(1) => goto_showroom = true,
+                        _ => {}
+                    }
                 }
             }
+            self.review.card_rects.insert(card_key, resp.response.rect);
             ui.add_space(8.0);
         }
+        // Prune the gesture rects of cards that left
+        // this list (line XF); the queue faces' keys
+        // ride along untouched.
+        self.review.card_rects.retain(|k, _| {
+            !k.starts_with("mine:")
+                || subs
+                    .iter()
+                    .any(|sub| *k == format!("mine:{}", s(sub, "id")))
+        });
         if let Some(id) = withdraw {
             self.submission_withdraw(&id);
         }
@@ -897,6 +946,20 @@ impl App {
                     self.scope_label(&s(sub, "scope"))
                 );
                 let sub_key = format!("sub:{sid}");
+                // The whole-card gesture read (line XF),
+                // allocated BEFORE the card so the card's
+                // own buttons (and the reject draft's text
+                // field) keep their own rects in the hit
+                // test; the rect is the previous frame's
+                // (ReviewState::card_rects).
+                let signals = self.review.card_rects.get(&sub_key).map(|rect| {
+                    std_card_signals(
+                        ui,
+                        *rect,
+                        ui.id().with(("review_sub_card", sid.as_str())),
+                        egui::Sense::click(),
+                    )
+                });
                 let resp = std_list_card(
                     ui,
                     queue_selected.as_deref() == Some(sub_key.as_str()),
@@ -993,9 +1056,8 @@ impl App {
                     },
                 );
                 // The standard card's gestures + the
-                // right-click mirror (line WS), classified
-                // off the card frame's own response (the
-                // product wall's seat): a single click
+                // right-click mirror (line WS), read over
+                // the whole card (line XF): a single click
                 // selects, a double click opens the package
                 // preview — the 查看内容 button's landing,
                 // except while this card's reject draft is
@@ -1004,29 +1066,33 @@ impl App {
                 // the card-face buttons with their exact
                 // acts (驳回… opens the in-card reason
                 // draft, as the button does).
-                let signals = CardSignals::classify(resp.response);
-                if signals.open
-                    && reject_draft.as_ref().map(|(rid, _)| rid) != Some(&sid)
-                {
-                    open_sub = Some(sid.clone());
-                } else if signals.select {
-                    select_key = Some(sub_key.clone());
-                }
-                match card_context_menu(
-                    &signals.response,
-                    160.0,
-                    &[
-                        CardMenuNode::item(0, tr("通过")),
-                        CardMenuNode::item(1, tr("驳回…")),
-                        CardMenuNode::item(2, tr("查看内容")),
-                    ],
-                ) {
-                    Some(0) => approve_sub = Some(sid.clone()),
-                    Some(1) => {
-                        reject_draft = Some((sid.clone(), String::new()))
+                self.review
+                    .card_rects
+                    .insert(sub_key.clone(), resp.response.rect);
+                if let Some(signals) = &signals {
+                    if signals.open
+                        && reject_draft.as_ref().map(|(rid, _)| rid) != Some(&sid)
+                    {
+                        open_sub = Some(sid.clone());
+                    } else if signals.select {
+                        select_key = Some(sub_key.clone());
                     }
-                    Some(2) => open_sub = Some(sid.clone()),
-                    _ => {}
+                    match card_context_menu(
+                        &signals.response,
+                        160.0,
+                        &[
+                            CardMenuNode::item(0, tr("通过")),
+                            CardMenuNode::item(1, tr("驳回…")),
+                            CardMenuNode::item(2, tr("查看内容")),
+                        ],
+                    ) {
+                        Some(0) => approve_sub = Some(sid.clone()),
+                        Some(1) => {
+                            reject_draft = Some((sid.clone(), String::new()))
+                        }
+                        Some(2) => open_sub = Some(sid.clone()),
+                        _ => {}
+                    }
                 }
                 ui.add_space(8.0);
             }
@@ -1066,6 +1132,19 @@ impl App {
                     self.scope_label(&s(item, "scope"))
                 );
                 let item_key = format!("item:{iid}");
+                // The whole-card gesture read (line XF),
+                // allocated BEFORE the card so the card's
+                // own buttons keep their own rects in the
+                // hit test; the rect is the previous
+                // frame's (ReviewState::card_rects).
+                let signals = self.review.card_rects.get(&item_key).map(|rect| {
+                    std_card_signals(
+                        ui,
+                        *rect,
+                        ui.id().with(("review_item_card", iid.as_str())),
+                        egui::Sense::click(),
+                    )
+                });
                 let resp = std_list_card(
                     ui,
                     queue_selected.as_deref() == Some(item_key.as_str()),
@@ -1129,36 +1208,51 @@ impl App {
                     },
                 );
                 // The standard card's gestures + the
-                // right-click mirror (line WS), classified
-                // off the card frame's own response: a
-                // single click selects, a double click
-                // opens the detail — the 查看 button's
-                // landing. The menu mirrors the card-face
-                // buttons with their exact acts (驳回…
-                // opens the detail with its reject form
-                // raised, as the button does).
-                let signals = CardSignals::classify(resp.response);
-                if signals.open {
-                    open_detail = Some((iid.clone(), false));
-                } else if signals.select {
-                    select_key = Some(item_key.clone());
-                }
-                match card_context_menu(
-                    &signals.response,
-                    160.0,
-                    &[
-                        CardMenuNode::item(0, tr("通过")),
-                        CardMenuNode::item(1, tr("驳回…")),
-                        CardMenuNode::item(2, tr("查看")),
-                    ],
-                ) {
-                    Some(0) => approve = Some(iid.clone()),
-                    Some(1) => open_detail = Some((iid.clone(), true)),
-                    Some(2) => open_detail = Some((iid.clone(), false)),
-                    _ => {}
+                // right-click mirror (line WS), read over
+                // the whole card (line XF): a single click
+                // selects, a double click opens the detail
+                // — the 查看 button's landing. The menu
+                // mirrors the card-face buttons with their
+                // exact acts (驳回… opens the detail with
+                // its reject form raised, as the button
+                // does).
+                self.review
+                    .card_rects
+                    .insert(item_key.clone(), resp.response.rect);
+                if let Some(signals) = &signals {
+                    if signals.open {
+                        open_detail = Some((iid.clone(), false));
+                    } else if signals.select {
+                        select_key = Some(item_key.clone());
+                    }
+                    match card_context_menu(
+                        &signals.response,
+                        160.0,
+                        &[
+                            CardMenuNode::item(0, tr("通过")),
+                            CardMenuNode::item(1, tr("驳回…")),
+                            CardMenuNode::item(2, tr("查看")),
+                        ],
+                    ) {
+                        Some(0) => approve = Some(iid.clone()),
+                        Some(1) => open_detail = Some((iid.clone(), true)),
+                        Some(2) => open_detail = Some((iid.clone(), false)),
+                        _ => {}
+                    }
                 }
                 ui.add_space(8.0);
             }
+            // Prune the gesture rects of queue cards
+            // that left the pending lists (line XF); the
+            // records' and my-submissions' keys ride
+            // along untouched.
+            self.review.card_rects.retain(|k, _| {
+                !(k.starts_with("sub:") || k.starts_with("item:"))
+                    || subs.iter().any(|sub| *k == format!("sub:{}", s(sub, "id")))
+                    || pending
+                        .iter()
+                        .any(|item| *k == format!("item:{}", s(item, "id")))
+            });
             if let Some(sid) = open_sub {
                 self.review.stack.push(ReviewFrame::Submission(SubmissionDetailState {
                     sub_id: sid,
@@ -1260,7 +1354,17 @@ impl App {
                 // no drill face — and the open-first chain
                 // keeps its second press from also landing
                 // as the selection (the bin's discipline).
-                let signals = CardSignals::classify(resp.response);
+                // Read over the whole card (line XF): this
+                // card carries no interactive widget of
+                // its own (labels only), so the read takes
+                // the #31 seat — after the card, over its
+                // frame rect.
+                let signals = std_card_signals(
+                    ui,
+                    resp.response.rect,
+                    ui.id().with(("review_rec_card", s(item, "id"))),
+                    egui::Sense::click(),
+                );
                 if signals.open {
                     // Consumed, no landing.
                 } else if signals.select {
@@ -1268,6 +1372,15 @@ impl App {
                 }
                 ui.add_space(8.0);
             }
+            // Prune the gesture rects of records that
+            // left the list (line XF); the pending
+            // faces' keys ride along untouched.
+            self.review.card_rects.retain(|k, _| {
+                !k.starts_with("rec:")
+                    || records
+                        .iter()
+                        .any(|item| *k == format!("rec:{}", s(item, "id")))
+            });
         }
         if let Some(key) = select_key {
             if let ReviewFrame::Queue(q) = self.review.stack.top_mut() {

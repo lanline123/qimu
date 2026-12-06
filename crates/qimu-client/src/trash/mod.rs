@@ -84,6 +84,20 @@ pub(super) struct TrashState {
     /// this line above them.
     pub(super) load_note: String,
     pub(super) confirm: Option<CanonTrashConfirm>,
+    /// Each card's frame rect from the previous render
+    /// (line XF): the standard card's gesture signals are
+    /// read over the WHOLE card, and that read must be
+    /// allocated before the card's own buttons exist —
+    /// the fork's hit test hands a click to the last
+    /// widget created over the point (hit_test's tie
+    /// rule), so a whole-card interact allocated after
+    /// the card would sit on top of 恢复 / 彻底删除 and
+    /// take their clicks. The previous frame's rect is
+    /// the seat — the same previous-pass basis egui's
+    /// own hit test reads — refreshed from the card's
+    /// frame response after every render and pruned
+    /// against the live rows on every load.
+    pub(super) card_rects: std::collections::HashMap<String, egui::Rect>,
 }
 
 /// One bottom-bar delete target (user ruling 2026-11-25): the
@@ -107,6 +121,7 @@ impl TrashState {
             load_error: String::new(),
             load_note: String::new(),
             confirm: None,
+            card_rects: std::collections::HashMap::new(),
         }
     }
 }
@@ -201,6 +216,9 @@ impl App {
                 self.trash
                     .selected
                     .retain(|id| rows.iter().any(|r| &r.version_id == id));
+                self.trash
+                    .card_rects
+                    .retain(|id, _| rows.iter().any(|r| &r.version_id == id));
                 self.trash.rows = rows;
                 self.trash.loaded = true;
                 self.trash.load_error.clear();
@@ -322,10 +340,12 @@ impl App {
             // buttons and the batch bar stay as they are.
             // Gestures are the standard card's (line VT):
             // the signals are read in the component
-            // (cards.rs std_card_signals) over the cover
-            // rect — the #31 version cards' seat, which
-            // keeps the card's own buttons out of the
-            // click's way. A single click toggles the row
+            // (cards.rs std_card_signals) over the whole
+            // card (line XF) — allocated before the card
+            // off the previous frame's rect, so the read
+            // spans the card body without sitting on top
+            // of the card's own buttons in the hit test
+            // (see TrashState::card_rects). A single click toggles the row
             // in the batch selection (the bin's standing
             // form: the batch bar above the wall restores
             // / purges / clears the set, beside the cards'
@@ -340,6 +360,24 @@ impl App {
                 ui.horizontal_top(|ui| {
                     for row in chunk {
                         let row_c = row.clone();
+                        // The whole-card gesture read (line
+                        // XF), allocated BEFORE the card so
+                        // the card's own buttons — created
+                        // after it, inside the card — keep
+                        // their own rects in the hit test;
+                        // the rect is the previous frame's
+                        // (TrashState::card_rects). A card
+                        // in its first frame has no read yet
+                        // and takes its gestures from the
+                        // next frame on.
+                        let signals = self.trash.card_rects.get(&row.version_id).map(|rect| {
+                            std_card_signals(
+                                ui,
+                                *rect,
+                                ui.id().with(("trash_card", row.version_id.as_str())),
+                                egui::Sense::click(),
+                            )
+                        });
                         let resp = self.std_card(
                             ui,
                             StdCard {
@@ -401,51 +439,49 @@ impl App {
                                 });
                             },
                         );
-                        // The standard card's gesture
-                        // signals, read over the cover
-                        // rect (see the wall note above):
-                        // open consumed first, then the
-                        // selecting click toggles the row.
-                        let signals = std_card_signals(
-                            ui,
-                            resp.inner,
-                            ui.id().with(("trash_card", row.version_id.as_str())),
-                            egui::Sense::click(),
-                        );
-                        if signals.open {
-                            // Consumed, no landing (the
-                            // wall note above).
-                        } else if signals.select {
-                            toggle = Some(row.version_id.clone());
-                        }
-                        // Right-click mirror (line WS): the
-                        // card's two standing actions under
-                        // the shared menu construction,
-                        // landing on the same confirmations
-                        // their card-face buttons raise — a
-                        // second door to the same seats; the
-                        // buttons and the batch bar stay.
-                        match card_context_menu(
-                            &resp.response,
-                            160.0,
-                            &[
-                                CardMenuNode::item(0, tr("恢复")),
-                                CardMenuNode::item(1, tr("彻底删除")),
-                            ],
-                        ) {
-                            Some(0) => {
-                                ask = Some(CanonTrashConfirm {
-                                    purge: false,
-                                    rows: vec![row.clone()],
-                                });
+                        self.trash
+                            .card_rects
+                            .insert(row.version_id.clone(), resp.response.rect);
+                        // Consume the whole-card read taken
+                        // before the card (line XF): open
+                        // first, then the selecting click
+                        // toggles the row.
+                        if let Some(signals) = &signals {
+                            if signals.open {
+                                // Consumed, no landing (the
+                                // wall note above).
+                            } else if signals.select {
+                                toggle = Some(row.version_id.clone());
                             }
-                            Some(1) => {
-                                ask = Some(CanonTrashConfirm {
-                                    purge: true,
-                                    rows: vec![row.clone()],
-                                });
+                            // Right-click mirror (line WS): the
+                            // card's two standing actions under
+                            // the shared menu construction,
+                            // landing on the same confirmations
+                            // their card-face buttons raise — a
+                            // second door to the same seats; the
+                            // buttons and the batch bar stay.
+                            match card_context_menu(
+                                &signals.response,
+                                160.0,
+                                &[
+                                    CardMenuNode::item(0, tr("恢复")),
+                                    CardMenuNode::item(1, tr("彻底删除")),
+                                ],
+                            ) {
+                                Some(0) => {
+                                    ask = Some(CanonTrashConfirm {
+                                        purge: false,
+                                        rows: vec![row.clone()],
+                                    });
+                                }
+                                Some(1) => {
+                                    ask = Some(CanonTrashConfirm {
+                                        purge: true,
+                                        rows: vec![row.clone()],
+                                    });
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 });

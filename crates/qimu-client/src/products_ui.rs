@@ -614,6 +614,11 @@ impl App {
             }
         }
         let items = self.pd_filtered_items();
+        // Prune the gesture rects of products that left
+        // the list (line XF).
+        self.products
+            .card_rects
+            .retain(|id, _| items.iter().any(|p| s(p, "id") == *id));
         page_title_bar(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(title_text(tr("产品")));
@@ -887,6 +892,22 @@ impl App {
         } else {
             self.products.multi.contains(&id)
         };
+        // The whole-card gesture read (line XF),
+        // allocated BEFORE the card so the card's own
+        // cache-row actions — created after it, inside
+        // the card — keep their own rects in the hit
+        // test; the rect is the previous frame's
+        // (ProductsState::card_rects). A card in its
+        // first frame has no read yet and takes its
+        // gestures from the next frame on.
+        let signals = self.products.card_rects.get(&id).map(|rect| {
+            std_card_signals(
+                ui,
+                *rect,
+                ui.id().with(("product_card", id.as_str())),
+                egui::Sense::click(),
+            )
+        });
         let resp = self.std_card(
             ui,
             StdCard {
@@ -970,6 +991,9 @@ impl App {
             },
         );
         self.products.frame_rects.push(resp.response.rect);
+        self.products
+            .card_rects
+            .insert(id.clone(), resp.response.rect);
         if cover.is_empty() {
             // Placeholder cover: the product glyph centered on
             // the cover ground std_card_cover painted.
@@ -982,22 +1006,23 @@ impl App {
             );
         }
         // The standard card's gesture signals (user
-        // ruling 2026-12-06 21:42), classified off the
-        // card frame's own response in the component
-        // (cards.rs CardSignals): a single click selects,
-        // a double click opens the detail.
-        let signals = CardSignals::classify(resp.response);
-        if signals.open {
-            self.open_product_detail(&id);
-        } else if signals.select {
-            let mods = ui.input(|inp| inp.modifiers);
-            apply_wall_select(
-                &mut self.products.selected,
-                &mut self.products.multi,
-                order,
-                &id,
-                mods,
-            );
+        // ruling 2026-12-06 21:42), read over the whole
+        // card (line XF) from the read taken before the
+        // card: a single click selects, a double click
+        // opens the detail.
+        if let Some(signals) = &signals {
+            if signals.open {
+                self.open_product_detail(&id);
+            } else if signals.select {
+                let mods = ui.input(|inp| inp.modifiers);
+                apply_wall_select(
+                    &mut self.products.selected,
+                    &mut self.products.multi,
+                    order,
+                    &id,
+                    mods,
+                );
+            }
         }
         // Right-click mirror (line WS): the card's standing
         // operations under the shared menu construction —
@@ -1016,11 +1041,13 @@ impl App {
                 nodes.push(CardMenuNode::item(1, tr("缓存到本地")));
             }
         }
-        match card_context_menu(&signals.response, 180.0, &nodes) {
-            Some(0) => self.open_product_detail(&id),
-            Some(1) => self.pd_cache_product(&id, &name),
-            Some(2) => self.pd_uncache_product(&id, &name),
-            _ => {}
+        if let Some(signals) = &signals {
+            match card_context_menu(&signals.response, 180.0, &nodes) {
+                Some(0) => self.open_product_detail(&id),
+                Some(1) => self.pd_cache_product(&id, &name),
+                Some(2) => self.pd_uncache_product(&id, &name),
+                _ => {}
+            }
         }
     }
 
@@ -2248,6 +2275,21 @@ pub(super) struct ProductsState {
     /// Card rects of the current wall render (blank-click hit
     /// test), rebuilt by every wall render.
     pub(super) frame_rects: Vec<egui::Rect>,
+    /// Each card's frame rect from the previous render
+    /// (line XF), keyed by product id: the standard
+    /// card's gesture signals are read over the WHOLE
+    /// card, and that read must be allocated before the
+    /// card's own cache-row actions exist — the fork's
+    /// hit test hands a click to the last widget created
+    /// over the point (hit_test's tie rule), so a
+    /// whole-card interact allocated after the card
+    /// would sit on top of the cache row's seats and
+    /// take their clicks. The previous frame's rect is
+    /// the seat — the same previous-pass basis egui's
+    /// own hit test reads — refreshed from the card's
+    /// frame response after every render and pruned
+    /// against the live list on every wall render.
+    pub(super) card_rects: std::collections::HashMap<String, egui::Rect>,
     pub(super) create_open: bool,
     pub(super) create_name: String,
     pub(super) create_intro: String,
@@ -2269,6 +2311,7 @@ impl Default for ProductsState {
             selected: None,
             multi: Vec::new(),
             frame_rects: Vec::new(),
+            card_rects: std::collections::HashMap::new(),
             create_open: false,
             create_name: String::new(),
             create_intro: String::new(),
