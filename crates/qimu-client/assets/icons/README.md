@@ -19,6 +19,7 @@
 - `upload`（Arrows/upload）→ 工具行·导入 PPT（内容页）
 - `clipboard`（Office/clipboard）→ 工具行·粘贴新建（内容页）
 - `doc-add`（Office/doc-add）→ 工具行·新建索引（索引页）
+- `search`（Base/search）→ 搜索结果页图标（WX 补加：放大镜，IconPark 线性风格，eye.svg 同款 24 格）
 
 第二批的着色转换即 IconPark 官方「线性」主题规则：主填充 #2F88FF 置空、
 次填充 #43CCF8 转实色、black 描边与 white 细节线统一转目标色；

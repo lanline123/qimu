@@ -50,6 +50,7 @@ pub(super) enum ChromeIcon {
     Thumbs,
     Notes,
     Eye,
+    Search,
     Pdf,
     PasteSplit,
     PasteGroup,
@@ -165,6 +166,7 @@ static SVG_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/deck-notes.svg"),
     ),
     ("eye", include_bytes!("../assets/icons/eye.svg")),
+    ("search", include_bytes!("../assets/icons/search.svg")),
     ("pdf", include_bytes!("../assets/icons/pdf.svg")),
     (
         "paste-split",
@@ -257,6 +259,7 @@ impl ChromeIcon {
             Self::Thumbs => "deck-thumbs",
             Self::Notes => "deck-notes",
             Self::Eye => "eye",
+            Self::Search => "search",
             Self::Pdf => "pdf",
             Self::PasteSplit => "paste-split",
             Self::PasteGroup => "paste-group",

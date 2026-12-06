@@ -39,7 +39,19 @@ impl Page {
             Self::Settings => ChromeIcon::Settings,
             Self::Messages => ChromeIcon::Bell,
             Self::Media => ChromeIcon::Thumbs,
-            Self::Search => ChromeIcon::Eye,
+            // Line WX (patrol 2026-12-07 01:09): the search
+            // page takes its own magnifier. Eye was a
+            // placeholder here — it is the manual-review
+            // mark (review_mark.rs), not a search glyph —
+            // and the toolbar search entry is a bare text
+            // box with no icon to reuse, so the glyph is
+            // new (assets/icons/search.svg, IconPark
+            // Base/search, same 24-grid linear style as
+            // eye.svg). It renders wherever Page::icon()
+            // is read (home nav, toolbar tabs, any future
+            // page chip); the search body itself carries
+            // no title row, so no face renders it today.
+            Self::Search => ChromeIcon::Search,
         }
     }
 }
