@@ -2947,12 +2947,17 @@ impl App {
         // aside and the dashes are painted over the card
         // rect). Dragging a version card onto another
         // arms the merge confirmation for that pair (the
-        // drop itself never merges). Every management
-        // action keeps the seat and the act it always
-        // had, in the card body under the facts (line VF:
-        // the language facts ride the card's tag row —
-        // draft, per-language pairs, 缺译 — in the seat
-        // the overview text line held).
+        // drop itself never merges). The card face is
+        // the plain standard card — cover, title, the
+        // facts chips and the tag row (line VF: the
+        // language facts ride the tag row — draft,
+        // per-language pairs, 缺译 — in the seat the
+        // overview text line held) — and carries no
+        // buttons (user ruling 2026-12-07 00:44):
+        // every per-version management action lives in
+        // the card's right-click menu below, on the
+        // same seats and gating the card-body button
+        // row used to hold.
         let versions_snapshot = cu.versions.clone();
         let (_, version_cell_w) = showroom_columns(ui, 280.0);
         let prev_spacing = ui.spacing().item_spacing;
@@ -2991,13 +2996,18 @@ impl App {
                         .map(|(_, count)| *count as i64);
                     version_tags.lang_pages.push((l.language.clone(), count));
                 }
+                // This version's place in the §4.5
+                // clipboard selection (mark order is
+                // payload order, §7.1): the card face
+                // shows it as a chip, the right-click
+                // menu toggles it.
+                let mark_pos = cu.clip_version_selection.iter().position(|x| x == &vid);
                 let resp = self.std_card(
                     ui,
                     StdCard {
                         width: version_cell_w,
                         min_height: version_cell_w * 9.0 / 16.0
-                            + CARD_BODY_H
-                            + 40.0,
+                            + CARD_BODY_H,
                         title: &title,
                         cover: &vid,
                         cover_page: 0,
@@ -3010,7 +3020,7 @@ impl App {
                         },
                     },
                     |_app, ui| {
-                        if is_in_use || v.review_mark.is_some() {
+                        if is_in_use || v.review_mark.is_some() || mark_pos.is_some() {
                             ui.horizontal(|ui| {
                                 if is_in_use {
                                     chip(
@@ -3023,114 +3033,27 @@ impl App {
                                 if let Some(source) = &v.review_mark {
                                     App::paint_review_chip(ui, source);
                                 }
+                                // The §4.5 clipboard mark
+                                // as a fact on the face
+                                // (its toggle lives in the
+                                // card's right-click menu):
+                                // the number is the
+                                // version's place in the
+                                // payload's selection order
+                                // (§7.1) — what you mark is
+                                // what pastes, in this
+                                // order.
+                                if let Some(pos) = mark_pos {
+                                    chip(
+                                        ui,
+                                        &format!("✓{}", pos + 1),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                }
                             });
                         }
                         card_tag_row(ui, &version_tags, |_| {});
-                        ui.horizontal(|ui| {
-                            // Clipboard mark (line L4): the
-                            // number is the version's place
-                            // in the payload's selection
-                            // order (§7.1) — what you mark
-                            // is what pastes, in this order.
-                            let mark_pos = cu
-                                .clip_version_selection
-                                .iter()
-                                .position(|x| x == &vid);
-                            let mark_label = match mark_pos {
-                                Some(pos) => format!("✓{}", pos + 1),
-                                None => "▢".to_string(),
-                            };
-                            if canonical_card_btn(ui, &mark_label).clicked() {
-                                match mark_pos {
-                                    Some(pos) => {
-                                        cu.clip_version_selection.remove(pos);
-                                    }
-                                    None => cu
-                                        .clip_version_selection
-                                        .push(vid.clone()),
-                                }
-                            }
-                            if !v.is_formal() {
-                                if canonical_card_btn(ui, tr("转正…")).clicked()
-                                {
-                                    dialog_set =
-                                        Some(CanonicalDialog::Formalize {
-                                            version_id: vid.clone(),
-                                        });
-                                }
-                            }
-                            if canonical_card_btn(ui, "↑").clicked() && idx > 0
-                            {
-                                let mut ids = order.clone();
-                                ids.swap(idx, idx - 1);
-                                if v.is_formal() {
-                                    dialog_set = Some(CanonicalDialog::Move {
-                                        version_id: vid.clone(),
-                                        target_index: idx - 1,
-                                    });
-                                } else {
-                                    acts.push(CanonicalAct::MoveVersion {
-                                        version_id: vid.clone(),
-                                        ordered_ids: ids,
-                                        increment: None,
-                                    });
-                                }
-                            }
-                            if canonical_card_btn(ui, "↓").clicked()
-                                && idx + 1 < order.len()
-                            {
-                                let mut ids = order.clone();
-                                ids.swap(idx, idx + 1);
-                                if v.is_formal() {
-                                    dialog_set = Some(CanonicalDialog::Move {
-                                        version_id: vid.clone(),
-                                        target_index: idx + 1,
-                                    });
-                                } else {
-                                    acts.push(CanonicalAct::MoveVersion {
-                                        version_id: vid.clone(),
-                                        ordered_ids: ids,
-                                        increment: None,
-                                    });
-                                }
-                            }
-                            if canonical_card_btn(ui, tr("合并到…")).clicked()
-                            {
-                                // The button-armed pick names
-                                // no subject in advance (line
-                                // VB): a standing drop preset
-                                // from an earlier gesture must
-                                // not leak into it.
-                                cu.merge_pick_preset = None;
-                                dialog_set =
-                                    Some(CanonicalDialog::MergePick {
-                                        consumed_id: vid.clone(),
-                                    });
-                            }
-                            if canonical_card_btn(ui, tr("复制")).clicked() {
-                                acts.push(CanonicalAct::CopyVersion {
-                                    source_id: vid.clone(),
-                                });
-                            }
-                            if canonical_card_btn(ui, tr("全屏编辑")).clicked() {
-                                // #106 on this version (line
-                                // VN): the editor opens on the
-                                // version's presented language
-                                // group; drafts save back in
-                                // place, formal versions save
-                                // as new drafts — the editor
-                                // session owns the governance
-                                // from here.
-                                acts.push(CanonicalAct::OpenFullEditor {
-                                    version_id: vid.clone(),
-                                });
-                            }
-                            if canonical_card_btn(ui, tr("删除")).clicked() {
-                                acts.push(CanonicalAct::TrashVersion(
-                                    vid.clone(),
-                                ));
-                            }
-                        });
                     },
                 );
                 if is_draft {
@@ -3184,6 +3107,111 @@ impl App {
                         }
                     }
                 }
+                // Right-click: every per-version operation
+                // (user ruling 2026-12-07 00:44 — the card
+                // face carries no buttons). The items are
+                // the seats the card-body button row held,
+                // with the same gating: the mark toggles
+                // this version's place in the §4.5
+                // clipboard selection, 转正 exists only on
+                // drafts, the move seats grey at the
+                // wall's ends, and each item fires the
+                // same act or dialog its button fired.
+                resp.response.context_menu(|ui| {
+                    ui.set_min_width(160.0);
+                    if let Some(pos) = mark_pos {
+                        if ui.button(tr("取消标记")).clicked() {
+                            cu.clip_version_selection.remove(pos);
+                            ui.close();
+                        }
+                    } else if ui.button(tr("标记")).clicked() {
+                        cu.clip_version_selection.push(vid.clone());
+                        ui.close();
+                    }
+                    if !v.is_formal() {
+                        if ui.button(tr("转正…")).clicked() {
+                            dialog_set = Some(CanonicalDialog::Formalize {
+                                version_id: vid.clone(),
+                            });
+                            ui.close();
+                        }
+                    }
+                    if ui
+                        .add_enabled(idx > 0, egui::Button::new(tr("上移")))
+                        .clicked()
+                    {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx - 1);
+                        if v.is_formal() {
+                            dialog_set = Some(CanonicalDialog::Move {
+                                version_id: vid.clone(),
+                                target_index: idx - 1,
+                            });
+                        } else {
+                            acts.push(CanonicalAct::MoveVersion {
+                                version_id: vid.clone(),
+                                ordered_ids: ids,
+                                increment: None,
+                            });
+                        }
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(idx + 1 < order.len(), egui::Button::new(tr("下移")))
+                        .clicked()
+                    {
+                        let mut ids = order.clone();
+                        ids.swap(idx, idx + 1);
+                        if v.is_formal() {
+                            dialog_set = Some(CanonicalDialog::Move {
+                                version_id: vid.clone(),
+                                target_index: idx + 1,
+                            });
+                        } else {
+                            acts.push(CanonicalAct::MoveVersion {
+                                version_id: vid.clone(),
+                                ordered_ids: ids,
+                                increment: None,
+                            });
+                        }
+                        ui.close();
+                    }
+                    if ui.button(tr("合并到…")).clicked() {
+                        // The menu-armed pick names no
+                        // subject in advance (line VB): a
+                        // standing drop preset from an
+                        // earlier gesture must not leak
+                        // into it.
+                        cu.merge_pick_preset = None;
+                        dialog_set = Some(CanonicalDialog::MergePick {
+                            consumed_id: vid.clone(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button(tr("复制")).clicked() {
+                        acts.push(CanonicalAct::CopyVersion {
+                            source_id: vid.clone(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button(tr("全屏编辑")).clicked() {
+                        // #106 on this version (line
+                        // VN): the editor opens on the
+                        // version's presented language
+                        // group; drafts save back in
+                        // place, formal versions save as
+                        // new drafts — the editor session
+                        // owns the governance from here.
+                        acts.push(CanonicalAct::OpenFullEditor {
+                            version_id: vid.clone(),
+                        });
+                        ui.close();
+                    }
+                    if ui.button(tr("删除")).clicked() {
+                        acts.push(CanonicalAct::TrashVersion(vid.clone()));
+                        ui.close();
+                    }
+                });
             }
         });
         ui.spacing_mut().item_spacing = prev_spacing;
