@@ -174,12 +174,15 @@ impl App {
             .map(|vid| (vid, name))
     }
 
-    /// The selected module's version management (the canonical
+    /// The opened module's version management (the canonical
     /// workspace's right column, line Q), kept whole as the
     /// wall's side panel (line UF): every version operation —
     /// drafts, import, formalize, reorder, version merge, the
     /// drag-merge between version rows — lives here exactly as
     /// it did in the two-column workspace; only its seat moved.
+    /// Since line UW the panel's module is the opened one
+    /// (`module_panel_id`, set by the double-click open) —
+    /// the selection never re-seats it.
     fn module_version_panel(&mut self, ui: &mut egui::Ui, module_id: &str) {
         ui.label(section_title_text("版本管理"));
         if let Some(detail) = self.call_work("GET", &format!("/v1/modules/{module_id}"), None).ok() {
@@ -344,6 +347,9 @@ impl App {
                     .and_then(Value::as_u64).unwrap_or(0);
                 if self.content.module_selected_id.as_deref() == Some(source) {
                     self.content.module_selected_id = Some(target.to_string());
+                }
+                if self.content.module_panel_id.as_deref() == Some(source) {
+                    self.content.module_panel_id = Some(target.to_string());
                 }
                 self.content.module_multi.retain(|m| m != source);
                 self.content.module_merge_module_source = None;
@@ -510,13 +516,15 @@ impl App {
         let modules_len = modules.len();
 
         // The version panel stands to the right while a
-        // module is selected (its own reads and writes are
+        // module is open (its own reads and writes are
         // the panel method's); the wall keeps the rest. The
+        // panel follows the open gesture only — a click
+        // selects and leaves it untouched (line UW). The
         // split is a plain allocation — no panel widget —
         // in the body's own frame. Both columns pin top-down
         // layout explicitly so `ui.horizontal_top` never leaks
         // left-to-right placement into `Frame` or `ScrollArea`.
-        let panel_module = self.content.module_selected_id.clone();
+        let panel_module = self.content.module_panel_id.clone();
         let mut blank_clear = false;
         let mut ctx = ModuleWallRenderCtx {
             wall_scroll,
@@ -623,6 +631,7 @@ impl App {
                 }
                 ModuleWallAct::Open(id) => {
                     self.content.module_selected_id = Some(id.clone());
+                    self.content.module_panel_id = Some(id.clone());
                     self.open_unit_detail(&id);
                 }
                 ModuleWallAct::Rename(id, name, description) => {

@@ -43,6 +43,13 @@ pub(crate) struct ContentState {
     /// module list — the legacy content wall retired wholesale
     /// in phase 6 (line R2, ruling D1), so no face flag remains.
     pub(crate) module_selected_id: Option<String>,
+    /// The module whose versions the wall's right panel
+    /// shows (line UW): written ONLY by the card open
+    /// gesture (double-click). A single click selects and
+    /// never moves the panel (user ruling 2026-12-06
+    /// 21:56 — a click is selection only, no other
+    /// effect).
+    pub(crate) module_panel_id: Option<String>,
     pub(crate) module_new_name: String,
     pub(crate) module_increment: String,
     pub(crate) module_pending_formalize: Option<String>,
@@ -100,6 +107,7 @@ impl Default for ContentState {
             import_group: String::new(),
             cache_open: false,
             module_selected_id: None,
+            module_panel_id: None,
             module_new_name: String::new(),
             module_increment: "patch".to_string(),
             module_pending_formalize: None,
