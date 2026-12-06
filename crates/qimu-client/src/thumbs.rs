@@ -552,6 +552,87 @@ impl App {
         }
     }
 
+    /// One page of a canonical presentation as a thumbnail,
+    /// resolved on a background thread (line WU): the
+    /// presentation channel's server thumb — the item is
+    /// addressed by its showroom id and `page` indexes the
+    /// presentation's flattened page sequence, so the cover
+    /// is page 0. Unlike `thumb`, there is no in-process leg:
+    /// a presentation's anchor lives in the organization's
+    /// store (a pending or published item is not local
+    /// stock), and the server resolves it through the same
+    /// unified chain the detail door serves, gated by the
+    /// channel's read gate. The texture cache and the
+    /// bounded-retry failure shape are `thumb`'s own.
+    pub(super) fn presentation_thumb(
+        &mut self,
+        item_id: &str,
+        page: usize,
+    ) -> Option<egui::TextureHandle> {
+        if item_id.is_empty() {
+            return None;
+        }
+        let key = format!("presentation:{item_id}:{page}");
+        match self.thumbs.get(&key) {
+            Some(ThumbState::Ready(t)) => {
+                let t = t.clone();
+                self.thumbs.touch(&key);
+                Some(t)
+            }
+            Some(ThumbState::Loading) => None,
+            Some(ThumbState::Failed(at))
+                if at.elapsed() < std::time::Duration::from_secs(30) =>
+            {
+                None
+            }
+            _ => {
+                self.thumbs.insert(key.clone(), ThumbState::Loading);
+                let (server, token, tx) = (
+                    self.server.clone(),
+                    self.token.clone(),
+                    self.thumb_tx.clone(),
+                );
+                let url = format!(
+                    "{server}{}",
+                    crate::canon_present::presentation_thumb_path(
+                        item_id,
+                        page,
+                        &self.pref_lang()
+                    )
+                );
+                let job_key = key.clone();
+                spawn_render(&job_key, move || {
+                    // Any failure — transport, business error,
+                    // undecodable payload — reports an empty
+                    // result, the failure shape the receiver's
+                    // bounded retry already handles (thumb's
+                    // own posture).
+                    let work = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| -> Option<Vec<u8>> {
+                            let mut req = thumb_agent().get(&url);
+                            if let Some(t) = &token {
+                                req =
+                                    req.set("Authorization", &format!("Bearer {t}"));
+                            }
+                            req.call()
+                                .ok()
+                                .and_then(|r| r.into_json::<Value>().ok())
+                                .and_then(|v| {
+                                    v.get("image_base64")
+                                        .and_then(|x| x.as_str())
+                                        .map(str::to_string)
+                                })
+                                .and_then(|s| b64d(&s).ok())
+                        }),
+                    );
+                    let decoded = work.unwrap_or(None).and_then(decode_png_rgba);
+                    let _ = tx.send((key, decoded));
+                });
+                None
+            }
+        }
+    }
+
     /// Full-resolution real slide stage texture for #406 (never reuses
     /// the 0.75x thumbnail cache). Renders directly from the PPTX package
     /// in a background worker at `target_px_w` (bucketed to 256px steps).

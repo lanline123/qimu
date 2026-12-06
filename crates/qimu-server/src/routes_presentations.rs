@@ -285,6 +285,95 @@ pub(crate) async fn fetch_presentation(
     })))
 }
 
+/// GET /v1/presentations/:id/thumb/:page — one page of
+/// the presentation as a thumbnail PNG (base64 in JSON,
+/// the wire shape of every thumbnail door in this
+/// codebase). The server twin of the client's canonical
+/// thumbnail channel (line UA's local arm; this route is
+/// its phase two, line WU): `page` indexes the
+/// presentation's flattened page sequence — the same
+/// sequence the detail door serves — resolved through the
+/// unified chain in the caller's presented language
+/// (`lang`, optional), and the page renders from its
+/// canonical single-page package through the standing
+/// render + disk-cache machinery (`qimu_render::
+/// render_frag_thumbs`). The cache key is the client's
+/// `module_page_thumb` key verbatim —
+/// `mvthumb-{version_id}-{language}-{page_id}-{content_hash}`
+/// under `<root>/thumbs/deckcraft-v2/` — so a render is
+/// named the same way on both ends, and a content edit
+/// (which moves the hash) re-renders under a fresh key on
+/// both. The gate is this channel's one read gate: an
+/// item outside the caller's audience has no thumbnail
+/// either, and answers 404 like every other read here.
+pub(crate) async fn presentation_thumb(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path((id, page)): Path<(String, usize)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Api<Value> {
+    let user = auth_opt(&st, &headers)?;
+    let item = presentation_item_for_read(&st, &user, &id)?;
+    let lang = q
+        .get("lang")
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty());
+    // Resolution, the cache coordinates and the render
+    // bytes are settled under the lock; the render itself
+    // runs after it drops (version_thumb's pattern).
+    let (cache_dir, cache_file, render_bytes) = {
+        let store = st.store.lock().unwrap();
+        let presentation = store
+            .read_canon_presentation(
+                item.canon_index_id.as_deref().unwrap_or_default(),
+                item.canon_commit_id.as_deref(),
+                lang,
+            )
+            .map_err(bad)?;
+        let sequence = presentation.page_sequence();
+        let (entry_pos, pg) = sequence.get(page).ok_or_else(not_found)?;
+        let entry = &presentation.entries[*entry_pos];
+        // The client's canonical thumb key, verbatim (its
+        // components are kept free of path separators the
+        // same way there).
+        let key = format!(
+            "mvthumb-{}-{}-{}-{}",
+            entry.version_id, entry.language, pg.page_id, pg.content_hash
+        )
+        .replace('/', "_")
+        .replace('\\', "_");
+        let cache_dir = store
+            .root()
+            .join("thumbs")
+            .join("deckcraft-v2")
+            .join(&key);
+        let cache_file = qimu_render::epoch_dir(&cache_dir).join("0.png");
+        let render_bytes = if cache_file.exists() {
+            Vec::new()
+        } else {
+            store
+                .get_module_page_content(&pg.page_id)
+                .map_err(bad)?
+                .ok_or_else(not_found)?
+        };
+        (cache_dir, cache_file, render_bytes)
+    };
+    if !cache_file.exists() {
+        tokio::task::spawn_blocking(move || {
+            qimu_render::render_frag_thumbs(&render_bytes, &cache_dir)
+        })
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
+    }
+    let bytes = std::fs::read(&cache_file).map_err(|_| not_found())?;
+    Ok(Json(json!({
+        "item_id": id,
+        "page": page,
+        "image_base64": b64e(&bytes),
+    })))
+}
+
 #[cfg(test)]
 mod presentation_channel_tests {
     //! Line VP's end-to-end evidence for the member-side
@@ -631,5 +720,439 @@ mod presentation_channel_tests {
         .is_err());
         // A super admin reaches it regardless of scope.
         assert!(list_ids(&cast, Some(&cast.super_tok)).await.contains(&id));
+    }
+
+    /// A cast whose presentation carries real renderable
+    /// pages (line WU): the deck is built in code — the
+    /// core test suite's minimal zip/PPTX builder, trimmed
+    /// to text-only slides — and imported through the
+    /// model's own import doors, so every page owns a
+    /// canonical single-page package the thumb channel can
+    /// render (the VP fixture's hand-written content bytes
+    /// cannot render, by design of that fixture).
+    fn thumb_fixture(tag: &str) -> Cast {
+        let root = std::env::temp_dir().join(format!(
+            "qimu-server-presentations-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = Store::open(&root).unwrap();
+        let group = store.create_group("工作组").unwrap();
+        let dept_a = store.create_department("A部", None).unwrap();
+        let dept_b = store.create_department("B部", None).unwrap();
+        store
+            .create_user("root", "Root", "test-password", None, "super")
+            .unwrap();
+        store
+            .create_user(
+                "heada",
+                "HeadA",
+                "test-password",
+                Some(&dept_a.id),
+                "dept_admin",
+            )
+            .unwrap();
+        store
+            .create_user(
+                "membera",
+                "MemberA",
+                "test-password",
+                Some(&dept_a.id),
+                "member",
+            )
+            .unwrap();
+        store
+            .create_user(
+                "peera",
+                "PeerA",
+                "test-password",
+                Some(&dept_a.id),
+                "member",
+            )
+            .unwrap();
+        store
+            .create_user(
+                "memberb",
+                "MemberB",
+                "test-password",
+                Some(&dept_b.id),
+                "member",
+            )
+            .unwrap();
+        let (_, member_a) = store.login("membera", "test-password").unwrap();
+        store
+            .add_grant(&group.id, "user", &member_a.id, "publish")
+            .unwrap();
+
+        // One module whose two zh pages arrive by a real
+        // import, one latest entry.
+        let deck = deck_bytes(&["页一", "页二"]);
+        let module = store.create_module_record("模块甲", "").unwrap();
+        let opened = store
+            .open_module_import(&deck, Some("zh"), "deck")
+            .unwrap();
+        let (formal, _) = store
+            .commit_module_import(&module.id, &opened, &deck)
+            .unwrap();
+        assert_eq!(formal.kind, VersionKind::Formal);
+        let index = store
+            .create_module_index_in_group("发布索引", &group.id, "")
+            .unwrap();
+        let entry = ModuleIndexEntry {
+            version_id: formal.id.clone(),
+            language: "zh".to_string(),
+            policy_json: "{\"mode\":\"latest\"}".to_string(),
+            entry_json: serde_json::json!({
+                "entry_id": "e-a",
+                "module_id": module.id,
+                "version_id": formal.id,
+            })
+            .to_string(),
+        };
+        let commit_id = store
+            .commit_module_index_entries(&index.id, "main", "membera", "c1", &[entry])
+            .unwrap();
+        let item = store
+            .insert_showroom_canonical(
+                "发布演示",
+                "",
+                &index.id,
+                &commit_id,
+                &member_a.id,
+                "pending_dept",
+                None,
+                "dept",
+            )
+            .unwrap();
+        store
+            .set_module_index_pins(&index.id, &commit_id)
+            .unwrap();
+        let item_id = item.id.clone();
+
+        let (super_tok, _) = store.login("root", "test-password").unwrap();
+        let (head_tok, _) = store.login("heada", "test-password").unwrap();
+        let (peer_tok, _) = store.login("peera", "test-password").unwrap();
+        let (outsider_tok, _) = store.login("memberb", "test-password").unwrap();
+        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
+        let st: St = std::sync::Arc::new(AppState {
+            store: crate::lock_timing::TimedMutex::new(store, "store"),
+            data_dir: root,
+            standalone: false,
+            login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            shutdown: shutdown_tx,
+            migration: MigHub {
+                sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+                notify: tokio::sync::Notify::new(),
+            },
+            stats_last: std::sync::Mutex::new(None),
+            storage_apply_error: std::sync::Mutex::new(None),
+            storage_migration: std::sync::Mutex::new(None),
+            http_port: std::sync::atomic::AtomicU16::new(8730),
+        });
+
+        Cast {
+            st,
+            super_tok,
+            head_tok,
+            peer_tok,
+            outsider_tok,
+            item_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn thumb_channel_renders_the_cover_and_honours_the_gate() {
+        let cast = thumb_fixture("thumb");
+        let id = cast.item_id.clone();
+
+        // Waiting at the dept gate, the cover is not there
+        // for the scope's own members.
+        assert!(presentation_thumb(
+            State(cast.st.clone()),
+            headers(&cast.peer_tok),
+            Path((id.clone(), 0)),
+            query(&[]),
+        )
+        .await
+        .is_err());
+
+        // The dept gate approves — the channel opens.
+        review_showroom(
+            State(cast.st.clone()),
+            headers(&cast.head_tok),
+            Path(id.clone()),
+            Json(ReviewReq {
+                state: "live".to_string(),
+                note: Some(String::new()),
+            }),
+        )
+        .await
+        .unwrap();
+
+        // The cover renders: a real PNG, and a second read
+        // serves the same bytes (the disk cache's hit).
+        let Json(cover) = presentation_thumb(
+            State(cast.st.clone()),
+            headers(&cast.peer_tok),
+            Path((id.clone(), 0)),
+            query(&[]),
+        )
+        .await
+        .unwrap();
+        let png = b64d(cover["image_base64"].as_str().unwrap())
+            .expect("the thumb payload is base64");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"), "the thumb is a PNG");
+        let Json(cover_again) = presentation_thumb(
+            State(cast.st.clone()),
+            headers(&cast.peer_tok),
+            Path((id.clone(), 0)),
+            query(&[]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cover_again["image_base64"], cover["image_base64"]);
+
+        // The second page renders too, and differs from
+        // the cover.
+        let Json(second) = presentation_thumb(
+            State(cast.st.clone()),
+            headers(&cast.peer_tok),
+            Path((id.clone(), 1)),
+            query(&[]),
+        )
+        .await
+        .unwrap();
+        assert_ne!(second["image_base64"], cover["image_base64"]);
+
+        // Past the end of the sequence there is no page.
+        assert!(presentation_thumb(
+            State(cast.st.clone()),
+            headers(&cast.peer_tok),
+            Path((id.clone(), 2)),
+            query(&[]),
+        )
+        .await
+        .is_err());
+
+        // Outside the scope and for guests, the thumb is
+        // a 404 like every other read in this channel.
+        assert!(presentation_thumb(
+            State(cast.st.clone()),
+            headers(&cast.outsider_tok),
+            Path((id.clone(), 0)),
+            query(&[]),
+        )
+        .await
+        .is_err());
+        assert!(presentation_thumb(
+            State(cast.st.clone()),
+            HeaderMap::new(),
+            Path((id.clone(), 0)),
+            query(&[]),
+        )
+        .await
+        .is_err());
+    }
+
+    // The minimal PPTX builder (the core test suite's,
+    // trimmed to text-only slides): one slide per text.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            let name = name.as_bytes();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x21u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    const RELS_NS: &str =
+        "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_T: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+        let mut s = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{RELS_NS}\">"
+        );
+        for (id, ty, target) in rels {
+            s.push_str(&format!(
+                "<Relationship Id=\"{id}\" Type=\"{REL_T}/{ty}\" Target=\"{target}\"/>"
+            ));
+        }
+        s.push_str("</Relationships>");
+        s
+    }
+
+    fn deck_bytes(slides: &[&str]) -> Vec<u8> {
+        let n = slides.len();
+        let mut ct = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>",
+        );
+        for i in 1..=n {
+            ct.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+            ));
+        }
+        ct.push_str(
+            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>\
+             <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\
+             <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\
+             </Types>",
+        );
+        let mut sld_ids = String::new();
+        let mut pres_rels: Vec<(String, String, String)> = vec![(
+            "rId1".into(),
+            "slideMaster".into(),
+            "slideMasters/slideMaster1.xml".into(),
+        )];
+        for i in 1..=n {
+            sld_ids.push_str(&format!(
+                "<p:sldId id=\"{}\" r:id=\"rId{}\"/>",
+                255 + i,
+                i + 1
+            ));
+            pres_rels.push((
+                format!("rId{}", i + 1),
+                "slide".into(),
+                format!("slides/slide{i}.xml"),
+            ));
+        }
+        let pres = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+             <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\
+             <p:sldIdLst>{sld_ids}</p:sldIdLst>\
+             <p:sldSz cx=\"9144000\" cy=\"5143500\"/></p:presentation>"
+        );
+        let pres_rels_refs: Vec<(&str, &str, &str)> = pres_rels
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.into_bytes()),
+            (
+                "_rels/.rels".into(),
+                rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")])
+                    .into_bytes(),
+            ),
+            ("ppt/presentation.xml".into(), pres.into_bytes()),
+            (
+                "ppt/_rels/presentation.xml.rels".into(),
+                rels_xml(&pres_rels_refs).into_bytes(),
+            ),
+        ];
+        for (i, text) in slides.iter().enumerate() {
+            let idx = i + 1;
+            let slide = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+                 xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
+                 <p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>\
+                 </p:spTree></p:cSld></p:sld>"
+            );
+            parts.push((format!("ppt/slides/slide{idx}.xml"), slide.into_bytes()));
+            parts.push((
+                format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+                rels_xml(&[(
+                    "rId1",
+                    "slideLayout",
+                    "../slideLayouts/slideLayout1.xml",
+                )])
+                .into_bytes(),
+            ));
+        }
+        parts.push((
+            "ppt/slideLayouts/slideLayout1.xml".into(),
+            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")])
+                .into_bytes(),
+        ));
+        parts.push((
+            "ppt/slideMasters/slideMaster1.xml".into(),
+            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/theme/theme1.xml".into(),
+            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        build_zip(&parts)
     }
 }

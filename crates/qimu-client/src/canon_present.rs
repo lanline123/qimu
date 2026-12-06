@@ -131,6 +131,22 @@ pub fn presentation_fetch_path(item_id: &str, lang: &str) -> String {
     }
 }
 
+/// The presentation channel's thumbnail door (line WU):
+/// one page of the presentation rendered server-side,
+/// addressed by the gated showroom id — `page` indexes the
+/// presentation's flattened page sequence, so the cover is
+/// page 0.
+pub fn presentation_thumb_path(item_id: &str, page: usize, lang: &str) -> String {
+    if lang.is_empty() {
+        format!("/v1/presentations/{item_id}/thumb/{page}")
+    } else {
+        format!(
+            "/v1/presentations/{item_id}/thumb/{page}?lang={}",
+            query_component(lang)
+        )
+    }
+}
+
 impl App {
     /// The canonical presentation object of a canon-anchored
     /// showroom item (line VY): the #211 detail family's one

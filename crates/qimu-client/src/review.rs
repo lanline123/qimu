@@ -951,29 +951,24 @@ impl App {
             }
             for item in &pending {
                 let iid = s(item, "id");
-                // The cover anchor mirrors the wall's own
-                // derivation (line SR3-c): a canon item covers
-                // from its first resolved entry's version —
-                // its source index id is empty by construction,
-                // so the legacy derivation would leave every
-                // canon card coverless. A legacy-anchored item
-                // has no canonical cover: the approval face
-                // does not read the old index cover chain
-                // (line VK), so its card stands coverless and
-                // the placeholder renders its title.
-                let cover_vid = if !s(item, "canon_index_id").is_empty() {
-                    item["canon_entries"]
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .map(|e| s(e, "version_id"))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let tex = if cover_vid.is_empty() {
+                // The cover (line WU): a canon item covers
+                // from its presentation's first page, served
+                // by the server's presentation thumb channel
+                // — the anchor lives in the organization's
+                // store, so the module-version thumb chain
+                // this card used before could only ever
+                // answer the placeholder for org-hosted
+                // content (and the local leg only helped a
+                // reviewer whose own library held the item).
+                // A legacy-anchored item has no canonical
+                // cover: the approval face does not read the
+                // old index cover chain (line VK), so its card
+                // stands coverless and the placeholder renders
+                // its title.
+                let tex = if s(item, "canon_index_id").is_empty() {
                     None
                 } else {
-                    self.thumb(&cover_vid, 0)
+                    self.presentation_thumb(&iid, 0)
                 };
                 let title = s(item, "title");
                 let src_name = self

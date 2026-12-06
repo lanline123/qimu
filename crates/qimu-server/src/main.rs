@@ -1052,6 +1052,10 @@ async fn main() {
         .route("/v1/presentations/:id", get(get_presentation))
         .route("/v1/presentations/:id/fetch", get(fetch_presentation))
         .route(
+            "/v1/presentations/:id/thumb/:page",
+            get(presentation_thumb),
+        )
+        .route(
             "/v1/custom-groups",
             get(list_custom_groups).post(create_custom_group),
         )
