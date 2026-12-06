@@ -305,10 +305,10 @@ fn export_material_carries_the_real_page_bytes() {
     let deck_material = store
         .add_product_material(&product.id, "ppt", "演示", "deck", "deck-1", "", "")
         .unwrap();
-    assert_eq!(
-        store.product_material_export(&deck_material, Some("zh")).unwrap(),
-        None
-    );
+    assert!(store
+        .product_material_export(&deck_material, Some("zh"))
+        .unwrap()
+        .is_none());
     assert_eq!(
         store
             .product_material_presentation(&deck_material, Some("zh"))
