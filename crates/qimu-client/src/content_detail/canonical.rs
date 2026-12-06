@@ -2507,7 +2507,7 @@ impl App {
                 }
             });
             if version.languages.is_empty() {
-                ui.label(tr("这个版本还没有语言页面组。"));
+                empty_note(ui, tr("这个版本还没有语言页面组。"));
             } else {
                 // Add / reference pages into the shown group.
                 ui.horizontal(|ui| {
@@ -3059,17 +3059,11 @@ impl App {
                 }
             }
             if cu.pages.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr("这个语言页面组还没有页面。"))
-                        .color(palette_color(TEXT_WEAK)),
-                );
+                empty_note(ui, tr("这个语言页面组还没有页面。"));
             }
             }
         } else {
-            ui.label(
-                egui::RichText::new(tr("这个模块还没有版本。"))
-                    .color(palette_color(TEXT_WEAK)),
-            );
+            empty_note(ui, tr("这个模块还没有版本。"));
         }
         // ---- 版本管理: the module's versions ----
         ui.add_space(20.0);

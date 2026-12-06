@@ -51,93 +51,6 @@ pub(super) fn dlg_close_x(ui: &mut egui::Ui) -> bool {
     .clicked()
 }
 
-/// One frame of `confirm_pop`: where the pop landed (the
-/// caller registers it as blocked with its surface's hit
-/// arbitration) and which of its two answers was clicked.
-pub(super) struct ConfirmPopOutcome {
-    pub rect: egui::Rect,
-    pub confirmed: bool,
-    pub cancelled: bool,
-}
-
-/// Anchored confirmation popover — the prototype's .del-pop,
-/// modernized (2026-12-04): a small floating panel hung 8px
-/// under the control that armed it, right-aligned to it.
-/// Modern flat surface on the site scale: PANEL_BG fill, 1px
-/// FIELD_BORDER stroke, radius 6, a soft shadow; a strong
-/// 13px question over a 12px weak explanation, then a
-/// right-aligned row of the shared button family — ghost
-/// 取消, danger-filled confirm. Presentation only, by
-/// contract: the caller owns the armed state and acts on the
-/// outcome; the pop never dismisses or commits on its own
-/// (no outside-click close — the prototype pop closes from
-/// its own buttons or by being replaced, and so does this).
-pub(super) fn confirm_pop(
-    ctx: &egui::Context,
-    id: egui::Id,
-    anchor: egui::Rect,
-    title: &str,
-    body: &str,
-    confirm_label: &str,
-) -> ConfirmPopOutcome {
-    let width = 252.0;
-    let screen = ctx.viewport_rect();
-    let x = (anchor.right() - width)
-        .max(screen.min.x + 8.0)
-        .min((screen.max.x - width - 8.0).max(screen.min.x + 8.0));
-    let pos = egui::pos2(x, anchor.bottom() + 8.0);
-    let mut outcome = ConfirmPopOutcome {
-        rect: egui::Rect::NOTHING,
-        confirmed: false,
-        cancelled: false,
-    };
-    egui::Area::new(id)
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .show(ctx, |ui| {
-            let inner = egui::Frame::new()
-                .fill(palette_color(PANEL_BG))
-                .stroke(egui::Stroke::new(1.0, palette_color(FIELD_BORDER)))
-                .corner_radius(6)
-                .inner_margin(egui::Margin::same(12))
-                .shadow(egui::epaint::Shadow {
-                    offset: [0, 8],
-                    blur: 24,
-                    spread: 0,
-                    color: if LIGHT_THEME.get() {
-                        egui::Color32::from_rgba_unmultiplied(20, 25, 40, 32)
-                    } else {
-                        egui::Color32::from_black_alpha(110)
-                    },
-                })
-                .show(ui, |ui| {
-                    ui.set_width(width - 24.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.label(panel_title_text(title));
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(body)
-                                .size(12.0)
-                                .color(palette_color(TEXT_WEAK)),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(10.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if btn_danger_strong(ui, confirm_label).clicked() {
-                            outcome.confirmed = true;
-                        }
-                        if btn_weak(ui, tr("取消")).clicked() {
-                            outcome.cancelled = true;
-                        }
-                    });
-                });
-            outcome.rect = inner.response.rect;
-        });
-    outcome
-}
 
 /// Ink compensation for the hand-painted #7c title-bar name
 /// (diagnosis 2026-11-30): the name's layout box already sits
@@ -446,21 +359,85 @@ pub(super) fn body_frame() -> egui::Frame {
         })
 }
 
-/// The page side inset (22px) as a standalone frame, for
-/// content that rides the page line without the body frame's
-/// vertical padding: the #101 pick bar and the #101 body below
-/// its title box. The title box's own horizontal 22px is its
-/// style definition (UNIT_HEADER_SIDE_INSET) and is applied by
-/// the title box itself, so the #101 mount takes its vertical
-/// padding from body_frame with the sides zeroed, and what
-/// rides the page line takes its sides from here.
-pub(super) fn page_side_frame() -> egui::Frame {
-    egui::Frame::NONE.inner_margin(egui::Margin {
-        left: PAGE_PAD_L as i8,
-        right: 22,
-        top: 0,
-        bottom: 0,
-    })
+/// The shared empty state (line WR): ONE presentation for
+/// "nothing here yet", in the two forms the faces use. The
+/// note form is a single weak line — the index detail's
+/// entry wall, #31's empty language groups and version
+/// list, and the search page's no-result line all read
+/// through here instead of hand-rolling the same label.
+pub(super) fn empty_note(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).color(palette_color(TEXT_WEAK)));
+}
+
+/// The card form of the shared empty state: the empty
+/// folder's placeholder on the standard walls (#30 / #20)
+/// — a standard-card-sized frame (one grid column of the
+/// shared 280 minimum, the 16:9 cover + standard body
+/// height, CARD_BG fill, 1.5 CARD_BORDER stroke, radius 6)
+/// carrying the folder's two create entries, centred as a
+/// measured pair. Returns the painted rect (callers keep
+/// their own rect bookkeeping) and which entry was
+/// clicked, in (new, import) order.
+pub(super) fn empty_placeholder_card(
+    ui: &mut egui::Ui,
+    new_label: &str,
+    import_label: &str,
+) -> (egui::Rect, bool, bool) {
+    let prior_spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+    let (_, placeholder_width) = showroom_columns(ui, 280.0);
+    ui.spacing_mut().item_spacing = prior_spacing;
+    let placeholder_height = placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(placeholder_width, placeholder_height),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(rect, 6.0, palette_color(CARD_BG));
+    ui.painter().rect_stroke(
+        rect,
+        6.0,
+        egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
+        egui::StrokeKind::Middle,
+    );
+    let mut want_new = false;
+    let mut want_import = false;
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((rect.height() - 28.0) / 2.0);
+            // Both button widths are measured up front to
+            // centre the pair: an unmeasured row in a
+            // centred column lays out from the left edge.
+            let new_galley = ui.painter().layout_no_wrap(
+                new_label.to_string(),
+                egui::FontId::proportional(12.5),
+                egui::Color32::WHITE,
+            );
+            let new_w = new_galley.size().x + 20.0;
+            let import_galley = ui.painter().layout_no_wrap(
+                import_label.to_string(),
+                egui::FontId::proportional(12.5),
+                egui::Color32::WHITE,
+            );
+            let import_w = import_galley.size().x + 20.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let w = ui.available_width();
+                ui.add_space((w - new_w - 8.0 - import_w).max(0.0) / 2.0);
+                if btn_primary(ui, new_label).clicked() {
+                    want_new = true;
+                }
+                ui.add_space(8.0);
+                if btn_default(ui, import_label).clicked() {
+                    want_import = true;
+                }
+            });
+        });
+    });
+    // The button scope must not size this block: the
+    // placeholder occupies exactly its frame height in
+    // the flow.
+    ui.advance_cursor_after_rect(rect);
+    (rect, want_new, want_import)
 }
 
 /// The tool row's vertical separator: 20 high, #343434, with the
@@ -585,8 +562,8 @@ pub(super) fn btn_danger(ui: &mut egui::Ui, label: &str) -> egui::Response {
 }
 
 /// The bold form of the danger button, for the prototype
-/// .del-pop .danger (font-weight 800): used by confirm_pop
-/// and by the standard confirm dialog's danger variant
+/// .del-pop .danger (font-weight 800): used by the
+/// standard confirm dialog's danger variant
 /// (modal_kit::confirm, line UY). The shared btn_danger
 /// stays unbolded — its other 19 call sites (trash purge,
 /// review reject, product delete, ...) keep the regular

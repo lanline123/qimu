@@ -2133,47 +2133,34 @@ impl App {
         let Some((id, name)) = self.folder_delete_confirm.clone() else {
             return;
         };
-        let mut open = true;
         let mut mode: Option<&'static str> = None;
         let mut cancel = false;
-        egui::Window::new("删除文件夹")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                // C30 native-dialog metrics (prototype <dialog> /
-                // bindConfirmDlg): 680 total width = 640 content +
-                // 2×20 frame padding, the title drawn in-body as
-                // the prototype's h2 (19px, folder name in accent),
-                // body copy at 13.5, and the .btn row right-aligned
-                // with an 8px gap. Vertical gaps are explicit
-                // add_space values (item_spacing.y is zeroed) so
-                // they land exactly on the prototype's margins:
-                // title→body 8, paragraph→paragraph 10, body→
-                // buttons 14. The ✕ keeps the old title-bar X's
-                // close path (dismiss via `cancel`, nothing runs).
-                ui.set_width(640.0);
+        // The standard modal component (line WR): frame,
+        // header and the close × are modal_kit's; the body
+        // keeps this face's copy and its three-way choice —
+        // 连同内容移到回收站 (danger) / 只删除文件夹
+        // (default) / 取消 (weak) — in the same
+        // right-aligned row. The folder name rides the
+        // title as a plain string, the standard component's
+        // form (the index delete's idiom); the hand-drawn
+        // Window with its in-body accent title is retired.
+        let title = format!("删除文件夹「{}」？", name);
+        let is_server_copy = self
+            .folders
+            .iter()
+            .find(|f| s(f, "id") == id)
+            .map_or(false, |f| s(f, "origin") == "server");
+        let dialog = crate::modal_kit::show(
+            ui.ctx(),
+            crate::modal_kit::ModalSpec::new(
+                egui::Id::new("folder-delete"),
+                &title,
+                ChromeIcon::Bell,
+            )
+            .no_icon()
+            .width(640.0),
+            |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(600.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(title_text("删除文件夹「"));
-                            ui.label(title_text(&name).color(ACCENT));
-                            ui.label(title_text("」？"));
-                        });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            cancel = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new("只删除文件夹：里面的子文件夹、模块和索引提升到上一级；顶层文件夹的内容回到根目录（索引回到「未分类」）。")
                         .size(13.5)
@@ -2185,17 +2172,13 @@ impl App {
                         .size(13.5)
                         .color(palette_color(TEXT_MAIN)),
                 );
-                if self
-                    .folders
-                    .iter()
-                    .find(|f| s(f, "id") == id)
-                    .map_or(false, |f| s(f, "origin") == "server")
-                {
-                    // A synced folder deleted here loses only its
-                    // local copy (user ruling 2026-11-25): anyone
-                    // may delete their own copy, the server's
-                    // original stays, and the folder can be pulled
-                    // down again from the sync dialog.
+                if is_server_copy {
+                    // A synced folder deleted here loses only
+                    // its local copy (user ruling 2026-11-25):
+                    // anyone may delete their own copy, the
+                    // server's original stays, and the folder
+                    // can be pulled down again from the sync
+                    // dialog.
                     ui.add_space(10.0);
                     ui.label(
                         egui::RichText::new("这是从服务器同步到本地的副本：删除只影响你这台电脑，服务器上仍在，需要时可在「同步服务器目录」里重新勾选同步。")
@@ -2218,7 +2201,11 @@ impl App {
                         }
                     });
                 });
-            });
+            },
+        );
+        if dialog.should_close() {
+            cancel = true;
+        }
         if let Some(mode) = mode {
             // Picking a mode closes the dialog IMMEDIATELY and the
             // delete runs on a worker thread (freeze fix,
@@ -2267,7 +2254,7 @@ impl App {
                 });
             }
         }
-        if cancel || !open {
+        if cancel {
             self.folder_delete_confirm = None;
         }
     }

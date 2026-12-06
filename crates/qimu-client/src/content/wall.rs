@@ -70,24 +70,19 @@ impl App {
                     }
                     return;
                 }
-                // #101 mount (user ruling 2026-11-30): only the
-                // vertical page padding comes from the body
-                // frame, sides zeroed. The title box's horizontal
-                // 22px is its own style definition, applied by
-                // the title box itself (UNIT_HEADER_SIDE_INSET);
-                // the pick bar rides the page side inset — two
-                // 22px lines, numerically equal, independently
-                // sourced.
-                body_frame()
-                    .inner_margin(egui::Margin {
-                        left: 0,
-                        right: 0,
-                        top: 20,
-                        bottom: 14,
-                    })
-                    .show(ui, |ui| {
-                        self.unit_detail(ui, st);
-                    });
+                // #101 mount: the whole page rides the ONE
+                // standard body frame (line WR) — sides 22,
+                // top 20, bottom 14 from body_frame itself,
+                // the same seat as #30 / #20. The title row
+                // and the body below it both live inside this
+                // frame; the hand-composed split that stood
+                // here (sides zeroed at the mount, the title
+                // row and the body each re-applying their own
+                // 22px inside) is retired — one margin, one
+                // source.
+                body_frame().show(ui, |ui| {
+                    self.unit_detail(ui, st);
+                });
                 self.rendering_unit = None;
                 st.closed
             }
@@ -877,72 +872,19 @@ impl App {
                             // do (note None marks them).
                             if (sec.note.is_some() || sec.key == "__root__") && sec.rows.is_empty()
                             {
-                                // Match the shared StdCard geometry (#20 / #30):
-                                // one card column width and the same 16:9 cover +
-                                // standard body height, rather than a full-width
-                                // 64px strip that distorts the card grid.
-                                let prior_spacing = ui.spacing().item_spacing;
-                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                let (_, placeholder_width) = showroom_columns(ui, 280.0);
-                                ui.spacing_mut().item_spacing = prior_spacing;
-                                let placeholder_height =
-                                    placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(placeholder_width, placeholder_height),
-                                    egui::Sense::hover(),
+                                // The shared empty-placeholder card
+                                // (widgets::empty_placeholder_card, line
+                                // WR): the standard-card geometry and
+                                // the measured create-entry pair are
+                                // the helper's; this face keeps only
+                                // its rect bookkeeping and its acts.
+                                let (rect, want_new, want_import) = empty_placeholder_card(
+                                    ui,
+                                    tr("新建模块"),
+                                    tr("导入 PPT"),
                                 );
                                 content_rects.push(rect);
                                 ctx.empty_rects.push((sec_folder.clone(), rect));
-                                ui.painter().rect_filled(
-                                    rect,
-                                    6.0,
-                                    palette_color(CARD_BG),
-                                );
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    6.0,
-                                    egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
-                                    egui::StrokeKind::Middle,
-                                );
-                                let mut want_new = false;
-                                let mut want_import = false;
-                                ui.scope_builder(
-                                    egui::UiBuilder::new().max_rect(rect),
-                                    |ui| {
-                                        ui.vertical_centered(|ui| {
-                                            ui.add_space((rect.height() - 28.0) / 2.0);
-                                            let new_label = tr("新建模块");
-                                            let new_galley = ui.painter().layout_no_wrap(
-                                                new_label.to_string(),
-                                                egui::FontId::proportional(12.5),
-                                                egui::Color32::WHITE,
-                                            );
-                                            let new_w = new_galley.size().x + 20.0;
-                                            let import_label = tr("导入 PPT");
-                                            let import_galley = ui.painter().layout_no_wrap(
-                                                import_label.to_string(),
-                                                egui::FontId::proportional(12.5),
-                                                egui::Color32::WHITE,
-                                            );
-                                            let import_w = import_galley.size().x + 20.0;
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 0.0;
-                                                let w = ui.available_width();
-                                                ui.add_space(
-                                                    (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
-                                                );
-                                                if btn_primary(ui, new_label).clicked() {
-                                                    want_new = true;
-                                                }
-                                                ui.add_space(8.0);
-                                                if btn_default(ui, import_label).clicked() {
-                                                    want_import = true;
-                                                }
-                                            });
-                                        });
-                                    },
-                                );
-                                ui.advance_cursor_after_rect(rect);
                                 if want_new {
                                     ctx.acts.push(ModuleWallAct::EmptyNew(sec.key.clone()));
                                 }

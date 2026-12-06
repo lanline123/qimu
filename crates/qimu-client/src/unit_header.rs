@@ -5,19 +5,16 @@
 
 use super::*;
 
-// #101 页头（unit_header_ui）与标题行横向规格常量。
+// #101 页头（unit_header_ui）。
 
-/// #101 标题行的横向规格（用户 2026-11-30 样式定义，
-/// 2026-12-01 随标准标题收编）：标题行左右缘距内容区边缘
-/// 各 22px。原是带框标题盒自身样式定义的一部分，2026-12-01
-/// 去框后改由 std_title 行同值承接（见 unit_header_ui 外层
-/// 的定位 Frame），不借页面 body 的通用内边距凑数：页面
-/// body 的 22px 页面边距（PAGE_PAD_L）管的是标题行以下的
-/// 正文（缩略图墙 / 版本墙），两条线数值相同、来
-/// 源独立，版本墙的左缘线因此不因去框漂移。原型侧 main 的
-/// 一条 padding（20px 22px，启幕原型-内容索引页.html:1052）
-/// 同管头部与正文，几何与此一致。
-pub(crate) const UNIT_HEADER_SIDE_INSET: f32 = 22.0;
+/// The title row's horizontal seat (line WR): the row
+/// rides the mount's ONE standard body frame margin
+/// (body_frame, 22px sides) like the body below it — the
+/// row's own positioning inset that stood here
+/// (UNIT_HEADER_SIDE_INSET, a second 22px source from the
+/// 2026-11-30 title-box spec) is retired; one margin,
+/// one source, and the version wall's left edge line
+/// does not move.
 
 impl App {
     // ------------------------------------------------------------
@@ -46,22 +43,11 @@ impl App {
             .unwrap_or(Value::Null);
         let missing_lang = active_row
             .is_some_and(|r| r.lang != "zh" && r.latest.is_none() && r.working.is_none());
-        // The std_title row's own horizontal spec (its style
-        // definition, user ruling 2026-11-30, carried by the
-        // row itself since the de-framing, user ruling
-        // 2026-12-01): the row's side edges sit 22px from the
-        // content area's edges, applied by this positioning
-        // frame — the page body's side inset governs only
-        // what is below it, and the version wall's left edge
-        // line does not move.
-        egui::Frame::NONE
-            .inner_margin(egui::Margin {
-                left: UNIT_HEADER_SIDE_INSET as i8,
-                right: UNIT_HEADER_SIDE_INSET as i8,
-                top: 0,
-                bottom: 0,
-            })
-            .show(ui, |ui| {
+        // The row sits directly in the mount's body_frame
+        // margin (line WR): no positioning inset of its
+        // own — the frame below survives only as the row's
+        // grouping scope, with zero margins.
+        egui::Frame::NONE.show(ui, |ui| {
                 // HD1 (visual pass 2026-11-26), label alignment
                 // superseded in part (user ruling 2026-11-30) and
                 // the row restructured (user ruling 2026-12-01):

@@ -899,10 +899,7 @@ impl App {
                             ui.label(format!("{} · {error}", tr("搜索失败")));
                         }
                         if hits.is_empty() {
-                            ui.label(
-                                egui::RichText::new(tr("没有匹配结果"))
-                                    .color(palette_color(TEXT_WEAK)),
-                            );
+                            empty_note(ui, tr("没有匹配结果"));
                         }
                         // One section per hit kind, in the
                         // module / index / page order, under

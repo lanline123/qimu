@@ -186,34 +186,19 @@ pub(super) fn footer(ui: &mut egui::Ui, primary_label: &str, primary_enabled: bo
     let mut submitted = false;
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
+        // C07 (line WR): the form-dialog footer row is the
+        // same standard .btn / .btn.primary pair as the
+        // confirmation dialog's — h28, radius 6, 12.5px,
+        // through the shared button family. The self-drawn
+        // 104x32 / 76x32, radius 7 form that stood here (line
+        // UY's named tail) is retired; the disabled primary
+        // keeps its greyed read from the enabled wrapper,
+        // as btn_default_enabled's callers read theirs.
         let primary = ui
-            .add_enabled_ui(primary_enabled, |ui| {
-                ui.add_sized(
-                    [104.0, 32.0],
-                    egui::Button::new(
-                        egui::RichText::new(primary_label)
-                            .strong()
-                            .size(12.5)
-                            .color(if primary_enabled {
-                                egui::Color32::WHITE
-                            } else {
-                                palette_color(TEXT_WEAK)
-                            }),
-                    )
-                    .fill(if primary_enabled {
-                        ACCENT
-                    } else {
-                        palette_color(FIELD_BORDER)
-                    })
-                    .corner_radius(7),
-                )
-            })
+            .add_enabled_ui(primary_enabled, |ui| btn_primary(ui, primary_label))
             .inner;
         submitted = primary.clicked();
-        if ui
-            .add_sized([76.0, 32.0], egui::Button::new(tr("取消")).corner_radius(7))
-            .clicked()
-        {
+        if btn_weak(ui, tr("取消")).clicked() {
             ui.close();
         }
     });

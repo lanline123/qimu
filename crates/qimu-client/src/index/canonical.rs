@@ -1503,95 +1503,26 @@ impl App {
                                 // pseudo sections (note None marks
                                 // them — no folder behind them to
                                 // file into), and only when the
-                                // folder holds no index at all. The
-                                // frame takes the list column's full
-                                // width; the measured, centred button
-                                // pair is the old wall's verbatim.
+                                // folder holds no index at all.
                                 if canonical_filter.is_none()
                                     && sec.note.is_some()
                                     && sec.rows.is_empty()
                                 {
-                                    // Match the shared StdCard geometry (#20 / #30):
-                                    // one card column width and the same 16:9 cover +
-                                    // standard body height, rather than a full-width
-                                    // 64px strip that distorts the card grid.
-                                    let prior_spacing = ui.spacing().item_spacing;
-                                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                                    let (_, placeholder_width) = showroom_columns(ui, 280.0);
-                                    ui.spacing_mut().item_spacing = prior_spacing;
-                                    let placeholder_height =
-                                        placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
-                                    let (rect, _) = ui.allocate_exact_size(
-                                        egui::vec2(placeholder_width, placeholder_height),
-                                        egui::Sense::hover(),
+                                    // The shared empty-placeholder card
+                                    // (widgets::empty_placeholder_card,
+                                    // line WR): the standard-card
+                                    // geometry and the measured
+                                    // create-entry pair are the
+                                    // helper's; this face keeps only
+                                    // its rect bookkeeping and its
+                                    // outcomes.
+                                    let (rect, want_new, want_import) = empty_placeholder_card(
+                                        ui,
+                                        tr("新建索引"),
+                                        tr("导入 PPT"),
                                     );
                                     wall_content_rects.push(rect);
                                     sec_bottom = sec_bottom.max(rect.bottom());
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        6.0,
-                                        palette_color(CARD_BG),
-                                    );
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        6.0,
-                                        egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
-                                        egui::StrokeKind::Middle,
-                                    );
-                                    let mut want_new = false;
-                                    let mut want_import = false;
-                                    ui.scope_builder(
-                                        egui::UiBuilder::new().max_rect(rect),
-                                        |ui| {
-                                            ui.vertical_centered(|ui| {
-                                                ui.add_space((rect.height() - 28.0) / 2.0);
-                                                // Both button widths are
-                                                // measured up front to
-                                                // centre the pair (the
-                                                // #30 placeholder's
-                                                // doctrine): an
-                                                // unmeasured row in a
-                                                // centred column lays
-                                                // out from the left
-                                                // edge.
-                                                let new_label = tr("新建索引");
-                                                let new_galley = ui.painter().layout_no_wrap(
-                                                    new_label.to_string(),
-                                                    egui::FontId::proportional(12.5),
-                                                    egui::Color32::WHITE,
-                                                );
-                                                let new_w = new_galley.size().x + 20.0;
-                                                let import_label = tr("导入 PPT");
-                                                let import_galley = ui.painter().layout_no_wrap(
-                                                    import_label.to_string(),
-                                                    egui::FontId::proportional(12.5),
-                                                    egui::Color32::WHITE,
-                                                );
-                                                let import_w = import_galley.size().x + 20.0;
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 0.0;
-                                                    let w = ui.available_width();
-                                                    ui.add_space(
-                                                        (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
-                                                    );
-                                                    if btn_primary(ui, new_label).clicked() {
-                                                        want_new = true;
-                                                    }
-                                                    ui.add_space(8.0);
-                                                    if btn_default(ui, import_label).clicked() {
-                                                        want_import = true;
-                                                    }
-                                                });
-                                            });
-                                        },
-                                    );
-                                    // The button scope must not size
-                                    // this block (the #30
-                                    // placeholder's lesson): re-assert
-                                    // the frame's own advance — the
-                                    // placeholder occupies exactly its
-                                    // frame height in the flow.
-                                    ui.advance_cursor_after_rect(rect);
                                     if want_new {
                                         empty_new = Some((sec.key.clone(), sec.label.clone()));
                                     }
@@ -2915,10 +2846,7 @@ impl App {
                     ui.add_space(8.0);
                 }
                 if cards.is_empty() {
-                    ui.label(
-                        egui::RichText::new("暂无条目：点击任意插入缝上的 ＋ 选择模块加入。")
-                            .color(palette_color(TEXT_WEAK)),
-                    );
+                    empty_note(ui, "暂无条目：点击任意插入缝上的 ＋ 选择模块加入。");
                 }
             });
         // A fresh primary press on a card starts the entry

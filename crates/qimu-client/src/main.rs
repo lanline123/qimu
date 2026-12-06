@@ -2794,11 +2794,31 @@ impl App {
                     }
                 }
                 Some(Overlay::PageEdit(_)) => {
+                    // The save-as strip is the editor's own top
+                    // layer (line WR): while it stands open this
+                    // press is the strip's — it cancels the
+                    // strip, exactly the strip's own cancel
+                    // answer — and the editor itself reaches
+                    // the close path below only on a later Esc
+                    // (one press, one layer; the Light arm's
+                    // note-edit / language-menu peel above is
+                    // the same order). The strip had no Esc
+                    // binding of its own, so the press used to
+                    // fall through to the close guard with the
+                    // strip still open.
+                    let strip_open = matches!(
+                        self.overlays.last(),
+                        Some(Overlay::PageEdit(pe)) if pe.save_as_open
+                    );
                     let dirty = match self.overlays.last() {
                         Some(Overlay::PageEdit(pe)) => pe.dirty(),
                         _ => false,
                     };
-                    if dirty {
+                    if strip_open {
+                        if let Some(Overlay::PageEdit(pe)) = self.overlays.last_mut() {
+                            pe.save_as_open = false;
+                        }
+                    } else if dirty {
                         self.overlays.push(Overlay::Confirm(ConfirmState {
                             title: "放弃未保存的修改？".into(),
                             body: "页面编辑尚未保存，关闭将丢弃这些修改。".into(),

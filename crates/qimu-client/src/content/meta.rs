@@ -180,59 +180,54 @@ impl App {
         // directly with the unit header; back navigation rides on the
         // bottom bar back button and Esc (stack pop one level at a time).
         self.unit_header_ui(ui, st, &unit);
-        // Below the std_title row the body rides the page
-        // side inset (22px): the embedded editor frame and
-        // the scroll area (thumbnails / kids / version wall)
-        // keep the page line, while the title row above
-        // carries the same 22px by its own spec (its style
-        // definition — UNIT_HEADER_SIDE_INSET). This frame is
-        // the detail's last statement, so the editor branch's
-        // returns end the detail exactly as the old bare
-        // returns did.
-        page_side_frame().show(ui, |ui| {
-            // (The content block's view is the unit slot now,
-            // not a state this body renders — view slots
-            // phase 4. The workspace dispatch renders the
-            // slot over this page, so this body never runs
-            // under it.)
-            egui::ScrollArea::vertical()
-                // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                if st.deck_view != UnitDeckView::Detail {
-                    // A native deck view (缩略 #211 / 备注
-                    // #212) replaces the detail face inside
-                    // this same scroll area, under the unit
-                    // header — the header, the bottom bar and
-                    // the Esc/back order stay the detail's
-                    // own. Pick mode never carries a deck
-                    // view (it is entered from other pages),
-                    // so the pick face keeps the detail body.
-                    self.unit_deck_view_body(ui, st);
-                } else {
-                    // The canonical body (phase-4 line D):
-                    // every live Unit frame holds a canonical
-                    // snapshot, and this dispatch — formerly
-                    // the head of the deleted unit_101_body —
-                    // is its only body. (The old-model body
-                    // below that head retired with the #31
-                    // old face, line R3.)
-                    let mut acts = Vec::new();
-                    let mut ref_acts = Vec::new();
-                    self.unit_canonical_body(ui, st, &mut acts, &mut ref_acts);
-                    let unit_id = st.unit_id.clone();
-                    for act in acts {
-                        self.run_canonical_act(&unit_id, st, act);
-                    }
-                    // Page-reference wiring actions (line W)
-                    // run in their own runner: they never
-                    // close the face's dialogs the way the
-                    // act runner does.
-                    for act in ref_acts {
-                        self.run_canonical_ref_act(&unit_id, st, act);
-                    }
+        // The body rides the mount's body_frame sides
+        // directly (line WR): the scroll area below is
+        // this body's own statement, inside the one
+        // standard 22px page margin — the separate
+        // page_side_frame wrapper that re-applied the
+        // same 22px here is retired.
+        // (The content block's view is the unit slot now,
+        // not a state this body renders — view slots
+        // phase 4. The workspace dispatch renders the
+        // slot over this page, so this body never runs
+        // under it.)
+        egui::ScrollArea::vertical()
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+            if st.deck_view != UnitDeckView::Detail {
+                // A native deck view (缩略 #211 / 备注
+                // #212) replaces the detail face inside
+                // this same scroll area, under the unit
+                // header — the header, the bottom bar and
+                // the Esc/back order stay the detail's
+                // own. Pick mode never carries a deck
+                // view (it is entered from other pages),
+                // so the pick face keeps the detail body.
+                self.unit_deck_view_body(ui, st);
+            } else {
+                // The canonical body (phase-4 line D):
+                // every live Unit frame holds a canonical
+                // snapshot, and this dispatch — formerly
+                // the head of the deleted unit_101_body —
+                // is its only body. (The old-model body
+                // below that head retired with the #31
+                // old face, line R3.)
+                let mut acts = Vec::new();
+                let mut ref_acts = Vec::new();
+                self.unit_canonical_body(ui, st, &mut acts, &mut ref_acts);
+                let unit_id = st.unit_id.clone();
+                for act in acts {
+                    self.run_canonical_act(&unit_id, st, act);
                 }
-            });
+                // Page-reference wiring actions (line W)
+                // run in their own runner: they never
+                // close the face's dialogs the way the
+                // act runner does.
+                for act in ref_acts {
+                    self.run_canonical_ref_act(&unit_id, st, act);
+                }
+            }
         });
     }
 }
