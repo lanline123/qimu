@@ -1551,14 +1551,6 @@ pub(crate) async fn create_share(
             }
             item.title.clone()
         }
-        "assembly" => {
-            let mine = store.list_assemblies(&user.id).map_err(bad)?;
-            let a = mine
-                .iter()
-                .find(|a| a["id"] == req.item_id)
-                .ok_or_else(|| not_found())?;
-            a["name"].as_str().unwrap_or("组装").to_string()
-        }
         "unit" => {
             let unit = store
                 .list_units(None)
@@ -1609,7 +1601,7 @@ pub(crate) async fn create_share(
             }
             p.name.clone()
         }
-        _ => return Err(bad("item_kind 只能是 showroom、assembly、unit、index、module_index 或 product")),
+        _ => return Err(bad("item_kind 只能是 showroom、unit、index、module_index 或 product")),
 
     };
     validate_share_target(&store, &user, &req.target_kind, &req.target_id)?;
@@ -1645,8 +1637,7 @@ pub(crate) async fn create_share(
 /// record alone is not proof the content is still there. Showroom
 /// items must still exist and pass the same access funnel the read
 /// surfaces use (`showroom_item_access` — a rejected, deleted or
-/// no-longer-reachable item fails it); assemblies must still exist
-/// in their owner's list (the share itself is the access grant);
+/// no-longer-reachable item fails it);
 /// units and indexes must still exist (not deleted or trashed) —
 /// for them, too, the share itself is the access grant, and their
 /// read funnels count it (`unit_access` / `index_access`). A
@@ -1661,13 +1652,6 @@ pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Valu
             // is the access grant, and product_access honors it
             // at read time.
             Ok(store.get_product(item_id).is_ok())
-        }
-        Some("assembly") => {
-            let from = share["from_user"].as_str().unwrap_or("");
-            Ok(store
-                .list_assemblies(from)?
-                .iter()
-                .any(|a| a["id"] == item_id))
         }
         Some("unit") => Ok(store
             .list_units(None)?
@@ -1809,7 +1793,7 @@ pub(crate) async fn accept_share(
     // The share record alone is not proof: revalidate the payload
     // the way save_to_library does — gone is 404, unreachable is 403.
     match share["item_kind"].as_str() {
-        Some("assembly" | "unit" | "index" | "module_index" | "product") => {
+        Some("unit" | "index" | "module_index" | "product") => {
             if !share_item_still_valid(&store, &user, &share).map_err(bad)? {
                 return Err(not_found());
             }
@@ -1884,11 +1868,6 @@ pub(crate) async fn resolve_share(
     // funnels do not apply here.
     let item_id = share["item_id"].as_str().unwrap_or("");
     let exists = match share["item_kind"].as_str() {
-        Some("assembly") => store
-            .list_assemblies(share["from_user"].as_str().unwrap_or(""))
-            .map_err(bad)?
-            .iter()
-            .any(|a| a["id"] == item_id),
         Some("unit") => store
             .list_units(None)
             .map_err(bad)?
@@ -2428,13 +2407,6 @@ pub(crate) async fn export_showroom_pdf(
         "data_base64": b64e(&pdf),
     })))
 }
-
-#[derive(Deserialize)]
-pub(crate) struct AssemblyReq {
-    pub(crate) name: String,
-    pub(crate) entries: Vec<IndexEntry>,
-}
-
 
 #[cfg(test)]
 mod share_route_tests {

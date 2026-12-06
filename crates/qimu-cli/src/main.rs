@@ -195,10 +195,6 @@ enum Command {
     },
     /// Group spaces of my custom teams.
     GroupSpace,
-    Assemblies {
-        #[command(subcommand)]
-        cmd: AssembliesCommand,
-    },
     /// Show or set the offline-cache policy (set: super admin).
     CachePolicy {
         #[arg(long)]
@@ -587,25 +583,6 @@ enum LinkCommand {
         /// --import 时的目标文件夹。
         #[arg(long)]
         folder: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum AssembliesCommand {
-    List,
-    /// Create a personal assembly from entry JSON (array of index entries).
-    Create {
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        entries_json: String,
-    },
-    Export {
-        id: String,
-        #[arg(long)]
-        kind: Option<String>,
-        #[arg(short, long)]
-        out: String,
     },
 }
 
@@ -2111,38 +2088,6 @@ fn run() -> Result<i32, String> {
         Command::Connect { cmd } => connect::connect_run(cmd),
         Command::GroupSpace => {
             print(&ctx.call("GET", "/v1/group-space", None)?);
-            Ok(0)
-        }
-        Command::Assemblies { cmd } => {
-            match cmd {
-                AssembliesCommand::List => print(&ctx.call("GET", "/v1/assemblies", None)?),
-                AssembliesCommand::Create { name, entries_json } => {
-                    let entries: Value =
-                        serde_json::from_str(&entries_json).map_err(|e| e.to_string())?;
-                    print(&ctx.call(
-                        "POST",
-                        "/v1/assemblies",
-                        Some(json!({ "name": name, "entries": entries })),
-                    )?)
-                }
-                AssembliesCommand::Export { id, kind, out } => {
-                    let r = ctx.call(
-                        "POST",
-                        &format!("/v1/assemblies/{id}/export"),
-                        Some(json!({ "kind": kind })),
-                    )?;
-                    let data = r
-                        .get("data_base64")
-                        .and_then(|v| v.as_str())
-                        .ok_or("响应缺少文件数据")?;
-                    std::fs::write(&out, b64d(data)?).map_err(|e| e.to_string())?;
-                    print(&json!({
-                        "ok": true,
-                        "out": out,
-                        "page_count": r.get("page_count"),
-                    }));
-                }
-            }
             Ok(0)
         }
         Command::Profile { set } => {

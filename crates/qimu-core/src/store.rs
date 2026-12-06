@@ -1468,18 +1468,6 @@ pub struct IndexEntryRebind {
     pub new_entry: IndexEntry,
 }
 
-/// One saved-assembly entry the absorb route re-pointed at
-/// the surviving module: assemblies hold their entry list
-/// as one JSON column (no commit history), so the record is
-/// the position plus the entry verbatim before / after.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AssemblyEntryRebind {
-    pub assembly_id: String,
-    pub position: usize,
-    pub old_entry: IndexEntry,
-    pub new_entry: IndexEntry,
-}
-
 /// One showroom pin the absorb route re-pointed at the
 /// absorbed version's born row: the pin keeps its item and
 /// position; only the version it pins changes. (A pin a
@@ -1504,7 +1492,6 @@ pub struct ShowroomPinRebind {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MergeRebinds {
     pub index_entries: Vec<IndexEntryRebind>,
-    pub assembly_entries: Vec<AssemblyEntryRebind>,
     pub showroom_pins: Vec<ShowroomPinRebind>,
     /// Page-binding rows whose FILING unit the merge
     /// model rework (user ruling 2026-12-05) moved from
@@ -1564,7 +1551,6 @@ pub struct SimpleBindInfo {
 impl MergeRebinds {
     pub fn is_empty(&self) -> bool {
         self.index_entries.is_empty()
-            && self.assembly_entries.is_empty()
             && self.showroom_pins.is_empty()
             && self.bindings_moved.is_empty()
             && self.moved_renditions.is_empty()
@@ -1677,11 +1663,6 @@ pub struct SplitOutRecord {
     pub bindings_moved: Vec<BindingUnitMove>,
     /// Index commits whose entries the split re-pointed.
     pub entries: Vec<IndexEntriesSnap>,
-    /// Saved assemblies whose entries the split re-pointed
-    /// (same snap shape; `commit_id` holds the assembly id).
-    /// Assemblies resolve through the same entry path, so
-    /// they follow the same rule as index entries.
-    pub assemblies: Vec<IndexEntriesSnap>,
 }
 
 /// One folder's tree position (undo support): parent and

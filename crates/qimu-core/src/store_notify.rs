@@ -1804,7 +1804,7 @@ impl Store {
     /// in. Whatever still cannot be placed refuses the
     /// merge — an exit invariant (`assert_entries_clear_
     /// of_unit`, shared with the two dormant merge
-    /// routes) re-scans every head and assembly before
+    /// routes) re-scans every head before
     /// the dissolve, and a stranded entry fails the
     /// whole gesture under the transaction guard.
     ///
@@ -2254,7 +2254,6 @@ impl Store {
                 },
             )?;
             rebinds.index_entries = entry_rebinds.index_entries;
-            rebinds.assembly_entries = entry_rebinds.assembly_entries;
             // --- exit invariant: no entry may still
             // stand on the source when it dissolves ---
             self.assert_entries_clear_of_unit(source_id)?;
@@ -2324,7 +2323,7 @@ impl Store {
     /// The merge exit invariant (the merge-entry-loss
     /// fix): before a merge dissolves its source unit,
     /// every entry of every branch head of every index
-    /// and of every saved assembly must stand clear of
+    /// must stand clear of
     /// the unit being dissolved — its unit pointer off
     /// the source, and its rendition not among the
     /// renditions the source still holds at this point
@@ -2336,8 +2335,8 @@ impl Store {
     /// guard, so the refusal rolls every move back and
     /// no undo record is owed — a merge never dissolves
     /// its source under a live reference. The scan
-    /// surface is the rewrite's own (branch heads and
-    /// assemblies); history commits keep their pins,
+    /// surface is the rewrite's own (branch heads);
+    /// history commits keep their pins,
     /// which the as-of resolution reaches by id.
     fn assert_entries_clear_of_unit(&self, unit_id: &str) -> SResult<()> {
         let doomed: HashSet<String> = {
@@ -2371,43 +2370,16 @@ impl Store {
                 }
             }
         }
-        let asm_rows: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, entries_json FROM assemblies")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(db_err)?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row.map_err(db_err)?);
-            }
-            v
-        };
-        for (_asm_id, entries_json) in &asm_rows {
-            let entries: Vec<IndexEntry> =
-                serde_json::from_str(entries_json).unwrap_or_default();
-            if entries.iter().any(|e| stranded(e)) {
-                return Err(
-                    "有索引条目仍指向源内容块的版本且无处改引，不能并入；请先处理这些条目"
-                        .into(),
-                );
-            }
-        }
         Ok(())
     }
 
     /// The shared entry-rewrite scan behind every merge's
     /// reference migration and the legacy provisional
     /// migration: apply `f` to every entry of every branch
-    /// head of every index and of every saved assembly; a
+    /// head of every index; a
     /// branch whose entries change gets ONE new commit
     /// (the index's own write discipline — history is
-    /// never rewritten), assemblies are rewritten in
-    /// place, and every change is recorded in the returned
+    /// never rewritten), and every change is recorded in the returned
     /// `MergeRebinds` so a composite undo can roll the
     /// migration back and a redo re-apply it. Index
     /// records name the entries as COMMITTED (the commit
@@ -2458,53 +2430,6 @@ impl Store {
                 }
             }
         }
-        let asm_rows: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, entries_json FROM assemblies")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(db_err)?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row.map_err(db_err)?);
-            }
-            v
-        };
-        for (asm_id, entries_json) in &asm_rows {
-            let entries: Vec<IndexEntry> =
-                serde_json::from_str(entries_json).unwrap_or_default();
-            let mut next = entries.clone();
-            let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
-            for (pos, entry) in entries.iter().enumerate() {
-                if let Some(new_entry) = f(entry) {
-                    if new_entry != *entry {
-                        hits.push((pos, entry.clone(), new_entry.clone()));
-                        next[pos] = new_entry;
-                    }
-                }
-            }
-            if hits.is_empty() {
-                continue;
-            }
-            self.conn
-                .execute(
-                    "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
-                    params![asm_id, serde_json::to_string(&next).map_err(|e| e.to_string())?],
-                )
-                .map_err(db_err)?;
-            for (pos, old_entry, new_entry) in hits {
-                out.assembly_entries.push(AssemblyEntryRebind {
-                    assembly_id: asm_id.clone(),
-                    position: pos,
-                    old_entry,
-                    new_entry,
-                });
-            }
-        }
         Ok(out)
     }
 
@@ -2522,7 +2447,7 @@ impl Store {
     /// draft is gone simply loses the mark and keeps
     /// following where it stands. Runs at Store::open,
     /// best-effort and idempotent: after one clean pass no
-    /// head or assembly entry carries a mark anymore.
+    /// head entry carries a mark anymore.
     pub fn migrate_legacy_provisional_marks(&self, author: &str) -> SResult<()> {
         // First pass (read-only): count the marks and map
         // every named draft to its current home.
@@ -2555,25 +2480,6 @@ impl Store {
                     }
                 }
             }
-        }
-        let asm_rows: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT entries_json FROM assemblies")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db_err)?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row.map_err(db_err)?);
-            }
-            v
-        };
-        for entries_json in &asm_rows {
-            let entries: Vec<IndexEntry> =
-                serde_json::from_str(entries_json).unwrap_or_default();
-            collect(&entries, &mut marked);
         }
         if marked == 0 {
             return Ok(());
@@ -2624,8 +2530,8 @@ impl Store {
     /// home changes, and when a whole rendition leaves, not
     /// even that (the rendition itself is re-homed).
     ///
-    /// References follow the versions they pin: index and
-    /// assembly entries naming the source module are
+    /// References follow the versions they pin: index
+    /// entries naming the source module are
     /// re-pointed at the new module exactly when the
     /// version they resolve to leaves (locked entries by
     /// their pinned version; follow-latest entries by their
@@ -2876,16 +2782,6 @@ impl Store {
             moving_ids,
             lang,
         )?;
-        let assemblies = self.split_rewrite_entry_rows(
-            "assemblies",
-            unit_id,
-            &new_id,
-            &rehomed,
-            &mixed,
-            moving_ids,
-            lang,
-        )?;
-
         let use_sel_after = self.use_sel_rows_for_versions(moving_ids)?;
         let mounts_after = self.lang_mount_rows_for_versions(moving_ids)?;
         Ok(SplitOutRecord {
@@ -2901,12 +2797,11 @@ impl Store {
             mounts_after,
             bindings_moved,
             entries,
-            assemblies,
         })
     }
 
     /// Re-point one entries-carrying table's rows
-    /// (`index_commits` / `assemblies` — both store a
+    /// (`index_commits` — stores a
     /// `Vec<IndexEntry>` as JSON) at the split-out module,
     /// returning the before / after images of every row
     /// actually rewritten. An entry moves exactly when the

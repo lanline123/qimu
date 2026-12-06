@@ -892,7 +892,6 @@ struct App {
     /// line; see load_org_copies): server item id → the
     /// copy's record (copy id + server→local version map).
     org_copies: std::collections::HashMap<String, Value>,
-    my_assemblies: Vec<Value>,
     inbox: Vec<Value>,
     group_spaces: Vec<Value>,
     /// Cache for the 全部 zone merge (see
@@ -1527,7 +1526,6 @@ impl App {
             deck_switch_pending: None,
             org_shadowed: load_org_shadowed(),
             org_copies: load_org_copies(),
-            my_assemblies: vec![],
             inbox: vec![],
             group_spaces: vec![],
             all_zone_cache: std::cell::RefCell::new(None),

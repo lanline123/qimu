@@ -6,7 +6,6 @@
 //!
 //! Submodules:
 //! - `undo`: undo snapshots & restores (the client Ctrl+Z faces).
-//! - `assembly`: saved assemblies (named entry sets per user).
 //! - `groups`: custom groups and department reachability.
 //! - `products`: products, product folders and materials.
 //! - `sharing`: shares, link shares, library and access checks.
@@ -17,7 +16,6 @@
 //! pile it into whichever file is nearest. This module stays a
 //! thin index; the old misc-bin habit is what filled it up.
 
-mod assembly;
 mod groups;
 mod products;
 mod profile;

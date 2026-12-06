@@ -36,7 +36,7 @@ pub(crate) fn presented_unit_name(
     })
 }
 
-// ---------------- attachments / showroom / assemblies ----------------
+// ---------------- attachments / showroom ----------------
 
 #[derive(Deserialize)]
 pub(crate) struct AttachmentReq {

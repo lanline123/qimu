@@ -1830,57 +1830,6 @@ impl Store {
             .map_err(db_err)?;
             branches.push((head_rec.index_id.clone(), head_rec.branch.clone()));
         }
-        // Saved assemblies: the migrated positions must
-        // still hold the entries the direction starts
-        // from; they are rewritten in place.
-        let mut asm_groups: Vec<(&AssemblyEntryRebind, Vec<&AssemblyEntryRebind>)> = Vec::new();
-        for rec in &rebinds.assembly_entries {
-            match asm_groups
-                .iter_mut()
-                .find(|(head, _)| head.assembly_id == rec.assembly_id)
-            {
-                Some((_, members)) => members.push(rec),
-                None => asm_groups.push((rec, vec![rec])),
-            }
-        }
-        for (head_rec, members) in &asm_groups {
-            let json: String = conn
-                .query_row(
-                    "SELECT entries_json FROM assemblies WHERE id=?1",
-                    params![head_rec.assembly_id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            let mut entries: Vec<IndexEntry> =
-                serde_json::from_str(&json).unwrap_or_default();
-            for rec in members {
-                let (want, set) = if forward {
-                    (&rec.old_entry, &rec.new_entry)
-                } else {
-                    (&rec.new_entry, &rec.old_entry)
-                };
-                match entries.get(rec.position) {
-                    Some(cur) if cur == want => {
-                        entries[rec.position] = set.clone();
-                    }
-                    _ => {
-                        return Err(if forward {
-                            "组装条目在撤回并入后又有修改，无法重做并入".into()
-                        } else {
-                            "组装条目在并入后又有修改，无法撤回并入".into()
-                        });
-                    }
-                }
-            }
-            conn.execute(
-                "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
-                params![
-                    head_rec.assembly_id,
-                    serde_json::to_string(&entries).unwrap_or_default()
-                ],
-            )
-            .map_err(db_err)?;
-        }
         // Showroom pins: the row must still name the
         // version the direction starts from.
         for rec in &rebinds.showroom_pins {
@@ -2243,7 +2192,6 @@ impl Store {
         }
         // --- restore, references first ---
         Self::split_swap_entry_rows(&tx, "index_commits", &record.entries, true)?;
-        Self::split_swap_entry_rows(&tx, "assemblies", &record.assemblies, true)?;
         for mv in &record.bindings_moved {
             tx.execute(
                 "UPDATE page_bindings SET unit_id=?2 WHERE id=?1",
@@ -2428,7 +2376,6 @@ impl Store {
             .map_err(db_err)?;
         }
         Self::split_swap_entry_rows(&tx, "index_commits", &record.entries, false)?;
-        Self::split_swap_entry_rows(&tx, "assemblies", &record.assemblies, false)?;
         tx.commit().map_err(db_err)?;
         Ok(())
     }

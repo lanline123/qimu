@@ -1,6 +1,6 @@
 //! Showroom-side storage, split out of `store.rs` along its
 //! section banners (structure audit 2026-12-01): showroom
-//! publish pins, exports and attachments, assemblies, the
+//! publish pins, exports and attachments, the
 //! trash and submissions. Every item is an `impl Store` block;
 //! the move is byte-equivalent and no call site changes.
 
@@ -188,7 +188,7 @@ impl Store {
             .collect())
     }
 
-    // ---------- exports / attachments / showroom / assemblies ----------
+    // ---------- exports / attachments / showroom ----------
 
     pub fn insert_export(&self, rec: &ExportRec) -> SResult<()> {
         self.conn

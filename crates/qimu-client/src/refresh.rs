@@ -23,7 +23,6 @@ pub(super) enum Change {
     ShowroomPending,
     ReviewQueue,
     MySubmissions,
-    Assemblies,
     Inbox,
     GroupSpaces,
     MyTeams,
@@ -47,7 +46,6 @@ pub(super) const D_SHOWROOM_LIVE: u32 = 1 << 6;
 pub(super) const D_SHOWROOM_PENDING: u32 = 1 << 7;
 pub(super) const D_REVIEW_QUEUE: u32 = 1 << 8;
 pub(super) const D_MY_SUBMISSIONS: u32 = 1 << 9;
-pub(super) const D_ASSEMBLIES: u32 = 1 << 10;
 pub(super) const D_INBOX: u32 = 1 << 11;
 pub(super) const D_GROUP_SPACES: u32 = 1 << 12;
 pub(super) const D_MY_TEAMS: u32 = 1 << 13;
@@ -61,7 +59,6 @@ pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
     | D_SHOWROOM_PENDING
     | D_REVIEW_QUEUE
     | D_MY_SUBMISSIONS
-    | D_ASSEMBLIES
     | D_INBOX
     | D_GROUP_SPACES
     | D_MY_TEAMS
@@ -97,7 +94,6 @@ impl DirtySet {
             Change::ShowroomPending => self.bits |= D_SHOWROOM_PENDING,
             Change::ReviewQueue => self.bits |= D_REVIEW_QUEUE,
             Change::MySubmissions => self.bits |= D_MY_SUBMISSIONS,
-            Change::Assemblies => self.bits |= D_ASSEMBLIES,
             Change::Inbox => self.bits |= D_INBOX,
             Change::GroupSpaces => self.bits |= D_GROUP_SPACES,
             Change::MyTeams => self.bits |= D_MY_TEAMS,
@@ -821,7 +817,7 @@ impl App {
 
     /// Organization surfaces over REST: the org-facing half of the
     /// legacy refresh (same calls, same order) — org tree, showroom,
-    /// assemblies, cache policy, inbox, group spaces, teams, library,
+    /// cache policy, inbox, group spaces, teams, library,
     /// profile/company/languages/AI status.
     ///
     /// Phase-1 (design §1.1/§2.3): the body is decomposed into
@@ -894,13 +890,12 @@ impl App {
         // without any user action; an answered call (even a
         // business error) clears the latch and the sweep runs
         // whole again.
-        let rest_slices: [fn(&mut App); 13] = [
+        let rest_slices: [fn(&mut App); 12] = [
             App::reread_org_tree,
             App::reread_showroom_live,
             App::reread_showroom_pending,
             App::reread_review_queue,
             App::reread_my_submissions,
-            App::reread_assemblies,
             App::reread_cache_policy,
             App::reread_enterprise_status,
             App::reread_inbox,
@@ -1037,16 +1032,6 @@ impl App {
                 0,
             );
         }
-    }
-
-    /// The O6 slice: my assemblies.
-    pub(super) fn reread_assemblies(&mut self) {
-        self.submit_sweep_get(
-            RemoteKind::SweepAssemblies,
-            "sweep:assemblies",
-            "/v1/assemblies".to_string(),
-            0,
-        );
     }
 
     /// O11 part 1: the cache policy.
@@ -1328,7 +1313,6 @@ impl App {
         self.reread_showroom_pending();
         self.reread_review_queue();
         self.reread_my_submissions();
-        self.reread_assemblies();
         self.reread_cache_policy();
         self.reread_inbox();
         self.reread_group_spaces();
@@ -1627,15 +1611,6 @@ impl App {
                 if let Ok(v) = outcome {
                     self.my_submissions = v
                         .get("items")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                }
-            }
-            RemoteKind::SweepAssemblies => {
-                if let Ok(v) = outcome {
-                    self.my_assemblies = v
-                        .get("assemblies")
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
@@ -1979,13 +1954,12 @@ impl App {
         // GET keeps the old value and still clears the bit — the
         // legacy sweep's semantics; the next related event
         // re-reads.
-        let org_order: [(u32, &str, fn(&mut App)); 12] = [
+        let org_order: [(u32, &str, fn(&mut App)); 11] = [
             (D_SHOWROOM_LIVE, "O2", App::reread_showroom_live),
             (D_ORG_TREE, "O1", App::reread_org_tree),
             (D_SHOWROOM_PENDING, "O3", App::reread_showroom_pending),
             (D_REVIEW_QUEUE, "O4", App::reread_review_queue),
             (D_MY_SUBMISSIONS, "O5", App::reread_my_submissions),
-            (D_ASSEMBLIES, "O6", App::reread_assemblies),
             (D_INBOX, "O7", App::reread_inbox),
             (D_GROUP_SPACES, "O8", App::reread_group_spaces),
             (D_MY_TEAMS, "O9", App::reread_my_teams),

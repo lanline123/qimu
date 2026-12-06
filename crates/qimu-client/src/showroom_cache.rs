@@ -677,9 +677,7 @@ impl App {
     /// a bundle row leads with its first block's version (the
     /// thumb machinery renders cached fragments in-process);
     /// then the source index's cover; a plain showroom snapshot
-    /// falls back to the live item's cover; a plain assembly
-    /// snapshot falls back to the assembly's own cover (the
-    /// `cover` field of the assemblies list).
+    /// falls back to the live item's cover.
     pub(super) fn cache_cover(&self, e: &Value) -> String {
         if let Some(vid) = e
             .get("blocks")
@@ -700,9 +698,6 @@ impl App {
             if !cover.is_empty() {
                 return cover;
             }
-        }
-        if let Some(a) = self.my_assemblies.iter().find(|a| s(a, "id") == key) {
-            return s(a, "cover");
         }
         String::new()
     }

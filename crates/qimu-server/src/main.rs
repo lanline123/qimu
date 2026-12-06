@@ -1269,8 +1269,6 @@ async fn main() {
             "/v1/admin/product-folders/:id/delete",
             post(delete_admin_product_folder_h),
         )
-        .route("/v1/assemblies", get(list_assemblies).post(create_assembly))
-        .route("/v1/assemblies/:id/export", post(export_assembly))
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(axum::middleware::from_fn(peer_ip_layer))
         .layer(axum::middleware::from_fn(protocol_layer))
