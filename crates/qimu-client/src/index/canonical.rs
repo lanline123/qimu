@@ -1062,6 +1062,64 @@ impl App {
             .record(crate::page_history::RefOpRecord::Entries { sets });
     }
 
+    /// The wall card facts for one index (line UC): the
+    /// cover version — the index's first entry as resolved
+    /// for the presentation language — and the entry count.
+    /// The derivation reads the same branch head the
+    /// working face renders from; the memo in IndexState
+    /// keeps it off the per-frame path: the light branches
+    /// read names the standing head, and only a head that
+    /// has moved past the memoized fact pays the full
+    /// resolved read again. The caller owns the memo's
+    /// (branch, language) key — this method trusts it.
+    fn canonical_wall_fact(&mut self, index_id: &str) -> CanonicalWallFact {
+        let branch = self.index.canonical_branch.clone();
+        let branches = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{index_id}/branches"),
+                None,
+            )
+            .ok();
+        let head_now = branches
+            .as_ref()
+            .and_then(|v| v.get("branches").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+            .iter()
+            .find(|b| b.get(0).and_then(Value::as_str) == Some(branch.as_str()))
+            .and_then(|b| b.get(1).and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        if let Some(fact) = self.index.canonical_wall_facts.get(index_id) {
+            if fact.head_commit_id == head_now {
+                return fact.clone();
+            }
+        }
+        let lang = self.pref_lang();
+        let mut head_path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+        if !lang.is_empty() {
+            head_path.push_str(&format!("?language={lang}"));
+        }
+        let head = self.call_work("GET", &head_path, None).ok();
+        let entries = head
+            .as_ref()
+            .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let first = entries.first();
+        let fact = CanonicalWallFact {
+            head_commit_id: head_now,
+            cover_version_id: first.map(|e| s(e, "version_id")).unwrap_or_default(),
+            entry_count: entries.len(),
+            cover_fell_back: match first {
+                Some(e) if !lang.is_empty() => canonical_missing_translation(e, &lang),
+                _ => false,
+            },
+        };
+        self.index
+            .canonical_wall_facts
+            .insert(index_id.to_string(), fact.clone());
+        fact
+    }
+
     pub(super) fn canonical_index_workspace_ui(&mut self, ui: &mut egui::Ui) {
         let indexes = self
             .call_work("GET", "/v1/module-indexes", None)
@@ -1150,6 +1208,29 @@ impl App {
             folder_set.as_ref(),
         );
         let listed = sections.iter().map(|sec| sec.rows.len()).sum::<usize>();
+        // The wall cards' derived facts (line UC): cover
+        // version + entry count per listed index, from the
+        // branch-head read, memoized on IndexState. The
+        // memo's key is (branch, presentation language) —
+        // resolution is a function of both, so a change of
+        // either drops the whole map before any fact is
+        // derived under the new context. Facts are computed
+        // here, ahead of the render, like every other read
+        // this face makes — never inside an egui closure.
+        let wall_key = (self.index.canonical_branch.clone(), self.pref_lang());
+        if self.index.canonical_wall_facts_key != wall_key {
+            self.index.canonical_wall_facts.clear();
+            self.index.canonical_wall_facts_key = wall_key;
+        }
+        let mut wall_facts: std::collections::HashMap<String, CanonicalWallFact> =
+            std::collections::HashMap::new();
+        for sec in &sections {
+            for index in &sec.rows {
+                let id = s(index, "id");
+                let fact = self.canonical_wall_fact(&id);
+                wall_facts.insert(id, fact);
+            }
+        }
         // The empty-folder placeholder's button intents,
         // collected during the section render and spent
         // after it (the legacy wall's discipline: the
@@ -1331,61 +1412,163 @@ impl App {
                                 empty_import = Some(sec.key.clone());
                             }
                         }
-                        for index in &sec.rows {
-                            let id = s(index, "id");
-                            let selected = selected_id.as_deref() == Some(id.as_str());
-                            let label = if selected {
-                                egui::RichText::new(s(index, "name"))
-                                    .strong()
-                                    .color(palette_color(ACCENT_DEEP))
-                            } else {
-                                egui::RichText::new(s(index, "name"))
-                            };
-                            ui.horizontal(|ui| {
-                                let resp = ui.selectable_label(selected, label);
-                                if resp.clicked() {
-                                    actions.push(CanonicalAction::SelectIndex(id.clone()));
-                                }
-                                // Index-level management (line
-                                // DF4, gap G4): the wall's menu
-                                // entry to the same four actions
-                                // the detail header offers.
-                                resp.context_menu(|ui| {
-                                    ui.set_min_width(140.0);
-                                    if ui.button("重命名").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: id.clone(),
-                                            kind: CanonicalIndexManageKind::Rename,
-                                        });
+                        // The section's cards (line UC): the
+                        // card grid every other wall draws —
+                        // showroom_columns' streaming count at
+                        // the 280 minimum, std_card bodies —
+                        // in place of the text rows this list
+                        // opened with. The 12px grid spacing
+                        // is scoped to the grid: the group
+                        // header above and the section gap
+                        // below keep the list's standing
+                        // spacing. The cards' facts (cover,
+                        // count) were derived ahead of the
+                        // render, with the sections.
+                        let prev_spacing = ui.spacing().item_spacing;
+                        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                        let (columns, card_w) = showroom_columns(ui, 280.0);
+                        for row in sec.rows.chunks(columns) {
+                            ui.horizontal_top(|ui| {
+                                for index in row {
+                                    let id = s(index, "id");
+                                    let selected =
+                                        selected_id.as_deref() == Some(id.as_str());
+                                    let name = s(index, "name");
+                                    let note = s(index, "note");
+                                    let fact = wall_facts.get(&id);
+                                    let cover = fact
+                                        .map(|f| f.cover_version_id.as_str())
+                                        .unwrap_or_default();
+                                    let entry_count =
+                                        fact.map(|f| f.entry_count).unwrap_or(0);
+                                    let fell_back =
+                                        fact.map(|f| f.cover_fell_back).unwrap_or(false);
+                                    let created = fmt_time(i(index, "created_ms"));
+                                    let resp = self.std_card(
+                                        ui,
+                                        StdCard {
+                                            width: card_w,
+                                            min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
+                                            title: &name,
+                                            cover,
+                                            cover_page: 0,
+                                            selected,
+                                            scope: None,
+                                            variant: CardVariant::Normal,
+                                        },
+                                        |app, ui| {
+                                            // The note rides the
+                                            // body as the info
+                                            // line (the text row
+                                            // set it beside the
+                                            // name; the card puts
+                                            // it under the title,
+                                            // the product card's
+                                            // posture).
+                                            if !note.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(note)
+                                                        .size(11.5)
+                                                        .color(palette_color(TEXT_WEAK)),
+                                                );
+                                            }
+                                            card_tag_row(ui, None, |ui| {
+                                                // The cover
+                                                // version's review
+                                                // mark propagates
+                                                // up to the card
+                                                // (ruling
+                                                // 2026-12-04
+                                                // 22:38); a
+                                                // fell-back cover
+                                                // presentation
+                                                // wears the wall's
+                                                // 缺译 mark — the
+                                                // product card's
+                                                // exact pair.
+                                                app.paint_review_chip_for(ui, cover);
+                                                if fell_back && !cover.is_empty() {
+                                                    chip(
+                                                        ui,
+                                                        tr("缺译"),
+                                                        egui::Color32::WHITE,
+                                                        CHIP_RED_BG,
+                                                    );
+                                                }
+                                            });
+                                            std_list_card_meta(ui, |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} · {}",
+                                                        craft_i18n::fmt(
+                                                            tr("{n} 个条目"),
+                                                            &[(
+                                                                "n",
+                                                                &entry_count.to_string()
+                                                            )],
+                                                        ),
+                                                        created,
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(palette_color(TEXT_WEAK)),
+                                                );
+                                            });
+                                        },
+                                    );
+                                    // The card click is the
+                                    // row click it replaces:
+                                    // the whole card senses it
+                                    // (the product card's
+                                    // posture) and SelectIndex
+                                    // opens the index in the
+                                    // detail beside the wall;
+                                    // the right-click menu
+                                    // carries the same four
+                                    // management entries the
+                                    // row's menu offered
+                                    // (line DF4, gap G4).
+                                    let card_resp = ui.interact(
+                                        resp.response.rect,
+                                        ui.scope_id()
+                                            .with(("canonical-index-card", id.as_str())),
+                                        egui::Sense::click(),
+                                    );
+                                    if card_resp.clicked() {
+                                        actions.push(CanonicalAction::SelectIndex(
+                                            id.clone(),
+                                        ));
                                     }
-                                    if ui.button("编辑备注").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: id.clone(),
-                                            kind: CanonicalIndexManageKind::Note,
-                                        });
-                                    }
-                                    if ui.button("移动到文件夹").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: id.clone(),
-                                            kind: CanonicalIndexManageKind::MoveFolder,
-                                        });
-                                    }
-                                    if ui.button("删除索引").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: id.clone(),
-                                            kind: CanonicalIndexManageKind::Delete,
-                                        });
-                                    }
-                                });
-                                // The note follows the name as
-                                // small text — the legacy wall's
-                                // note placement.
-                                let note = s(index, "note");
-                                if !note.is_empty() {
-                                    ui.label(egui::RichText::new(note).small().weak());
+                                    card_resp.context_menu(|ui| {
+                                        ui.set_min_width(140.0);
+                                        if ui.button("重命名").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: id.clone(),
+                                                kind: CanonicalIndexManageKind::Rename,
+                                            });
+                                        }
+                                        if ui.button("编辑备注").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: id.clone(),
+                                                kind: CanonicalIndexManageKind::Note,
+                                            });
+                                        }
+                                        if ui.button("移动到文件夹").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: id.clone(),
+                                                kind: CanonicalIndexManageKind::MoveFolder,
+                                            });
+                                        }
+                                        if ui.button("删除索引").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: id.clone(),
+                                                kind: CanonicalIndexManageKind::Delete,
+                                            });
+                                        }
+                                    });
                                 }
                             });
                         }
+                        ui.spacing_mut().item_spacing = prev_spacing;
                         ui.add_space(4.0);
                     }
                 });

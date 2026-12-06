@@ -93,6 +93,27 @@ pub(super) struct CanonicalPublish {
     pub(super) intro: String,
 }
 
+/// One #20 wall card's derived facts (line UC): the cover
+/// version — the index's first entry as resolved for the
+/// presentation language — and the entry count, derived
+/// from the branch head the working face renders from.
+/// `head_commit_id` is the head the facts were derived
+/// from: every entry write moves the head, so a standing
+/// fact whose head still matches the branches read is
+/// current by construction, whoever wrote (this face's
+/// commits, history undo/redo, another client).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalWallFact {
+    pub(super) head_commit_id: String,
+    pub(super) cover_version_id: String,
+    pub(super) entry_count: usize,
+    /// The cover entry's presentation fell back to another
+    /// language than the preference asked for (the wall's
+    /// 缺译 mark, ruling 2026-12-06 00:19: one shared mark
+    /// for both fallback kinds).
+    pub(super) cover_fell_back: bool,
+}
+
 pub(super) struct IndexState {
     // Line E canonical surface state (#20.1.1 on the new
     // foundation). The surface reads and commits through the
@@ -176,6 +197,16 @@ pub(super) struct IndexState {
     /// choices ride with the push, frozen at publish time
     /// (user ruling 2026-12-06 11:03).
     pub(super) canonical_publish: Option<CanonicalPublish>,
+    /// Wall card facts by index id (line UC), memoized
+    /// across frames and re-derived only when an index's
+    /// branch head moves (see CanonicalWallFact). The map
+    /// as a whole is keyed by (branch, presentation
+    /// language) in `canonical_wall_facts_key`: resolution
+    /// is a function of both, so either changing drops the
+    /// whole map rather than letting a fact outlive the
+    /// context it was resolved in.
+    pub(super) canonical_wall_facts: std::collections::HashMap<String, CanonicalWallFact>,
+    pub(super) canonical_wall_facts_key: (String, String),
     /// The one-step create dialog (line G3): open while the
     /// face's 新建索引 dialog stands. Its picks are the same
     /// `canonical_pick_selection` the insert panel edits,
@@ -218,6 +249,8 @@ impl Default for IndexState {
             canonical_name_focus: false,
             canonical_index_manage: None,
             canonical_publish: None,
+            canonical_wall_facts: std::collections::HashMap::new(),
+            canonical_wall_facts_key: (String::new(), String::new()),
             canonical_create_open: false,
             canonical_create_folder: String::new(),
         }
