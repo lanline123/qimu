@@ -158,7 +158,19 @@ impl App {
         if !resolved.is_empty() {
             return Some((resolved, name));
         }
-        self.canonical_module_draft_preview_version(module_id)
+        let detail = self
+            .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+            .ok()?;
+        let versions: Vec<crate::content_detail::CanonicalVersion> = detail
+            .get("versions")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .map(crate::content_detail::canonical_version_from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::content_detail::canonical_default_version(&versions)
             .map(|version_id| (version_id, name))
     }
 
