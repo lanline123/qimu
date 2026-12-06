@@ -8,9 +8,10 @@ use crate::unit_select::UnitReloadAcc;
 // ------------------------------------------------------------
 // 拆分（S5b）：本文件原为单一平文件，按业务职责拆为同名目录
 // 模块（纯搬移、零行为改动）。新代码按职责落点：页级状态 →
-// state，墙数据派生 → wall_data，打开/重读 → open，新建 →
-// create，墙本体 → wall，粘贴 → paste，拖拽 → drag，流式
-// 网格 → flow，卡片 → card，缓存面 → cache，元数据 → meta。
+// state，封面派生 → wall_data，打开/重读 → open，新建助手 →
+// create，墙本体 → wall，粘贴 → paste，缓存面 → cache，
+// 元数据 → meta。旧墙的卡片/拖拽/流式网格三件（card/drag/
+// flow）已随旧模块墙整体退役（六阶段线 R2，裁定 D1）。
 // ------------------------------------------------------------
 
 mod state;
@@ -20,9 +21,6 @@ mod open;
 mod create;
 mod wall;
 mod paste;
-mod drag;
-mod flow;
-mod card;
 mod cache;
 
 // 对外再导出：与拆分前平文件的根可见面逐项相等。

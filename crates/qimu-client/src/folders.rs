@@ -1049,48 +1049,6 @@ impl App {
                 }
             }
         }
-        // Card drag-and-drop from the content wall (user ruling
-        // 2026-11-25): while a card drag is armed, hovering a
-        // folder row of the CONTENT tree marks it as the move
-        // target (the folder drag's dashed onto frame);
-        // releasing there files the dragged batch into that
-        // folder. Only the content tree takes part — the wall
-        // lives on the content board and its units can only home
-        // in content folders (the store's home gate would refuse
-        // any other scope anyway). The sidebar renders before
-        // the wall, so consuming the drop here (and clearing
-        // the press) keeps the wall from resolving it twice.
-        // The 全部 / 未分类 rows are not in row_rects and are not
-        // drop targets.
-        if scope == "content" {
-            let card_ids: Option<Vec<String>> =
-                egui::DragAndDrop::payload::<CardDrag>(ui.ctx()).map(|p| p.ids.clone());
-            let card_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(ids), Some(pos)) = (card_ids, card_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
-                    if ui.input(|i| i.pointer.any_released()) {
-                        self.card_press = None;
-                        self.card_drag_move(ids, Some(tid), None);
-                    }
-                }
-            }
-        }
         // Page drag-and-drop from the #31 page wall (user
         // ruling 2026-12-02): while a page drag is armed, the
         // same folder rows are its move targets — the hit test

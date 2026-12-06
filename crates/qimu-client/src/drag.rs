@@ -86,14 +86,6 @@ pub(super) struct ModuleVersionDrag {
     pub(super) version_id: String,
 }
 
-/// Drag-and-drop payload for the content wall's card drag: the
-/// unit ids being dragged, in display order (see
-/// `App::content_wall`). A separate payload type from
-/// FolderDrag, so the two drags can never read each other.
-#[derive(Clone)]
-pub(super) struct CardDrag {
-    pub(super) ids: Vec<String>,
-}
 
 /// Drag-and-drop payload for a #31 page wall card dragged out
 /// to the sidebar folder tree (user ruling 2026-12-02): the
@@ -116,26 +108,6 @@ pub(super) struct PageFolderDrag {
     pub(super) slot: usize,
 }
 
-/// One in-progress press on a content-wall card, tracked by
-/// `App::content_wall` — the folder tree's FolderPress pattern
-/// applied to cards (user ruling 2026-11-25): the press must
-/// rest for LONG_PRESS_SECS within
-/// FOLDER_PRESS_MOVE_TOLERANCE before the drag arms, so plain
-/// clicks and scroll starts never become drags. `ids` is the
-/// dragged set in display order — the deck bar's effective
-/// selection (multi when non-empty, else the single selection)
-/// when the pressed card belongs to it, the pressed card alone
-/// otherwise. `grab` is the pointer's offset from the pressed
-/// card's top-left corner, so the ghost keeps the same grip;
-/// `size` is the pressed card's size, which the ghost wears.
-#[derive(Clone)]
-pub(super) struct CardPress {
-    pub(super) ids: Vec<String>,
-    pub(super) title: String,
-    pub(super) gate: LongPressGate,
-    pub(super) grab: egui::Vec2,
-    pub(super) size: egui::Vec2,
-}
 
 /// One in-progress press on an index overview card, tracked
 /// by `App::index_overview` — the CardPress pattern on the

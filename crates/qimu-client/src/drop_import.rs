@@ -543,7 +543,7 @@ impl App {
         let hovered = ui.input(|i| !i.raw.hovered_files.is_empty());
         if hovered && matches!(self.page, Page::Index | Page::Content) {
             let text = self.os_drop_hint.clone().unwrap_or_else(|| {
-                if self.page == Page::Content && self.content.module_workspace {
+                if self.page == Page::Content {
                     return if self.content.module_selected_id.is_some() {
                         "松手导入：每份 PPT 创建一个全新模块草稿".to_string()
                     } else {
@@ -605,15 +605,10 @@ impl App {
                 self.handle_os_drop(dropped, "index", parent);
             }
             Page::Content => {
-                if self.content.module_workspace {
-                    if let Some(module_id) = self.content.module_selected_id.clone() {
-                        self.handle_module_os_drop(dropped, module_id);
-                    } else {
-                        self.say("请先选择目标模块，再拖入 PPT".to_string());
-                    }
+                if let Some(module_id) = self.content.module_selected_id.clone() {
+                    self.handle_module_os_drop(dropped, module_id);
                 } else {
-                    let parent = self.content.folder_filter.clone().filter(|f| !f.is_empty());
-                    self.handle_os_drop(dropped, "content", parent);
+                    self.say("请先选择目标模块，再拖入 PPT".to_string());
                 }
             }
             _ => {}

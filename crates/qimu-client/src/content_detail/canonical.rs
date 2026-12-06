@@ -1673,7 +1673,7 @@ impl App {
             ContentFrame::Unit(st) => {
                 st.canonical.as_ref().is_some_and(|cu| cu.found)
             }
-            ContentFrame::Wall(_) => self.content.module_workspace,
+            ContentFrame::Wall(_) => true,
             _ => false,
         }
     }

@@ -888,7 +888,7 @@ impl App {
     /// while any of them is live, or one Esc would both cancel
     /// the interaction AND pop the frame behind it.
     fn esc_interaction_active(&self) -> bool {
-        if self.card_press.is_some() || self.folder_press.is_some() {
+        if self.folder_press.is_some() {
             return true;
         }
         // (The #105 bind session and bind drawer owned Esc

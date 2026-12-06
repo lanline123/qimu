@@ -1,79 +1,11 @@
 use super::*;
 
-// 加号卡与块只读助手：新建/粘贴建块/字节发布已随 R0 抽到
-// crate 根 unit_create.rs（中性安家），此处只剩墙面加号卡与
-// unit_latest_* / unit_name / version_fragment_bytes 助手。
+// 块只读助手：新建/粘贴建块/字节发布已随 R0 抽到 crate 根
+// unit_create.rs（中性安家），此处只剩 unit_latest_* /
+// unit_name / version_fragment_bytes 助手（旧墙加号卡已随
+// 旧墙退役，线 R2）。
 
 impl App {
-    /// Grid-end add card on the content page: blank block, or a block
-    /// whose first version is pasted in from PowerPoint or WPS.
-    pub(crate) fn content_add_card(&mut self, ui: &mut egui::Ui, card_w: f32, card_h: f32) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(card_w, card_h), egui::Sense::click());
-        ui.painter().rect_stroke(
-            rect,
-            6.0,
-            egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
-            egui::StrokeKind::Middle,
-        );
-        let mut blank = resp.clicked();
-        let mut paste = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(64.0);
-                ui.label(
-                    egui::RichText::new("+")
-                        .size(34.0)
-                        .color(palette_color(TEXT_FAINT)),
-                );
-                ui.label(
-                    egui::RichText::new("新建模块")
-                        .size(13.0)
-                        .color(palette_color(TEXT_WEAK)),
-                );
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    let w = ui.available_width();
-                    ui.add_space((w - 196.0).max(0.0) / 2.0);
-                    if ui
-                        .add_sized(
-                            [92.0, 28.0],
-                            egui::Button::new(egui::RichText::new("新建空白块").size(11.5))
-                                .fill(palette_color(BTN_BG))
-                                .corner_radius(6),
-                        )
-                        .clicked()
-                    {
-                        blank = true;
-                    }
-                    if ui
-                        .add_sized(
-                            [104.0, 28.0],
-                            egui::Button::new(egui::RichText::new("粘贴 PPT 页新建").size(11.5))
-                                .fill(palette_color(BTN_BG))
-                                .corner_radius(6),
-                        )
-                        .clicked()
-                    {
-                        paste = true;
-                    }
-                });
-            });
-        });
-        // Same re-assertion as the empty-folder placeholder:
-        // the scope above ends by assigning the parent cursor
-        // from the child's min_rect, which is shorter than this
-        // card — without this the flow would resume inside the
-        // card's frame. (This function currently has no call
-        // sites; the guard stays so the trap does not revive
-        // with it.)
-        ui.advance_cursor_after_rect(rect);
-        if paste {
-            self.create_unit_from_paste();
-        } else if blank {
-            self.create_blank_unit();
-        }
-    }
-
     // ---------------- PPT clipboard (PPT 剪贴板) ----------------
     //
     // The clipboard holds ONE fragment .pptx on disk plus a JSON
