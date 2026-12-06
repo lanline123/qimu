@@ -207,7 +207,7 @@ impl App {
             .unwrap_or_default();
         let mut out = Vec::new();
         for id in ids {
-            let Some(row) = modules.iter().find(|m| s(m, "id") == id) else {
+            let Some(row) = modules.iter().find(|m| s(m, "id") == *id) else {
                 continue;
             };
             let cover = row

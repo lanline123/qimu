@@ -1779,7 +1779,7 @@ impl App {
                     .unwrap_or_default();
                 let name = indexes
                     .iter()
-                    .find(|ix| s(ix, "id") == index_id)
+                    .find(|ix| s(ix, "id") == *index_id)
                     .map(|ix| s(ix, "name"))
                     .unwrap_or_default();
                 let stem = if name.is_empty() {
