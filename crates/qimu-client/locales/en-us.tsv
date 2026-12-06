@@ -1102,3 +1102,17 @@
 	绑定失败：目标版本尚未取得正式版本号（源版本保留）	Binding failed: the target version has no official version number yet (source version kept)
 	入集失败：{error}（源版本及页面保留）	Failed to join the version set: {error} (source version and its pages kept)
 	已将{lang}版本整版加入版本集（同号 {num}），源版本及全部页面保留	The {lang} version has joined the version set as a whole (same number {num}); the source version and all its pages are kept
+	保持最新	Keep latest
+	固定 v{n}	Pinned v{n}
+	固定版	Pinned version
+	未分类（根目录）	Uncategorized (root)
+	建在：	In folder:
+	单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。	Click a module card to add it to the index; click again to remove it. Double-click a card to open its details and pin a fixed version for it.
+	前移	Move earlier
+	后移	Move later
+	已选 · 第 {n} 位 · {strategy}	Selected · No. {n} · {strategy}
+	为「{name}」固定版本 {version}	Pin version {version} for “{name}”
+	为「{name}」固定版本	Pin a version for “{name}”
+	已为「{name}」固定版本 {version}	Pinned version {version} for “{name}”
+	草稿不能固定，请在下方版本管理中选择正式版本	Drafts can't be pinned — pick a formal version in Version management below.
+	暂无可固定的版本	No version available to pin

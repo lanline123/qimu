@@ -2462,14 +2462,18 @@ impl App {
                 ui.horizontal(|ui| {
                     match &selected {
                         Some(version) => {
+                            let version_label = version.label();
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{}「{}」{} {}",
-                                    tr("为"),
-                                    module_name,
-                                    tr("固定版本"),
-                                    version.label()
-                                ))
+                                egui::RichText::new(
+                                    craft_i18n::fmt(
+                                        tr("为「{name}」固定版本 {version}"),
+                                        &[
+                                            ("name", module_name.as_str()),
+                                            ("version", version_label.as_str()),
+                                        ],
+                                    )
+                                    .to_string(),
+                                )
                                 .size(13.0)
                                 .color(egui::Color32::WHITE),
                             );
@@ -2485,12 +2489,13 @@ impl App {
                         }
                         None => {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{}「{}」{}",
-                                    tr("为"),
-                                    module_name,
-                                    tr("固定版本")
-                                ))
+                                egui::RichText::new(
+                                    craft_i18n::fmt(
+                                        tr("为「{name}」固定版本"),
+                                        &[("name", module_name.as_str())],
+                                    )
+                                    .to_string(),
+                                )
                                 .size(13.0)
                                 .color(egui::Color32::WHITE),
                             );
@@ -2528,13 +2533,17 @@ impl App {
                 session.drill_module = None;
             }
             st.closed = true;
-            self.say(format!(
-                "{}「{}」{} {}",
-                tr("已为"),
-                module_name,
-                tr("固定版本"),
-                version.label()
-            ));
+            let version_label = version.label();
+            self.say(
+                craft_i18n::fmt(
+                    tr("已为「{name}」固定版本 {version}"),
+                    &[
+                        ("name", module_name.as_str()),
+                        ("version", version_label.as_str()),
+                    ],
+                )
+                .to_string(),
+            );
         }
     }
 

@@ -875,7 +875,7 @@ impl App {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| pick.module_id.clone());
             let strategy = match &pick.version_id {
-                None => "保持最新".to_string(),
+                None => tr("保持最新").to_string(),
                 Some(version_id) => {
                     let detail = self
                         .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
@@ -889,8 +889,8 @@ impl App {
                         .map(|v| s(v, "number"))
                         .filter(|n| !n.is_empty());
                     match number {
-                        Some(n) => format!("固定 v{n}"),
-                        None => "固定版".to_string(),
+                        Some(n) => craft_i18n::fmt(tr("固定 v{n}"), &[("n", &n)]).to_string(),
+                        None => tr("固定版").to_string(),
                     }
                 }
             };
@@ -898,7 +898,7 @@ impl App {
         }
         let priority = self.lang_priority_codes();
         let folder_options: Vec<(String, String)> =
-            std::iter::once((String::new(), "未分类（根目录）".to_string()))
+            std::iter::once((String::new(), tr("未分类（根目录）").to_string()))
                 .chain(self.folders.iter().filter_map(|f| {
                     if s(f, "scope") != "index" {
                         return None;
@@ -918,7 +918,7 @@ impl App {
             .iter()
             .find(|(fid, _)| *fid == session.folder)
             .map(|(_, label)| label.clone())
-            .unwrap_or_else(|| "未分类（根目录）".to_string());
+            .unwrap_or_else(|| tr("未分类（根目录）").to_string());
 
         // The bar renders from the session snapshot and
         // collects its edits; they land on the session
@@ -941,13 +941,13 @@ impl App {
             })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("新建索引").strong());
+                    ui.label(egui::RichText::new(tr("新建索引")).strong());
                     ui.add(
                         egui::TextEdit::singleline(&mut name_edit)
-                            .hint_text("输入索引名称")
+                            .hint_text(tr("输入索引名称"))
                             .desired_width(220.0),
                     );
-                    ui.label("建在：");
+                    ui.label(tr("建在："));
                     egui::ComboBox::from_id_salt("build-index-folder")
                         .selected_text(current_folder_label)
                         .show_ui(ui, |ui| {
@@ -956,10 +956,10 @@ impl App {
                             }
                         });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn_primary(ui, "完成").clicked() {
+                        if btn_primary(ui, tr("完成")).clicked() {
                             finish = true;
                         }
-                        if btn_weak(ui, "取消").clicked() {
+                        if btn_weak(ui, tr("取消")).clicked() {
                             cancel = true;
                         }
                     });
@@ -968,7 +968,7 @@ impl App {
                 if chips.is_empty() {
                     ui.label(
                         egui::RichText::new(
-                            "单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。",
+                            tr("单击模块卡加入索引，再点一次取消；双击卡片进详情，为它钉一个固定版本。"),
                         )
                         .size(12.0)
                         .color(palette_color(TEXT_WEAK)),
@@ -994,7 +994,7 @@ impl App {
                                                 egui::RichText::new("‹").size(11.0),
                                             ),
                                         )
-                                        .on_hover_text("前移")
+                                        .on_hover_text(tr("前移"))
                                         .clicked()
                                     {
                                         swap = Some((pos, pos - 1));
@@ -1006,7 +1006,7 @@ impl App {
                                                 egui::RichText::new("›").size(11.0),
                                             ),
                                         )
-                                        .on_hover_text("后移")
+                                        .on_hover_text(tr("后移"))
                                         .clicked()
                                     {
                                         swap = Some((pos, pos + 1));
@@ -1017,7 +1017,7 @@ impl App {
                                                 egui::RichText::new("×").size(11.0),
                                             ),
                                         )
-                                        .on_hover_text("移除")
+                                        .on_hover_text(tr("移除"))
                                         .clicked()
                                     {
                                         remove =
@@ -1331,7 +1331,7 @@ impl App {
                                                     .and_then(|sess| sess.pick_for(&id))
                                                     .and_then(|pick| pick.version_id.clone())
                                                 {
-                                                    None => "保持最新".to_string(),
+                                                    None => tr("保持最新").to_string(),
                                                     Some(version_id) => {
                                                         let detail = self
                                                             .call_work(
@@ -1355,12 +1355,23 @@ impl App {
                                                             .map(|v| s(v, "number"))
                                                             .filter(|n| !n.is_empty());
                                                         match number {
-                                                            Some(n) => format!("固定 v{n}"),
-                                                            None => "固定版".to_string(),
+                                                            Some(n) => craft_i18n::fmt(
+                                                                tr("固定 v{n}"),
+                                                                &[("n", &n)],
+                                                            )
+                                                            .to_string(),
+                                                            None => tr("固定版").to_string(),
                                                         }
                                                     }
                                                 };
-                                                format!("已选 · 第 {} 位 · {}", pos + 1, strategy)
+                                                craft_i18n::fmt(
+                                                    tr("已选 · 第 {n} 位 · {strategy}"),
+                                                    &[
+                                                        ("n", &(pos + 1).to_string()),
+                                                        ("strategy", &strategy),
+                                                    ],
+                                                )
+                                                .to_string()
                                             });
                                             let formal_count = module
                                                 .get("formal_count")
