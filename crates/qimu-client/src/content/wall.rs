@@ -1186,40 +1186,33 @@ impl App {
                                                 .get("language_revision")
                                                 .filter(|v| v.is_object())
                                                 .map(|v| (s(v, "version_id"), s(v, "language")));
-                                            card_resp.context_menu(|ui| {
-                                                ui.set_min_width(160.0);
-                                                if ui.button("打开详情").clicked() {
-                                                    ctx.acts.push(ModuleWallAct::Open(id.clone()));
-                                                    ui.close();
-                                                }
-                                                if ui.button("重命名…").clicked() {
-                                                    ctx.acts.push(ModuleWallAct::Rename(
-                                                        id.clone(),
-                                                        name.clone(),
-                                                        description.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                ui.menu_button("移动到文件夹", |ui| {
-                                                    if ui.button("未分类").clicked() {
-                                                        ctx.acts.push(ModuleWallAct::MoveFolder(
-                                                            id.clone(),
-                                                            String::new(),
-                                                        ));
-                                                        ui.close();
-                                                    }
-                                                    for (fid, label) in ctx.folder_menu {
-                                                        if ui.button(label).clicked() {
-                                                            ctx.acts.push(
-                                                                ModuleWallAct::MoveFolder(
-                                                                    id.clone(),
-                                                                    fid.clone(),
-                                                                ),
-                                                            );
-                                                            ui.close();
-                                                        }
-                                                    }
-                                                });
+                                            // The menu as data (line
+                                            // WS): pick ids — 0/1
+                                            // the flat entries, 100
+                                            // + row the folder
+                                            // submenu (row 0 =
+                                            // 未分类), 200 + row
+                                            // the revise-language
+                                            // submenu, 300.. the
+                                            // merge block.
+                                            let mut wall_nodes: Vec<CardMenuNode> =
+                                                Vec::new();
+                                            wall_nodes.push(CardMenuNode::item(0, "打开详情"));
+                                            wall_nodes.push(CardMenuNode::item(1, "重命名…"));
+                                            let mut folder_nodes: Vec<CardMenuNode> =
+                                                vec![CardMenuNode::item(100, "未分类")];
+                                            for (row, (_fid, label)) in
+                                                ctx.folder_menu.iter().enumerate()
+                                            {
+                                                folder_nodes.push(CardMenuNode::item(
+                                                    101 + row,
+                                                    label,
+                                                ));
+                                            }
+                                            wall_nodes.push(CardMenuNode::submenu(
+                                                "移动到文件夹",
+                                                folder_nodes,
+                                            ));
                                                 // 修订语言 (user ruling
                                                 // 2026-12-06 23:35):
                                                 // the whole page set's
@@ -1234,90 +1227,120 @@ impl App {
                                                 // language stands
                                                 // disabled in the list:
                                                 // picking it would be a
-                                                // no-op anyway.
+                                                // no-op anyway. The
+                                                // current language
+                                                // always stands in the
+                                                // list, even when the
+                                                // configured list does
+                                                // not carry it.
                                                 match &revise_gate {
-                                                    Some((version_id, current)) => {
-                                                        ui.menu_button("修订语言", |ui| {
-                                                            for (code, _name) in ctx.lang_options {
-                                                                let is_current = code == current;
-                                                                let label = if is_current {
+                                                    Some((_version_id, current)) => {
+                                                        let mut lang_labels: Vec<String> = ctx
+                                                            .lang_options
+                                                            .iter()
+                                                            .map(|(code, _name)| {
+                                                                if code == current {
                                                                     format!("{code} · 当前")
                                                                 } else {
                                                                     code.clone()
-                                                                };
-                                                                if ui
-                                                                    .add_enabled(
-                                                                        !is_current,
-                                                                        egui::Button::new(label),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    ctx.acts.push(
-                                                                        ModuleWallAct::ReviseLanguage(
-                                                                            version_id.clone(),
-                                                                            code.clone(),
-                                                                        ),
-                                                                    );
-                                                                    ui.close();
                                                                 }
-                                                            }
-                                                            // The current
-                                                            // language
-                                                            // always
-                                                            // stands in
-                                                            // the list,
-                                                            // even when
-                                                            // the
-                                                            // configured
-                                                            // list does
-                                                            // not carry
-                                                            // it.
-                                                            if !ctx
-                                                                .lang_options
-                                                                .iter()
-                                                                .any(|(code, _)| code == current)
-                                                            {
-                                                                ui.add_enabled(
-                                                                    false,
-                                                                    egui::Button::new(format!(
-                                                                        "{current} · 当前"
-                                                                    )),
-                                                                );
-                                                            }
-                                                        });
+                                                            })
+                                                            .collect();
+                                                        if !ctx
+                                                            .lang_options
+                                                            .iter()
+                                                            .any(|(code, _)| code == current)
+                                                        {
+                                                            lang_labels.push(format!(
+                                                                "{current} · 当前"
+                                                            ));
+                                                        }
+                                                        let mut lang_nodes: Vec<CardMenuNode> =
+                                                            Vec::new();
+                                                        for (row, label) in
+                                                            lang_labels.iter().enumerate()
+                                                        {
+                                                            let enabled = row
+                                                                < ctx.lang_options.len()
+                                                                && ctx.lang_options[row].0
+                                                                    != *current;
+                                                            lang_nodes.push(
+                                                                CardMenuNode::item_enabled(
+                                                                    200 + row,
+                                                                    label,
+                                                                    enabled,
+                                                                ),
+                                                            );
+                                                        }
+                                                        wall_nodes.push(CardMenuNode::submenu(
+                                                            "修订语言",
+                                                            lang_nodes,
+                                                        ));
                                                     }
                                                     None => {
-                                                        ui.add_enabled(
+                                                        wall_nodes.push(CardMenuNode::item_enabled(
+                                                            200,
+                                                            "修订语言",
                                                             false,
-                                                            egui::Button::new("修订语言"),
-                                                        );
+                                                        ));
                                                     }
                                                 }
-                                                ui.separator();
+                                                wall_nodes.push(CardMenuNode::Separator);
                                                 if ctx.merge_source_now == Some(id.as_str()) {
-                                                    ui.label("待合并来源");
-                                                    if ui.button("取消合并").clicked() {
-                                                        ctx.acts.push(
-                                                            ModuleWallAct::CancelMergeSource,
-                                                        );
-                                                        ui.close();
-                                                    }
+                                                    wall_nodes.push(CardMenuNode::Label("待合并来源"));
+                                                    wall_nodes.push(CardMenuNode::item(300, "取消合并"));
                                                 } else if ctx.merge_source_now.is_some() {
-                                                    if ui.button("合并到此模块").clicked() {
-                                                        ctx.acts.push(ModuleWallAct::MergeInto(
-                                                            id.clone(),
-                                                        ));
-                                                        ui.close();
-                                                    }
+                                                    wall_nodes.push(CardMenuNode::item(301, "合并到此模块"));
                                                 } else if ctx.modules_len > 1 {
-                                                    if ui.button("设为合并来源").clicked() {
-                                                        ctx.acts.push(ModuleWallAct::MergeSource(
-                                                            id.clone(),
-                                                        ));
-                                                        ui.close();
-                                                    }
+                                                    wall_nodes.push(CardMenuNode::item(302, "设为合并来源"));
                                                 }
-                                            });
+                                                match card_context_menu(&card_resp, 160.0, &wall_nodes) {
+                                                    Some(0) => {
+                                                        ctx.acts.push(ModuleWallAct::Open(id.clone()));
+                                                    }
+                                                    Some(1) => {
+                                                        ctx.acts.push(ModuleWallAct::Rename(
+                                                            id.clone(),
+                                                            name.clone(),
+                                                            description.clone(),
+                                                        ));
+                                                    }
+                                                    Some(n) if (100..200).contains(&n) => {
+                                                        let target = if n == 100 {
+                                                            String::new()
+                                                        } else {
+                                                            ctx.folder_menu[n - 101].0.clone()
+                                                        };
+                                                        ctx.acts.push(ModuleWallAct::MoveFolder(
+                                                            id.clone(),
+                                                            target,
+                                                        ));
+                                                    }
+                                                    Some(n) if (200..300).contains(&n) => {
+                                                        if let Some((version_id, _current)) =
+                                                            &revise_gate
+                                                        {
+                                                            let code =
+                                                                ctx.lang_options[n - 200].0.clone();
+                                                            ctx.acts.push(
+                                                                ModuleWallAct::ReviseLanguage(
+                                                                    version_id.clone(),
+                                                                    code,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                    Some(300) => {
+                                                        ctx.acts.push(ModuleWallAct::CancelMergeSource);
+                                                    }
+                                                    Some(301) => {
+                                                        ctx.acts.push(ModuleWallAct::MergeInto(id.clone()));
+                                                    }
+                                                    Some(302) => {
+                                                        ctx.acts.push(ModuleWallAct::MergeSource(id.clone()));
+                                                    }
+                                                    _ => {}
+                                                }
                                         }
                                     });
                                 }

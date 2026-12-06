@@ -59,6 +59,14 @@ pub(super) struct SubmissionDetailState {
 #[derive(Default)]
 pub(super) struct ReviewQueueState {
     pub(super) tab: usize, // 0 pending | 1 processed records
+    /// The queue card the reviewer's single click last
+    /// selected (line WS): the standard card's select
+    /// signal made visible — the card wears the accent
+    /// outline, and a double click opens its detail, the
+    /// site-wide card caliber. Keyed "sub:<id>" /
+    /// "item:<id>" / "rec:<id>" so the queue's three card
+    /// sets never collide on one id.
+    pub(super) selected: Option<String>,
 }
 
 pub(super) struct ReviewDetailState {
@@ -631,7 +639,7 @@ impl App {
         let online = self.org_online();
         for sub in &subs {
             let state = s(sub, "state");
-            standard_card_v(
+            let resp = standard_card_v(
                 ui,
                 false,
                 None,
@@ -648,12 +656,16 @@ impl App {
                     // settings_ui.rs, and without the pin its
                     // card shrinks to the widest text row.
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(s(sub, "title"))
-                                .size(13.0)
-                                .color(palette_color(TEXT_MAIN)),
-                        );
+                    ui.label(
+                        egui::RichText::new(s(sub, "title"))
+                            .size(13.0)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    // The standard card's structure (line
+                    // WS): the state pill rides the tag row
+                    // as a caller chip, the facts sit below
+                    // the dashed rule in the meta slot.
+                    card_tag_row(ui, &CardTags::default(), |ui| {
                         match state.as_str() {
                             "pending_dept" => {
                                 badge(ui, tr("待部门审核"), BadgeTone::Warn)
@@ -667,87 +679,107 @@ impl App {
                             _ => badge(ui, tr("被驳回"), BadgeTone::Bad),
                         }
                     });
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} · {} {} · {} {}",
-                            fmt_time(i(sub, "created_ms")),
-                            i(sub, "entry_count"),
-                            tr("个模块"),
-                            i(sub, "page_count"),
-                            tr("页")
-                        ))
-                        .size(11.0)
-                        .color(palette_color(TEXT_FAINT)),
-                    );
-                    let note = s(sub, "note");
-                    if !note.is_empty() {
+                    std_list_card_meta(ui, |ui| {
                         ui.label(
-                            egui::RichText::new(format!("{}：{}", tr("提交说明"), note))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
-                        );
-                    }
-                    if state == "rejected" {
-                        let reason = s(sub, "review_note");
-                        if !reason.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}：{}",
-                                    tr("驳回理由"),
-                                    reason
-                                ))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
-                            );
-                        }
-                        ui.label(
-                            egui::RichText::new(tr(
-                                "修改后在索引详情重新提交即可（会自动关联本次驳回）",
+                            egui::RichText::new(format!(
+                                "{} · {} {} · {} {}",
+                                fmt_time(i(sub, "created_ms")),
+                                i(sub, "entry_count"),
+                                tr("个模块"),
+                                i(sub, "page_count"),
+                                tr("页")
                             ))
-                            .size(11.5)
+                            .size(11.0)
                             .color(palette_color(TEXT_FAINT)),
                         );
-                    }
-                    if state == "expired" {
-                        // The sweep stamps the explanation into
-                        // review_note; show it verbatim, then the
-                        // way back in (a fresh submission from the
-                        // index detail supersedes this row).
-                        let reason = s(sub, "review_note");
-                        if !reason.is_empty() {
+                        let note = s(sub, "note");
+                        if !note.is_empty() {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "{}：{}",
-                                    tr("过期说明"),
-                                    reason
-                                ))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
+                                egui::RichText::new(format!("{}：{}", tr("提交说明"), note))
+                                    .size(11.5)
+                                    .color(palette_color(TEXT_WEAK)),
                             );
                         }
-                        ui.label(
-                            egui::RichText::new(tr(
-                                "在索引详情重新提交即可（会自动关联本次过期）",
-                            ))
-                            .size(11.5)
-                            .color(palette_color(TEXT_FAINT)),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        if review_state_is_pending(&state)
-                            && online
-                            && btn_danger(ui, tr("撤回")).clicked()
-                        {
-                            withdraw = Some(s(sub, "id"));
+                        if state == "rejected" {
+                            let reason = s(sub, "review_note");
+                            if !reason.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}：{}",
+                                        tr("驳回理由"),
+                                        reason
+                                    ))
+                                    .size(11.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "修改后在索引详情重新提交即可（会自动关联本次驳回）",
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_FAINT)),
+                            );
                         }
-                        if state == "landed"
-                            && btn_default(ui, tr("去演示厅查看")).clicked()
-                        {
-                            goto_showroom = true;
+                        if state == "expired" {
+                            // The sweep stamps the explanation into
+                            // review_note; show it verbatim, then the
+                            // way back in (a fresh submission from the
+                            // index detail supersedes this row).
+                            let reason = s(sub, "review_note");
+                            if !reason.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}：{}",
+                                        tr("过期说明"),
+                                        reason
+                                    ))
+                                    .size(11.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(tr(
+                                    "在索引详情重新提交即可（会自动关联本次过期）",
+                                ))
+                                .size(11.5)
+                                .color(palette_color(TEXT_FAINT)),
+                            );
                         }
+                        ui.horizontal(|ui| {
+                            if review_state_is_pending(&state)
+                                && online
+                                && btn_danger(ui, tr("撤回")).clicked()
+                            {
+                                withdraw = Some(s(sub, "id"));
+                            }
+                            if state == "landed"
+                                && btn_default(ui, tr("去演示厅查看")).clicked()
+                            {
+                                goto_showroom = true;
+                            }
+                        });
                     });
                 },
             );
+            // Right-click mirror (line WS): the card's two
+            // standing actions under the shared menu
+            // construction, gated exactly as the card-face
+            // buttons above are.
+            let mut nodes: Vec<CardMenuNode> = Vec::new();
+            if review_state_is_pending(&state) && online {
+                nodes.push(CardMenuNode::item(0, tr("撤回")));
+            }
+            if state == "landed" {
+                nodes.push(CardMenuNode::item(1, tr("去演示厅查看")));
+            }
+            if !nodes.is_empty() {
+                match card_context_menu(&resp.response, 160.0, &nodes) {
+                    Some(0) => withdraw = Some(s(sub, "id")),
+                    Some(1) => goto_showroom = true,
+                    _ => {}
+                }
+            }
             ui.add_space(8.0);
         }
         if let Some(id) = withdraw {
@@ -828,6 +860,10 @@ impl App {
             ReviewFrame::Queue(q) => q.tab,
             _ => 0,
         };
+        let queue_selected = match self.review.stack.top() {
+            ReviewFrame::Queue(q) => q.selected.clone(),
+            _ => None,
+        };
         if tab == 1 && !self.review.records_loaded {
             self.review_records_load();
         }
@@ -839,6 +875,9 @@ impl App {
         ui.add_space(10.0);
         let mut open_detail: Option<(String, bool)> = None;
         let mut approve: Option<String> = None;
+        // A queue card's select signal (line WS), written
+        // back to the queue state after the render.
+        let mut select_key: Option<String> = None;
         if tab == 0 {
             let pending = self.showroom_pending.clone();
             let subs = self.submissions_pending.clone();
@@ -857,27 +896,15 @@ impl App {
                     tr("公开范围"),
                     self.scope_label(&s(sub, "scope"))
                 );
-                std_list_card(ui, false, |ui| {
+                let sub_key = format!("sub:{sid}");
+                let resp = std_list_card(
+                    ui,
+                    queue_selected.as_deref() == Some(sub_key.as_str()),
+                    |ui| {
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(&title).size(13.0).color(palette_color(TEXT_MAIN)),
-                            );
-                            ui.horizontal(|ui| {
-                                match s(sub, "state").as_str() {
-                                    "pending_dept" => {
-                                        badge(ui, tr("待部门审核"), BadgeTone::Warn)
-                                    }
-                                    "pending_admin" => badge(
-                                        ui,
-                                        tr("待管理员发布"),
-                                        BadgeTone::Warn,
-                                    ),
-                                    _ => badge(ui, tr("待审"), BadgeTone::Warn),
-                                }
-                                badge(ui, tr("提交包"), BadgeTone::Info);
-                            });
-                        });
+                        ui.label(
+                            egui::RichText::new(&title).size(13.0).color(palette_color(TEXT_MAIN)),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             ui.vertical(|ui| {
                                 if btn_primary(ui, tr("通过")).clicked() {
@@ -891,6 +918,23 @@ impl App {
                                 }
                             });
                         });
+                    });
+                    // The standard card's tag row (line WS):
+                    // the state pill and the package mark as
+                    // caller chips, above the meta slot.
+                    card_tag_row(ui, &CardTags::default(), |ui| {
+                        match s(sub, "state").as_str() {
+                            "pending_dept" => {
+                                badge(ui, tr("待部门审核"), BadgeTone::Warn)
+                            }
+                            "pending_admin" => badge(
+                                ui,
+                                tr("待管理员发布"),
+                                BadgeTone::Warn,
+                            ),
+                            _ => badge(ui, tr("待审"), BadgeTone::Warn),
+                        }
+                        badge(ui, tr("提交包"), BadgeTone::Info);
                     });
                     std_list_card_meta(ui, |ui| {
                         ui.label(
@@ -946,7 +990,44 @@ impl App {
                             });
                         }
                     }
-                });
+                    },
+                );
+                // The standard card's gestures + the
+                // right-click mirror (line WS), classified
+                // off the card frame's own response (the
+                // product wall's seat): a single click
+                // selects, a double click opens the package
+                // preview — the 查看内容 button's landing,
+                // except while this card's reject draft is
+                // being edited, when the double click
+                // belongs to the editor. The menu mirrors
+                // the card-face buttons with their exact
+                // acts (驳回… opens the in-card reason
+                // draft, as the button does).
+                let signals = CardSignals::classify(resp.response);
+                if signals.open
+                    && reject_draft.as_ref().map(|(rid, _)| rid) != Some(&sid)
+                {
+                    open_sub = Some(sid.clone());
+                } else if signals.select {
+                    select_key = Some(sub_key.clone());
+                }
+                match card_context_menu(
+                    &signals.response,
+                    160.0,
+                    &[
+                        CardMenuNode::item(0, tr("通过")),
+                        CardMenuNode::item(1, tr("驳回…")),
+                        CardMenuNode::item(2, tr("查看内容")),
+                    ],
+                ) {
+                    Some(0) => approve_sub = Some(sid.clone()),
+                    Some(1) => {
+                        reject_draft = Some((sid.clone(), String::new()))
+                    }
+                    Some(2) => open_sub = Some(sid.clone()),
+                    _ => {}
+                }
                 ui.add_space(8.0);
             }
             for item in &pending {
@@ -984,29 +1065,18 @@ impl App {
                     tr("公开范围"),
                     self.scope_label(&s(item, "scope"))
                 );
-                std_list_card(ui, false, |ui| {
+                let item_key = format!("item:{iid}");
+                let resp = std_list_card(
+                    ui,
+                    queue_selected.as_deref() == Some(item_key.as_str()),
+                    |ui| {
                     ui.horizontal(|ui| {
                         slide_cover(ui, tex, tr("演示稿"), &title, "", 84.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new(&title)
-                                    .size(13.0)
-                                    .color(palette_color(TEXT_MAIN)),
-                            );
-                            ui.horizontal(|ui| {
-                                match s(item, "state").as_str() {
-                                    "pending_dept" => {
-                                        badge(ui, tr("待部门审核"), BadgeTone::Warn)
-                                    }
-                                    "pending_admin" => badge(
-                                        ui,
-                                        tr("待管理员发布"),
-                                        BadgeTone::Warn,
-                                    ),
-                                    _ => badge(ui, tr("待审"), BadgeTone::Warn),
-                                }
-                            });
-                        });
+                        ui.label(
+                            egui::RichText::new(&title)
+                                .size(13.0)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             ui.vertical(|ui| {
                                 if btn_primary(ui, tr("通过")).clicked() {
@@ -1020,6 +1090,22 @@ impl App {
                                 }
                             });
                         });
+                    });
+                    // The standard card's tag row (line
+                    // WS): the state pill as a caller chip,
+                    // above the meta slot.
+                    card_tag_row(ui, &CardTags::default(), |ui| {
+                        match s(item, "state").as_str() {
+                            "pending_dept" => {
+                                badge(ui, tr("待部门审核"), BadgeTone::Warn)
+                            }
+                            "pending_admin" => badge(
+                                ui,
+                                tr("待管理员发布"),
+                                BadgeTone::Warn,
+                            ),
+                            _ => badge(ui, tr("待审"), BadgeTone::Warn),
+                        }
                     });
                     std_list_card_meta(ui, |ui| {
                         ui.label(
@@ -1040,7 +1126,37 @@ impl App {
                                 .color(palette_color(TEXT_FAINT)),
                         );
                     });
-                });
+                    },
+                );
+                // The standard card's gestures + the
+                // right-click mirror (line WS), classified
+                // off the card frame's own response: a
+                // single click selects, a double click
+                // opens the detail — the 查看 button's
+                // landing. The menu mirrors the card-face
+                // buttons with their exact acts (驳回…
+                // opens the detail with its reject form
+                // raised, as the button does).
+                let signals = CardSignals::classify(resp.response);
+                if signals.open {
+                    open_detail = Some((iid.clone(), false));
+                } else if signals.select {
+                    select_key = Some(item_key.clone());
+                }
+                match card_context_menu(
+                    &signals.response,
+                    160.0,
+                    &[
+                        CardMenuNode::item(0, tr("通过")),
+                        CardMenuNode::item(1, tr("驳回…")),
+                        CardMenuNode::item(2, tr("查看")),
+                    ],
+                ) {
+                    Some(0) => approve = Some(iid.clone()),
+                    Some(1) => open_detail = Some((iid.clone(), true)),
+                    Some(2) => open_detail = Some((iid.clone(), false)),
+                    _ => {}
+                }
                 ui.add_space(8.0);
             }
             if let Some(sid) = open_sub {
@@ -1073,9 +1189,10 @@ impl App {
             for item in &records {
                 let rejected = s(item, "state") == "rejected";
                 let expired = s(item, "state") == "expired";
-                standard_card_v(
+                let rec_key = format!("rec:{}", s(item, "id"));
+                let resp = standard_card_v(
                     ui,
-                    false,
+                    queue_selected.as_deref() == Some(rec_key.as_str()),
                     None,
                     false,
                     if rejected || expired {
@@ -1084,12 +1201,16 @@ impl App {
                         CardVariant::Normal
                     },
                     |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(s(item, "title"))
-                                    .size(13.0)
-                                    .color(palette_color(TEXT_MAIN)),
-                            );
+                        ui.label(
+                            egui::RichText::new(s(item, "title"))
+                                .size(13.0)
+                                .color(palette_color(TEXT_MAIN)),
+                        );
+                        // The standard card's structure
+                        // (line WS): the outcome pill rides
+                        // the tag row, the facts sit in the
+                        // meta slot below the dashed rule.
+                        card_tag_row(ui, &CardTags::default(), |ui| {
                             badge(
                                 ui,
                                 if expired {
@@ -1106,27 +1227,51 @@ impl App {
                                 },
                             );
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} {} · {}",
-                                tr("审批人"),
-                                s(item, "reviewed_by"),
-                                fmt_time(i(item, "reviewed_ms"))
-                            ))
-                            .size(11.0)
-                            .color(palette_color(TEXT_FAINT)),
-                        );
-                        let note = s(item, "review_note");
-                        if !note.is_empty() {
+                        std_list_card_meta(ui, |ui| {
                             ui.label(
-                                egui::RichText::new(format!("{}：{}", tr("理由"), note))
+                                egui::RichText::new(format!(
+                                    "{} {} · {}",
+                                    tr("审批人"),
+                                    s(item, "reviewed_by"),
+                                    fmt_time(i(item, "reviewed_ms"))
+                                ))
+                                .size(11.0)
+                                .color(palette_color(TEXT_FAINT)),
+                            );
+                            let note = s(item, "review_note");
+                            if !note.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}：{}",
+                                        tr("理由"),
+                                        note
+                                    ))
                                     .size(11.5)
                                     .color(palette_color(TEXT_WEAK)),
-                            );
-                        }
+                                );
+                            }
+                        });
                     },
                 );
+                // The standard card's select signal
+                // (line WS): a single click selects the
+                // record card; a double click is consumed
+                // with no landing — a processed record has
+                // no drill face — and the open-first chain
+                // keeps its second press from also landing
+                // as the selection (the bin's discipline).
+                let signals = CardSignals::classify(resp.response);
+                if signals.open {
+                    // Consumed, no landing.
+                } else if signals.select {
+                    select_key = Some(rec_key.clone());
+                }
                 ui.add_space(8.0);
+            }
+        }
+        if let Some(key) = select_key {
+            if let ReviewFrame::Queue(q) = self.review.stack.top_mut() {
+                q.selected = Some(key);
             }
         }
         if let Some(t) = new_tab {
@@ -1228,13 +1373,17 @@ impl App {
                 return;
             };
             let state = s(it, "state");
-            card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(s(it, "title"))
-                            .size(14.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+            // The detail header wears the standard list
+            // card (line WS): title, the state pill in the
+            // tag row, the facts in the meta slot — the
+            // queue cards' own structure.
+            std_list_card(ui, false, |ui| {
+                ui.label(
+                    egui::RichText::new(s(it, "title"))
+                        .size(14.0)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                card_tag_row(ui, &CardTags::default(), |ui| {
                     match state.as_str() {
                         "pending_dept" => {
                             badge(ui, tr("待部门审核"), BadgeTone::Warn)
@@ -1249,51 +1398,53 @@ impl App {
                         _ => {}
                     }
                 });
-                let intro = s(it, "intro");
-                if !intro.is_empty() {
-                    ui.label(
-                        egui::RichText::new(intro)
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} {} · {}",
-                        tr("提交人"),
-                        s(it, "submitted_by"),
-                        fmt_time(i(it, "created_ms"))
-                    ))
-                    .size(11.0)
-                    .color(palette_color(TEXT_FAINT)),
-                );
-                if let Some(landing) = &landing {
-                    ui.label(
-                        egui::RichText::new(landing)
-                            .size(11.0)
-                            .color(palette_color(TEXT_FAINT)),
-                    );
-                }
-                if !review_state_is_pending(&state) && i(it, "reviewed_ms") > 0 {
+                std_list_card_meta(ui, |ui| {
+                    let intro = s(it, "intro");
+                    if !intro.is_empty() {
+                        ui.label(
+                            egui::RichText::new(intro)
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {} · {}",
-                            tr("审批人"),
-                            s(it, "reviewed_by"),
-                            fmt_time(i(it, "reviewed_ms"))
+                            tr("提交人"),
+                            s(it, "submitted_by"),
+                            fmt_time(i(it, "created_ms"))
                         ))
                         .size(11.0)
                         .color(palette_color(TEXT_FAINT)),
                     );
-                    let note = s(it, "review_note");
-                    if !note.is_empty() {
+                    if let Some(landing) = &landing {
                         ui.label(
-                            egui::RichText::new(format!("{}：{}", tr("理由"), note))
-                                .size(11.5)
-                                .color(palette_color(TEXT_WEAK)),
+                            egui::RichText::new(landing)
+                                .size(11.0)
+                                .color(palette_color(TEXT_FAINT)),
                         );
                     }
-                }
+                    if !review_state_is_pending(&state) && i(it, "reviewed_ms") > 0 {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {} · {}",
+                                tr("审批人"),
+                                s(it, "reviewed_by"),
+                                fmt_time(i(it, "reviewed_ms"))
+                            ))
+                            .size(11.0)
+                            .color(palette_color(TEXT_FAINT)),
+                        );
+                        let note = s(it, "review_note");
+                        if !note.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("{}：{}", tr("理由"), note))
+                                    .size(11.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                            );
+                        }
+                    }
+                });
             });
             ui.add_space(12.0);
             // Source content: the item's resolved canonical
@@ -1542,13 +1693,17 @@ impl App {
             };
             let manifest = &payload["manifest"];
             let state = s(&sub, "state");
-            card_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(s(&sub, "title"))
-                            .size(14.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
+            // The detail header wears the standard list
+            // card (line WS), the queue cards' structure:
+            // title, the state + package pills in the tag
+            // row, the facts in the meta slot.
+            std_list_card(ui, false, |ui| {
+                ui.label(
+                    egui::RichText::new(s(&sub, "title"))
+                        .size(14.0)
+                        .color(palette_color(TEXT_MAIN)),
+                );
+                card_tag_row(ui, &CardTags::default(), |ui| {
                     match state.as_str() {
                         "pending_dept" => {
                             badge(ui, tr("待部门审核"), BadgeTone::Warn)
@@ -1564,64 +1719,66 @@ impl App {
                     }
                     badge(ui, tr("提交包"), BadgeTone::Info);
                 });
-                let intro = s(&sub, "intro");
-                if !intro.is_empty() {
+                std_list_card_meta(ui, |ui| {
+                    let intro = s(&sub, "intro");
+                    if !intro.is_empty() {
+                        ui.label(
+                            egui::RichText::new(intro)
+                                .size(12.0)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
                     ui.label(
-                        egui::RichText::new(intro)
-                            .size(12.0)
-                            .color(palette_color(TEXT_WEAK)),
+                        egui::RichText::new(format!(
+                            "{} {} · {} · {} {} · {} {}",
+                            tr("提交人"),
+                            s(&sub, "submitter_name"),
+                            fmt_time(i(&sub, "created_ms")),
+                            i(&sub, "entry_count"),
+                            tr("个模块"),
+                            i(&sub, "page_count"),
+                            tr("页")
+                        ))
+                        .size(11.0)
+                        .color(palette_color(TEXT_FAINT)),
                     );
-                }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} {} · {} · {} {} · {} {}",
-                        tr("提交人"),
-                        s(&sub, "submitter_name"),
-                        fmt_time(i(&sub, "created_ms")),
-                        i(&sub, "entry_count"),
-                        tr("个模块"),
-                        i(&sub, "page_count"),
-                        tr("页")
-                    ))
-                    .size(11.0)
-                    .color(palette_color(TEXT_FAINT)),
-                );
-                let note = s(&sub, "note");
-                if !note.is_empty() {
+                    let note = s(&sub, "note");
+                    if !note.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("{}：{}", tr("提交说明"), note))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    let land_error = s(&sub, "land_error");
+                    if !land_error.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("{}：{}", tr("上次落地失败"), land_error))
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    // Format 2 carries no index scope (line
+                    // SR3-a): the scope is chosen at publish time
+                    // and rides the submission row itself — the
+                    // landing line below is its one presentation.
                     ui.label(
-                        egui::RichText::new(format!("{}：{}", tr("提交说明"), note))
-                            .size(11.5)
-                            .color(palette_color(TEXT_WEAK)),
+                        egui::RichText::new(format!(
+                            "{}：{}",
+                            tr("落地索引"),
+                            s(manifest, "index_name")
+                        ))
+                        .size(11.5)
+                        .color(palette_color(TEXT_WEAK)),
                     );
-                }
-                let land_error = s(&sub, "land_error");
-                if !land_error.is_empty() {
-                    ui.label(
-                        egui::RichText::new(format!("{}：{}", tr("上次落地失败"), land_error))
-                            .size(11.5)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                }
-                // Format 2 carries no index scope (line
-                // SR3-a): the scope is chosen at publish time
-                // and rides the submission row itself — the
-                // landing line below is its one presentation.
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}：{}",
-                        tr("落地索引"),
-                        s(manifest, "index_name")
-                    ))
-                    .size(11.5)
-                    .color(palette_color(TEXT_WEAK)),
-                );
-                if let Some(landing) = &landing {
-                    ui.label(
-                        egui::RichText::new(landing)
-                            .size(11.5)
-                            .color(palette_color(TEXT_WEAK)),
-                    );
-                }
+                    if let Some(landing) = &landing {
+                        ui.label(
+                            egui::RichText::new(landing)
+                                .size(11.5)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                });
             });
             // The review trail (relay-model DESIGN §2.4):
             // every gate decision on this package, oldest

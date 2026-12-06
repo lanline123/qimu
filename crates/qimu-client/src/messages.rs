@@ -40,7 +40,8 @@ pub(super) fn msg_kind_label(kind: &str) -> &str {
 }
 
 /// The kind's frame color — the single mapping the sidebar
-/// dots, the unread card frames and the clear dialog share.
+/// dots, the unread card's scope stroke and kind chip, and
+/// the clear dialog share.
 /// Sources are existing palette constants: rejected = ROSE
 /// (the prototype's --rose), approved = the chip green,
 /// pending_review = the chip amber, offline = ACCENT,
@@ -60,9 +61,10 @@ pub(super) fn msg_kind_color(kind: &str) -> egui::Color32 {
     }
 }
 
-/// The kind's soft fill, shown under an UNREAD card (the
-/// prototype's .unread soft pairing); read cards sit on the
-/// plain CARD_BG.
+/// The kind's soft fill (the prototype's .unread soft
+/// pairing): the tag row's kind chip wears it as its ground
+/// (line WS — the chip carries the pairing now, on read and
+/// unread cards alike).
 pub(super) fn msg_kind_soft(kind: &str) -> egui::Color32 {
     match kind {
         "rejected" => ROSE_SOFT_BG,

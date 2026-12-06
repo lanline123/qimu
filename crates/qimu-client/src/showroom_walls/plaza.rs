@@ -318,77 +318,75 @@ impl App {
         // not stay).
         let mut menu_action: Option<&'static str> = None;
         let mut move_pick: Option<String> = None;
-        response.context_menu(|ui| {
-            if ui.button(tr("打开详情")).clicked() {
-                menu_action = Some("open");
-                ui.close();
+        // The menu as data (line WS): the same gated item
+        // set, the folder submenu's rows built with their
+        // targets alongside (pick id 100 + row index).
+        let mut nodes: Vec<CardMenuNode> = Vec::new();
+        nodes.push(CardMenuNode::item(0, tr("打开详情")));
+        nodes.push(CardMenuNode::item(1, tr("开始演示")));
+        if self.org_online()
+            && !self
+                .library_refs
+                .iter()
+                .any(|entry| entry["item_id"] == item["id"])
+        {
+            nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
+        }
+        if self.org_online() && !s(item, "source_index_id").is_empty() {
+            let key = format!("sr_{id}");
+            let cached = self.cache_entries.iter().any(|entry| entry["key"] == key);
+            let label = if cached {
+                tr("已缓存（点击更新缓存）")
+            } else {
+                tr("缓存到本地")
+            };
+            nodes.push(CardMenuNode::item(3, label));
+        }
+        if self.org_online()
+            && (self.role() == "super"
+                || self
+                    .user
+                    .as_ref()
+                    .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id")))
+        {
+            nodes.push(CardMenuNode::item(4, tr("删除")));
+        }
+        nodes.push(CardMenuNode::Separator);
+        let cur = self.plaza_folder_of(&id);
+        let options = self.plaza_folder_options();
+        let mut folder_targets: Vec<String> = vec![String::new()];
+        let mut folder_labels: Vec<String> = vec![if cur.is_empty() {
+            "✓ 无文件夹（仅在「全部」显示）".to_string()
+        } else {
+            "无文件夹（仅在「全部」显示）".to_string()
+        }];
+        for (fid, name, depth) in &options {
+            folder_targets.push(fid.clone());
+            folder_labels.push(format!(
+                "{}{}{name}",
+                if cur == *fid { "✓ " } else { "" },
+                "　".repeat(*depth)
+            ));
+        }
+        let mut folder_nodes: Vec<CardMenuNode> = Vec::new();
+        for (row, label) in folder_labels.iter().enumerate() {
+            if row == 1 {
+                folder_nodes.push(CardMenuNode::Separator);
             }
-            if ui.button(tr("开始演示")).clicked() {
-                menu_action = Some("present");
-                ui.close();
+            folder_nodes.push(CardMenuNode::item(100 + row, label));
+        }
+        nodes.push(CardMenuNode::submenu("移动到文件夹", folder_nodes));
+        match card_context_menu(&response, 160.0, &nodes) {
+            Some(0) => menu_action = Some("open"),
+            Some(1) => menu_action = Some("present"),
+            Some(2) => menu_action = Some("pull"),
+            Some(3) => menu_action = Some("cache"),
+            Some(4) => menu_action = Some("trash"),
+            Some(n) if n >= 100 => {
+                move_pick = Some(folder_targets[n - 100].clone());
             }
-            if self.org_online()
-                && !self
-                    .library_refs
-                    .iter()
-                    .any(|entry| entry["item_id"] == item["id"])
-                && ui.button(tr("保存到我的库")).clicked()
-            {
-                menu_action = Some("pull");
-                ui.close();
-            }
-            if self.org_online() && !s(item, "source_index_id").is_empty() {
-                let key = format!("sr_{id}");
-                let cached = self.cache_entries.iter().any(|entry| entry["key"] == key);
-                let label = if cached {
-                    tr("已缓存（点击更新缓存）")
-                } else {
-                    tr("缓存到本地")
-                };
-                if ui.button(label).clicked() {
-                    menu_action = Some("cache");
-                    ui.close();
-                }
-            }
-            if self.org_online()
-                && (self.role() == "super"
-                    || self
-                        .user
-                        .as_ref()
-                        .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id")))
-                && ui.button(tr("删除")).clicked()
-            {
-                menu_action = Some("trash");
-                ui.close();
-            }
-            ui.separator();
-            ui.menu_button("移动到文件夹", |ui| {
-                let cur = self.plaza_folder_of(&id);
-                let mut pick = |ui: &mut egui::Ui, target: &str, label: String| {
-                    let text = if cur == target {
-                        format!("✓ {label}")
-                    } else {
-                        label
-                    };
-                    if ui.button(text).clicked() {
-                        move_pick = Some(target.to_string());
-                        ui.close();
-                    }
-                };
-                pick(ui, "", "无文件夹（仅在「全部」显示）".to_string());
-                let options = self.plaza_folder_options();
-                if !options.is_empty() {
-                    ui.separator();
-                    for (fid, name, depth) in options {
-                        pick(
-                            ui,
-                            &fid,
-                            format!("{}{name}", "　".repeat(depth)),
-                        );
-                    }
-                }
-            });
-        });
+            _ => {}
+        }
         if let Some(target) = move_pick {
             self.set_plaza_item_folder(&id, &target);
         }

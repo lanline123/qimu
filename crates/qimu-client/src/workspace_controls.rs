@@ -1045,10 +1045,13 @@ impl App {
 
     /// The message center (full version, user ruling
     /// 2026-11-25): renders the LOCAL MIRROR list (App.messages)
-    /// filtered by the sidebar directory's kind selection. An
-    /// unread card wears its kind's frame color over the kind's
-    /// soft fill; clicking the card marks it read in the mirror
-    /// and the frame disappears (per-card read — opening the
+    /// filtered by the sidebar directory's kind selection. The
+    /// cards wear the standard list card (line WS): the kind
+    /// keeps its own colours as the tag row's kind chip, and
+    /// an unread card is marked in the tag row (the 未读 chip)
+    /// and by its kind's colour on the card's scope stroke;
+    /// clicking the card marks it read in the mirror and both
+    /// marks disappear (per-card read — opening the
     /// page marks nothing). A `duplicate` card is the one
     /// exception (paste dedup, user rulings 2026-12-02): it is
     /// a jump target, clickable read or unread — the click
@@ -1101,32 +1104,21 @@ impl App {
                             let id = s(message, "id");
                             let kind = s(message, "kind");
                             let unread = i(message, "read") == 0;
-                            let (fill, stroke) = if unread {
-                                (
-                                    palette_color(msg_kind_soft(&kind)),
-                                    egui::Stroke::new(
-                                        1.5,
-                                        palette_color(msg_kind_color(&kind)),
-                                    ),
-                                )
-                            } else {
-                                (
-                                    palette_color(CARD_BG),
-                                    egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
-                                )
-                            };
-                            let frame = egui::Frame::NONE
-                                .fill(fill)
-                                .stroke(stroke)
-                                .corner_radius(6)
-                                .inner_margin(egui::Margin::symmetric(16, 12))
-                                .show(ui, |ui| {
+                            let resp = standard_card(
+                                ui,
+                                false,
+                                if unread {
+                                    Some(palette_color(msg_kind_color(&kind)))
+                                } else {
+                                    None
+                                },
+                                false,
+                                |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             egui::RichText::new(s(message, "title"))
-                                                .size(14.0)
-                                                .strong()
+                                                .size(13.0)
                                                 .color(palette_color(TEXT_MAIN)),
                                         );
                                         ui.with_layout(
@@ -1155,40 +1147,49 @@ impl App {
                                                     .size(11.5)
                                                     .color(palette_color(TEXT_WEAK)),
                                                 );
-                                                ui.label(
-                                                    egui::RichText::new(msg_kind_label(&kind))
-                                                        .size(11.5)
-                                                        .color(palette_color(msg_kind_color(
-                                                            &kind,
-                                                        ))),
-                                                );
                                             },
                                         );
                                     });
+                                    // The tag row (line WS):
+                                    // the kind chip in the
+                                    // kind's own colours, and
+                                    // the read state as the
+                                    // 未读 chip beside it.
+                                    card_tag_row(ui, &CardTags::default(), |ui| {
+                                        chip(
+                                            ui,
+                                            msg_kind_label(&kind),
+                                            palette_color(msg_kind_color(&kind)),
+                                            palette_color(msg_kind_soft(&kind)),
+                                        );
+                                        if unread {
+                                            badge(ui, tr("未读"), BadgeTone::Info);
+                                        }
+                                    });
                                     let body = s(message, "body");
                                     if !body.is_empty() {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            egui::RichText::new(body)
-                                                .size(12.5)
-                                                .color(palette_color(TEXT_WEAK)),
-                                        );
+                                        std_list_card_meta(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(body)
+                                                    .size(12.5)
+                                                    .color(palette_color(TEXT_WEAK)),
+                                            );
+                                        });
                                     }
-                                });
-                            if (unread || kind == "duplicate")
-                                && frame
-                                    .response
-                                    .interact(egui::Sense::click())
-                                    .clicked()
-                            {
-                                if kind == "duplicate" {
-                                    jump_msg = Some((
-                                        id.clone(),
-                                        unread,
-                                        s(message, "ref_id"),
-                                    ));
-                                } else {
-                                    read_id = Some(id.clone());
+                                },
+                            );
+                            if unread || kind == "duplicate" {
+                                let signals = CardSignals::classify(resp.response);
+                                if signals.select {
+                                    if kind == "duplicate" {
+                                        jump_msg = Some((
+                                            id.clone(),
+                                            unread,
+                                            s(message, "ref_id"),
+                                        ));
+                                    } else {
+                                        read_id = Some(id.clone());
+                                    }
                                 }
                             }
                             ui.add_space(14.0);

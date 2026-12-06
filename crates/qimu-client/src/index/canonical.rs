@@ -1758,33 +1758,39 @@ impl App {
                                                 ));
                                             }
                                             if !card_drag_armed {
-                                                card_signals.response.context_menu(|ui| {
-                                                ui.set_min_width(140.0);
-                                                if ui.button("重命名").clicked() {
-                                                    actions.push(CanonicalAction::OpenIndexManage {
-                                                        index_id: id.clone(),
-                                                        kind: CanonicalIndexManageKind::Rename,
-                                                    });
+                                                let pick = card_context_menu(
+                                                    &card_signals.response,
+                                                    140.0,
+                                                    &[
+                                                        CardMenuNode::item(0, "重命名"),
+                                                        CardMenuNode::item(1, "编辑备注"),
+                                                        CardMenuNode::item(2, "移动到文件夹"),
+                                                        CardMenuNode::item(3, "删除索引"),
+                                                    ],
+                                                );
+                                                let kind = match pick {
+                                                    Some(0) => {
+                                                        Some(CanonicalIndexManageKind::Rename)
+                                                    }
+                                                    Some(1) => {
+                                                        Some(CanonicalIndexManageKind::Note)
+                                                    }
+                                                    Some(2) => Some(
+                                                        CanonicalIndexManageKind::MoveFolder,
+                                                    ),
+                                                    Some(3) => {
+                                                        Some(CanonicalIndexManageKind::Delete)
+                                                    }
+                                                    _ => None,
+                                                };
+                                                if let Some(kind) = kind {
+                                                    actions.push(
+                                                        CanonicalAction::OpenIndexManage {
+                                                            index_id: id.clone(),
+                                                            kind,
+                                                        },
+                                                    );
                                                 }
-                                                if ui.button("编辑备注").clicked() {
-                                                    actions.push(CanonicalAction::OpenIndexManage {
-                                                        index_id: id.clone(),
-                                                        kind: CanonicalIndexManageKind::Note,
-                                                    });
-                                                }
-                                                if ui.button("移动到文件夹").clicked() {
-                                                    actions.push(CanonicalAction::OpenIndexManage {
-                                                        index_id: id.clone(),
-                                                        kind: CanonicalIndexManageKind::MoveFolder,
-                                                    });
-                                                }
-                                                if ui.button("删除索引").clicked() {
-                                                    actions.push(CanonicalAction::OpenIndexManage {
-                                                        index_id: id.clone(),
-                                                        kind: CanonicalIndexManageKind::Delete,
-                                                    });
-                                                }
-                                                });
                                             }
                                         }
                                     });

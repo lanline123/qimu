@@ -511,11 +511,17 @@ impl App {
             ui.scope_id().with(("library-local", &lid)),
             egui::Sense::click(),
         );
-        signals.response.context_menu(|ui| {
-            if ui.button(tr("打开详情")).clicked() {
-                self.open_showroom_deck(e);
-            }
-            if ui.button(tr("开始演示")).clicked() {
+        match card_context_menu(
+            &signals.response,
+            160.0,
+            &[
+                CardMenuNode::item(0, tr("打开详情")),
+                CardMenuNode::item(1, tr("开始演示")),
+                CardMenuNode::item(2, tr("删除")),
+            ],
+        ) {
+            Some(0) => self.open_showroom_deck(e),
+            Some(1) => {
                 self.open_showroom_deck(e);
                 if !self.present_via_deckcraft(
                     &s(e, "id"),
@@ -526,10 +532,9 @@ impl App {
                     self.start_present_from_deck(ui);
                 }
             }
-            if ui.button(tr("删除")).clicked() {
-                self.trash_add("showroom", &s(e, "id"));
-            }
-        });
+            Some(2) => self.trash_add("showroom", &s(e, "id")),
+            _ => {}
+        }
         if deck_armed {
             // An armed drag owns this gesture: no open, no
             // select (the folder tree or the housekeeping

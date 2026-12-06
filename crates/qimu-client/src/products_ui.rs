@@ -999,6 +999,29 @@ impl App {
                 mods,
             );
         }
+        // Right-click mirror (line WS): the card's standing
+        // operations under the shared menu construction —
+        // 打开详情 (the double click's landing) and, for a
+        // dispatched product, the cache seats the card face
+        // itself carries, gated exactly as that row is
+        // (cached offers the update + drop pair, uncached
+        // and online offers the download, offline and
+        // uncached offers nothing).
+        let mut nodes: Vec<CardMenuNode> = vec![CardMenuNode::item(0, tr("打开详情"))];
+        if origin == "admin" {
+            if cached {
+                nodes.push(CardMenuNode::item(1, tr("已缓存（点击更新缓存）")));
+                nodes.push(CardMenuNode::item(2, tr("取消缓存")));
+            } else if self.org_online() {
+                nodes.push(CardMenuNode::item(1, tr("缓存到本地")));
+            }
+        }
+        match card_context_menu(&signals.response, 180.0, &nodes) {
+            Some(0) => self.open_product_detail(&id),
+            Some(1) => self.pd_cache_product(&id, &name),
+            Some(2) => self.pd_uncache_product(&id, &name),
+            _ => {}
+        }
     }
 
     // ---------------- detail ----------------

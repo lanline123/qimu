@@ -446,8 +446,12 @@ pub(super) fn standard_card_v<R>(
     })
 }
 
-pub(super) fn std_list_card(ui: &mut egui::Ui, selected: bool, add: impl FnOnce(&mut egui::Ui)) {
-    standard_card(ui, selected, None, false, add);
+pub(super) fn std_list_card(
+    ui: &mut egui::Ui,
+    selected: bool,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::InnerResponse<()> {
+    standard_card(ui, selected, None, false, add)
 }
 
 /// The one body height of the unified picture card (user
@@ -738,6 +742,108 @@ pub(super) fn std_card_signals(
     sense: egui::Sense,
 ) -> CardSignals {
     CardSignals::classify(ui.interact(rect, id, sense))
+}
+
+/// One node of a card context menu (line WS): the shared
+/// construction every card face's right-click menu now
+/// rides. A face declares its menu as data — the items it
+/// already offers elsewhere (a card-face button, a
+/// double-click landing), with the same gating computed
+/// before the call: a gated-off entry is simply not pushed,
+/// a greyed one is pushed disabled — and reads back the
+/// picked item's caller-assigned `id`. The construction
+/// itself (min width, row rendering, close on pick, the
+/// submenu recursion) lives here exactly once; no face
+/// hand-rolls `context_menu` over a card any more. (The
+/// folder tree's menu is the one standing exception: its
+/// colour-swatch submenu is a painted construction, not
+/// text nodes, and stays hand-written in folders.rs.)
+pub(super) enum CardMenuNode<'a> {
+    /// A clickable row. `enabled: false` greys it (the
+    /// standing greyed-entry caliber, e.g. 修订语言 with
+    /// its gate closed); a disabled row never picks.
+    Item {
+        id: usize,
+        label: &'a str,
+        enabled: bool,
+    },
+    /// A text submenu of further nodes.
+    Submenu {
+        label: &'a str,
+        items: Vec<CardMenuNode<'a>>,
+    },
+    /// A non-clickable text row (a state line, e.g. the
+    /// module wall's 待合并来源 marker).
+    Label(&'a str),
+    Separator,
+}
+
+impl<'a> CardMenuNode<'a> {
+    pub(super) fn item(id: usize, label: &'a str) -> Self {
+        CardMenuNode::Item {
+            id,
+            label,
+            enabled: true,
+        }
+    }
+
+    pub(super) fn item_enabled(id: usize, label: &'a str, enabled: bool) -> Self {
+        CardMenuNode::Item {
+            id,
+            label,
+            enabled,
+        }
+    }
+
+    pub(super) fn submenu(label: &'a str, items: Vec<CardMenuNode<'a>>) -> Self {
+        CardMenuNode::Submenu { label, items }
+    }
+}
+
+/// Show `nodes` as the context menu of `response` and
+/// return the picked item's id, if any. The caller applies
+/// the pick after the call, in the action-collection
+/// pattern every wall already keeps.
+pub(super) fn card_context_menu(
+    response: &egui::Response,
+    min_width: f32,
+    nodes: &[CardMenuNode<'_>],
+) -> Option<usize> {
+    let mut picked: Option<usize> = None;
+    response.context_menu(|ui| {
+        ui.set_min_width(min_width);
+        card_menu_nodes(ui, nodes, &mut picked);
+        if picked.is_some() {
+            ui.close();
+        }
+    });
+    picked
+}
+
+fn card_menu_nodes(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut Option<usize>) {
+    for node in nodes {
+        match node {
+            CardMenuNode::Item {
+                id,
+                label,
+                enabled,
+            } => {
+                if ui
+                    .add_enabled(*enabled, egui::Button::new(*label))
+                    .clicked()
+                {
+                    *picked = Some(*id);
+                }
+            }
+            CardMenuNode::Submenu { label, items } => {
+                ui.menu_button(*label, |ui| card_menu_nodes(ui, items, picked));
+            }
+            CardMenuNode::Label(text) => {
+                ui.label(*text);
+            }
+            CardMenuNode::Separator => ui.separator(),
+        }
+    }
 }
 
 /// ============================================================

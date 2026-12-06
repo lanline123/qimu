@@ -316,7 +316,10 @@ impl App {
             // deletion time in the meta slot, and the two
             // standing actions under it — restore and purge,
             // each behind the standard confirmation
-            // (trash_confirm_ui).
+            // (trash_confirm_ui). The card's right-click
+            // menu mirrors the same two actions onto the
+            // same confirmations (line WS); the card-face
+            // buttons and the batch bar stay as they are.
             // Gestures are the standard card's (line VT):
             // the signals are read in the component
             // (cards.rs std_card_signals) over the cover
@@ -414,6 +417,35 @@ impl App {
                             // wall note above).
                         } else if signals.select {
                             toggle = Some(row.version_id.clone());
+                        }
+                        // Right-click mirror (line WS): the
+                        // card's two standing actions under
+                        // the shared menu construction,
+                        // landing on the same confirmations
+                        // their card-face buttons raise — a
+                        // second door to the same seats; the
+                        // buttons and the batch bar stay.
+                        match card_context_menu(
+                            &resp.response,
+                            160.0,
+                            &[
+                                CardMenuNode::item(0, tr("恢复")),
+                                CardMenuNode::item(1, tr("彻底删除")),
+                            ],
+                        ) {
+                            Some(0) => {
+                                ask = Some(CanonTrashConfirm {
+                                    purge: false,
+                                    rows: vec![row.clone()],
+                                });
+                            }
+                            Some(1) => {
+                                ask = Some(CanonTrashConfirm {
+                                    purge: true,
+                                    rows: vec![row.clone()],
+                                });
+                            }
+                            _ => {}
                         }
                     }
                 });

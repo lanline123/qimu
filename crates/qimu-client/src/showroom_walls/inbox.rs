@@ -240,28 +240,28 @@ impl App {
         // offline state keeps no menu actions, as it kept
         // no buttons.
         if !offline {
-            signals.response.context_menu(|ui| {
-                let kind = s(item, "item_kind");
-                if (kind == "showroom"
-                    || ((kind == "unit" || kind == "index") && self.org_online()))
-                    && ui.button(tr("打开详情")).clicked()
-                {
-                    self.open_shared_ref(&kind, &id, &title);
-                }
-                if item["item_kind"] == "product"
-                    && self.org_online()
-                    && ui.button(tr("打开详情")).clicked()
-                {
-                    self.open_shared_product(&id);
-                }
-                if !saved
-                    && self.org_online()
-                    && ui.button(tr("保存到我的库")).clicked()
-                {
+            let kind = s(item, "item_kind");
+            let mut nodes: Vec<CardMenuNode> = Vec::new();
+            if kind == "showroom"
+                || ((kind == "unit" || kind == "index") && self.org_online())
+            {
+                nodes.push(CardMenuNode::item(0, tr("打开详情")));
+            }
+            if item["item_kind"] == "product" && self.org_online() {
+                nodes.push(CardMenuNode::item(1, tr("打开详情")));
+            }
+            if !saved && self.org_online() {
+                nodes.push(CardMenuNode::item(2, tr("保存到我的库")));
+            }
+            match card_context_menu(&signals.response, 160.0, &nodes) {
+                Some(0) => self.open_shared_ref(&kind, &id, &title),
+                Some(1) => self.open_shared_product(&id),
+                Some(2) => {
                     let sid = s(item, "id");
                     self.open_pull_dialog(item, Some(sid));
                 }
-            });
+                _ => {}
+            }
         }
         if inbox_armed {
             // An armed drag owns this gesture: no open, no
