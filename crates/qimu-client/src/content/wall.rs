@@ -162,26 +162,6 @@ impl App {
             .map(|version_id| (version_id, name))
     }
 
-    /// Resolve the same default version that #31 opens when a
-    /// module has no follow-latest formal presentation. #30 uses
-    /// this only as a card-cover source: it does not formalize,
-    /// mutate, or otherwise change the draft.
-    fn canonical_module_draft_preview_version(&self, module_id: &str) -> Option<String> {
-        let detail = self
-            .call_work("GET", &format!("/v1/modules/{module_id}"), None)
-            .ok()?;
-        let versions: Vec<crate::content_detail::CanonicalVersion> = detail
-            .get("versions")
-            .and_then(Value::as_array)
-            .map(|rows| {
-                rows.iter()
-                    .map(crate::content_detail::canonical_version_from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        crate::content_detail::canonical_default_version(&versions)
-    }
-
     /// The selected module's version management (the canonical
     /// workspace's right column, line Q), kept whole as the
     /// wall's side panel (line UF): every version operation —
@@ -745,8 +725,7 @@ impl App {
                                     // Reuse that version for the cover thumbnail;
                                     // publishing state remains untouched.
                                     let draft_cover = if drafts > 0 {
-                                        self.canonical_module_draft_preview_version(&id)
-                                            .unwrap_or_default()
+                                        s(module, "preview_version_id")
                                     } else {
                                         String::new()
                                     };
