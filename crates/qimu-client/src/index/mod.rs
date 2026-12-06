@@ -215,6 +215,20 @@ pub(super) struct IndexState {
     /// context it was resolved in.
     pub(super) canonical_wall_facts: std::collections::HashMap<String, CanonicalWallFact>,
     pub(super) canonical_wall_facts_key: (String, String),
+    /// The wall card drag's press (line WJ): ONE press
+    /// serves both of the wall's drags — the in-wall reseat
+    /// and the move-to-folder filing the sidebar tree
+    /// consumes off the IndexFolderDrag payload (user
+    /// ruling 2026-12-02: one press, the drop resolved by
+    /// target) — on the shared LongPressGate, exactly the
+    /// legacy overview's shape, restored to this face.
+    pub(super) canonical_wall_press: Option<IndexPress>,
+    /// The entry card drag's press on the working face
+    /// (line WJ): the shared EntryPress over the same gate.
+    /// Its drop is a full-order commit through the entries
+    /// door — the ↑/↓ buttons' own landing, at drag
+    /// distance.
+    pub(super) canonical_entry_press: Option<EntryPress>,
     /// The one-step create dialog (line G3): open while the
     /// face's 新建索引 dialog stands. Its picks are the same
     /// `canonical_pick_selection` the insert panel edits,
@@ -260,6 +274,8 @@ impl Default for IndexState {
             canonical_publish: None,
             canonical_wall_facts: std::collections::HashMap::new(),
             canonical_wall_facts_key: (String::new(), String::new()),
+            canonical_wall_press: None,
+            canonical_entry_press: None,
             canonical_create_open: false,
             canonical_create_folder: String::new(),
         }
@@ -294,6 +310,12 @@ impl IndexState {
         self.canonical_publish = None;
         self.canonical_create_open = false;
         self.canonical_create_folder.clear();
+        // The drags (line WJ) are interaction state over
+        // the old display set like the sessions above: a
+        // press names cards of the set the rebuild retires,
+        // so both retire with it.
+        self.canonical_wall_press = None;
+        self.canonical_entry_press = None;
     }
 }
 

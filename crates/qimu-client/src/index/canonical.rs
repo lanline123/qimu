@@ -851,6 +851,62 @@ pub(super) fn canonical_index_sections(
     sections
 }
 
+/// The wall drag's reseat arithmetic (line WJ), pure: the
+/// dragged batch seats in front of `before` inside its
+/// home folder group (None appends to the group) — the
+/// legacy overview's no-op simulation, carried to this
+/// face. Returns the group's FULL new order, or None when
+/// the drop changes nothing (a drop that changes nothing
+/// makes no call) or when the seam names a dragged card
+/// itself. `group` is the home group's index ids in
+/// display order.
+pub(super) fn canonical_wall_reseat_order(
+    group: &[String],
+    dragged: &[String],
+    before: Option<&str>,
+) -> Option<Vec<String>> {
+    if let Some(b) = before {
+        if dragged.iter().any(|id| id == b) {
+            return None;
+        }
+    }
+    let mut next: Vec<String> = group
+        .iter()
+        .filter(|id| !dragged.contains(id))
+        .cloned()
+        .collect();
+    let at = match before {
+        Some(b) => next.iter().position(|id| id == b).unwrap_or(next.len()),
+        None => next.len(),
+    };
+    for (k, id) in dragged.iter().enumerate() {
+        next.insert(at + k, id.clone());
+    }
+    if next == group {
+        None
+    } else {
+        Some(next)
+    }
+}
+
+/// The entry drag's target seam (line WJ), pure: the
+/// first card whose vertical center the pointer has not
+/// passed; past the last card, the trailing seam. Seam
+/// indices are pre-move coordinates — seam k sits in
+/// front of card k — the same convention the painted
+/// seams and MoveEntryTo speak.
+pub(super) fn canonical_entry_drag_target(
+    card_rects: &[(usize, egui::Rect)],
+    pos: egui::Pos2,
+) -> usize {
+    for (idx, r) in card_rects {
+        if pos.y < r.center().y {
+            return *idx;
+        }
+    }
+    card_rects.len()
+}
+
 // ---------------------------------------------------------------------------
 // The surface
 // ---------------------------------------------------------------------------
@@ -890,6 +946,18 @@ enum CanonicalAction {
     ClearTarget,
     TogglePolicy(usize),
     MoveEntry(usize, bool),
+    /// The entry drag's landing (line WJ): move the entry
+    /// at `from` to the insertion seam `to` (pre-move
+    /// coordinates, the deck_move_page convention), through
+    /// the same full-order commit + history record the
+    /// ↑/↓ buttons land through.
+    MoveEntryTo(usize, usize),
+    /// The wall drag's reseat (line WJ): the dragged
+    /// folder group's FULL new order, computed by the
+    /// resolve from the display order and the drop seam;
+    /// the apply calls the reseat route, which numbers the
+    /// group's seats by position in one transaction.
+    ReseatIndexes(Vec<String>),
     DeleteEntry(usize),
     OpenReplace(String),
     OpenVersion(String),
@@ -1267,6 +1335,75 @@ impl App {
         // alone (back convergence, user ruling
         // 2026-12-06 17:50).
         if selected_id.is_none() {
+            // The wall drag's housekeeping (line WJ, the
+            // legacy overview's shape on the shared
+            // LongPressGate): the wall's ONE press serves
+            // both drags this wall owns — the in-wall
+            // reseat and the move-to-folder filing the
+            // sidebar's index tree consumes (user ruling
+            // 2026-12-02: one press, the drop resolved by
+            // target). The gate runs here; once armed it
+            // sets / keeps warm the ONE payload,
+            // IndexFolderDrag: the tree consumes it for the
+            // filing, and the cards read it for their click
+            // suppression — the reseat resolve itself works
+            // off the press state, never the payload. The
+            // press is created after the scroll render,
+            // from this frame's card geometry; each consumer
+            // retires the press it consumes (the folder
+            // tree during its render, the resolve after the
+            // wall's), and the post-render watch retires
+            // whatever is left when the gesture ends, so a
+            // release nobody consumed is a cancel.
+            enum WallPressStep {
+                Keep,
+                Cancel,
+                Arm,
+            }
+            let wall_step = match &mut self.index.canonical_wall_press {
+                None => WallPressStep::Keep,
+                Some(press) => match press.gate.update(ui.ctx()) {
+                    LongPressStep::Keep => WallPressStep::Keep,
+                    LongPressStep::Cancel => WallPressStep::Cancel,
+                    LongPressStep::Arm => WallPressStep::Arm,
+                },
+            };
+            match wall_step {
+                WallPressStep::Cancel => self.index.canonical_wall_press = None,
+                WallPressStep::Arm => {
+                    if let Some(press) = &self.index.canonical_wall_press {
+                        egui::DragAndDrop::set_payload(
+                            ui.ctx(),
+                            IndexFolderDrag {
+                                ids: press.ids.clone(),
+                            },
+                        );
+                    }
+                }
+                WallPressStep::Keep => {}
+            }
+            if let Some(press) = &self.index.canonical_wall_press {
+                if press.gate.armed {
+                    // Keep the payload warm every frame, the
+                    // way dnd_drag_source does for its own
+                    // drags.
+                    egui::DragAndDrop::set_payload(
+                        ui.ctx(),
+                        IndexFolderDrag {
+                            ids: press.ids.clone(),
+                        },
+                    );
+                }
+            }
+            // Escape aborts a drag at the plugin level (the
+            // payload is cleared at pass start): mirror that
+            // in the press state so the ghost disappears too.
+            if matches!(&self.index.canonical_wall_press, Some(p) if p.gate.armed)
+                && egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).is_none()
+                && ui.input(|i| i.pointer.primary_down())
+            {
+                self.index.canonical_wall_press = None;
+            }
             // The wall's content rects, collected for the
             // blank-click clear below (the shared wall
             // model in select.rs): section headers,
@@ -1274,6 +1411,15 @@ impl App {
             // a click landing on none of them clears the
             // wall selection.
             let mut wall_content_rects: Vec<egui::Rect> = Vec::new();
+            // The drag machine's geometry, collected with
+            // the render below: every card's id, its home
+            // folder group (folder_id verbatim, None for
+            // the folder-less root group) and its rect, in
+            // display order; and each section's block
+            // region (header top to the section's content
+            // bottom) in the same folder keying.
+            let mut wall_drag_rects: Vec<(String, Option<String>, egui::Rect)> = Vec::new();
+            let mut wall_block_rects: Vec<(Option<String>, egui::Rect)> = Vec::new();
             // The wall's content margin (line UM, the UK
             // #30 posture): the folder sections scroll
             // inside a uniform 20px frame, so the group
@@ -1319,6 +1465,12 @@ impl App {
                                     |_| {},
                                 );
                                 wall_content_rects.push(sec_hdr);
+                                // The section's drag block
+                                // region starts at its header;
+                                // its bottom tracks the
+                                // section's content as it
+                                // renders below.
+                                let mut sec_bottom = sec_hdr.bottom();
                                 // The click's scroll landing: the
                                 // section whose folder the sidebar
                                 // click named — the folder-less
@@ -1374,6 +1526,7 @@ impl App {
                                         egui::Sense::hover(),
                                     );
                                     wall_content_rects.push(rect);
+                                    sec_bottom = sec_bottom.max(rect.bottom());
                                     ui.painter().rect_filled(
                                         rect,
                                         6.0,
@@ -1551,6 +1704,64 @@ impl App {
                                                 },
                                             );
                                             wall_content_rects.push(resp.response.rect);
+                                            // The drag machine's
+                                            // geometry: the card's
+                                            // id and its home
+                                            // folder group (the
+                                            // section partition's
+                                            // own grouping —
+                                            // folder_id verbatim,
+                                            // None for the
+                                            // folder-less root
+                                            // group). The wall's
+                                            // ONE press is built
+                                            // after the render
+                                            // from this geometry
+                                            // (see the workspace
+                                            // tail): it serves
+                                            // both drags the wall
+                                            // owns — the in-wall
+                                            // reseat and the
+                                            // move-to-folder
+                                            // filing the sidebar
+                                            // consumes (user
+                                            // ruling 2026-12-02:
+                                            // one press, drop
+                                            // resolved by target).
+                                            wall_drag_rects.push((
+                                                id.clone(),
+                                                {
+                                                    let f = s(index, "folder_id");
+                                                    if f.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(f)
+                                                    }
+                                                },
+                                                resp.response.rect,
+                                            ));
+                                            sec_bottom =
+                                                sec_bottom.max(resp.response.rect.bottom());
+                                            // While a wall drag is
+                                            // armed, the cards it
+                                            // carries wear the
+                                            // armed wash (the
+                                            // legacy overview's
+                                            // ink).
+                                            let press_armed = self
+                                                .index
+                                                .canonical_wall_press
+                                                .as_ref()
+                                                .is_some_and(|p| {
+                                                    p.gate.armed && p.ids.iter().any(|d| d == &id)
+                                                });
+                                            if press_armed {
+                                                ui.painter().rect_filled(
+                                                    resp.response.rect,
+                                                    6.0,
+                                                    palette_color(APP_BG).gamma_multiply(0.55),
+                                                );
+                                            }
                                             // The card's gestures are
                                             // the standard card's
                                             // (user ruling
@@ -1577,7 +1788,37 @@ impl App {
                                                     .with(("canonical-index-card", id.as_str())),
                                                 egui::Sense::click(),
                                             );
-                                            if card_signals.open {
+                                            // An armed drag owns
+                                            // this card's gesture:
+                                            // no select, no open,
+                                            // no menu — the drop
+                                            // resolves by target
+                                            // after the render
+                                            // (the reseat) or in
+                                            // the sidebar (the
+                                            // filing). Read off
+                                            // the press, or off a
+                                            // live payload: on the
+                                            // release frame the
+                                            // sidebar may already
+                                            // have retired the
+                                            // press, and the
+                                            // payload (read as
+                                            // this pass's
+                                            // snapshot) is what
+                                            // keeps the gesture's
+                                            // last frame from also
+                                            // landing as a click
+                                            // (the legacy
+                                            // overview's
+                                            // discipline).
+                                            let card_drag_armed = press_armed
+                                                || egui::DragAndDrop::payload::<IndexFolderDrag>(
+                                                    ui.ctx(),
+                                                )
+                                                .is_some_and(|p| p.ids.iter().any(|t| t == &id));
+                                            if card_drag_armed {
+                                            } else if card_signals.open {
                                                 actions
                                                     .push(CanonicalAction::SelectIndex(id.clone()));
                                             } else if card_signals.select {
@@ -1585,7 +1826,8 @@ impl App {
                                                     id.clone(),
                                                 ));
                                             }
-                                            card_signals.response.context_menu(|ui| {
+                                            if !card_drag_armed {
+                                                card_signals.response.context_menu(|ui| {
                                                 ui.set_min_width(140.0);
                                                 if ui.button("重命名").clicked() {
                                                     actions.push(CanonicalAction::OpenIndexManage {
@@ -1611,12 +1853,31 @@ impl App {
                                                         kind: CanonicalIndexManageKind::Delete,
                                                     });
                                                 }
-                                            });
+                                                });
+                                            }
                                         }
                                     });
                                 }
                                 ui.spacing_mut().item_spacing = prev_spacing;
                                 ui.add_space(4.0);
+                                // The section's drag block
+                                // region: header top to the
+                                // section's content bottom,
+                                // keyed by the section's own
+                                // folder (the "__root__"
+                                // bucket is the folder-less
+                                // group, None).
+                                wall_block_rects.push((
+                                    if sec.key == "__root__" {
+                                        None
+                                    } else {
+                                        Some(sec.key.clone())
+                                    },
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(sec_hdr.left(), sec_hdr.top()),
+                                        egui::pos2(sec_hdr.right(), sec_bottom),
+                                    ),
+                                ));
                             }
                         });
                 });
@@ -1631,6 +1892,55 @@ impl App {
                 && blank_click_clear(ui, &wall_content_rects)
             {
                 self.index.canonical_wall_selected_id = None;
+            }
+            // A fresh primary press on a card starts the
+            // wall drag's long-press watch (the gate
+            // housekeeping at this branch's top arms it).
+            // Created here, after the render, because this
+            // wall collects its card geometry centrally
+            // into wall_drag_rects — the press must name a
+            // real-built card (the legacy overview's
+            // discipline). A press while another is live,
+            // or while a face dialog stands, never starts.
+            // The dragged set is the pressed card alone:
+            // this wall's selection is a single card (line
+            // UR), so there is no multi-card batch to carry.
+            if self.index.canonical_wall_press.is_none()
+                && self.index.canonical_index_manage.is_none()
+                && self.index.canonical_publish.is_none()
+                && !self.index.canonical_create_open
+                && !self.index.canonical_pick_open
+                && ui.input(|i| i.pointer.primary_pressed())
+            {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    if let Some((pid, pfolder, prect)) = wall_drag_rects
+                        .iter()
+                        .find(|(_, _, r)| r.contains(pos))
+                        .map(|(id, f, r)| (id.clone(), f.clone(), *r))
+                    {
+                        let title = indexes
+                            .iter()
+                            .find(|x| s(x, "id") == pid)
+                            .map(|x| s(x, "name"))
+                            .unwrap_or_default();
+                        let now = ui.input(|i| i.time);
+                        self.index.canonical_wall_press = Some(IndexPress {
+                            ids: vec![pid],
+                            title,
+                            folder: pfolder,
+                            gate: LongPressGate::start(now, pos),
+                            grab: pos - prect.min,
+                            size: prect.size(),
+                        });
+                    }
+                }
+            }
+            self.canonical_wall_drag_resolve(ui, &wall_drag_rects, &wall_block_rects, &mut actions);
+            // The press watch ends with the gesture (the
+            // consumers above have already read the press
+            // for this release frame).
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.index.canonical_wall_press = None;
             }
         }
         if let Some(index_id) = selected_id.clone() {
@@ -1745,6 +2055,128 @@ impl App {
         }
 
         self.canonical_apply_actions(actions, &indexes, &modules);
+    }
+
+    /// The wall drag's drop resolution (line WJ), run
+    /// after the wall render with this frame's card
+    /// geometry — the legacy overview's resolve on the
+    /// shared drag machine: the seam target and its
+    /// painting are drag::drag_seam_target /
+    /// drag::paint_drag_seam, the ghost is
+    /// drag::paint_drag_ghost over drag::drag_ghost_rect
+    /// (the very functions the old wall and #30's resolve
+    /// call). The one local discipline is the landing:
+    /// the seat is restricted to the pressed card's home
+    /// folder group (a reseat never rehomes — cross-folder
+    /// travel is the folder tree's drag, off the same
+    /// press), and the drop submits the group's FULL new
+    /// order through the reseat route.
+    fn canonical_wall_drag_resolve(
+        &mut self,
+        ui: &mut egui::Ui,
+        drag_rects: &[(String, Option<String>, egui::Rect)],
+        block_rects: &[(Option<String>, egui::Rect)],
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(press) = self.index.canonical_wall_press.clone() else {
+            return;
+        };
+        if !press.gate.armed {
+            return;
+        }
+        let Some(pos) = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+        else {
+            return;
+        };
+        let clip = ui.clip_rect();
+        if !clip.contains(pos) {
+            return;
+        }
+        let target = drag_seam_target(drag_rects, block_rects, pos, Some(&press.folder));
+        // Seam feedback, in the folder drag's language: a
+        // 2pt accent line in the gap at the seat.
+        if let Some((folder, before)) = &target {
+            paint_drag_seam(ui.painter(), drag_rects, &[], clip, folder, before);
+        }
+        // The ghost, painted last so it floats over the
+        // wall.
+        let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
+        paint_drag_ghost(ui, ghost, &press.title, press.ids.len());
+        // Perform the drop on release.
+        if ui.input(|i| i.pointer.any_released()) {
+            if let Some((_, before)) = target {
+                // The home group's display order, off this
+                // frame's own geometry (the rects stand in
+                // render order).
+                let group: Vec<String> = drag_rects
+                    .iter()
+                    .filter(|(_, f, _)| *f == press.folder)
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                if let Some(order) =
+                    canonical_wall_reseat_order(&group, &press.ids, before.as_deref())
+                {
+                    actions.push(CanonicalAction::ReseatIndexes(order));
+                }
+            }
+        }
+    }
+
+    /// Landing of a wall index drag on a folder row of
+    /// the index tree (move-to-folder, user ruling
+    /// 2026-12-02; restored to the canonical wall by line
+    /// WJ), consumed by the index scope's folder tree:
+    /// file every dragged index into the target folder
+    /// through the very PUT the move dialog applies — the
+    /// full (name, folder_id, note) triple, because the
+    /// route treats an absent field as empty. Indexes
+    /// already filed there stay silent partners; when
+    /// nothing actually moves the drop says nothing,
+    /// exactly like a same-folder deck drop. A target
+    /// that is no longer a folder of the index scope
+    /// fails honestly and files nothing; a backend
+    /// failure mid-batch stops the batch and reports its
+    /// error, so the wall shows the true post-state of
+    /// the indexes that did move.
+    pub(crate) fn canonical_index_folder_drop(&mut self, ids: Vec<String>, folder_id: String) {
+        let valid = self
+            .folders
+            .iter()
+            .any(|f| s(f, "id") == folder_id && s(f, "scope") == "index");
+        if !valid {
+            self.msg = "目标文件夹不存在".to_string();
+            return;
+        }
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut moved = 0usize;
+        for id in &ids {
+            let Some(record) = indexes.iter().find(|ix| s(ix, "id") == *id) else {
+                continue;
+            };
+            if s(record, "folder_id") == folder_id {
+                continue;
+            }
+            let body =
+                canonical_index_update_body(&s(record, "name"), &folder_id, &s(record, "note"));
+            match self.call_work("PUT", &format!("/v1/module-indexes/{id}"), Some(body)) {
+                Ok(_) => moved += 1,
+                Err(e) => {
+                    self.msg = format!("移动失败：{e}");
+                    return;
+                }
+            }
+        }
+        if moved > 0 {
+            self.msg = if moved == 1 {
+                "索引已移动".to_string()
+            } else {
+                format!("已移动 {moved} 个索引")
+            };
+        }
     }
 
     /// Open the one-step create dialog (line G3) with the
@@ -2127,6 +2559,42 @@ impl App {
             .map(|c| s(c, "id"))
             .unwrap_or_default();
 
+        // The entry drag's housekeeping (line WJ): the
+        // shared EntryPress over the LongPressGate — the
+        // press must rest for LONG_PRESS_SECS within the
+        // move tolerance before the drag arms, so plain
+        // clicks (the title's activation click included)
+        // and scroll starts never become drags. Escape
+        // aborts an armed drag (this drag carries no
+        // payload, so the key is read here directly). While
+        // the drag is armed it owns the cards' gestures:
+        // the render below reads `entry_drag_armed` and
+        // lets no card action fire.
+        enum EntryPressStep {
+            Keep,
+            Cancel,
+        }
+        let entry_step = match &mut self.index.canonical_entry_press {
+            None => EntryPressStep::Keep,
+            Some(press) => match press.gate.update(ui.ctx()) {
+                LongPressStep::Cancel => EntryPressStep::Cancel,
+                LongPressStep::Keep | LongPressStep::Arm => EntryPressStep::Keep,
+            },
+        };
+        if matches!(entry_step, EntryPressStep::Cancel) {
+            self.index.canonical_entry_press = None;
+        }
+        if matches!(&self.index.canonical_entry_press, Some(p) if p.gate.armed)
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.index.canonical_entry_press = None;
+        }
+        let entry_drag_armed = self
+            .index
+            .canonical_entry_press
+            .as_ref()
+            .is_some_and(|p| p.gate.armed);
+
         ui.horizontal(|ui| {
             // The presentation language is the global preference
             // (line L2): named here for orientation, switched only
@@ -2238,6 +2706,15 @@ impl App {
         }
 
         let list_id = self.canonical_list_id();
+        // The entry drag's geometry, collected with the
+        // render: every card's position and frame rect, and
+        // every seam's line rect (seam k sits in front of
+        // card k; the trailing seam ends the list). The
+        // press is built from this geometry after the
+        // render, and the resolve reads it for the target
+        // seam and its painting.
+        let mut entry_card_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut entry_seam_rects: Vec<egui::Rect> = Vec::new();
         egui::ScrollArea::vertical()
             .id_salt("canonical-entry-list")
             .show(ui, |ui| {
@@ -2255,7 +2732,9 @@ impl App {
                     } else {
                         None
                     };
-                    self.canonical_seam_ui(ui, &list_id, before, after, actions);
+                    let seam_rect =
+                        self.canonical_seam_ui(ui, &list_id, before, after, actions);
+                    entry_seam_rects.push(seam_rect);
                     if i == cards.len() {
                         break;
                     }
@@ -2265,7 +2744,7 @@ impl App {
                         self.page_ref.target.current(),
                         crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
                     );
-                    detail_card_frame(is_active_card).show(ui, |ui| {
+                    let card_frame = detail_card_frame(is_active_card).show(ui, |ui| {
                         // Header row (line UE, the original
                         // entry card's chip order): position
                         // chip, the missing-translation mark
@@ -2298,7 +2777,9 @@ impl App {
                             } else {
                                 egui::RichText::new(title).strong()
                             };
-                            if ui.selectable_label(is_active_card, title_text).clicked() {
+                            if !entry_drag_armed
+                                && ui.selectable_label(is_active_card, title_text).clicked()
+                            {
                                 actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
                             }
                             if card.is_latest {
@@ -2404,32 +2885,33 @@ impl App {
                                 Some(reason) => toggle.on_disabled_hover_text(reason),
                                 None => toggle,
                             };
-                            if toggle.clicked() {
+                            if !entry_drag_armed && toggle.clicked() {
                                 actions.push(CanonicalAction::TogglePolicy(i));
                             }
-                            if btn_default(ui, "↑").clicked() {
+                            if !entry_drag_armed && btn_default(ui, "↑").clicked() {
                                 actions.push(CanonicalAction::MoveEntry(i, true));
                             }
-                            if btn_default(ui, "↓").clicked() {
+                            if !entry_drag_armed && btn_default(ui, "↓").clicked() {
                                 actions.push(CanonicalAction::MoveEntry(i, false));
                             }
-                            if btn_default(ui, "模块更换").clicked() {
+                            if !entry_drag_armed && btn_default(ui, "模块更换").clicked() {
                                 actions.push(CanonicalAction::OpenReplace(entry_id.clone()));
                             }
-                            if btn_default(ui, "更换版本").clicked() {
+                            if !entry_drag_armed && btn_default(ui, "更换版本").clicked() {
                                 actions.push(CanonicalAction::OpenVersion(entry_id.clone()));
                             }
-                            if btn_default(ui, "复制").clicked() {
+                            if !entry_drag_armed && btn_default(ui, "复制").clicked() {
                                 actions.push(CanonicalAction::CopyEntry(entry_id.clone()));
                             }
-                            if btn_default(ui, "剪切").clicked() {
+                            if !entry_drag_armed && btn_default(ui, "剪切").clicked() {
                                 actions.push(CanonicalAction::CutEntry(entry_id.clone()));
                             }
-                            if btn_default(ui, "删除").clicked() {
+                            if !entry_drag_armed && btn_default(ui, "删除").clicked() {
                                 actions.push(CanonicalAction::DeleteEntry(i));
                             }
                         });
                     });
+                    entry_card_rects.push((i, card_frame.response.rect));
                     ui.add_space(8.0);
                 }
                 if cards.is_empty() {
@@ -2439,12 +2921,89 @@ impl App {
                     );
                 }
             });
+        // A fresh primary press on a card starts the entry
+        // drag's long-press watch (created after the
+        // render, from real-built card geometry — the
+        // walls' shared discipline). A press while another
+        // is live, or while a picker stands over the list,
+        // never starts.
+        if self.index.canonical_entry_press.is_none()
+            && !self.index.canonical_pick_open
+            && self.index.canonical_replace_for.is_none()
+            && self.index.canonical_version_for.is_none()
+            && ui.input(|i| i.pointer.primary_pressed())
+        {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if let Some((at, rect)) = entry_card_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(pos))
+                    .map(|(i, r)| (*i, *r))
+                {
+                    let card = &cards[at];
+                    let title = format!("{} · {}", card.module_name, {
+                        if card.version_number.is_empty() {
+                            "草稿".to_string()
+                        } else {
+                            format!("v{}", card.version_number)
+                        }
+                    });
+                    let now = ui.input(|i| i.time);
+                    self.index.canonical_entry_press = Some(EntryPress {
+                        pos: at,
+                        title,
+                        gate: LongPressGate::start(now, pos),
+                        grab: pos - rect.min,
+                        size: rect.size(),
+                    });
+                }
+            }
+        }
+        // The resolve: the target seam lights in the seam
+        // language, the ghost rides the pointer (the shared
+        // paint_drag_ghost over drag_ghost_rect), and the
+        // drop on release lands as a MoveEntryTo — the
+        // full-order commit the ↑/↓ buttons use. The drag
+        // never activates a seam or a card on the way: the
+        // activation target belongs to clicks alone (spec
+        // SS3), and the render above has already refused
+        // every card action while the drag is armed.
+        if let Some(press) = self.index.canonical_entry_press.clone() {
+            if press.gate.armed {
+                if let Some(pos) =
+                    ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()))
+                {
+                    let target = canonical_entry_drag_target(&entry_card_rects, pos);
+                    if let Some(seam) = entry_seam_rects.get(target) {
+                        let y = seam.center().y;
+                        ui.painter().line_segment(
+                            [egui::pos2(seam.left(), y), egui::pos2(seam.right(), y)],
+                            egui::Stroke::new(2.0, palette_color(ACCENT)),
+                        );
+                    }
+                    let clip = ui.clip_rect();
+                    let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
+                    paint_drag_ghost(ui, ghost, &press.title, 1);
+                    if ui.input(|i| i.pointer.any_released())
+                        && target != press.pos
+                        && target != press.pos + 1
+                    {
+                        actions.push(CanonicalAction::MoveEntryTo(press.pos, target));
+                    }
+                }
+            }
+        }
+        // The press watch ends with the gesture.
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.index.canonical_entry_press = None;
+        }
     }
 
     /// One insertion seam (spec SS3.1): the circular + and the
     /// seam body are two different interaction zones — the +
     /// opens the module picker for this position, the body only
     /// activates the position as the paste/insert target.
+    /// Returns the seam line's rect — the entry drag's target
+    /// painting (line WJ) keys on it.
     fn canonical_seam_ui(
         &self,
         ui: &mut egui::Ui,
@@ -2452,7 +3011,7 @@ impl App {
         before: Option<String>,
         after: Option<String>,
         actions: &mut Vec<CanonicalAction>,
-    ) {
+    ) -> egui::Rect {
         let anchor = crate::page_ref_state::SeamAnchor {
             list: list_id.clone(),
             before: before.clone(),
@@ -2462,6 +3021,7 @@ impl App {
             self.page_ref.target.current(),
             crate::page_ref_state::ActivationTarget::Seam(current) if *current == anchor
         );
+        let mut line_rect = egui::Rect::NOTHING;
         ui.horizontal(|ui| {
             if ui.small_button("＋").clicked() {
                 // The + claims its own seam as the insertion
@@ -2476,6 +3036,7 @@ impl App {
             let width = (ui.available_width() - 8.0).max(24.0);
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::click());
+            line_rect = rect;
             let color = if active {
                 palette_color(ACCENT_DEEP)
             } else {
@@ -2489,6 +3050,7 @@ impl App {
                 actions.push(CanonicalAction::ActivateSeam { before, after });
             }
         });
+        line_rect
     }
 
     /// One strategy option under a module in the insert
@@ -3415,6 +3977,19 @@ impl App {
                         }
                     }
                 }
+                CanonicalAction::ReseatIndexes(order) => {
+                    // The wall drag's landing (line WJ): the
+                    // group order the resolve computed goes
+                    // whole through the reseat route; the
+                    // wall re-reads the list (and its seats)
+                    // on the next frame like every write on
+                    // this face.
+                    let body = json!({ "index_ids": order });
+                    match self.call_work("POST", "/v1/module-indexes/reorder", Some(body)) {
+                        Ok(_) => self.msg = "已重排索引".to_string(),
+                        Err(e) => self.msg = format!("重排失败：{e}"),
+                    }
+                }
                 CanonicalAction::MoveIndexToFolder(folder_id) => {
                     let Some(mut manage) = self.index.canonical_index_manage.take() else { continue };
                     manage.folder_id = folder_id;
@@ -3503,6 +4078,33 @@ impl App {
                     } else {
                         rows.swap(i, i + 1);
                     }
+                    if self.canonical_commit_entries(&index_id, rows, "调整条目顺序") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                    }
+                }
+                CanonicalAction::MoveEntryTo(from, to) => {
+                    // The entry drag's landing (line WJ):
+                    // the same full-order commit + history
+                    // record as MoveEntry, at drag distance —
+                    // `to` is the insertion seam in pre-move
+                    // coordinates, so past the origin it
+                    // steps back one once the row is out.
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, _) = self.canonical_head_entries(&index_id);
+                    if from >= stored.len() || to > stored.len() || to == from || to == from + 1 {
+                        continue;
+                    }
+                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                    let row = rows.remove(from);
+                    let at = if to > from { to - 1 } else { to };
+                    rows.insert(at, row);
                     if self.canonical_commit_entries(&index_id, rows, "调整条目顺序") {
                         let branch = self.index.canonical_branch.clone();
                         let after = self.canonical_stored_entries_on(&index_id, &branch);
@@ -4507,6 +5109,61 @@ mod tests {
             json!({ "id": "v2", "kind": "formal", "number": "1.1.0" }),
             json!({ "id": "v3", "kind": "draft", "number": null }),
         ]
+    }
+
+    #[test]
+    fn wall_reseat_order_seats_the_batch_at_the_seam() {
+        // Line WJ: the wall drag submits the home group's
+        // FULL new order — the dragged card seats in front
+        // of the seam's card, or appends at None.
+        let group: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let drag = |id: &str| vec![id.to_string()];
+        assert_eq!(
+            canonical_wall_reseat_order(&group, &drag("a"), Some("c")),
+            Some(vec!["b".to_string(), "a".to_string(), "c".to_string(), "d".to_string()])
+        );
+        assert_eq!(
+            canonical_wall_reseat_order(&group, &drag("b"), None),
+            Some(vec!["a".to_string(), "c".to_string(), "d".to_string(), "b".to_string()])
+        );
+        // Drops that change nothing make no call: seating a
+        // card in front of its successor, appending the
+        // last card, and a seam naming the dragged card
+        // itself are all no-ops.
+        assert_eq!(
+            canonical_wall_reseat_order(&group, &drag("b"), Some("c")),
+            None
+        );
+        assert_eq!(canonical_wall_reseat_order(&group, &drag("d"), None), None);
+        assert_eq!(
+            canonical_wall_reseat_order(&group, &drag("b"), Some("b")),
+            None
+        );
+    }
+
+    #[test]
+    fn entry_drag_target_reads_vertical_centers() {
+        // Line WJ: the target seam is the first card whose
+        // center the pointer has not passed; past the last
+        // card it is the trailing seam (the list's length).
+        let rects: Vec<(usize, egui::Rect)> = (0..3)
+            .map(|i| {
+                (
+                    i,
+                    egui::Rect::from_min_size(
+                        egui::pos2(0.0, i as f32 * 100.0),
+                        egui::vec2(200.0, 90.0),
+                    ),
+                )
+            })
+            .collect();
+        let at = |y: f32| canonical_entry_drag_target(&rects, egui::pos2(10.0, y));
+        assert_eq!(at(10.0), 0);
+        assert_eq!(at(44.0), 0);
+        assert_eq!(at(46.0), 1);
+        assert_eq!(at(240.0), 2);
+        assert_eq!(at(999.0), 3);
+        assert_eq!(canonical_entry_drag_target(&[], egui::pos2(0.0, 0.0)), 0);
     }
 
     #[test]

@@ -1286,6 +1286,30 @@ pub(super) fn dispatch(
                 let index = store.create_module_index_in_group(name, group, folder)?;
                 Ok(json!({ "index": index }))
             }
+            ("POST", ["v1", "module-indexes", "reorder"]) => {
+                // The #20 wall's drag reseat (line WJ): the
+                // body carries one folder group's FULL new
+                // order and core numbers the seats by
+                // position in one transaction. An empty
+                // order is refused here rather than silently
+                // landing nothing — the wall always submits
+                // its whole group or does not call.
+                let ids: Vec<String> = body
+                    .get("index_ids")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    return Err("重排名单为空".into());
+                }
+                let mut store = local.store.lock().unwrap();
+                store.reseat_module_indexes(&ids)?;
+                Ok(json!({ "ok": true }))
+            }
             ("GET", ["v1", "module-indexes", index_id]) => {
                 let store = local.store.lock().unwrap();
                 let index = store
@@ -1561,6 +1585,86 @@ mod tests {
             crate::local_dispatch::DispatchOutcome::Answered(r) => r,
             _ => panic!("{method} {path} was not answered by the local library"),
         }
+    }
+
+    /// Line WJ: the #20 wall's drag reseat through the
+    /// dispatch face — the reorder arm takes a folder
+    /// group's full new order and the list read carries the
+    /// seats back; an empty order is refused, and an order
+    /// naming a missing index fails without writing.
+    #[test]
+    fn local_index_reorder_route_numbers_the_seats() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let mut ids: Vec<String> = Vec::new();
+        for name in ["Seat A", "Seat B", "Seat C"] {
+            let index = call(
+                &local,
+                "POST",
+                &["v1", "module-indexes"],
+                "",
+                json!({
+                    "name":name,"group_id":local.default_group_id,"folder_id":"folder-x"
+                }),
+            )["index"]
+                .clone();
+            assert_eq!(index["seat"], 0, "a fresh index is unseated");
+            ids.push(index["id"].as_str().unwrap().to_string());
+        }
+        let landed = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes", "reorder"],
+            "",
+            json!({ "index_ids": [ids[2], ids[0], ids[1]] }),
+        );
+        assert_eq!(landed["ok"], true);
+        let listed = call(&local, "GET", &["v1", "module-indexes"], "", json!({}))["indexes"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let seat_of = |id: &str| {
+            listed.iter().find(|ix| ix["id"] == id).unwrap()["seat"]
+                .as_i64()
+                .unwrap()
+        };
+        assert_eq!(seat_of(&ids[2]), 1);
+        assert_eq!(seat_of(&ids[0]), 2);
+        assert_eq!(seat_of(&ids[1]), 3);
+        // An empty order is refused by the arm itself.
+        assert!(dispatch(
+            &local,
+            "POST",
+            &["v1", "module-indexes", "reorder"],
+            "",
+            &json!({ "index_ids": [] })
+        )
+        .expect("route is claimed")
+        .is_err());
+        // An order naming a missing index fails whole: the
+        // valid id's seat does not move.
+        assert!(dispatch(
+            &local,
+            "POST",
+            &["v1", "module-indexes", "reorder"],
+            "",
+            &json!({ "index_ids": [ids[1], "missing"] })
+        )
+        .expect("route is claimed")
+        .is_err());
+        assert_eq!(
+            local
+                .store
+                .lock()
+                .unwrap()
+                .get_module_index(&ids[1])
+                .unwrap()
+                .unwrap()
+                .seat,
+            3
+        );
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Line VN: the canonical #106 trio end to end through the

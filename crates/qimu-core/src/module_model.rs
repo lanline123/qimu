@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 13;
+pub const SCHEMA_VERSION: i64 = 14;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -385,13 +385,19 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
          -- note placement. Like every canonical column it
          -- arrives by the development-period rebuild above,
          -- not by an in-place migration.
+         -- The seat column rides schema 14 (line WJ): the
+         -- #20 wall's drag order inside the index's folder
+         -- group, written whole by reseat_indexes; 0 means
+         -- never seated, and the wall keeps the incoming
+         -- list order for those rows.
          CREATE TABLE IF NOT EXISTS module_indexes (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             group_id TEXT NOT NULL DEFAULT '',
             folder_id TEXT NOT NULL DEFAULT '',
             note TEXT NOT NULL DEFAULT '',
-            created_ms INTEGER NOT NULL
+            created_ms INTEGER NOT NULL,
+            seat INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS module_index_branches (
             index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
@@ -542,6 +548,12 @@ pub struct ModuleIndex {
     /// wall (line DF4, gap G4); empty when never written.
     pub note: String,
     pub created_ms: i64,
+    /// The wall seat inside the index's folder group
+    /// (line WJ): 1-based in the order the last reseat
+    /// submitted, 0 when the index was never seated — the
+    /// wall's section sort seats seated rows first, in
+    /// seat order, and keeps the list order for the rest.
+    pub seat: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2613,6 +2625,7 @@ pub fn create_index_in_group(
         folder_id: folder_id.trim().to_string(),
         note: String::new(),
         created_ms: crate::auth::now_ms(),
+        seat: 0,
     };
     tx.execute(
         "INSERT INTO module_indexes(id,name,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5)",
@@ -2628,19 +2641,36 @@ pub fn create_index_in_group(
 
 pub fn get_index(conn: &Connection, index_id: &str) -> rusqlite::Result<Option<ModuleIndex>> {
     conn.query_row(
-        "SELECT id,name,group_id,folder_id,note,created_ms FROM module_indexes WHERE id=?1",
+        "SELECT id,name,group_id,folder_id,note,created_ms,seat FROM module_indexes WHERE id=?1",
         params![index_id],
-        |r| Ok(ModuleIndex {
-            id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, folder_id: r.get(3)?, note: r.get(4)?, created_ms: r.get(5)?
-        }),
-    ).optional()
+        |r| {
+            Ok(ModuleIndex {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                group_id: r.get(2)?,
+                folder_id: r.get(3)?,
+                note: r.get(4)?,
+                created_ms: r.get(5)?,
+                seat: r.get(6)?,
+            })
+        },
+    )
+    .optional()
 }
 
 pub fn list_indexes(conn: &Connection) -> rusqlite::Result<Vec<ModuleIndex>> {
-    let mut stmt = conn.prepare("SELECT id,name,group_id,folder_id,note,created_ms FROM module_indexes ORDER BY created_ms DESC,id")?;
-    let rows = stmt.query_map([], |r| Ok(ModuleIndex {
-        id: r.get(0)?, name: r.get(1)?, group_id: r.get(2)?, folder_id: r.get(3)?, note: r.get(4)?, created_ms: r.get(5)?
-    }))?;
+    let mut stmt = conn.prepare("SELECT id,name,group_id,folder_id,note,created_ms,seat FROM module_indexes ORDER BY created_ms DESC,id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ModuleIndex {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            group_id: r.get(2)?,
+            folder_id: r.get(3)?,
+            note: r.get(4)?,
+            created_ms: r.get(5)?,
+            seat: r.get(6)?,
+        })
+    })?;
     rows.collect()
 }
 
@@ -2898,6 +2928,32 @@ pub fn update_index(
         params![index_id, name, folder_id.trim(), note],
     )?;
     if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    Ok(())
+}
+
+/// Reseat indexes in one transaction (line WJ): the #20
+/// wall's drag order, submitted as the folder group's FULL
+/// new order — each listed index takes the seat of its
+/// position in the list (1-based), and indexes the list
+/// does not name keep the seat they had. The full-order
+/// shape is the point: a partial or relative write would
+/// let two drags interleave into an order neither user
+/// made, the same reason the entries commit takes whole
+/// rows. An id that names no index fails the whole reseat
+/// — the caller's read and the store have drifted apart,
+/// and nothing is written.
+pub fn reseat_indexes(conn: &mut Connection, ordered_ids: &[String]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for (at, id) in ordered_ids.iter().enumerate() {
+        let changed = tx.execute(
+            "UPDATE module_indexes SET seat=?2 WHERE id=?1",
+            params![id, (at + 1) as i64],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -5895,6 +5951,7 @@ mod tests {
         assert!(columns.iter().any(|c| c == "group_id"));
         assert!(columns.iter().any(|c| c == "folder_id"));
         assert!(columns.iter().any(|c| c == "note"));
+        assert!(columns.iter().any(|c| c == "seat"));
         let version: String = conn.query_row(
             "SELECT value FROM module_model_meta WHERE key='schema_version'", [], |r| r.get(0)
         ).unwrap();
@@ -5932,6 +5989,36 @@ mod tests {
         update_index(&conn, &index.id, "Roadmap 2027", "folder-b", "").unwrap();
         assert_eq!(get_index(&conn, &index.id).unwrap().unwrap().note, "");
         assert!(update_index(&conn, "missing", "X", "", "").is_err());
+    }
+
+    #[test]
+    fn index_seats_follow_the_reseat_order() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let a = create_index_in_group(&mut conn, "A", "group-a", "folder-a").unwrap();
+        let b = create_index_in_group(&mut conn, "B", "group-a", "folder-a").unwrap();
+        let c = create_index_in_group(&mut conn, "C", "group-a", "folder-a").unwrap();
+        // A fresh index is unseated: the wall keeps the
+        // incoming list order for seat 0 rows.
+        assert_eq!(get_index(&conn, &a.id).unwrap().unwrap().seat, 0);
+        // The reseat takes the group's FULL new order and
+        // numbers the seats by position (line WJ); an index
+        // the order does not name keeps its seat.
+        reseat_indexes(&mut conn, &[c.id.clone(), a.id.clone()]).unwrap();
+        assert_eq!(get_index(&conn, &c.id).unwrap().unwrap().seat, 1);
+        assert_eq!(get_index(&conn, &a.id).unwrap().unwrap().seat, 2);
+        assert_eq!(get_index(&conn, &b.id).unwrap().unwrap().seat, 0);
+        // A later reseat renumbers the seats it names.
+        reseat_indexes(&mut conn, &[b.id.clone(), c.id.clone(), a.id.clone()]).unwrap();
+        let listed = list_indexes(&conn).unwrap();
+        let seat_of = |id: &str| listed.iter().find(|ix| ix.id == id).unwrap().seat;
+        assert_eq!(seat_of(&b.id), 1);
+        assert_eq!(seat_of(&c.id), 2);
+        assert_eq!(seat_of(&a.id), 3);
+        // An id that names no index fails the whole reseat:
+        // nothing is written, not even for the valid ids.
+        assert!(reseat_indexes(&mut conn, &[a.id.clone(), "missing".to_string()]).is_err());
+        assert_eq!(get_index(&conn, &a.id).unwrap().unwrap().seat, 3);
     }
 
     #[test]
@@ -9739,6 +9826,10 @@ impl crate::store::Store {
 
     pub fn update_module_index(&self, index_id: &str, name: &str, folder_id: &str, note: &str) -> Result<(), String> {
         update_index(&self.conn, index_id, name, folder_id, note).map_err(|e| e.to_string())
+    }
+
+    pub fn reseat_module_indexes(&mut self, ordered_ids: &[String]) -> Result<(), String> {
+        reseat_indexes(&mut self.conn, ordered_ids).map_err(|e| e.to_string())
     }
 
     pub fn delete_module_index(&mut self, index_id: &str) -> Result<(), String> {
