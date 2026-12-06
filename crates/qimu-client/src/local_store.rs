@@ -3408,22 +3408,30 @@ mod tests {
         // English request now lands on the frozen bundle
         // and reports Chinese — the unpinned read's
         // per-language latest resolution no longer runs.
-        {
+        // The face read is computed inside the lock block
+        // and the block CLOSES before the channel call:
+        // `showroom_canon_entries_at` takes the same store
+        // lock itself, and a std Mutex is not reentrant —
+        // calling it while this guard stands would
+        // deadlock the test thread outright (line CIDBG:
+        // exactly that hang, introduced when the channel
+        // call moved into this block).
+        let face = {
             let mut store = local.store.lock().unwrap();
             store
                 .set_module_index_pins(&index_id, &commit)
                 .expect("freeze the board");
-            let face = store
+            store
                 .read_module_index_pins_resolved_for_language(&index_id, Some("en"))
-                .expect("published face read");
-            let pinned_at_en = local
-                .showroom_canon_entries_at(&index_id, Some(&commit), "en")
-                .expect("held index answers");
-            assert_eq!(pinned_at_en, values_of(face));
-            assert!(pinned_at_en
-                .iter()
-                .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
-        }
+                .expect("published face read")
+        };
+        let pinned_at_en = local
+            .showroom_canon_entries_at(&index_id, Some(&commit), "en")
+            .expect("held index answers");
+        assert_eq!(pinned_at_en, values_of(face));
+        assert!(pinned_at_en
+            .iter()
+            .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
         // On the board, the menu follows the frozen
         // identities: only the frozen bundle's own
         // language remains on offer.
