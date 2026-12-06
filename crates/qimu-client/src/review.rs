@@ -12,6 +12,22 @@ pub(super) fn review_state_is_pending(state: &str) -> bool {
     matches!(state, "pending" | "pending_dept" | "pending_admin")
 }
 
+/// Does an entry's pin policy keep it following the latest
+/// formal version? Read leniently, like the core's own
+/// policy reads: only a well-formed "latest" policy is
+/// latest — anything else (a fixed pin, an empty or damaged
+/// payload) is a lock. The review face cannot see the
+/// canonical face's own copy of this read (it is index-local),
+/// so the same lenient rule stands here beside the review
+/// helpers it feeds.
+pub(super) fn canon_policy_is_latest(policy_json: &str) -> bool {
+    serde_json::from_str::<Value>(policy_json)
+        .ok()
+        .and_then(|v| v.get("mode").and_then(Value::as_str).map(str::to_string))
+        .as_deref()
+        == Some("latest")
+}
+
 /// Approval-queue frames (prototype settings 审批 section). The
 /// detail frame owns the rejection draft: the reason text lives and
 /// dies with the frame — popping the frame abandons the draft,
@@ -52,6 +68,12 @@ pub(super) struct ReviewDetailState {
     pub(super) reject_text: String,
     pub(super) deck: Option<Value>, // source index detail, for the page preview
     pub(super) deck_loaded: bool,
+    /// Canonical presentation rows for a canon-anchored item
+    /// (line SR3-c): built once per detail frame from the
+    /// item's `canon_entries`, the legacy deck's canonical
+    /// counterpart. None for legacy items (their deck read
+    /// stands) and for canon items not yet loaded.
+    pub(super) canon_rows: Option<Vec<Value>>,
 }
 
 pub(super) struct ReviewState {
@@ -160,6 +182,76 @@ pub(super) struct ReviewWriteCtx {
 }
 
 impl App {
+    /// The review detail's canonical presentation rows
+    /// (line SR3-c): one row per entry of a canon-anchored
+    /// item's `canon_entries` — the set the list read
+    /// resolved through the unified chain, the #20.1.3
+    /// published face's own read — enriched with the
+    /// version's own facts (its module's name, its number)
+    /// and its landed language's page titles, read through
+    /// the same per-version doors the canonical faces read
+    /// (`/v1/module-versions/{id}` and its pages list). An
+    /// approval publishes exactly the set these rows show.
+    /// A version door that does not answer leaves the row
+    /// standing on the entry's own facts (policy, language)
+    /// with an empty number and no pages — the entry set
+    /// itself never depends on the enrichment.
+    pub(super) fn review_canon_rows(&self, item: &Value) -> Vec<Value> {
+        let entries = item["canon_entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let version_id = s(entry, "version_id");
+            let language = s(entry, "language");
+            let detail = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-versions/{version_id}"),
+                    None,
+                )
+                .ok();
+            let module_name = detail
+                .as_ref()
+                .and_then(|d| d.get("module"))
+                .map(|m| s(m, "name"))
+                .unwrap_or_default();
+            let number = detail
+                .as_ref()
+                .and_then(|d| d.get("version"))
+                .map(|v| s(v, "number"))
+                .unwrap_or_default();
+            let pages = self
+                .call_work(
+                    "GET",
+                    &format!(
+                        "/v1/module-versions/{version_id}/pages?language={language}"
+                    ),
+                    None,
+                )
+                .ok();
+            let page_list = pages
+                .as_ref()
+                .and_then(|p| p.get("pages").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            rows.push(json!({
+                "module_name": module_name,
+                "version_id": version_id,
+                "number": number,
+                "language": language,
+                "is_latest": canon_policy_is_latest(&s(entry, "policy_json")),
+                "page_count": page_list.len(),
+                "page_titles": page_list
+                    .iter()
+                    .take(3)
+                    .map(|pg| s(pg, "title"))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        rows
+    }
+
     /// Whether a review-family write for this target is in
     /// flight (or queued on its lane): while one is, a
     /// second decision for the same target is refused at
@@ -888,7 +980,21 @@ impl App {
             }
             for item in &pending {
                 let iid = s(item, "id");
-                let cover_vid = self.cover_vid(&s(item, "source_index_id"));
+                // The cover anchor mirrors the wall's own
+                // derivation (line SR3-c): a canon item covers
+                // from its first resolved entry's version —
+                // its source index id is empty by construction,
+                // so the legacy derivation would leave every
+                // canon card coverless.
+                let cover_vid = if !s(item, "canon_index_id").is_empty() {
+                    item["canon_entries"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .map(|e| s(e, "version_id"))
+                        .unwrap_or_default()
+                } else {
+                    self.cover_vid(&s(item, "source_index_id"))
+                };
                 let tex = if cover_vid.is_empty() {
                     None
                 } else {
@@ -1070,6 +1176,7 @@ impl App {
                     reject_text: String::new(),
                     deck: None,
                     deck_loaded: false,
+                    canon_rows: None,
                 }));
         }
     }
@@ -1082,34 +1189,55 @@ impl App {
         if self.find_showroom_item(&item_id).is_none() && !self.review.records_loaded {
             self.review_records_load();
         }
-        // Load the source deck once per detail frame.
+        // Load the source presentation once per detail frame.
         let need_deck = match self.review.stack.top() {
             ReviewFrame::Detail(d) => !d.deck_loaded,
             _ => false,
         };
         if need_deck {
-            let src = self
-                .find_showroom_item(&item_id)
-                .map(|it| s(&it, "source_index_id"))
-                .unwrap_or_default();
-            // P4 sync-registered: detail-frame supplementary
-            // read (once per frame, failure tolerated via
-            // `.ok()`); the frame renders from the item payload
-            // either way.
-            let deck = if src.is_empty() {
+            let item0 = self.find_showroom_item(&item_id);
+            // Canon-anchored items (line SR1-a) carry no legacy
+            // source index: their presentation is the item's
+            // own `canon_entries` — the pin board read through
+            // the unified resolution chain, literally the
+            // #20.1.3 published face's read — enriched per
+            // entry with the version's own facts (line SR3-c).
+            // The legacy source read could only ever answer
+            // "not available" for them and leave the reviewer
+            // blind on exactly the content they must judge.
+            let canon_rows = match &item0 {
+                Some(it) if !s(it, "canon_index_id").is_empty() => {
+                    Some(self.review_canon_rows(it))
+                }
+                _ => None,
+            };
+            let deck = if canon_rows.is_some() {
                 None
             } else {
-                self.call("GET", &format!("/v1/indexes/{src}"), None).ok()
+                let src = item0
+                    .as_ref()
+                    .map(|it| s(&it, "source_index_id"))
+                    .unwrap_or_default();
+                // P4 sync-registered: detail-frame supplementary
+                // read (once per frame, failure tolerated via
+                // `.ok()`); the frame renders from the item payload
+                // either way.
+                if src.is_empty() {
+                    None
+                } else {
+                    self.call("GET", &format!("/v1/indexes/{src}"), None).ok()
+                }
             };
             if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
                 d.deck = deck;
+                d.canon_rows = canon_rows;
                 d.deck_loaded = true;
             }
         }
         let item = self.find_showroom_item(&item_id);
-        let (deck, reject_open) = match self.review.stack.top() {
-            ReviewFrame::Detail(d) => (d.deck.clone(), d.reject_open),
-            _ => (None, false),
+        let (deck, canon_rows, reject_open) = match self.review.stack.top() {
+            ReviewFrame::Detail(d) => (d.deck.clone(), d.canon_rows.clone(), d.reject_open),
+            _ => (None, None, false),
         };
         let mut go_back = false;
         let mut approve = false;
@@ -1219,8 +1347,68 @@ impl App {
                 }
             });
             ui.add_space(12.0);
-            // Source pages, resolved exactly like the deck view.
-            if let Some(deck) = &deck {
+            // Source content, in the item's own model: a
+            // canon-anchored item presents its resolved
+            // entries (line SR3-c) — module, version, policy,
+            // landed language and page titles per entry, the
+            // #20.1.3 published face's own card facts — while
+            // a legacy item presents its source deck's pages,
+            // resolved exactly like the deck view.
+            if let Some(rows) = &canon_rows {
+                if rows.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("该演示的条目暂不可用，无法预览内容。"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                for (n, row) in rows.iter().enumerate() {
+                    let policy = if row["is_latest"].as_bool().unwrap_or(false) {
+                        tr("保持最新")
+                    } else {
+                        tr("版本锁定")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}. {} · v{} · {}",
+                                n + 1,
+                                s(row, "module_name"),
+                                s(row, "number"),
+                                policy,
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(palette_color(TEXT_MAIN)),
+                        );
+                        // The one 缺译 mark (ruling 2026-12-06
+                        // 00:19): the entry landed in a language
+                        // other than the reviewer's preference.
+                        let landed = s(row, "language");
+                        let pref = self.pref_lang();
+                        if !pref.is_empty()
+                            && !landed.is_empty()
+                            && lang_code_of(&landed) != pref
+                        {
+                            badge(ui, tr("缺译"), BadgeTone::Bad);
+                        }
+                    });
+                    let titles: Vec<&str> = row["page_titles"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
+                        .unwrap_or_default();
+                    let mut meta = format!("{} {}", i(row, "page_count"), tr("页"));
+                    if !titles.is_empty() {
+                        meta.push_str(&format!("：{}", titles.join("、")));
+                    }
+                    ui.label(
+                        egui::RichText::new(meta)
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    ui.add_space(4.0);
+                }
+            } else if let Some(deck) = &deck {
                 let resolved = deck
                     .get("resolved_entries")
                     .and_then(|r| r.as_array())

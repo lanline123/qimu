@@ -833,3 +833,356 @@ pub(crate) async fn review_showroom(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[cfg(test)]
+mod publish_scope_route_tests {
+    //! Line SR3-c's end-to-end evidence: a canonical index
+    //! published with a scope chosen at publish time (user
+    //! ruling 2026-12-06 11:03) enters the standing two-gate
+    //! review chain, stays invisible while it waits — even to
+    //! ordinary members inside the chosen scope — and after
+    //! approval is visible inside the scope and nowhere
+    //! outside it, across the list read and the export door
+    //! alike. The fixture's canonical content is built
+    //! through the core's own model doors (module → draft →
+    //! formal → index → commit), the same objects the
+    //! canonical faces and the review face present.
+    use super::*;
+    use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+    use qimu_core::semver::Increment;
+    use qimu_core::store::Store;
+
+    struct Cast {
+        st: St,
+        super_tok: String,
+        head_tok: String,
+        member_tok: String,
+        peer_tok: String,
+        outsider_tok: String,
+        index_id: String,
+        formal_id: String,
+    }
+
+    /// One group, two departments. memberA (dept A, publish
+    /// grant on the group) owns the canonical content; headA
+    /// heads dept A; peerA2 sits in dept A with NO grants, so
+    /// the scope alone decides what they see; memberB sits in
+    /// dept B, likewise grant-free.
+    fn fixture(tag: &str) -> Cast {
+        let root = std::env::temp_dir().join(format!(
+            "qimu-server-publish-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut store = Store::open(&root).unwrap();
+        let group = store.create_group("工作组").unwrap();
+        let dept_a = store.create_department("A部", None).unwrap();
+        let dept_b = store.create_department("B部", None).unwrap();
+        store
+            .create_user("root", "Root", "test-password", None, "super")
+            .unwrap();
+        store
+            .create_user(
+                "heada",
+                "HeadA",
+                "test-password",
+                Some(&dept_a.id),
+                "dept_admin",
+            )
+            .unwrap();
+        store
+            .create_user(
+                "membera",
+                "MemberA",
+                "test-password",
+                Some(&dept_a.id),
+                "member",
+            )
+            .unwrap();
+        store
+            .create_user(
+                "peera",
+                "PeerA",
+                "test-password",
+                Some(&dept_a.id),
+                "member",
+            )
+            .unwrap();
+        store
+            .create_user(
+                "memberb",
+                "MemberB",
+                "test-password",
+                Some(&dept_b.id),
+                "member",
+            )
+            .unwrap();
+        let (_, member_a) = store.login("membera", "test-password").unwrap();
+        store
+            .add_grant(&group.id, "user", &member_a.id, "publish")
+            .unwrap();
+
+        // The canonical content: one module, one formal
+        // version, one index entry pinned latest.
+        let module = store.create_module_record("模块甲", "").unwrap();
+        let draft = store
+            .create_module_version(&module.id, VersionKind::Draft, None)
+            .unwrap();
+        let formal = store
+            .formalize_module_version(&draft.id, Increment::Patch)
+            .unwrap();
+        let index = store
+            .create_module_index_in_group("发布索引", &group.id, "")
+            .unwrap();
+        let entry = ModuleIndexEntry {
+            version_id: formal.id.clone(),
+            language: "zh".to_string(),
+            policy_json: "{\"mode\":\"latest\"}".to_string(),
+            entry_json: serde_json::json!({
+                "entry_id": "e-a",
+                "module_id": module.id,
+                "version_id": formal.id,
+            })
+            .to_string(),
+        };
+        store
+            .commit_module_index_entries(&index.id, "main", "membera", "c1", &[entry])
+            .unwrap();
+
+        let (super_tok, _) = store.login("root", "test-password").unwrap();
+        let (head_tok, _) = store.login("heada", "test-password").unwrap();
+        let (member_tok, _) = store.login("membera", "test-password").unwrap();
+        let (peer_tok, _) = store.login("peera", "test-password").unwrap();
+        let (outsider_tok, _) = store.login("memberb", "test-password").unwrap();
+        let (shutdown_tx, _rx) = tokio::sync::watch::channel(false);
+        let st: St = std::sync::Arc::new(AppState {
+            store: crate::lock_timing::TimedMutex::new(store, "store"),
+            translate_jobs: std::sync::Mutex::new(std::collections::HashMap::new()),
+            data_dir: root,
+            standalone: false,
+            login_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            guest_guard: std::sync::Mutex::new(std::collections::HashMap::new()),
+            shutdown: shutdown_tx,
+            migration: MigHub {
+                sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+                notify: tokio::sync::Notify::new(),
+            },
+            stats_last: std::sync::Mutex::new(None),
+            storage_apply_error: std::sync::Mutex::new(None),
+            storage_migration: std::sync::Mutex::new(None),
+            http_port: std::sync::atomic::AtomicU16::new(8730),
+        });
+        Cast {
+            st,
+            super_tok,
+            head_tok,
+            member_tok,
+            peer_tok,
+            outsider_tok,
+            index_id: index.id,
+            formal_id: formal.id,
+        }
+    }
+
+    fn headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    /// The string field of a payload object (the server
+    /// crate has no shared `s` reader; the tests keep their
+    /// own, like the client keeps its).
+    fn s(v: &Value, key: &str) -> String {
+        v.get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    async fn submit(cast: &Cast, scope: &str) -> Value {
+        let Json(value) = submit_showroom(
+            State(cast.st.clone()),
+            headers(&cast.member_tok),
+            Json(ShowroomReq {
+                title: "发布演示".to_string(),
+                intro: None,
+                source_index_id: None,
+                canon_index_id: Some(cast.index_id.clone()),
+                canon_commit_id: None,
+                published_tag_id: None,
+                pinned_versions: None,
+                folder_id: None,
+                folder_name: None,
+                scope: Some(scope.to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        value
+    }
+
+    async fn list_ids(cast: &Cast, token: Option<&str>, state: Option<&str>) -> Vec<String> {
+        let mut q: HashMap<String, String> = HashMap::new();
+        if let Some(state) = state {
+            q.insert("state".to_string(), state.to_string());
+        }
+        let hdrs = token.map(headers).unwrap_or_default();
+        let Json(value) = list_showroom(State(cast.st.clone()), hdrs, Query(q))
+            .await
+            .unwrap();
+        value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| s(it, "id"))
+            .collect()
+    }
+
+    async fn list_item(cast: &Cast, token: &str, state: &str, id: &str) -> Value {
+        let mut q: HashMap<String, String> = HashMap::new();
+        q.insert("state".to_string(), state.to_string());
+        let Json(value) = list_showroom(
+            State(cast.st.clone()),
+            headers(token),
+            Query(q),
+        )
+        .await
+        .unwrap();
+        value["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| s(it, "id") == id)
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    async fn review(cast: &Cast, token: &str, id: &str, state: &str, note: &str) -> Api<Value> {
+        review_showroom(
+            State(cast.st.clone()),
+            headers(token),
+            Path(id.to_string()),
+            Json(ReviewReq {
+                state: state.to_string(),
+                note: Some(note.to_string()),
+            }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn dept_scope_publish_waits_at_the_dept_gate_then_reaches_only_the_department() {
+        let cast = fixture("dept");
+        let item = submit(&cast, "dept").await;
+        let id = s(&item, "id");
+        // A dept tier enters at the department gate.
+        assert_eq!(item["state"], "pending_dept");
+        assert_eq!(item["canon_index_id"], cast.index_id.as_str());
+
+        // Waiting means invisible: not to the scope's own
+        // ordinary members, not to outsiders, not to guests —
+        // on the live list every audience reads.
+        for token in [&cast.peer_tok, &cast.outsider_tok] {
+            assert!(
+                !list_ids(&cast, Some(token), Some("live")).await.contains(&id),
+                "pending item leaked into a live list"
+            );
+        }
+        assert!(!list_ids(&cast, None, Some("live")).await.contains(&id));
+        // The responsible head's queue holds it; an outsider
+        // cannot decide it.
+        assert!(list_ids(&cast, Some(&cast.head_tok), Some("pending"))
+            .await
+            .contains(&id));
+        assert!(review(&cast, &cast.outsider_tok, &id, "live", "").await.is_err());
+
+        // The dept gate is the chain's end for a dept tier.
+        review(&cast, &cast.head_tok, &id, "live", "").await.unwrap();
+        let seen = list_item(&cast, &cast.peer_tok, "live", &id).await;
+        assert_eq!(seen["state"], "live");
+        // The in-scope read presents the canonical entries —
+        // the same resolution the review face renders.
+        assert_eq!(seen["canon_entries"][0]["version_id"], cast.formal_id.as_str());
+        assert!(list_ids(&cast, Some(&cast.peer_tok), Some("live"))
+            .await
+            .contains(&id));
+        // Outside the scope it stays invisible, on the list
+        // and at the export door alike; guests never see a
+        // department-scoped item.
+        assert!(!list_ids(&cast, Some(&cast.outsider_tok), Some("live"))
+            .await
+            .contains(&id));
+        assert!(!list_ids(&cast, None, Some("live")).await.contains(&id));
+        let req: crate::routes_index::ExportReq =
+            serde_json::from_value(json!({ "kind": "personal", "include_notes": false }))
+                .unwrap();
+        assert!(crate::routes_social::export_showroom(
+            State(cast.st.clone()),
+            headers(&cast.outsider_tok),
+            Path(id.clone()),
+            Json(req),
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn org_scope_publish_crosses_both_gates_before_anyone_sees_it() {
+        let cast = fixture("org");
+        let item = submit(&cast, "org_public").await;
+        let id = s(&item, "id");
+        assert_eq!(item["state"], "pending_dept");
+
+        // The department gate alone does not publish an
+        // org-wide item: after the head approves, it waits at
+        // the admin gate and no live list holds it yet.
+        review(&cast, &cast.head_tok, &id, "live", "").await.unwrap();
+        for token in [&cast.peer_tok, &cast.outsider_tok, &cast.member_tok] {
+            assert!(
+                !list_ids(&cast, Some(token), Some("live")).await.contains(&id),
+                "org item went live after only the dept gate"
+            );
+        }
+        assert!(list_ids(&cast, Some(&cast.super_tok), Some("pending"))
+            .await
+            .contains(&id));
+
+        // The admin gate publishes it — to the whole
+        // organization, guests included (org_public is the
+        // guest-visible tier).
+        review(&cast, &cast.super_tok, &id, "live", "").await.unwrap();
+        assert!(list_ids(&cast, Some(&cast.outsider_tok), Some("live"))
+            .await
+            .contains(&id));
+        assert!(list_ids(&cast, None, Some("live")).await.contains(&id));
+    }
+
+    #[tokio::test]
+    async fn rejected_publish_stays_with_the_submitter_and_the_reviewer() {
+        let cast = fixture("reject");
+        let item = submit(&cast, "dept").await;
+        let id = s(&item, "id");
+        review(&cast, &cast.head_tok, &id, "rejected", "内容需补充")
+            .await
+            .unwrap();
+        // A rejected item is not public stock: an in-scope
+        // peer's full list does not hold it, while the
+        // submitter and the deciding head keep it in theirs.
+        assert!(!list_ids(&cast, Some(&cast.peer_tok), None)
+            .await
+            .contains(&id));
+        assert!(list_ids(&cast, Some(&cast.member_tok), None)
+            .await
+            .contains(&id));
+        assert!(list_ids(&cast, Some(&cast.head_tok), None)
+            .await
+            .contains(&id));
+    }
+}
+
