@@ -899,10 +899,6 @@ enum CanonicalAction {
     },
     ConfirmPick,
     CancelPick,
-    /// Open the one-step create dialog (line G3): the pick
-    /// target switches to a NEW index and the folder landing
-    /// seeds from the face's seat.
-    OpenCreateIndex,
     /// Set the create dialog's folder landing (a draft
     /// choice; the write happens at the confirm).
     SetCreateFolder(String),
@@ -1164,33 +1160,13 @@ impl App {
         // Line DF1: no "back to the legacy wall" exit — this
         // face IS the index page's wall now; leaving the page
         // runs through the sidebar like every other page.
-        let title_row = ui.horizontal(|ui| {
-            ui.label(title_text("索引（新基座）"));
-        });
-        title_rule(ui, title_row.response.rect);
-
-        let mut create = false;
-        ui.horizontal(|ui| {
-            ui.label("新索引");
-            let name_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.index.canonical_new_name)
-                    .hint_text("输入索引名称")
-                    .desired_width(260.0),
-            );
-            if self.index.canonical_name_focus {
-                name_resp.request_focus();
-                self.index.canonical_name_focus = false;
-            }
-            create = ui.button("创建索引").clicked();
-        });
-        if create {
-            // The face's create is the one-step dialog
-            // (line G3): name + folder landing + module
-            // picks, one confirm. The name field above is
-            // the dialog's name draft.
-            actions.push(CanonicalAction::OpenCreateIndex);
-        }
-        ui.add_space(8.0);
+        // No title bar or create form stands at the wall's
+        // head (line UM, the #30 slimming's counterpart —
+        // user ruling 2026-12-06 18:29): the wall starts
+        // straight at its folder sections, and creating an
+        // index runs through the one-step dialog alone (line
+        // G3), whose own head carries the name field every
+        // entry point shares.
 
         // The list's folder sections (line DF3, gap G1):
         // the sidebar seats land here — the one-shot scroll
@@ -1209,7 +1185,6 @@ impl App {
             &self.lang_priority_codes(),
             folder_set.as_ref(),
         );
-        let listed = sections.iter().map(|sec| sec.rows.len()).sum::<usize>();
         // The wall cards' derived facts (line UC): cover
         // version + entry count per listed index, from the
         // branch-head read, memoized on IndexState. The
@@ -1256,9 +1231,8 @@ impl App {
             self.canonical_publish_panel(ui, &mut actions);
         }
         // The one-step create dialog (line G3) stands at the
-        // same face level: name draft (the top bar's field),
-        // folder landing, and the two-stage pick in
-        // new-index mode.
+        // same face level: its own name field, the folder
+        // landing, and the two-stage pick in new-index mode.
         if self.index.canonical_create_open {
             self.canonical_create_panel(ui, &modules, &mut actions);
         }
@@ -1275,328 +1249,336 @@ impl App {
         // back button alone (back convergence, user ruling
         // 2026-12-06 17:50).
         if selected_id.is_none() {
-            ui.label(title_text(format!("索引列表（{}）", listed)));
-            egui::ScrollArea::vertical()
-                .id_salt("canonical-index-list")
+            // The wall's content margin (line UM, the UK
+            // #30 posture): the folder sections scroll
+            // inside a uniform 20px frame, so the group
+            // headers, the card grid and the empty-folder
+            // placeholders never touch the page edges.
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(20))
                 .show(ui, |ui| {
-                    // The scroll landing (see the take at
-                    // the top): Some(None) rides to the top;
-                    // a named folder's section header
-                    // scrolls up below.
-                    if matches!(canonical_scroll, Some(None)) {
-                        ui.scroll_to_cursor(Some(egui::Align::TOP));
-                    }
-                    if sections.is_empty() && canonical_filter.is_some() {
-                        ui.label(
-                            egui::RichText::new(tr("当前筛选下没有索引"))
-                                .color(palette_color(TEXT_WEAK)),
-                        );
-                    }
-                    for (at, sec) in sections.iter().enumerate() {
-                        if at > 0 {
-                            // 8 here plus the 4 after each
-                            // section totals the walls' 12px
-                            // block gap.
-                            ui.add_space(8.0);
-                        }
-                        // The shared group header (user
-                        // ruling 2026-12-05: every wall's
-                        // group headers take the #30 form —
-                        // the folder's ancestor-chain label,
-                        // its note beside it, the full-width
-                        // rule; no count rides along).
-                        let sec_hdr = group_header(
-                            ui,
-                            &sec.label,
-                            sec.note.as_deref(),
-                            sec.depth,
-                            |_| {},
-                        );
-                        // The click's scroll landing: the
-                        // section whose folder the sidebar
-                        // click named — the folder-less
-                        // bucket's section answers to the
-                        // 未分类 sentinel. Section headers
-                        // always build (this list never
-                        // virtualizes), so the rect is real.
-                        if let Some(Some(want)) = &canonical_scroll {
-                            let hit = if want.is_empty() {
-                                sec.key == "__root__"
-                            } else {
-                                sec.key == *want
-                            };
-                            if hit {
-                                ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
+                    egui::ScrollArea::vertical()
+                        .id_salt("canonical-index-list")
+                        .show(ui, |ui| {
+                            // The scroll landing (see the take at
+                            // the top): Some(None) rides to the top;
+                            // a named folder's section header
+                            // scrolls up below.
+                            if matches!(canonical_scroll, Some(None)) {
+                                ui.scroll_to_cursor(Some(egui::Align::TOP));
                             }
-                        }
-                        // An empty real folder's placeholder
-                        // (user ruling 2026-12-05, the #30
-                        // form, painted as the legacy wall
-                        // paints it): a bordered frame under
-                        // the group header carrying the two
-                        // create entries for THIS folder —
-                        // 新建索引 seats the face here and
-                        // focuses the name field, 导入 PPT
-                        // runs the picker import whose built
-                        // index files here. Only the standing
-                        // grouped list shows it: never under
-                        // a filter anchor, never for the
-                        // pseudo sections (note None marks
-                        // them — no folder behind them to
-                        // file into), and only when the
-                        // folder holds no index at all. The
-                        // frame takes the list column's full
-                        // width; the measured, centred button
-                        // pair is the old wall's verbatim.
-                        if canonical_filter.is_none()
-                            && sec.note.is_some()
-                            && sec.rows.is_empty()
-                        {
-                            // Match the shared StdCard geometry (#20 / #30):
-                            // one card column width and the same 16:9 cover +
-                            // standard body height, rather than a full-width
-                            // 64px strip that distorts the card grid.
-                            let prior_spacing = ui.spacing().item_spacing;
-                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                            let (_, placeholder_width) = showroom_columns(ui, 280.0);
-                            ui.spacing_mut().item_spacing = prior_spacing;
-                            let placeholder_height =
-                                placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(placeholder_width, placeholder_height),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(
-                                rect,
-                                6.0,
-                                palette_color(CARD_BG),
-                            );
-                            ui.painter().rect_stroke(
-                                rect,
-                                6.0,
-                                egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
-                                egui::StrokeKind::Middle,
-                            );
-                            let mut want_new = false;
-                            let mut want_import = false;
-                            ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(rect),
-                                |ui| {
-                                    ui.vertical_centered(|ui| {
-                                        ui.add_space((rect.height() - 28.0) / 2.0);
-                                        // Both button widths are
-                                        // measured up front to
-                                        // centre the pair (the
-                                        // #30 placeholder's
-                                        // doctrine): an
-                                        // unmeasured row in a
-                                        // centred column lays
-                                        // out from the left
-                                        // edge.
-                                        let new_label = tr("新建索引");
-                                        let new_galley = ui.painter().layout_no_wrap(
-                                            new_label.to_string(),
-                                            egui::FontId::proportional(12.5),
-                                            egui::Color32::WHITE,
-                                        );
-                                        let new_w = new_galley.size().x + 20.0;
-                                        let import_label = tr("导入 PPT");
-                                        let import_galley = ui.painter().layout_no_wrap(
-                                            import_label.to_string(),
-                                            egui::FontId::proportional(12.5),
-                                            egui::Color32::WHITE,
-                                        );
-                                        let import_w = import_galley.size().x + 20.0;
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 0.0;
-                                            let w = ui.available_width();
-                                            ui.add_space(
-                                                (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
-                                            );
-                                            if btn_primary(ui, new_label).clicked() {
-                                                want_new = true;
-                                            }
-                                            ui.add_space(8.0);
-                                            if btn_default(ui, import_label).clicked() {
-                                                want_import = true;
-                                            }
-                                        });
-                                    });
-                                },
-                            );
-                            // The button scope must not size
-                            // this block (the #30
-                            // placeholder's lesson): re-assert
-                            // the frame's own advance — the
-                            // placeholder occupies exactly its
-                            // frame height in the flow.
-                            ui.advance_cursor_after_rect(rect);
-                            if want_new {
-                                empty_new = Some((sec.key.clone(), sec.label.clone()));
+                            if sections.is_empty() && canonical_filter.is_some() {
+                                ui.label(
+                                    egui::RichText::new(tr("当前筛选下没有索引"))
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
                             }
-                            if want_import {
-                                empty_import = Some(sec.key.clone());
-                            }
-                        }
-                        // The section's cards (line UC): the
-                        // card grid every other wall draws —
-                        // showroom_columns' streaming count at
-                        // the 280 minimum, std_card bodies —
-                        // in place of the text rows this list
-                        // opened with. The 12px grid spacing
-                        // is scoped to the grid: the group
-                        // header above and the section gap
-                        // below keep the list's standing
-                        // spacing. The cards' facts (cover,
-                        // count) were derived ahead of the
-                        // render, with the sections.
-                        let prev_spacing = ui.spacing().item_spacing;
-                        ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                        let (columns, card_w) = showroom_columns(ui, 280.0);
-                        for row in sec.rows.chunks(columns) {
-                            ui.horizontal_top(|ui| {
-                                for index in row {
-                                    let id = s(index, "id");
-                                    let selected =
-                                        selected_id.as_deref() == Some(id.as_str());
-                                    let name = s(index, "name");
-                                    let note = s(index, "note");
-                                    let fact = wall_facts.get(&id);
-                                    let cover = fact
-                                        .map(|f| f.cover_version_id.as_str())
-                                        .unwrap_or_default();
-                                    let entry_count =
-                                        fact.map(|f| f.entry_count).unwrap_or(0);
-                                    let fell_back =
-                                        fact.map(|f| f.cover_fell_back).unwrap_or(false);
-                                    let created = fmt_time(i(index, "created_ms"));
-                                    let resp = self.std_card(
-                                        ui,
-                                        StdCard {
-                                            width: card_w,
-                                            min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
-                                            title: &name,
-                                            cover,
-                                            cover_page: 0,
-                                            selected,
-                                            scope: None,
-                                            variant: CardVariant::Normal,
-                                        },
-                                        |app, ui| {
-                                            // The note rides the
-                                            // body as the info
-                                            // line (the text row
-                                            // set it beside the
-                                            // name; the card puts
-                                            // it under the title,
-                                            // the product card's
-                                            // posture).
-                                            if !note.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new(note)
-                                                        .size(11.5)
-                                                        .color(palette_color(TEXT_WEAK)),
-                                                );
-                                            }
-                                            card_tag_row(ui, None, |ui| {
-                                                // The cover
-                                                // version's review
-                                                // mark propagates
-                                                // up to the card
-                                                // (ruling
-                                                // 2026-12-04
-                                                // 22:38); a
-                                                // fell-back cover
-                                                // presentation
-                                                // wears the wall's
-                                                // 缺译 mark — the
-                                                // product card's
-                                                // exact pair.
-                                                app.paint_review_chip_for(ui, cover);
-                                                if fell_back && !cover.is_empty() {
-                                                    chip(
-                                                        ui,
-                                                        tr("缺译"),
-                                                        egui::Color32::WHITE,
-                                                        CHIP_RED_BG,
-                                                    );
-                                                }
-                                            });
-                                            std_list_card_meta(ui, |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "{} · {}",
-                                                        craft_i18n::fmt(
-                                                            tr("{n} 个条目"),
-                                                            &[(
-                                                                "n",
-                                                                &entry_count.to_string()
-                                                            )],
-                                                        ),
-                                                        created,
-                                                    ))
-                                                    .size(11.0)
-                                                    .color(palette_color(TEXT_WEAK)),
-                                                );
-                                            });
-                                        },
-                                    );
-                                    // The card click is the
-                                    // row click it replaces:
-                                    // the whole card senses it
-                                    // (the product card's
-                                    // posture) and SelectIndex
-                                    // opens the index as the
-                                    // whole-page drill (line UG);
-                                    // the right-click menu
-                                    // carries the same four
-                                    // management entries the
-                                    // row's menu offered
-                                    // (line DF4, gap G4).
-                                    let card_resp = ui.interact(
-                                        resp.response.rect,
-                                        ui.scope_id()
-                                            .with(("canonical-index-card", id.as_str())),
-                                        egui::Sense::click(),
-                                    );
-                                    if card_resp.clicked() {
-                                        actions.push(CanonicalAction::SelectIndex(
-                                            id.clone(),
-                                        ));
+                            for (at, sec) in sections.iter().enumerate() {
+                                if at > 0 {
+                                    // 8 here plus the 4 after each
+                                    // section totals the walls' 12px
+                                    // block gap.
+                                    ui.add_space(8.0);
+                                }
+                                // The shared group header (user
+                                // ruling 2026-12-05: every wall's
+                                // group headers take the #30 form —
+                                // the folder's ancestor-chain label,
+                                // its note beside it, the full-width
+                                // rule; no count rides along).
+                                let sec_hdr = group_header(
+                                    ui,
+                                    &sec.label,
+                                    sec.note.as_deref(),
+                                    sec.depth,
+                                    |_| {},
+                                );
+                                // The click's scroll landing: the
+                                // section whose folder the sidebar
+                                // click named — the folder-less
+                                // bucket's section answers to the
+                                // 未分类 sentinel. Section headers
+                                // always build (this list never
+                                // virtualizes), so the rect is real.
+                                if let Some(Some(want)) = &canonical_scroll {
+                                    let hit = if want.is_empty() {
+                                        sec.key == "__root__"
+                                    } else {
+                                        sec.key == *want
+                                    };
+                                    if hit {
+                                        ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
                                     }
-                                    card_resp.context_menu(|ui| {
-                                        ui.set_min_width(140.0);
-                                        if ui.button("重命名").clicked() {
-                                            actions.push(CanonicalAction::OpenIndexManage {
-                                                index_id: id.clone(),
-                                                kind: CanonicalIndexManageKind::Rename,
+                                }
+                                // An empty real folder's placeholder
+                                // (user ruling 2026-12-05, the #30
+                                // form, painted as the legacy wall
+                                // paints it): a bordered frame under
+                                // the group header carrying the two
+                                // create entries for THIS folder —
+                                // 新建索引 seats the face here and
+                                // focuses the name field, 导入 PPT
+                                // runs the picker import whose built
+                                // index files here. Only the standing
+                                // grouped list shows it: never under
+                                // a filter anchor, never for the
+                                // pseudo sections (note None marks
+                                // them — no folder behind them to
+                                // file into), and only when the
+                                // folder holds no index at all. The
+                                // frame takes the list column's full
+                                // width; the measured, centred button
+                                // pair is the old wall's verbatim.
+                                if canonical_filter.is_none()
+                                    && sec.note.is_some()
+                                    && sec.rows.is_empty()
+                                {
+                                    // Match the shared StdCard geometry (#20 / #30):
+                                    // one card column width and the same 16:9 cover +
+                                    // standard body height, rather than a full-width
+                                    // 64px strip that distorts the card grid.
+                                    let prior_spacing = ui.spacing().item_spacing;
+                                    ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                    let (_, placeholder_width) = showroom_columns(ui, 280.0);
+                                    ui.spacing_mut().item_spacing = prior_spacing;
+                                    let placeholder_height =
+                                        placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(placeholder_width, placeholder_height),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        6.0,
+                                        palette_color(CARD_BG),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        6.0,
+                                        egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
+                                        egui::StrokeKind::Middle,
+                                    );
+                                    let mut want_new = false;
+                                    let mut want_import = false;
+                                    ui.scope_builder(
+                                        egui::UiBuilder::new().max_rect(rect),
+                                        |ui| {
+                                            ui.vertical_centered(|ui| {
+                                                ui.add_space((rect.height() - 28.0) / 2.0);
+                                                // Both button widths are
+                                                // measured up front to
+                                                // centre the pair (the
+                                                // #30 placeholder's
+                                                // doctrine): an
+                                                // unmeasured row in a
+                                                // centred column lays
+                                                // out from the left
+                                                // edge.
+                                                let new_label = tr("新建索引");
+                                                let new_galley = ui.painter().layout_no_wrap(
+                                                    new_label.to_string(),
+                                                    egui::FontId::proportional(12.5),
+                                                    egui::Color32::WHITE,
+                                                );
+                                                let new_w = new_galley.size().x + 20.0;
+                                                let import_label = tr("导入 PPT");
+                                                let import_galley = ui.painter().layout_no_wrap(
+                                                    import_label.to_string(),
+                                                    egui::FontId::proportional(12.5),
+                                                    egui::Color32::WHITE,
+                                                );
+                                                let import_w = import_galley.size().x + 20.0;
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                                    let w = ui.available_width();
+                                                    ui.add_space(
+                                                        (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
+                                                    );
+                                                    if btn_primary(ui, new_label).clicked() {
+                                                        want_new = true;
+                                                    }
+                                                    ui.add_space(8.0);
+                                                    if btn_default(ui, import_label).clicked() {
+                                                        want_import = true;
+                                                    }
+                                                });
                                             });
-                                        }
-                                        if ui.button("编辑备注").clicked() {
-                                            actions.push(CanonicalAction::OpenIndexManage {
-                                                index_id: id.clone(),
-                                                kind: CanonicalIndexManageKind::Note,
-                                            });
-                                        }
-                                        if ui.button("移动到文件夹").clicked() {
-                                            actions.push(CanonicalAction::OpenIndexManage {
-                                                index_id: id.clone(),
-                                                kind: CanonicalIndexManageKind::MoveFolder,
-                                            });
-                                        }
-                                        if ui.button("删除索引").clicked() {
-                                            actions.push(CanonicalAction::OpenIndexManage {
-                                                index_id: id.clone(),
-                                                kind: CanonicalIndexManageKind::Delete,
+                                        },
+                                    );
+                                    // The button scope must not size
+                                    // this block (the #30
+                                    // placeholder's lesson): re-assert
+                                    // the frame's own advance — the
+                                    // placeholder occupies exactly its
+                                    // frame height in the flow.
+                                    ui.advance_cursor_after_rect(rect);
+                                    if want_new {
+                                        empty_new = Some((sec.key.clone(), sec.label.clone()));
+                                    }
+                                    if want_import {
+                                        empty_import = Some(sec.key.clone());
+                                    }
+                                }
+                                // The section's cards (line UC): the
+                                // card grid every other wall draws —
+                                // showroom_columns' streaming count at
+                                // the 280 minimum, std_card bodies —
+                                // in place of the text rows this list
+                                // opened with. The 12px grid spacing
+                                // is scoped to the grid: the group
+                                // header above and the section gap
+                                // below keep the list's standing
+                                // spacing. The cards' facts (cover,
+                                // count) were derived ahead of the
+                                // render, with the sections.
+                                let prev_spacing = ui.spacing().item_spacing;
+                                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                                let (columns, card_w) = showroom_columns(ui, 280.0);
+                                for row in sec.rows.chunks(columns) {
+                                    ui.horizontal_top(|ui| {
+                                        for index in row {
+                                            let id = s(index, "id");
+                                            let selected =
+                                                selected_id.as_deref() == Some(id.as_str());
+                                            let name = s(index, "name");
+                                            let note = s(index, "note");
+                                            let fact = wall_facts.get(&id);
+                                            let cover = fact
+                                                .map(|f| f.cover_version_id.as_str())
+                                                .unwrap_or_default();
+                                            let entry_count =
+                                                fact.map(|f| f.entry_count).unwrap_or(0);
+                                            let fell_back =
+                                                fact.map(|f| f.cover_fell_back).unwrap_or(false);
+                                            let created = fmt_time(i(index, "created_ms"));
+                                            let resp = self.std_card(
+                                                ui,
+                                                StdCard {
+                                                    width: card_w,
+                                                    min_height: card_w * 9.0 / 16.0 + CARD_BODY_H,
+                                                    title: &name,
+                                                    cover,
+                                                    cover_page: 0,
+                                                    selected,
+                                                    scope: None,
+                                                    variant: CardVariant::Normal,
+                                                },
+                                                |app, ui| {
+                                                    // The note rides the
+                                                    // body as the info
+                                                    // line (the text row
+                                                    // set it beside the
+                                                    // name; the card puts
+                                                    // it under the title,
+                                                    // the product card's
+                                                    // posture).
+                                                    if !note.is_empty() {
+                                                        ui.label(
+                                                            egui::RichText::new(note)
+                                                                .size(11.5)
+                                                                .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    }
+                                                    card_tag_row(ui, None, |ui| {
+                                                        // The cover
+                                                        // version's review
+                                                        // mark propagates
+                                                        // up to the card
+                                                        // (ruling
+                                                        // 2026-12-04
+                                                        // 22:38); a
+                                                        // fell-back cover
+                                                        // presentation
+                                                        // wears the wall's
+                                                        // 缺译 mark — the
+                                                        // product card's
+                                                        // exact pair.
+                                                        app.paint_review_chip_for(ui, cover);
+                                                        if fell_back && !cover.is_empty() {
+                                                            chip(
+                                                                ui,
+                                                                tr("缺译"),
+                                                                egui::Color32::WHITE,
+                                                                CHIP_RED_BG,
+                                                            );
+                                                        }
+                                                    });
+                                                    std_list_card_meta(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new(format!(
+                                                                "{} · {}",
+                                                                craft_i18n::fmt(
+                                                                    tr("{n} 个条目"),
+                                                                    &[(
+                                                                        "n",
+                                                                        &entry_count.to_string()
+                                                                    )],
+                                                                ),
+                                                                created,
+                                                            ))
+                                                            .size(11.0)
+                                                            .color(palette_color(TEXT_WEAK)),
+                                                        );
+                                                    });
+                                                },
+                                            );
+                                            // The card click is the
+                                            // row click it replaces:
+                                            // the whole card senses it
+                                            // (the product card's
+                                            // posture) and SelectIndex
+                                            // opens the index as the
+                                            // whole-page drill (line UG);
+                                            // the right-click menu
+                                            // carries the same four
+                                            // management entries the
+                                            // row's menu offered
+                                            // (line DF4, gap G4).
+                                            let card_resp = ui.interact(
+                                                resp.response.rect,
+                                                ui.scope_id()
+                                                    .with(("canonical-index-card", id.as_str())),
+                                                egui::Sense::click(),
+                                            );
+                                            if card_resp.clicked() {
+                                                actions.push(CanonicalAction::SelectIndex(
+                                                    id.clone(),
+                                                ));
+                                            }
+                                            card_resp.context_menu(|ui| {
+                                                ui.set_min_width(140.0);
+                                                if ui.button("重命名").clicked() {
+                                                    actions.push(CanonicalAction::OpenIndexManage {
+                                                        index_id: id.clone(),
+                                                        kind: CanonicalIndexManageKind::Rename,
+                                                    });
+                                                }
+                                                if ui.button("编辑备注").clicked() {
+                                                    actions.push(CanonicalAction::OpenIndexManage {
+                                                        index_id: id.clone(),
+                                                        kind: CanonicalIndexManageKind::Note,
+                                                    });
+                                                }
+                                                if ui.button("移动到文件夹").clicked() {
+                                                    actions.push(CanonicalAction::OpenIndexManage {
+                                                        index_id: id.clone(),
+                                                        kind: CanonicalIndexManageKind::MoveFolder,
+                                                    });
+                                                }
+                                                if ui.button("删除索引").clicked() {
+                                                    actions.push(CanonicalAction::OpenIndexManage {
+                                                        index_id: id.clone(),
+                                                        kind: CanonicalIndexManageKind::Delete,
+                                                    });
+                                                }
                                             });
                                         }
                                     });
                                 }
-                            });
-                        }
-                        ui.spacing_mut().item_spacing = prev_spacing;
-                        ui.add_space(4.0);
-                    }
+                                ui.spacing_mut().item_spacing = prev_spacing;
+                                ui.add_space(4.0);
+                            }
+                        });
                 });
         }
         if let Some(index_id) = selected_id.clone() {
@@ -1683,7 +1665,7 @@ impl App {
         // that the render is done. 新建索引 stands the face
         // in the clicked folder first — the seat IS the
         // create landing (CreateIndex files there, below) —
-        // and puts the name field in focus; 导入 PPT runs
+        // and arms focus for the dialog's name field; 导入 PPT runs
         // the index-landing picker import for it, the very
         // canonical funnel a drop on this folder in #20
         // runs (line P5-8).
@@ -1695,7 +1677,7 @@ impl App {
             // the button stood in is the folder the new
             // index is born in, preselected in the dialog.
             self.canonical_open_create_index(Some(fid));
-            self.msg = format!("在上方输入名称，新索引将建在「{label}」");
+            self.msg = format!("新索引将建在「{label}」，请在对话框中填写名称");
         }
         if let Some(fid) = empty_import {
             self.act_import_ppt_for_index(fid);
@@ -1707,9 +1689,9 @@ impl App {
     /// Open the one-step create dialog (line G3) with the
     /// given folder as its landing — or, with None, the
     /// face's current folder seat (line DF3). Every entry
-    /// point (the face's create button, the empty-folder
-    /// placeholder, `act_new_index` from the toolbar / menus
-    /// / home) funnels through here, so the dialog always
+    /// point (the empty-folder placeholder, `act_new_index`
+    /// from the toolbar / menus / home) funnels through here,
+    /// so the dialog always
     /// starts from the same clean state: an empty pick
     /// selection and no other picker standing.
     pub(super) fn canonical_open_create_index(&mut self, folder: Option<String>) {
@@ -1731,7 +1713,9 @@ impl App {
 
     /// The one-step create dialog (line G3): the folder
     /// landing over the two-stage pick in new-index mode;
-    /// the name is the top bar's draft field above. One
+    /// the name field stands at the dialog's own head (line
+    /// UM: the wall's top form is gone, so the dialog is the
+    /// name draft's only home, for every entry point). One
     /// confirm creates the index in the LOCAL library and
     /// lands its first commit with the picked entries. No
     /// scope or visibility control stands here (ruling
@@ -1746,7 +1730,21 @@ impl App {
     ) {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.label(panel_title_text("新建索引（本地）"));
-            ui.label("在上方填写名称，索引建在本机库中；需要共享时，把建好的索引推送为演示，再在发布时选择公开范围。");
+            ui.horizontal(|ui| {
+                ui.label("索引名称");
+                let name_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.index.canonical_new_name)
+                        .hint_text("输入索引名称")
+                        .desired_width(260.0),
+                );
+                if self.index.canonical_name_focus {
+                    name_resp.request_focus();
+                    self.index.canonical_name_focus = false;
+                }
+            });
+            ui.label(
+                "索引建在本机库中；需要共享时，把建好的索引推送为演示，再在发布时选择公开范围。",
+            );
             ui.label("建在文件夹：");
             let priority = self.lang_priority_codes();
             let current = self.index.canonical_create_folder.clone();
@@ -2997,9 +2995,6 @@ impl App {
                         self.index.canonical_replace_for = None;
                         self.index.canonical_version_for = None;
                     }
-                }
-                CanonicalAction::OpenCreateIndex => {
-                    self.canonical_open_create_index(None);
                 }
                 CanonicalAction::SetCreateFolder(folder_id) => {
                     self.index.canonical_create_folder = folder_id;

@@ -183,10 +183,10 @@ pub(super) struct IndexState {
     /// canonical index's home from here — the canonical
     /// analog of the legacy Detail frame's folder read.
     pub(super) canonical_index_folders: std::collections::HashMap<String, String>,
-    /// One-shot focus request for the create-name field,
-    /// armed by the empty-folder placeholder's 新建索引
-    /// button and spent by the field's next render (the
-    /// folder editor's focus-flag idiom).
+    /// One-shot focus request for the create dialog's
+    /// name field, armed by the empty-folder placeholder's
+    /// 新建索引 button and spent by the field's next render
+    /// (the folder editor's focus-flag idiom).
     pub(super) canonical_name_focus: bool,
     /// The index-level management dialog (rename / note /
     /// move folder / delete) open on the canonical surface,
