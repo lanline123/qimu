@@ -3,14 +3,18 @@
 use super::*;
 
 
-/// Events from the import worker thread. `Opened` is the staged
-/// import's (line ⑤) intermediate beat: stage 1 has landed every
-/// page as a one-page unit, so the UI refreshes and shows the
-/// deck while grouping still runs on the worker — the import is
-/// NOT finished, `importing` stays set, and exactly one terminal
-/// `Done` still follows per import (Ok is the success wording
-/// the caller's flow computed from the import payload, Err the
-/// failure wording).
+/// Events from the import worker thread. `Opened` was the staged
+/// import's (line ⑤) intermediate beat: stage 1 landed every
+/// page as a one-page unit, so the UI refreshed and showed the
+/// deck while grouping still ran on the worker. Its only
+/// sender (the staged import thread) was retired with the LAN
+/// share save's canonical migration (line I-1b); the variant
+/// and its drain arm stay until the legacy import UI state
+/// around them (import_open_units and its refresh machinery)
+/// is excised with the rest of the legacy import surface.
+/// `Done` is every live flow's terminal beat — exactly one
+/// per import, Ok the success wording the caller's flow
+/// computed from the import payload, Err the failure wording.
 pub(super) enum ImportEvent {
     Opened(u64, String, Vec<String>),
     Done(u64, Result<String, String>),
@@ -275,178 +279,6 @@ impl PairPageView {
                 .map(str::to_string),
         }
     }
-}
-
-/// The staged import sequence (line ⑤), formerly shared by
-/// the import actions: its last live caller (the scoped
-/// pipeline funnel) switched to the canonical import flow
-/// with line P5-8. The one remaining caller is
-/// `act_import_split`, a greyed-out placeholder with no
-/// live invocation since the 2026-11-24 ruling (the AI
-/// proposer behind it never landed) — so this sequence
-/// serves no live entry, and stays, with the rest of the
-/// legacy chain, for phase 6 to remove wholesale.
-/// (Original description follows.) Run on the caller's
-/// worker thread: stage 1 "open"
-/// lands every page as a one-page unit — an `Opened` beat tells
-/// the UI to refresh onto the new cards — then stage 2 groups
-/// the pages into section / supplied blocks while a warm-up
-/// thread renders the imported pages' thumbnails in page order
-/// (page-entity keyed: a page renders at most once per library,
-/// cached pages return from disk). With no local library open,
-/// the one-shot /v1/import runs the same two core stages
-/// composed server-side. Returns the group stage's payload
-/// (`slide_count`, `units`, …).
-#[allow(clippy::too_many_arguments)]
-pub(super) fn staged_import_thread(
-    local: &Option<std::sync::Arc<local_store::LocalStore>>,
-    server: &str,
-    token: Option<&str>,
-    tx: &std::sync::mpsc::Sender<ImportEvent>,
-    gen: u64,
-    name: &str,
-    bytes: &[u8],
-    folder_id: &Option<String>,
-    group_id: &str,
-    blocks: Option<Value>,
-    lang: Option<String>,
-    index_folder_id: &Option<String>,
-    per_page: bool,
-    wake: Option<&egui::Context>,
-) -> Result<Value, String> {
-    let data = b64e(bytes);
-    if local.is_none() {
-        let mut body = json!({
-            "filename": name,
-            "data_base64": data,
-            "folder_id": folder_id,
-            "group_id": group_id,
-            "index_folder_id": index_folder_id,
-            "per_page": per_page,
-        });
-        if let Some(b) = blocks {
-            body["blocks"] = b;
-        }
-        if let Some(l) = &lang {
-            body["lang"] = json!(l);
-        }
-        return work_call_thread(local, server, token, "POST", "/v1/import", Some(body));
-    }
-    let mut open_body = json!({
-        "filename": name,
-        "data_base64": data,
-        "folder_id": folder_id,
-        "group_id": group_id,
-        "index_folder_id": index_folder_id,
-        "per_page": per_page,
-    });
-    if let Some(b) = &blocks {
-        open_body["blocks"] = b.clone();
-    }
-    if let Some(l) = &lang {
-        open_body["lang"] = json!(l);
-    }
-    let opened = work_call_thread(
-        local,
-        server,
-        token,
-        "POST",
-        "/v1/import/open",
-        Some(open_body),
-    )?;
-    let slide_count = opened
-        .get("slide_count")
-        .and_then(|x| x.as_i64())
-        .unwrap_or(0);
-    // The wrapper unit ids ride along so the UI can lock those
-    // cards until grouping settles (audit N1): a wrapper opened,
-    // edited or trashed mid-grouping would be silently discarded
-    // — or fail the whole group stage after half of it landed.
-    let wrapper_ids: Vec<String> = opened
-        .get("pages")
-        .and_then(|p| p.as_array())
-        .map(|arr| arr.iter().map(|p| s(p, "unit_id")).filter(|u| !u.is_empty()).collect())
-        .unwrap_or_default();
-    let _ = tx.send(ImportEvent::Opened(
-        gen,
-        format!("已打开「{name}」：{slide_count} 页，正在成块…"),
-        wrapper_ids,
-    ));
-    // Wake the frame loop so the beat is collected (and the
-    // freshly landed cards painted) now, not whenever the next
-    // input event happens to schedule a frame.
-    if let Some(ctx) = wake {
-        ctx.request_repaint();
-    }
-    if let (Some(local_arc), Some(pages)) = (
-        local.clone(),
-        opened.get("pages").and_then(|p| p.as_array()),
-    ) {
-        let page_ids: Vec<String> = pages
-            .iter()
-            .map(|p| s(p, "page_id"))
-            .filter(|id| !id.is_empty())
-            .collect();
-        std::thread::spawn(move || {
-            for pid in &page_ids {
-                // The thumbnail perceptual hash (fingerprint
-                // dedup, suspected duplicates): these pages
-                // are being rendered for their thumbnails
-                // anyway, so hash the page's own render and
-                // report it — the store keeps the first hash
-                // it sees, and the hash later lets text-less
-                // pages pair.
-                match local_arc.page_package_bytes(pid) {
-                    Some(bytes) => {
-                        // One open serves both warm-up
-                        // products (render-fix 2026-12-03):
-                        // the thumbnail publish and the hash
-                        // used to each parse the page's
-                        // package — a full PPTX import apiece.
-                        let cache_dir = local_arc.thumb_cache_dir(pid);
-                        if let Some(ph) =
-                            local_render::thumb_and_phash(&bytes, &cache_dir)
-                        {
-                            let body = json!({ "page_id": pid, "phash": ph });
-                            let _ = local_arc.dispatch(
-                                "POST",
-                                "/v1/pages/thumb-phash",
-                                Some(&body),
-                            );
-                        }
-                    }
-                    None => {
-                        // The page has no entity package (yet),
-                        // so there is nothing to hash — give
-                        // page_thumb its chance to warm the
-                        // thumbnail from whatever backing exists.
-                        let _ = local_render::page_thumb(&local_arc, pid);
-                    }
-                }
-            }
-        });
-    }
-    let mut group_body = json!({
-        "opened": opened,
-        "folder_id": folder_id,
-        "group_id": group_id,
-        "index_folder_id": index_folder_id,
-        "per_page": per_page,
-    });
-    if let Some(b) = blocks {
-        group_body["blocks"] = b;
-    }
-    if let Some(l) = &lang {
-        group_body["lang"] = json!(l);
-    }
-    work_call_thread(
-        local,
-        server,
-        token,
-        "POST",
-        "/v1/import/group",
-        Some(group_body),
-    )
 }
 
 /// How many consecutive failures of the SAME page's split step
@@ -785,6 +617,50 @@ fn module_import_lazy_call(
         }
     }
     Ok(message)
+}
+
+/// The canonical import funnel's in-memory entry (line
+/// I-1b): the deck arrives as bytes — a LAN share payload,
+/// fetched over the wire at save time — so there is no file
+/// for the path-based flow (`start_module_import`) to read,
+/// and no prompt ever pauses it: a LAN save has always
+/// landed fully automatically, and it still does. The open
+/// runs exactly like every other entry's; the whole-deck
+/// duplicate verdict is advisory on this road (the one-shot
+/// commit never re-checks it, and the lazy open acknowledges
+/// it), and the deck commits on its opened default plan —
+/// the canonical form of the automatic section grouping the
+/// staged LAN save used to run. Large decks take the same
+/// lazy road as any other entry. Returns the commit's
+/// completion message.
+pub(super) fn module_import_bytes_thread(
+    local: &Option<std::sync::Arc<local_store::LocalStore>>,
+    server: &str,
+    token: Option<&str>,
+    target: &ModulePlanTarget,
+    name: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    let body = json!({ "filename": name, "data_base64": b64e(bytes) });
+    let value = work_call_thread(
+        local,
+        server,
+        token,
+        "POST",
+        "/v1/module-imports/open",
+        Some(body),
+    )?;
+    let page_count = value
+        .get("opened")
+        .and_then(|o| o.get("pages"))
+        .and_then(Value::as_array)
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if module_import_uses_lazy(page_count) {
+        module_import_lazy_call(local, server, token, target, name, bytes, &value, None)
+    } else {
+        module_import_commit_call(local, server, token, target, name, bytes, &value, None)
+    }
 }
 
 impl App {
@@ -1199,7 +1075,7 @@ impl App {
 
     /// 导入 PPT (content page action, also its toolbar slot): import
     /// a whole deck into the current folder/group. The import call
-    /// itself runs on a worker thread (see act_import_split); the
+    /// itself runs on a worker thread; the
     /// completion event lands in the drain in `ui`, which shows
     /// the message and refreshes.
     ///
@@ -2318,5 +2194,372 @@ mod import_plan_tests {
     fn per_page_plan_rejects_a_malformed_open() {
         assert!(module_import_per_page_plan(&json!({})).is_none());
         assert!(module_import_per_page_plan(&json!({ "opened": {} })).is_none());
+    }
+}
+
+#[cfg(test)]
+mod lan_save_import_tests {
+    use super::*;
+
+    // The LAN share save's full chain (line I-1b): a deck
+    // that arrived over the wire — held in 待保存 and saved
+    // from there — lands through the canonical import
+    // funnel's bytes entry, the exact function
+    // drain_lan_events' worker thread calls. The DB final
+    // state must be canonical rows only (the staged chain
+    // wrote units / versions / renditions / indexes_tbl /
+    // pages rows; none may appear), and saving the same
+    // deck a second time must reuse the page entities by
+    // fingerprint while still creating fresh modules (the
+    // import container rule).
+
+    fn root() -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "qimu-lan-save-import-{}-{stamp}",
+            std::process::id()
+        ))
+    }
+
+    fn db_count(root: &std::path::Path, sql: &str) -> i64 {
+        let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            let name = name.as_bytes();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x21u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    const RELS_NS: &str =
+        "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_T: &str =
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+        let mut s = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{RELS_NS}\">"
+        );
+        for (id, ty, target) in rels {
+            s.push_str(&format!(
+                "<Relationship Id=\"{id}\" Type=\"{REL_T}/{ty}\" Target=\"{target}\"/>"
+            ));
+        }
+        s.push_str("</Relationships>");
+        s
+    }
+
+    /// The stored-zip deck scaffold the core import tests
+    /// proved against the canonical open (tests/
+    /// import_auto_index.rs): one slide per text, with real
+    /// sections written as a p14:sectionLst over the same
+    /// slide ids the presentation lists.
+    fn deck_bytes(slides: &[&str], sections: &[(&str, Vec<usize>)]) -> Vec<u8> {
+        let n = slides.len();
+        let mut ct = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>",
+        );
+        for i in 1..=n {
+            ct.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+            ));
+        }
+        ct.push_str(
+            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>\
+             <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\
+             <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\
+             </Types>",
+        );
+        let mut sld_ids = String::new();
+        let mut pres_rels: Vec<(String, String, String)> = vec![(
+            "rId1".into(),
+            "slideMaster".into(),
+            "slideMasters/slideMaster1.xml".into(),
+        )];
+        for i in 1..=n {
+            sld_ids.push_str(&format!(
+                "<p:sldId id=\"{}\" r:id=\"rId{}\"/>",
+                255 + i,
+                i + 1
+            ));
+            pres_rels.push((
+                format!("rId{}", i + 1),
+                "slide".into(),
+                format!("slides/slide{i}.xml"),
+            ));
+        }
+        let mut secs = String::new();
+        for (k, (name, pages)) in sections.iter().enumerate() {
+            let mut ids = String::new();
+            for &p in pages {
+                ids.push_str(&format!("<p14:sldId id=\"{}\"/>", 256 + p));
+            }
+            secs.push_str(&format!(
+                "<p14:section name=\"{name}\" id=\"{{00000000-0000-0000-0000-{:012}}}\"><p14:sldIdLst>{ids}</p14:sldIdLst></p14:section>",
+                k + 1
+            ));
+        }
+        let ext = format!(
+            "<p:extLst><p:ext uri=\"{{E76CE94A-603C-4142-B9EB-6D13700156E4}}\"><p14:sectionLst>{secs}</p14:sectionLst></p:ext></p:extLst>"
+        );
+        let pres = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \
+             xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\">\
+             <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\
+             <p:sldIdLst>{sld_ids}</p:sldIdLst>\
+             <p:sldSz cx=\"9144000\" cy=\"5143500\"/>{ext}</p:presentation>"
+        );
+        let pres_rels_refs: Vec<(&str, &str, &str)> = pres_rels
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.into_bytes()),
+            (
+                "_rels/.rels".into(),
+                rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")])
+                    .into_bytes(),
+            ),
+            ("ppt/presentation.xml".into(), pres.into_bytes()),
+            (
+                "ppt/_rels/presentation.xml.rels".into(),
+                rels_xml(&pres_rels_refs).into_bytes(),
+            ),
+        ];
+        for (i, text) in slides.iter().enumerate() {
+            let idx = i + 1;
+            let slide = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+                 xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
+                 <p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>\
+                 </p:spTree></p:cSld></p:sld>"
+            );
+            parts.push((format!("ppt/slides/slide{idx}.xml"), slide.into_bytes()));
+            parts.push((
+                format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+                rels_xml(&[("rId1", "slideLayout", "../slideLayouts/slideLayout1.xml")])
+                    .into_bytes(),
+            ));
+        }
+        parts.push((
+            "ppt/slideLayouts/slideLayout1.xml".into(),
+            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")])
+                .into_bytes(),
+        ));
+        parts.push((
+            "ppt/slideMasters/slideMaster1.xml".into(),
+            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/theme/theme1.xml".into(),
+            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        build_zip(&parts)
+    }
+
+    #[test]
+    fn lan_save_lands_canonically_and_reuses_pages_by_fingerprint() {
+        let root = root();
+        let local = std::sync::Arc::new(
+            crate::local_store::LocalStore::open(&root).unwrap(),
+        );
+        let local_opt = Some(local.clone());
+        // The target drain_lan_events builds for a save:
+        // the standing import group, no folder context.
+        let target = ModulePlanTarget::NewModules {
+            group_id: local.default_group_id.clone(),
+            folder_id: String::new(),
+            index_folder_id: String::new(),
+        };
+        let legacy_tables = ["units", "versions", "renditions", "indexes_tbl", "pages"];
+        let legacy_before: Vec<i64> = legacy_tables
+            .iter()
+            .map(|t| db_count(&root, &format!("SELECT COUNT(*) FROM {t}")))
+            .collect();
+
+        let bytes = deck_bytes(
+            &["封面甲", "内容乙", "数据丙"],
+            &[("第一章", vec![0, 1]), ("第二章", vec![2])],
+        );
+        let message = module_import_bytes_thread(
+            &local_opt,
+            "",
+            None,
+            &target,
+            "局域网分享.pptx",
+            &bytes,
+        )
+        .expect("the LAN save lands through the canonical funnel");
+        assert!(
+            message.contains("已自动创建索引"),
+            "the save reports its auto-index: {message}"
+        );
+
+        // Canonical final state: one module per section,
+        // one draft apiece, three shared page entities
+        // under three references, one auto-index.
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 2);
+        assert_eq!(
+            db_count(
+                &root,
+                "SELECT COUNT(*) FROM module_versions WHERE kind='draft'"
+            ),
+            2
+        );
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_pages"), 3);
+        assert_eq!(
+            db_count(&root, "SELECT COUNT(*) FROM module_page_references"),
+            3
+        );
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_indexes"), 1);
+        // The staged chain's tables gained nothing at all.
+        for (t, before) in legacy_tables.iter().zip(&legacy_before) {
+            assert_eq!(
+                db_count(&root, &format!("SELECT COUNT(*) FROM {t}")),
+                *before,
+                "the LAN save must not write legacy {t} rows"
+            );
+        }
+        // The auto-index's head carries both modules.
+        let index_id: String = {
+            let conn = rusqlite::Connection::open(root.join("qimu.db")).unwrap();
+            conn.query_row("SELECT id FROM module_indexes LIMIT 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let head = local
+            .dispatch(
+                "GET",
+                &format!("/v1/module-indexes/{index_id}/branches/main"),
+                None,
+            )
+            .expect("the branch read is claimed locally")
+            .expect("the branch read succeeds");
+        assert_eq!(head["stored_entries"].as_array().unwrap().len(), 2);
+
+        // Saving the same deck again (a second share of it,
+        // or a retry after a lost first save): fresh modules
+        // and a fresh auto-index — the container rule — but
+        // the page entities are reused by fingerprint, never
+        // stored twice. The open's whole-deck duplicate
+        // verdict is advisory on this road and does not
+        // block the save.
+        let message2 = module_import_bytes_thread(
+            &local_opt,
+            "",
+            None,
+            &target,
+            "局域网分享.pptx",
+            &bytes,
+        )
+        .expect("a repeat LAN save still lands");
+        assert!(message2.contains("已自动创建索引"));
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM modules"), 4);
+        assert_eq!(
+            db_count(&root, "SELECT COUNT(*) FROM module_pages"),
+            3,
+            "fingerprint reuse: no new page entities for the same deck"
+        );
+        assert_eq!(
+            db_count(&root, "SELECT COUNT(*) FROM module_page_references"),
+            6
+        );
+        assert_eq!(db_count(&root, "SELECT COUNT(*) FROM module_indexes"), 2);
+        for (t, before) in legacy_tables.iter().zip(&legacy_before) {
+            assert_eq!(
+                db_count(&root, &format!("SELECT COUNT(*) FROM {t}")),
+                *before,
+                "the repeat LAN save must not write legacy {t} rows"
+            );
+        }
+
+        drop(local_opt);
+        drop(local);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

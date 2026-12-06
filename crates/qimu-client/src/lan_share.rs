@@ -643,8 +643,10 @@ fn lan_save_worker(
 impl App {
     /// Collect LAN save results (per-frame, next to the
     /// other worker drains). A fetched payload lands
-    /// through the standard import pipeline — the same
-    /// propose + staged import a picked file takes.
+    /// through the canonical import funnel — the same
+    /// open/commit road every picked file takes since
+    /// line P5-8, driven from its in-memory bytes entry
+    /// (line I-1b).
     pub(super) fn drain_lan_events(&mut self) {
         while let Ok(event) = self.lan_rx.try_recv() {
             match event {
@@ -660,6 +662,17 @@ impl App {
                         continue;
                     }
                     let name = format!("{}.pptx", lan_file_stem(&title));
+                    // The landing target is the standing
+                    // import group with no folder context —
+                    // the same new-modules target the scoped
+                    // pipeline builds for a deck with no
+                    // folder of its own (line I-1b).
+                    self.default_import_group();
+                    let target = ModulePlanTarget::NewModules {
+                        group_id: self.content.import_group.clone(),
+                        folder_id: String::new(),
+                        index_folder_id: String::new(),
+                    };
                     let (local, server, token, tx) = (
                         self.local.clone(),
                         self.server.clone(),
@@ -672,46 +685,16 @@ impl App {
                     self.msg = format!("正在保存「{title}」…");
                     let wake = self.egui_ctx.clone();
                     std::thread::spawn(move || {
-                        let data = b64e(&bytes);
-                        let done = (|| -> Result<String, String> {
-                            let p = work_call_thread(
-                                &local,
-                                &server,
-                                token.as_deref(),
-                                "POST",
-                                "/v1/import/propose",
-                                Some(json!({ "data_base64": &data })),
-                            )
-                            .map_err(|e| format!("提块失败：{e}"))?;
-                            let blocks = p.get("blocks").cloned().unwrap_or(json!([]));
-                            let names: Vec<String> = blocks
-                                .as_array()
-                                .map(|arr| arr.iter().map(|b| s(b, "name")).collect())
-                                .unwrap_or_default();
-                            staged_import_thread(
-                                &local,
-                                &server,
-                                token.as_deref(),
-                                &tx,
-                                gen,
-                                &name,
-                                &bytes,
-                                &None,
-                                "",
-                                Some(blocks),
-                                None,
-                                &None,
-                                false,
-                                wake.as_ref(),
-                            )
-                            .map_err(|e| format!("导入失败：{e}"))?;
-                            Ok(format!(
-                                "已保存局域网分享「{}」：{} 块（{}）",
-                                title,
-                                names.len(),
-                                names.join("、")
-                            ))
-                        })();
+                        let done = module_import_bytes_thread(
+                            &local,
+                            &server,
+                            token.as_deref(),
+                            &target,
+                            &name,
+                            &bytes,
+                        )
+                        .map(|detail| format!("已保存局域网分享「{title}」：{detail}"))
+                        .map_err(|e| format!("导入失败：{e}"));
                         let _ = tx.send(ImportEvent::Done(gen, done));
                         if let Some(ctx) = &wake {
                             ctx.request_repaint();

@@ -1056,8 +1056,6 @@ async fn main() {
                 },
             ),
         )
-        .route("/v1/import", post(import_deck))
-        .route("/v1/import/propose", post(import_propose))
         .route("/v1/units/:id/publish", post(publish))
         .route("/v1/units/:id/merge-page", post(merge_unit_page))
         .route("/v1/pages/merge-preview", post(page_merge_preview))

@@ -30,8 +30,6 @@ fn heavy_arm(method: &str, path: &str) -> bool {
     matches!(
         (method, p),
         ("POST", "/v1/import/open")
-            | ("POST", "/v1/import/group")
-            | ("POST", "/v1/import")
             | ("POST", "/v1/attachments")
             | ("GET", "/v1/trash")
     ) || (method == "POST"
@@ -262,17 +260,16 @@ impl LocalStore {
         let r = (|| -> Result<Value, String> {
             match (method, seg.as_slice()) {
                 // ---- import ----
-                ("POST", ["v1", "import", "propose"]) => {
-                    let bytes = b64_field(&body, "data_base64")?;
-                    let pkg = qimu_core::pptx::Package::load(&bytes)?;
-                    let report = qimu_core::propose::propose_blocks(&pkg)?;
-                    Ok(serde_json::to_value(&report).unwrap_or_default())
-                }
                 // Staged import, stage 1 (line ⑤): open the deck —
                 // pages land as one-page units and the wall can
-                // refresh before grouping runs. Local face only:
-                // the server's /v1/import stays the one-shot
-                // composition of the same two core stages.
+                // refresh before grouping runs. This arm's one
+                // remaining caller is the legacy index face's
+                // whole-deck seam backend
+                // (import_deck_pinned_entries), which resolves
+                // the opened wrappers itself and never runs a
+                // grouping stage — the propose / group / one-shot
+                // arms were retired with their last caller, the
+                // LAN share save (line I-1b).
                 ("POST", ["v1", "import", "open"]) => {
                     let bytes = b64_field(&body, "data_base64")?;
                     let blocks = import_block_specs(&body);
@@ -288,57 +285,6 @@ impl LocalStore {
                         bool_field(&body, "per_page"),
                     )?;
                     Ok(serde_json::to_value(&opened).unwrap_or_default())
-                }
-                // Staged import, stage 2: fold the opened deck's
-                // wrappers into section / supplied blocks. The
-                // opened state travels in the request body (it is
-                // plain data; the store keeps no session state).
-                ("POST", ["v1", "import", "group"]) => {
-                    let opened: qimu_core::import::ImportOpened =
-                        serde_json::from_value(body.get("opened").cloned().unwrap_or_default())
-                            .map_err(|e| format!("打开状态无效：{e}"))?;
-                    let blocks = import_block_specs(&body);
-                    let store = self.lock_timed("POST /v1/import/group");
-                    let outcome = store.import_group(
-                        &opened,
-                        opt_str_field(&body, "folder_id"),
-                        &str_field(&body, "group_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                        blocks,
-                        opt_str_field(&body, "lang"),
-                        opt_str_field(&body, "index_folder_id"),
-                        bool_field(&body, "per_page"),
-                    )?;
-                    Ok(json!({
-                        "ok": true,
-                        "slide_count": outcome.slide_count,
-                        "fingerprints_match": outcome.fingerprints_match,
-                        "units": outcome.units,
-                        "lang_marks": outcome.lang_marks,
-                    }))
-                }
-                ("POST", ["v1", "import"]) => {
-                    let bytes = b64_field(&body, "data_base64")?;
-                    let blocks = import_block_specs(&body);
-                    let store = self.lock_timed("POST /v1/import");
-                    let outcome = store.import_blocks(
-                        &str_field(&body, "filename").unwrap_or_default(),
-                        &bytes,
-                        opt_str_field(&body, "folder_id"),
-                        &str_field(&body, "group_id").unwrap_or_default(),
-                        &self.owner.display_name,
-                        blocks,
-                        opt_str_field(&body, "lang"),
-                        opt_str_field(&body, "index_folder_id"),
-                        bool_field(&body, "per_page"),
-                    )?;
-                    Ok(json!({
-                        "ok": true,
-                        "slide_count": outcome.slide_count,
-                        "fingerprints_match": outcome.fingerprints_match,
-                        "units": outcome.units,
-                        "lang_marks": outcome.lang_marks,
-                    }))
                 }
                 // ---- units ----
                 ("POST", ["v1", "units"]) => {
