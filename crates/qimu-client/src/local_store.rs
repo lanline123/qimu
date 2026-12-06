@@ -767,6 +767,231 @@ impl LocalStore {
             .ok_or_else(|| "副本已保存，但在本地演示列表中未找到".to_string())
     }
 
+    /// Land a clipboard fragment's pages in THIS library as
+    /// canonical content (line SR1-d): shared page entities
+    /// (fingerprint-reused where the library already holds a
+    /// page) plus their references in a fresh module draft's
+    /// single language group — the canonical counterpart of
+    /// the legacy paste's per-page block publish. The landing
+    /// itself is core's (`Store::land_paste_fragment`, one
+    /// transaction); this wrapper names the library's default
+    /// group as the host module's group.
+    pub fn land_paste_fragment(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        language: Option<&str>,
+    ) -> Result<qimu_core::import::PasteFragmentLanding, String> {
+        let mut store = self.store.lock().unwrap();
+        store.land_paste_fragment(&self.default_group_id, name, bytes, language)
+    }
+
+    /// The one-entry canonical index a paste product stands
+    /// on (line SR1-d): a follow-latest entry anchored on the
+    /// paste draft — the import auto-index's entry shape, so
+    /// the draft presents through the pin board now and the
+    /// entry follows the module's first formal version when
+    /// one is promoted, exactly like an imported deck's index.
+    fn paste_index_id(
+        &self,
+        module_id: &str,
+        version_id: &str,
+        language: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        let mut store = self.store.lock().unwrap();
+        let index = store.create_module_index_in_group(name, &self.default_group_id, "")?;
+        let entry = qimu_core::module_model::ModuleIndexEntry {
+            version_id: version_id.to_string(),
+            language: language.to_string(),
+            policy_json: "{\"mode\":\"latest\"}".to_string(),
+            entry_json: serde_json::json!({
+                "origin": "paste",
+                "module_id": module_id,
+                "version_id": version_id,
+            })
+            .to_string(),
+        };
+        store.commit_module_index_entries(
+            &index.id,
+            "main",
+            &self.owner.display_name,
+            "粘贴新建",
+            &[entry],
+        )?;
+        Ok(index.id)
+    }
+
+    /// A wall paste becomes a new local deck (line SR1-d;
+    /// paste phase 2 item 2, user ruling 2026-12-01): the
+    /// landed fragment's index, presented as a canonical local
+    /// showroom item through the same composition the org copy
+    /// materializes through (`save_canonical_showroom_copy`) —
+    /// the local deck channel's canonical form. No legacy
+    /// index, unit or pin is written. Returns the created row
+    /// in exactly the shape `list_local_showroom` feeds the
+    /// wall.
+    pub fn save_pasted_local_deck(
+        &self,
+        name: &str,
+        landing: &qimu_core::import::PasteFragmentLanding,
+    ) -> Result<Value, String> {
+        let index_id = self.paste_index_id(
+            &landing.module_id,
+            &landing.version_id,
+            &landing.language,
+            name,
+        )?;
+        self.save_canonical_showroom_copy(name, "", &index_id)
+    }
+
+    /// The whole-sequence duplicate guard for a wall paste
+    /// (line SR1-d): the name of a canonical index in THIS
+    /// library whose resolved page sequence is exactly the
+    /// fragment's, or None. The deck side of the comparison
+    /// is computed in the paste's own terms — every page in
+    /// the fragment's single landing language, one block —
+    /// through the same pure query the import's duplicate
+    /// prompt uses (design V2 §3). Best-effort by data
+    /// availability, like the legacy guard it stands beside:
+    /// an unreadable fragment has no opinion.
+    pub fn paste_duplicate_index_name(
+        &self,
+        bytes: &[u8],
+        language: Option<&str>,
+    ) -> Option<String> {
+        let package = Package::load(bytes).ok()?;
+        let slides = qimu_core::pptx::slides(&package).ok()?;
+        if slides.is_empty() {
+            return None;
+        }
+        let language = language
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("zh")
+            .to_string();
+        let deck_pages: Vec<qimu_core::module_model::DeckSequencePage> = slides
+            .iter()
+            .map(|slide| qimu_core::module_model::DeckSequencePage {
+                fingerprint: slide.fingerprint.clone(),
+                language: language.clone(),
+                block: 0,
+            })
+            .collect();
+        let store = self.store.lock().unwrap();
+        store
+            .find_duplicate_index_for_deck(&deck_pages)
+            .ok()?
+            .matched
+            .map(|matched| matched.index_name)
+    }
+
+    /// The presented page fingerprints of a canon-anchored
+    /// item, in presentation order (line SR1-d): the deck
+    /// duplicate guard's view of a canonical deck's working
+    /// order, read through the same chain the wall presents.
+    /// None when this library does not hold the item's index
+    /// at all (an organization deck whose content lives only
+    /// on its server) — the guard then has no opinion and the
+    /// paste proceeds, the legacy guard's best-effort rule.
+    pub fn canon_deck_page_fingerprints(&self, item: &Value) -> Option<Vec<String>> {
+        let index_id = item
+            .get("canon_index_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())?;
+        let commit_id = item
+            .get("canon_commit_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        let store = self.store.lock().unwrap();
+        let entries = store
+            .read_showroom_canon_entries(index_id, commit_id, None)
+            .ok()?;
+        if entries.is_empty() {
+            return None;
+        }
+        let mut fingerprints = Vec::new();
+        for entry in &entries {
+            let pages = store
+                .list_module_pages(&entry.version_id, &entry.language)
+                .ok()?;
+            fingerprints.extend(pages.iter().map(|page| page.fingerprint.clone()));
+        }
+        Some(fingerprints)
+    }
+
+    /// The canonical save-as of a deck working order (line
+    /// SR1-d): materialize an arbitrary page sequence — the
+    /// deck wall's working order, addressed as (canonical
+    /// version, slot) pairs — as a NEW canonical local deck.
+    /// Each address resolves to its page entity in this
+    /// library (the version's presented language group: the
+    /// caller's hint from the item's canonical entries first,
+    /// a version with exactly one language group behind it);
+    /// the sequence then becomes references to those SAME
+    /// shared entities in a fresh module draft, stood up as a
+    /// local deck through the paste index + canonical copy
+    /// composition. A deck whose content this library does
+    /// not hold fails in the read phase with the reason — the
+    /// copy is a local-library object by design, the legacy
+    /// composition's rule carried over verbatim.
+    pub fn save_canonical_reordered_copy(
+        &self,
+        title: &str,
+        intro: &str,
+        pages: &[(String, usize)],
+        lang_hints: &[(String, String)],
+        group_language: &str,
+    ) -> Result<Value, String> {
+        if pages.is_empty() {
+            return Err("没有可另存的页面".into());
+        }
+        // Resolve + read (reads only): any failure here
+        // leaves the store untouched.
+        let mut entity_ids: Vec<String> = Vec::new();
+        {
+            let store = self.store.lock().unwrap();
+            for (version_id, slot) in pages {
+                let language = lang_hints
+                    .iter()
+                    .find(|(v, _)| v == version_id)
+                    .map(|(_, l)| l.clone())
+                    .or_else(|| {
+                        let languages = store.list_module_languages(version_id).ok()?;
+                        if languages.len() == 1 {
+                            Some(languages[0].language.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| "页序与内容不一致，请重新打开演示后再试".to_string())?;
+                let group = store.list_module_pages(version_id, &language)?;
+                let page = group
+                    .get(*slot)
+                    .ok_or_else(|| "页序与内容不一致，请重新打开演示后再试".to_string())?;
+                entity_ids.push(page.id.clone());
+            }
+        }
+        let (module_id, version_id) = {
+            let mut store = self.store.lock().unwrap();
+            let module = store.create_module_in_group(title, "", &self.default_group_id, "")?;
+            let version = store.create_module_version(
+                &module.id,
+                qimu_core::module_model::VersionKind::Draft,
+                None,
+            )?;
+            for page_id in &entity_ids {
+                // `reference_module_page` stamps the
+                // reference `manual` itself: the placement
+                // was decided by the user's arrangement.
+                store.reference_module_page(&version.id, group_language, page_id)?;
+            }
+            (module.id.clone(), version.id.clone())
+        };
+        let index_id = self.paste_index_id(&module_id, &version_id, group_language, title)?;
+        self.save_canonical_showroom_copy(title, intro, &index_id)
+    }
+
     /// 提交到演示 (user ruling 2026-11-27): the LOCAL submit —
     /// pin an index's current resolution into THIS library's
     /// own showroom list （本地演示）. Purely local: no network,
@@ -3428,6 +3653,341 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------
+    // Line SR1-d: the showroom paste's canonical landing, at
+    // the LocalStore composition the wall calls.
+    // -----------------------------------------------------------------
+
+    /// A multi-slide fragment in the core scaffold's shape
+    /// (text-only slides, no notes parts).
+    fn paste_deck(texts: &[&str]) -> Vec<u8> {
+        let slides: Vec<(&str, Option<Vec<&str>>)> = texts.iter().map(|t| (*t, None)).collect();
+        deck_bytes_with_notes(&slides)
+    }
+
+    /// Line SR1-d: a wall paste becomes a canonical local
+    /// deck — the fragment lands as shared entities +
+    /// references, stands up over a canonical index with a
+    /// canon anchor and zero legacy pins, and the duplicate
+    /// guard sees the pasted sequence afterwards.
+    #[test]
+    fn pasted_fragment_becomes_a_canonical_local_deck() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let bytes = paste_deck(&["粘贴甲页", "粘贴乙页"]);
+        let fragment_fps: Vec<String> = {
+            let package = Package::load(&bytes).unwrap();
+            qimu_core::pptx::slides(&package)
+                .unwrap()
+                .iter()
+                .map(|slide| slide.fingerprint.clone())
+                .collect()
+        };
+        let landing = local
+            .land_paste_fragment("剪贴板演示", &bytes, Some("zh"))
+            .unwrap();
+        assert_eq!(landing.pages.len(), 2);
+        let row = local
+            .save_pasted_local_deck("剪贴板演示", &landing)
+            .unwrap();
+        assert!(
+            !row["canon_index_id"].as_str().unwrap_or("").is_empty(),
+            "the pasted deck anchors on a canonical index: {row}"
+        );
+        let listed = local.list_local_showroom(None);
+        let listed_row = listed
+            .iter()
+            .find(|v| v["id"] == row["id"])
+            .expect("the pasted deck is listed");
+        assert_eq!(listed_row["canon_entries"].as_array().unwrap().len(), 1);
+        // The presented page sequence is the fragment's, by
+        // fingerprint, in order.
+        let presented = local.canon_deck_page_fingerprints(&row).unwrap();
+        assert_eq!(presented, fragment_fps);
+        // No legacy pins anywhere; the canonical duplicate
+        // guard names the pasted index for the same fragment.
+        {
+            let store = local.store.lock().unwrap();
+            for rec in store.list_showroom(None).unwrap() {
+                assert!(store.showroom_pins(&rec.id).unwrap().is_empty());
+            }
+        }
+        assert_eq!(
+            local
+                .paste_duplicate_index_name(&bytes, Some("zh"))
+                .as_deref(),
+            Some("剪贴板演示")
+        );
+    }
+
+    /// Line SR1-d: the canonical save-as materializes a
+    /// working order as references to the SAME shared
+    /// entities — a reordered subset presents in the new
+    /// order and no new page entity is created.
+    #[test]
+    fn canonical_reordered_copy_materializes_the_working_order() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let bytes = paste_deck(&["序甲", "序乙", "序丙"]);
+        let landing = local
+            .land_paste_fragment("剪贴板演示", &bytes, Some("zh"))
+            .unwrap();
+        let row = local
+            .save_pasted_local_deck("剪贴板演示", &landing)
+            .unwrap();
+        let original = local.canon_deck_page_fingerprints(&row).unwrap();
+        assert_eq!(original.len(), 3);
+        let version = landing.version_id.clone();
+        let copy = local
+            .save_canonical_reordered_copy(
+                "剪贴板演示（调序副本）",
+                "",
+                &[(version.clone(), 2), (version.clone(), 0)],
+                &[(version.clone(), "zh".to_string())],
+                "zh",
+            )
+            .unwrap();
+        let copied = local.canon_deck_page_fingerprints(&copy).unwrap();
+        assert_eq!(copied, vec![original[2].clone(), original[0].clone()]);
+        // References only: the copy's pages ARE the original
+        // shared entities, in the working order's sequence.
+        let store = local.store.lock().unwrap();
+        let copy_entries = store
+            .read_showroom_canon_entries(
+                copy["canon_index_id"].as_str().unwrap(),
+                copy["canon_commit_id"].as_str(),
+                None,
+            )
+            .unwrap();
+        let copy_pages = store
+            .list_module_pages(&copy_entries[0].version_id, "zh")
+            .unwrap();
+        let copy_ids: Vec<&str> = copy_pages.iter().map(|page| page.id.as_str()).collect();
+        assert_eq!(
+            copy_ids,
+            vec![
+                landing.pages[2].page_id.as_str(),
+                landing.pages[0].page_id.as_str()
+            ]
+        );
+    }
+
+    fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            let name = name.as_bytes();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x21u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_T: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+        let mut s = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{RELS_NS}\">"
+        );
+        for (id, ty, target) in rels {
+            s.push_str(&format!(
+                "<Relationship Id=\"{id}\" Type=\"{REL_T}/{ty}\" Target=\"{target}\"/>"
+            ));
+        }
+        s.push_str("</Relationships>");
+        s
+    }
+
+    /// One slide per entry: the slide's text plus, when present, its
+    /// speaker-notes paragraphs (each becomes one notes paragraph).
+    fn deck_bytes_with_notes(slides: &[(&str, Option<Vec<&str>>)]) -> Vec<u8> {
+        let n = slides.len();
+        let mut ct = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>",
+        );
+        for i in 1..=n {
+            ct.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+            ));
+            if slides[i - 1].1.is_some() {
+                ct.push_str(&format!(
+                    "<Override PartName=\"/ppt/notesSlides/notesSlide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>"
+                ));
+            }
+        }
+        ct.push_str(
+            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>\
+             <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\
+             <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\
+             </Types>",
+        );
+        let mut sld_ids = String::new();
+        let mut pres_rels: Vec<(String, String, String)> = vec![(
+            "rId1".into(),
+            "slideMaster".into(),
+            "slideMasters/slideMaster1.xml".into(),
+        )];
+        for i in 1..=n {
+            sld_ids.push_str(&format!(
+                "<p:sldId id=\"{}\" r:id=\"rId{}\"/>",
+                255 + i,
+                i + 1
+            ));
+            pres_rels.push((
+                format!("rId{}", i + 1),
+                "slide".into(),
+                format!("slides/slide{i}.xml"),
+            ));
+        }
+        let pres = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+             <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\
+             <p:sldIdLst>{sld_ids}</p:sldIdLst>\
+             <p:sldSz cx=\"9144000\" cy=\"5143500\"/></p:presentation>"
+        );
+        let pres_rels_refs: Vec<(&str, &str, &str)> = pres_rels
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.into_bytes()),
+            (
+                "_rels/.rels".into(),
+                rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")]).into_bytes(),
+            ),
+            ("ppt/presentation.xml".into(), pres.into_bytes()),
+            (
+                "ppt/_rels/presentation.xml.rels".into(),
+                rels_xml(&pres_rels_refs).into_bytes(),
+            ),
+        ];
+        for (i, (text, notes)) in slides.iter().enumerate() {
+            let idx = i + 1;
+            let slide = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+                 xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
+                 <p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>\
+                 </p:spTree></p:cSld></p:sld>"
+            );
+            parts.push((format!("ppt/slides/slide{idx}.xml"), slide.into_bytes()));
+            let mut slide_rels_owned: Vec<(String, String, String)> = vec![(
+                "rId1".to_string(),
+                "slideLayout".to_string(),
+                "../slideLayouts/slideLayout1.xml".to_string(),
+            )];
+            if notes.is_some() {
+                slide_rels_owned.push((
+                    "rId2".to_string(),
+                    "notesSlide".to_string(),
+                    format!("../notesSlides/notesSlide{idx}.xml"),
+                ));
+            }
+            let slide_rels_refs: Vec<(&str, &str, &str)> = slide_rels_owned
+                .iter()
+                .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+                .collect();
+            parts.push((
+                format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+                rels_xml(&slide_rels_refs).into_bytes(),
+            ));
+            if let Some(paras) = notes {
+                let mut body = String::new();
+                for para in paras {
+                    body.push_str(&format!("<a:p><a:r><a:t>{para}</a:t></a:r></a:p>"));
+                }
+                let notes_xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                     <p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+                     xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
+                     <p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder\"/><p:cNvSpPr/>\
+                     <p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/>\
+                     <p:txBody><a:bodyPr/><a:lstStyle/>{body}</p:txBody></p:sp>\
+                     </p:spTree></p:cSld></p:notes>"
+                );
+                parts.push((
+                    format!("ppt/notesSlides/notesSlide{idx}.xml"),
+                    notes_xml.into_bytes(),
+                ));
+            }
+        }
+        parts.push((
+            "ppt/slideLayouts/slideLayout1.xml".into(),
+            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/slideMasters/slideMaster1.xml".into(),
+            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/theme/theme1.xml".into(),
+            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        build_zip(&parts)
+    }
     #[test]
     fn assemble_product_material_deck_builds_a_canonical_materials_deck() {
         use qimu_core::module_model::{ModuleIndexEntry, VersionKind};

@@ -282,6 +282,7 @@ fn land_one_page_tx(
     lang_override: Option<&str>,
     insert: Option<(i64, &[(String, i64)])>,
     lazy_faults: bool,
+    provenance_override: Option<&str>,
 ) -> Result<(String, String, String), String> {
     let plan = &opened.pages[index];
     let (hash, text_fp, loose_fp) = fragment;
@@ -296,8 +297,16 @@ fn land_one_page_tx(
     };
     // The new reference's landing provenance (design V2
     // §5): the caller named the language, or this import
-    // decided the landing itself.
-    let provenance = if language_explicit { "explicit" } else { "auto" };
+    // decided the landing itself. A carrier whose placement
+    // was decided by a user gesture rather than by the
+    // language facts (the showroom paste, line SR1-d) passes
+    // an override — `manual`, amendment note 4's stamp for
+    // gesture placements — and it wins over the derivation.
+    let provenance = provenance_override.unwrap_or(if language_explicit {
+        "explicit"
+    } else {
+        "auto"
+    });
     let known = crate::module_model::find_page_id_by_fingerprint(conn, &plan.fingerprint)
         .map_err(|e| e.to_string())?;
     // Crash point 3 (design V2 §4.4): the process dies
@@ -413,6 +422,7 @@ fn land_pages_tx(
             lang_override,
             None,
             false,
+            None,
         )?;
         if first_language.is_none() {
             first_language = Some(landing);
@@ -895,6 +905,30 @@ pub struct ModuleLazySplitOutcome {
     pub index_failure_id: Option<String>,
 }
 
+/// One page landed by a showroom clipboard paste (line
+/// SR1-d): the shared entity it landed as, the reference that
+/// use of it in the paste version's page group is, and the
+/// reference's position inside that group — the address the
+/// deck working order inserts it by.
+#[derive(Debug, Clone)]
+pub struct PastedPage {
+    pub page_id: String,
+    pub reference_id: String,
+    pub position: i64,
+}
+
+/// The outcome of a showroom clipboard paste landing (line
+/// SR1-d): the fresh module draft every pasted page landed
+/// in, the single language group they form there, and the
+/// pages in group order.
+#[derive(Debug, Clone)]
+pub struct PasteFragmentLanding {
+    pub module_id: String,
+    pub version_id: String,
+    pub language: String,
+    pub pages: Vec<PastedPage>,
+}
+
 impl Store {
     /// Import a PPTX directly into the canonical module model:
     /// open the deck, then commit it as exactly one fresh draft
@@ -1179,10 +1213,152 @@ impl Store {
                 Some(language),
                 None,
                 false,
+                None,
             )?;
             landed += 1;
         }
         Ok(landed)
+    }
+
+    /// Land a clipboard fragment's pages as canonical content
+    /// (line SR1-d): the showroom paste's canonical
+    /// counterpart of the legacy per-page block publish (which
+    /// minted one old unit per page and spoke in old version
+    /// ids). The fragment is split and integrity-verified
+    /// with the import open's own machinery, then every page
+    /// lands through [`land_one_page_tx`] — the import
+    /// commit's per-page step — so a page the library already
+    /// holds is REUSED by fingerprint and only a genuinely
+    /// new page is created, with its canonical content record
+    /// and speaker notes.
+    ///
+    /// The host is a fresh module with a fresh draft, created
+    /// in the same transaction as the landing: module, draft,
+    /// entities and references commit or roll back together,
+    /// so a failed paste leaves no half-built module behind
+    /// (the import commit's whole-order discipline, not the
+    /// legacy paste's per-page compensation).
+    ///
+    /// Every page lands in ONE language group of the draft:
+    /// the language the paste channel names for the fragment
+    /// (its pages' shared source language), or the standing
+    /// default when the channel attributes none — the legacy
+    /// publish's own default for unattributed pages. The
+    /// language is caller-named, so the kernel's
+    /// explicit-landing rule applies and no recheck moves a
+    /// page into another group; the references are
+    /// nevertheless stamped `manual`, because their placement
+    /// was decided by the user's paste gesture (design V2
+    /// §5, amendment note 4), not by the import machinery's
+    /// own language decision.
+    pub fn land_paste_fragment(
+        &mut self,
+        group_id: &str,
+        name: &str,
+        bytes: &[u8],
+        language: Option<&str>,
+    ) -> Result<PasteFragmentLanding, String> {
+        let package = Package::load(bytes)?;
+        let slide_refs = pptx::slides(&package)?;
+        if slide_refs.is_empty() {
+            return Err("粘贴片段没有任何页面".into());
+        }
+        let singles = pptx::split(&package)?;
+        if singles.len() != slide_refs.len() {
+            return Err("拆分页数与幻灯片数不符".into());
+        }
+        let report = pptx::verify_from_singles(&package, &singles)?;
+        if !report.ok {
+            return Err(format!(
+                "粘贴片段完整性校验失败：{}",
+                report.structural_errors.join("; ")
+            ));
+        }
+        let language = language
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("zh")
+            .to_string();
+        let mut plans = Vec::with_capacity(slide_refs.len());
+        let mut fragments = Vec::with_capacity(singles.len());
+        for (index, slide) in slide_refs.iter().enumerate() {
+            let xml = package.get_text(&slide.part)?;
+            plans.push(ModuleImportPagePlan {
+                index,
+                fingerprint: slide.fingerprint.clone(),
+                title: crate::text::slide_title(&xml),
+                description: crate::text::slide_desc(&xml),
+                language: language.clone(),
+                language_explicit: true,
+                notes_text: crate::text::notes_text(&package, &slide.part),
+                known_page_id: None,
+            });
+        }
+        // Fragment bytes are stored before the transaction
+        // (content-addressed and idempotent; a rolled-back
+        // landing leaves only blobs for the file GC, exactly
+        // like an abandoned import open).
+        for single in &singles {
+            let fragment = single.to_bytes()?;
+            let hash = self.file_put(&fragment)?;
+            let text_fp = crate::store::page_text_fp(&fragment);
+            let loose_fp = crate::store::page_loose_fp(&fragment);
+            fragments.push((hash, text_fp, loose_fp));
+        }
+        let opened = ModuleImportOpened {
+            pages: plans,
+            deck_hash: String::new(),
+            known_pages: 0,
+            sections: None,
+            plan: Vec::new(),
+        };
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let module = if group_id.trim().is_empty() {
+            crate::module_model::create_module(&tx, name, "")
+        } else {
+            crate::module_model::create_module_in_group(&tx, name, "", group_id, "")
+        }
+        .map_err(|e| e.to_string())?;
+        let version = crate::module_model::create_version(
+            &tx,
+            &module.id,
+            crate::module_model::VersionKind::Draft,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        for index in 0..opened.pages.len() {
+            land_one_page_tx(
+                &tx,
+                &version.id,
+                &opened,
+                index,
+                &fragments[index],
+                Some(&language),
+                None,
+                false,
+                Some("manual"),
+            )?;
+        }
+        // Read the group back inside the transaction: the
+        // landing's pages in their group order, each with the
+        // reference identity and position the deck working
+        // order addresses it by.
+        let landed = crate::module_model::list_pages(&tx, &version.id, &language)
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(PasteFragmentLanding {
+            module_id: module.id,
+            version_id: version.id,
+            language,
+            pages: landed
+                .into_iter()
+                .map(|page| PastedPage {
+                    page_id: page.id,
+                    reference_id: page.reference_id,
+                    position: page.position,
+                })
+                .collect(),
+        })
     }
 
     /// Commit an opened canonical module import (fingerprint
@@ -1965,6 +2141,7 @@ impl Store {
             block_lang,
             Some((target.slide_index, &rank_peers)),
             true,
+            None,
         )?;
         // Crash point 5: the process dies after the landing
         // is built but before the pending page's mark is

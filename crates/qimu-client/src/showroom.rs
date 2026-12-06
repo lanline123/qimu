@@ -4738,6 +4738,19 @@ impl App {
         } else {
             title
         };
+        // Canon-anchored deck (line SR1-d): the working
+        // order is already in canonical addresses (canonical
+        // version, group slot) — it materializes through the
+        // canonical composition, never through the legacy
+        // version map or the materialization gate below (the
+        // gate's business is legacy byte materialization;
+        // the canonical composition reads this library's own
+        // entities and fails honestly when it does not hold
+        // the deck's content).
+        if showroom_is_canon(&st.item) {
+            self.finish_canonical_reordered_copy(st, &local, &title, &order);
+            return;
+        }
         // Async P3: the materialization drives through the
         // TM pipeline; parked, the working order survives in
         // the frame (untouched) and the landing finishes
@@ -4802,6 +4815,60 @@ impl App {
                 // refresh_local, the only reader of
                 // local_showroom; organization faces are not
                 // touched (no refresh_all).
+                self.refresh_local();
+                self.msg = "已另存为我的演示，在演示厅「我的」· 本地演示".into();
+            }
+            Err(e) => self.msg = format!("另存失败：{e}"),
+        }
+    }
+
+    /// The canonical reorder copy's finish (line SR1-d):
+    /// the working order's (canonical version, slot)
+    /// addresses resolve to their shared entities in the
+    /// local library and the sequence becomes a new
+    /// canonical local deck — references only, no entity is
+    /// copied and no legacy row is written. The success
+    /// mutations are the legacy finish's, verbatim.
+    fn finish_canonical_reordered_copy(
+        &mut self,
+        st: &mut DeckState,
+        local: &std::sync::Arc<crate::local_store::LocalStore>,
+        title: &str,
+        order: &[ShowroomPage],
+    ) {
+        // Per-version presented-language hints from the
+        // item's canonical entries (the same payload the
+        // wall presents); the composition falls back to a
+        // version's single language group behind them.
+        let hints: Vec<(String, String)> = showroom_canon_entries(&st.item)
+            .iter()
+            .filter_map(|e| {
+                let version_id = s(e, "version_id");
+                let language = s(e, "language");
+                if version_id.is_empty() || language.is_empty() {
+                    None
+                } else {
+                    Some((version_id, language))
+                }
+            })
+            .collect();
+        let pages: Vec<(String, usize)> = order
+            .iter()
+            .map(|p| (p.version_id.clone(), p.slot))
+            .collect();
+        match local.save_canonical_reordered_copy(
+            &format!("{title}（调序副本）"),
+            &s(&st.item, "intro"),
+            &pages,
+            &hints,
+            &deck_own_lang(&st.item),
+        ) {
+            Ok(copy) => {
+                st.reorder = None;
+                st.selected_page = None;
+                st.page_press = None;
+                st.page_drag = None;
+                st.saved_copy = Some(copy);
                 self.refresh_local();
                 self.msg = "已另存为我的演示，在演示厅「我的」· 本地演示".into();
             }

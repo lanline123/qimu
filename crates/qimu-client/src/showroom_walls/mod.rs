@@ -1674,6 +1674,16 @@ impl App {
         })() else {
             return;
         };
+        // Canon-anchored deck (line SR1-d): the fragment's
+        // pages land as canonical content and join the
+        // working order as canonical page references — the
+        // legacy per-page block publish below is the legacy
+        // deck's channel only, and a canonical deck never
+        // mints old units through it.
+        if showroom_is_canon(&item) {
+            self.paste_into_canon_deck_wall(bytes, seat, &item);
+            return;
+        }
         // Duplicate guard (phase 2 item 3): the whole
         // segment already sits in the working order, in
         // order — inserting it again would double it in
@@ -1729,6 +1739,90 @@ impl App {
         }
     }
 
+    /// Ctrl+V landing on a CANON-anchored deck's page wall
+    /// (line SR1-d): the fragment's pages land in the local
+    /// library as canonical shared entities + references in
+    /// a fresh module draft (the fingerprint kernel reuses
+    /// every page the library already holds), and join the
+    /// deck's working order at the seat as (canonical
+    /// version, group slot) addresses — the same working
+    /// order the drag seam rearranges, saved through the
+    /// canonical save-as (`save_canonical_reordered_copy`),
+    /// so the pinned deck itself is never written. The
+    /// landing is atomic (the kernel's commit discipline):
+    /// a fragment that cannot land lands nothing, where the
+    /// legacy channel counted per-page failures.
+    pub(super) fn paste_into_canon_deck_wall(
+        &mut self,
+        bytes: &[u8],
+        seat: usize,
+        item: &Value,
+    ) {
+        let Some(local) = self.local.clone() else {
+            self.say("粘贴失败：本地库不可用");
+            return;
+        };
+        // Duplicate guard: the whole segment already sits
+        // in the deck's presented order, in order —
+        // inserting it again would double it in silence.
+        // Compared by fingerprint (the canonical entity
+        // currency), through the local library's read of the
+        // deck's own anchor; a deck whose content this
+        // library does not hold gives the guard no opinion
+        // and the paste proceeds (the legacy guard's
+        // best-effort rule). Checked before anything lands,
+        // so a refused paste leaves nothing behind.
+        if let Some(frag) = fragment_page_fps(bytes) {
+            if frag.len() >= 2 {
+                if let Some(target) = local.canon_deck_page_fingerprints(item) {
+                    if seq_has_run(&target, &frag) {
+                        self.msg = format!(
+                            "这 {} 页已在该演示中（同序），未重复插入",
+                            frag.len()
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+        // The fragment's one landing language, read off its
+        // provenance (the paste-language fix's whole-form
+        // decision); an unattributed fragment keeps the
+        // standing default inside the landing.
+        let language = self
+            .clip_source_page_langs(bytes)
+            .and_then(|v| paste_group_lang(&v));
+        match local.land_paste_fragment("剪贴板页面", bytes, language.as_deref()) {
+            Ok(landing) => {
+                let n = landing.pages.len();
+                if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
+                    let mut order = deck_display_pages(st);
+                    let at = seat.min(order.len());
+                    for (k, page) in landing.pages.iter().enumerate() {
+                        order.insert(
+                            at + k,
+                            ShowroomPage {
+                                version_id: landing.version_id.clone(),
+                                slot: page.position as usize,
+                                note: String::new(),
+                            },
+                        );
+                    }
+                    st.reorder = Some(order);
+                    st.selected_page = Some(at + n - 1);
+                    // A fresh change retires the previous
+                    // save's note (the legacy insert's
+                    // discipline).
+                    st.saved_copy = None;
+                }
+                self.say(format!(
+                    "已插入 {n} 页到工作序；点「另存为我的演示」生成新稿，原稿不变"
+                ));
+            }
+            Err(e) => self.say(format!("粘贴失败：{e}")),
+        }
+    }
+
     /// Ctrl+V landing on the 我的 wall — and, by the plan's
     /// §3 ruling, on the 全部 wall too (paste phase 2 item
     /// 2, user ruling 2026-12-01): a paste on a deck wall
@@ -1757,11 +1851,24 @@ impl App {
             self.msg = "本地库不可用，无法新建本地演示".into();
             return;
         };
-        let (refs, total, failed) = self.paste_pages_as_refs(bytes);
-        if refs.is_empty() {
-            if total > 0 {
-                self.say("粘贴失败：页面未能成块");
-            }
+        // The fragment's one landing language, read off its
+        // provenance (the paste-language fix's whole-form
+        // decision); an unattributed fragment keeps the
+        // standing default inside the landing. Computed
+        // before the canonical duplicate guard below, whose
+        // deck side is expressed in this same language.
+        let language = self
+            .clip_source_page_langs(bytes)
+            .and_then(|v| paste_group_lang(&v));
+        // The canonical half of the duplicate guard (line
+        // SR1-d): the same whole-sequence question against
+        // canonical indexes, through the import duplicate
+        // query — the legacy guard above only sees the old
+        // model's indexes.
+        if let Some(name) =
+            local.paste_duplicate_index_name(bytes, language.as_deref())
+        {
+            self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
             return;
         }
         // The name takes the clipboard's source label (the
@@ -1778,7 +1885,26 @@ impl App {
         } else {
             format!("{source} 剪贴板演示")
         };
-        match local.save_reordered_showroom_copy(&name, "", &refs) {
+        // The canonical landing (line SR1-d): the fragment's
+        // pages become shared entities + references in a
+        // fresh module draft — fingerprint-identical pages
+        // reuse the entities the library already holds —
+        // stood up as a local deck over a canonical index.
+        // The legacy per-page block publish this replaces
+        // minted one old unit per page; nothing on this path
+        // writes legacy rows any more. The landing is
+        // atomic, so there is no per-page failure tail to
+        // report: a fragment either becomes a deck whole or
+        // leaves nothing behind.
+        let landing =
+            match local.land_paste_fragment(&name, bytes, language.as_deref()) {
+                Ok(landing) => landing,
+                Err(e) => {
+                    self.say(format!("粘贴失败：{e}"));
+                    return;
+                }
+            };
+        match local.save_pasted_local_deck(&name, &landing) {
             Ok(_) => {
                 if !from_all {
                     // Land on the 本地演示 group (the wall
@@ -1788,17 +1914,10 @@ impl App {
                     self.showroom.library_scroll = true;
                 }
                 self.refresh_local();
-                if failed > 0 {
-                    self.say(format!(
-                        "已新建本地演示「{name}」（{} 页，另有 {failed} 页失败），在演示厅「我的」· 本地演示",
-                        refs.len()
-                    ));
-                } else {
-                    self.say(format!(
-                        "已新建本地演示「{name}」（{} 页），在演示厅「我的」· 本地演示",
-                        refs.len()
-                    ));
-                }
+                self.say(format!(
+                    "已新建本地演示「{name}」（{} 页），在演示厅「我的」· 本地演示",
+                    landing.pages.len()
+                ));
             }
             Err(e) => self.msg = format!("新建本地演示失败：{e}"),
         }
