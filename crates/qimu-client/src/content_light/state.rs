@@ -33,7 +33,22 @@ pub(crate) struct LightPage {
 pub(crate) enum LightCtx {
     Unit,
     Plain,
-    Deck { item: Value },
+    Deck {
+        item: Value,
+    },
+    /// Canon: a canonical module version's language group
+    /// (line VM, VG item 20 — the #105 half of the UD
+    /// stop-point): the sequence is that group's pages,
+    /// each a canonical page entity. The stage renders
+    /// through local_stage_image's canonical leg (module
+    /// version id + group slot, the unified language
+    /// resolution), the note save base rides `canon_notes`
+    /// on the state, and there is no unit frame, no bind
+    /// targets and no language rail — in the canonical
+    /// model a version's languages are its own page
+    /// groups, reached through the faces' presentation
+    /// resolution, not through this light's rail.
+    Canon,
 }
 
 /// The page sequence of a single version, in slot order —
@@ -100,6 +115,15 @@ pub(crate) struct LightState {
     /// reloads (page and version switches reuse this same
     /// LightState). A restore clears it to force a reload.
     pub variants_for: Option<String>,
+    /// The canonical note-save base (line VM): for a Canon
+    /// light, each sequence page's canonical page entity
+    /// (id + standing meta), keyed (module version id,
+    /// group slot) exactly as SrPresentState keys its
+    /// canon_notes — a note edit writes the entity's
+    /// notes_text through PUT /v1/module-pages/{id} (the
+    /// notes view's canonical save shape). Empty for every
+    /// other context.
+    pub canon_notes: std::collections::HashMap<(String, usize), CanonNoteRef>,
     /// The current page's own language, resolved when the
     /// light was opened (from the unit detail's rendition
     /// rows). The language modules exclude it; lights over
@@ -229,6 +253,7 @@ impl App {
             my_note_key: None,
             variants: None,
             variants_for: None,
+            canon_notes: std::collections::HashMap::new(),
             cur_lang,
             main_lang: None,
             module_sel: None,
@@ -352,6 +377,7 @@ impl App {
             my_note_key: None,
             variants: None,
             variants_for: None,
+            canon_notes: std::collections::HashMap::new(),
             cur_lang,
             main_lang: None,
             module_sel: None,
@@ -370,6 +396,127 @@ impl App {
         self.overlays
             .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
         self.overlays.push(Overlay::Light(light));
+    }
+
+    /// Open #105 over a canonical module version's page
+    /// group (line VM, VG item 20): the construction the
+    /// sequence doors (the thumbnails wall's and the
+    /// normal view rail's double-click) fall back to when
+    /// the held legacy context does not cover the page's
+    /// version id — a module version id is exactly that
+    /// case, and the legacy context can never cover it
+    /// (its payloads are the old model's). The reads are
+    /// the canonical faces' own: the version detail for
+    /// the module / number, then the pages read in the
+    /// content-language preference, resolved along the
+    /// base-language chain by the route — the group the
+    /// faces present. The light's sequence is that group
+    /// alone (the Plain construction's shape: the clicked
+    /// page's version whole, landing on its own slot),
+    /// each page carrying its entity's note as the
+    /// sequence note and its canonical save base in
+    /// `canon_notes`. The version payload the light rides
+    /// is a synthetic row in the shape the light's
+    /// readers consume (id / page_count / lang / semver /
+    /// per-page title+desc for the stage's fallback face);
+    /// it deliberately carries NO scripts array (the note
+    /// editor's canonical gate reads `canon_notes`, never
+    /// the legacy full-array path) and NO page ids in its
+    /// page rows (the historical-variants loader keys off
+    /// them and belongs to the legacy page tables).
+    /// Returns false when the id is not a canonical module
+    /// version in this library, a read fails, the group is
+    /// empty, or the slot names no page of the group —
+    /// the caller then keeps its standing not-ready
+    /// report instead of opening a hollow light.
+    pub(crate) fn open_canonical_light(&mut self, version_id: &str, slot: usize) -> bool {
+        let Ok(detail) = self.call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+        else {
+            return false;
+        };
+        let version_row = &detail["version"];
+        if s(version_row, "id") != version_id {
+            return false;
+        }
+        let module_id = s(version_row, "module_id");
+        let module_name = s(&detail["module"], "name");
+        let number = version_row
+            .get("number")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let requested = self.pref_lang();
+        let Ok(resp) = self.call_work(
+            "GET",
+            &format!("/v1/module-versions/{version_id}/pages?language={requested}"),
+            None,
+        ) else {
+            return false;
+        };
+        let (resolved, _fallback, pages) = crate::content_detail::canonical_pages_from(&resp);
+        if pages.is_empty() || slot >= pages.len() {
+            return false;
+        }
+        let version = json!({
+            "id": version_id,
+            "page_count": pages.len() as i64,
+            "lang": resolved.clone(),
+            "semver": number,
+            "module_name": module_name,
+            "pages": pages
+                .iter()
+                .map(|p| json!({ "title": p.title, "desc": p.description }))
+                .collect::<Vec<_>>(),
+        });
+        let mut canon_notes: std::collections::HashMap<(String, usize), CanonNoteRef> =
+            std::collections::HashMap::new();
+        let light_pages: Vec<LightPage> = pages
+            .iter()
+            .enumerate()
+            .map(|(at, p)| {
+                canon_notes.insert(
+                    (version_id.to_string(), at),
+                    CanonNoteRef {
+                        page_id: p.id.clone(),
+                        content_hash: p.content_hash.clone(),
+                        title: p.title.clone(),
+                        description: p.description.clone(),
+                    },
+                );
+                LightPage {
+                    version: version.clone(),
+                    slot: at,
+                    note: p.notes_text.clone(),
+                }
+            })
+            .collect();
+        let light = LightState {
+            unit_id: module_id,
+            version,
+            slot,
+            pages: light_pages,
+            index: slot,
+            ctx: LightCtx::Canon,
+            targets: Vec::new(),
+            target_index: 0,
+            note_edit: None,
+            note_edit_focus: false,
+            note_mine: false,
+            my_note: None,
+            my_note_key: None,
+            variants: None,
+            variants_for: None,
+            canon_notes,
+            cur_lang: resolved,
+            main_lang: None,
+            module_sel: None,
+            lang_menu_open: false,
+            lang_input: String::new(),
+        };
+        self.overlays
+            .retain(|overlay| !matches!(overlay, Overlay::Light(_)));
+        self.overlays.push(Overlay::Light(light));
+        true
     }
 
     /// Language targets for a light whose unit frame is not

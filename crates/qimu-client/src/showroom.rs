@@ -3932,6 +3932,7 @@ impl App {
             my_note_key: None,
             variants: None,
             variants_for: None,
+            canon_notes: std::collections::HashMap::new(),
             main_lang: None,
             cur_lang: String::new(),
             module_sel: None,
@@ -4024,7 +4025,16 @@ impl App {
         } else {
             let ctx = self.held_ctx(&st.pages);
             let Some((unit_id, version)) = ctx.get(&page.version_id) else {
-                self.msg = "该页的版本信息未就绪，无法打开预览".into();
+                // The canonical fallback (line VM): the
+                // page's version may be a module version —
+                // the held context is built from legacy
+                // payloads and can never cover one — whose
+                // light is built from the canonical reads.
+                // Only a failure there earns the not-ready
+                // report.
+                if !self.open_canonical_light(&page.version_id, page.slot) {
+                    self.msg = "该页的版本信息未就绪，无法打开预览".into();
+                }
                 return;
             };
             let (unit_id, version) = (unit_id.clone(), version.clone());
@@ -4053,6 +4063,7 @@ impl App {
                 my_note_key: None,
                 variants: None,
                 variants_for: None,
+                canon_notes: std::collections::HashMap::new(),
                 main_lang: None,
                 cur_lang,
                 module_sel: None,
@@ -4100,6 +4111,7 @@ impl App {
                 my_note_key: None,
                 variants: None,
                 variants_for: None,
+                canon_notes: std::collections::HashMap::new(),
                 main_lang: None,
                 cur_lang: String::new(),
                 module_sel: None,

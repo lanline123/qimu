@@ -441,6 +441,11 @@ impl App {
             return;
         };
         let mut open: Option<(String, Value, usize)> = None;
+        // A double-clicked page the held legacy context
+        // does not cover: the canonical fallback's
+        // candidate (line VM) — a module version id is
+        // exactly what the legacy context can never hold.
+        let mut open_canon: Option<ShowroomPage> = None;
         // Page margins follow the deck detail page (the
         // standing body frame: top 20 / sides 22 / bottom
         // 14, user ruling 2026-12-01): the frame's top
@@ -522,7 +527,16 @@ impl App {
                                         page.slot,
                                     ));
                                 } else {
-                                    self.msg = "该页的版本信息未就绪，无法打开预览".into();
+                                    // The canonical fallback
+                                    // (line VM): the page's
+                                    // version may be a module
+                                    // version, whose light is
+                                    // built from the canonical
+                                    // reads after the body —
+                                    // only a failure there
+                                    // earns the not-ready
+                                    // report below.
+                                    open_canon = Some(page.clone());
                                 }
                             }
                         });
@@ -563,12 +577,22 @@ impl App {
                 my_note_key: None,
                 variants: None,
                 variants_for: None,
+                canon_notes: std::collections::HashMap::new(),
                 main_lang: None,
                 cur_lang,
                 module_sel: None,
                 lang_menu_open: false,
                 lang_input: String::new(),
             }));
+        }
+        if let Some(page) = open_canon {
+            // The canonical construction (line VM): on
+            // success the light stands; on failure the
+            // standing report names the page not ready —
+            // the same words the legacy miss always used.
+            if !self.open_canonical_light(&page.version_id, page.slot) {
+                self.msg = "该页的版本信息未就绪，无法打开预览".into();
+            }
         }
     }
 }

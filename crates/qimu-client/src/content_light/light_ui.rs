@@ -737,6 +737,22 @@ impl App {
                                     .version
                                     .get("scripts")
                                     .is_some_and(Value::is_array);
+                                // A canonical page's note is
+                                // its entity's notes_text, held
+                                // in full by construction (line
+                                // VM): the page is editable
+                                // whenever its canonical save
+                                // base stands — the save routes
+                                // through save_light_note's
+                                // canon arm, never the
+                                // full-array path has_scripts
+                                // guards.
+                                let canon_writable = matches!(
+                                    light.ctx,
+                                    LightCtx::Canon
+                                ) && light
+                                    .canon_notes
+                                    .contains_key(&(ver_id.clone(), light.slot));
                                 // Dual-track derivation (org
                                 // mode): the official track
                                 // is read-only; the mine
@@ -761,8 +777,11 @@ impl App {
                                 } else {
                                     note.clone()
                                 };
-                                let editable =
-                                    if org_on { mine_track } else { has_scripts };
+                                let editable = if org_on {
+                                    mine_track
+                                } else {
+                                    has_scripts || canon_writable
+                                };
                                 // Union rect of the in-box track
                                 // toggle's labels, captured while
                                 // the frame renders; the whole-box
@@ -1202,7 +1221,14 @@ impl App {
                             // A deck page has no language-bind panel: the
                             // column stays entirely empty rather than
                             // claiming 暂无其他语言版本 for a face that
-                            // never had variants.
+                            // never had variants. A canonical page
+                            // (line VM) stands the same way: its
+                            // version's other language groups are not
+                            // bind targets — the rail's set-membership
+                            // model belongs to the legacy version
+                            // sets — so the column stays empty rather
+                            // than claiming 暂无其他语言版本 for a
+                            // version that may well hold other groups.
                             ui.vertical(|ui| {
                                 ui.set_width(side_width);
                                 if rail_collapsed {
@@ -1230,7 +1256,10 @@ impl App {
                                     }
                                     return;
                                 }
-                                if matches!(light.ctx, LightCtx::Deck { .. }) {
+                                if matches!(
+                                    light.ctx,
+                                    LightCtx::Deck { .. } | LightCtx::Canon
+                                ) {
                                     return;
                                 }
                                 // ---- Rail header: 多语言 + 新增语言 ----
@@ -1745,6 +1774,35 @@ impl App {
                         light.index,
                     ) {
                         self.start_presentation(ui, &item, &pages, false);
+                    }
+                }
+                // A canonical page (line VM): the show
+                // assembles from the local material channel
+                // over the page's module version — the seat
+                // the bottom bar's canonical Play takes
+                // (open_canonical_show_for_top_frame) — and
+                // starts at the page on stage. The unit road
+                // below resolves legacy version payloads,
+                // which a module version is not.
+                LightCtx::Canon => {
+                    let version_id = s(&light.version, "id");
+                    let title = if !unit_name.is_empty() {
+                        unit_name.clone()
+                    } else {
+                        s(&light.version, "module_name")
+                    };
+                    match self.local.as_ref().and_then(|l| {
+                        l.assemble_product_material_deck("module_version", &version_id)
+                    }) {
+                        Some(Ok((bytes, count))) => {
+                            self.open_deck_views(&title, &bytes, count, DcMode::Play, light.slot);
+                        }
+                        Some(Err(e)) => {
+                            self.say(format!("{}：{e}", tr("演示失败")));
+                        }
+                        None => {
+                            self.say(tr("本地库未打开，无法演示"));
+                        }
                     }
                 }
                 _ => {
