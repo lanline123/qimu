@@ -2192,7 +2192,7 @@ impl App {
                                 );
                             } else {
                                 let lock_label = if card.version_number.is_empty() {
-                                    tr("版本锁定")
+                                    tr("版本锁定").to_string()
                                 } else {
                                     format!("{} v{}", tr("版本锁定"), card.version_number)
                                 };
