@@ -3,11 +3,13 @@
 //! bytes are owned by the canonical model — stored through the
 //! shared content-addressed file store and recorded in
 //! `module_page_contents` keyed by the page entity id. The legacy
-//! page store is out of the canonical write path entirely; stock
-//! entities born through the import bridge keep their content in a
-//! legacy row and are served read-only through the single fallback
-//! until an edit moves their content into canonical ownership.
-//! All assertions judge the final DB state.
+//! page store is out of the canonical read/write path entirely:
+//! stock entities born through the import bridge once kept their
+//! content in a legacy row served by a read fallback; the bridge
+//! was demolished in phase 6 (line R13, ruling D8 — the bridged
+//! stock is abandoned, not materialized), so a record-less
+//! entity reads no content until an edit moves its content into
+//! canonical ownership. All assertions judge the final DB state.
 
 use qimu_core::module_model::VersionKind;
 use qimu_core::pptx::Package;
@@ -188,7 +190,7 @@ fn shared_entity_edit_is_visible_from_every_reference() {
 }
 
 #[test]
-fn bridged_stock_page_reads_via_fallback_then_moves_to_canonical_on_edit() {
+fn bridged_stock_is_abandoned_until_an_edit_moves_it_to_canonical() {
     let root = temp_root("stock");
     let mut store = Store::open(&root).unwrap();
     let module = store.create_module_record("存量模块", "").unwrap();
@@ -197,39 +199,66 @@ fn bridged_stock_page_reads_via_fallback_then_moves_to_canonical_on_edit() {
         .unwrap();
     // Build a stock entity exactly the way the pre-line-C import
     // bridge did: a legacy page row whose id the canonical entity
-    // borrows, with no canonical content record.
+    // borrows, with no canonical content record. The bridge's
+    // append API is gone (line R13), so the shape is built with
+    // raw rows: a canonical page first (to stand the language
+    // group up), then the borrowed-id entity and its reference.
     let stock = deck_bytes_multi(&["存量页内容"]);
     let legacy = store
         .register_page_unique("fp-stock", "存量页", "", &stock)
         .unwrap();
-    let page = store
-        .append_imported_module_page(&version.id, "zh", &legacy.id, &legacy.hash, "存量页", "")
+    let anchor = store
+        .append_module_page_content(&version.id, "zh", &stock, "fp-anchor", "锚点页", "")
         .unwrap();
-    assert_eq!(page.id, legacy.id);
+    {
+        let conn = Connection::open(root.join("qimu.db")).unwrap();
+        let group_id: String = conn
+            .query_row(
+                "SELECT group_id FROM module_page_references WHERE page_id=?1",
+                params![anchor.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
+             VALUES(?1,?2,'存量页','',1,1)",
+            params![legacy.id, legacy.hash],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+             VALUES('pref-bridged-stock',?1,?2,1,1,'auto')",
+            params![group_id, legacy.id],
+        )
+        .unwrap();
+    }
     assert!(
-        canonical_content(&root, &page.id).is_none(),
+        canonical_content(&root, &legacy.id).is_none(),
         "a bridged stock entity has no canonical content record"
     );
+    // The entity and its reference survive; only the content is
+    // abandoned.
+    let listed = store.list_module_pages(&version.id, "zh").unwrap();
+    assert!(listed.iter().any(|p| p.id == legacy.id));
 
-    // The read path still reaches the stock content — through the
-    // fallback, without creating any canonical record or touching
-    // the legacy row.
-    let read = store.get_module_page_content(&page.id).unwrap().unwrap();
-    assert_eq!(read, stock);
-    assert!(canonical_content(&root, &page.id).is_none());
+    // With the bridge demolished (ruling D8), the read path no
+    // longer reaches the legacy row: the stock content reads as
+    // absent, and no canonical record is fabricated by reading.
+    assert_eq!(store.get_module_page_content(&legacy.id).unwrap(), None);
+    assert!(canonical_content(&root, &legacy.id).is_none());
 
     // Editing moves the entity's content into canonical ownership;
-    // the legacy row keeps its original hash (the fallback is
-    // read-only and is never consulted for this entity again).
+    // the legacy row keeps its original hash (canonical writes
+    // never touch the legacy store).
     let edited = deck_bytes_multi(&["存量页改归 canonical"]);
     store
-        .update_module_page_content(&page.id, &edited, "", "存量页", "")
+        .update_module_page_content(&legacy.id, &edited, "", "存量页", "")
         .unwrap();
-    let (hash, _) = canonical_content(&root, &page.id)
+    let (hash, _) = canonical_content(&root, &legacy.id)
         .expect("after an edit the content must be canonical-owned");
     assert_eq!(store.file_get(&hash).unwrap(), edited);
     assert_eq!(
-        store.get_module_page_content(&page.id).unwrap().unwrap(),
+        store.get_module_page_content(&legacy.id).unwrap().unwrap(),
         edited
     );
     let legacy_after = store.get_page(&legacy.id).unwrap().unwrap();

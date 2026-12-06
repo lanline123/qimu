@@ -80,7 +80,7 @@ pub struct Page {
     pub description: String,
     /// Speaker notes (讲稿) on the entity's canonical content
     /// record; empty when the entity has no canonical content
-    /// record (legacy-bridged stock) or carries no notes.
+    /// record (record-less stock) or carries no notes.
     pub notes_text: String,
     /// The entity's exact content fingerprint as recorded on
     /// its canonical content record (empty when the entity has
@@ -995,9 +995,9 @@ pub fn set_page_content(
 }
 
 /// The blob hash in a page entity's canonical content record, when the
-/// canonical model owns the entity's content. Entities created through
-/// the legacy bridge (append_imported_page) have no record; their
-/// content is reached through the single legacy read fallback instead.
+/// canonical model owns the entity's content. Entities without a
+/// record (plain `append_page` births, or stock born through the
+/// retired legacy bridge) have no canonical content to read.
 pub fn page_content_hash(conn: &Connection, page_id: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT content_hash FROM module_page_contents WHERE page_id=?1",
@@ -1326,7 +1326,7 @@ pub fn unmerge_pages(conn: &mut Connection, merge_id: &str) -> rusqlite::Result<
 
 /// The speaker notes (讲稿) recorded on a page entity's canonical
 /// content record. `None` when the entity has no canonical content
-/// record at all (legacy-bridged stock); `Some("")` when a record
+/// record at all (record-less stock); `Some("")` when a record
 /// exists but carries no notes.
 pub fn page_notes_text(conn: &Connection, page_id: &str) -> rusqlite::Result<Option<String>> {
     conn.query_row(
@@ -1337,9 +1337,8 @@ pub fn page_notes_text(conn: &Connection, page_id: &str) -> rusqlite::Result<Opt
 
 /// Replace the speaker notes on a page entity's canonical content
 /// record. Only an existing record is updated: a record is never
-/// fabricated for a record-less entity, because an empty-hash
-/// record would shadow the legacy read fallback in
-/// `get_module_page_content`. Returns whether a record existed.
+/// fabricated for a record-less entity. Returns whether a record
+/// existed.
 pub fn set_page_notes_text(conn: &Connection, page_id: &str, notes_text: &str) -> rusqlite::Result<bool> {
     let changed = conn.execute(
         "UPDATE module_page_contents SET notes_text=?2, updated_ms=?3 WHERE page_id=?1",
@@ -1464,45 +1463,6 @@ pub fn replace_page_content_full(
     update_page(&tx, page_id, content_hash, title, description)?;
     set_page_content_full(&tx, page_id, content_hash, fingerprint, text_fp, loose_fp)?;
     tx.commit()
-}
-
-/// Import an existing shared page entity into a module language group.
-/// The page id is supplied by the shared page store, so its binary package
-/// and identity remain the same across legacy and canonical references.
-pub fn append_imported_page(
-    conn: &mut Connection,
-    version_id: &str,
-    language: &str,
-    page_id: &str,
-    content_hash: &str,
-    title: &str,
-    description: &str,
-) -> rusqlite::Result<Page> {
-    let tx = conn.transaction()?;
-    let (_, group) = ensure_language_group(&tx, version_id, language)?;
-    let now = crate::auth::now_ms();
-    tx.execute(
-        "INSERT OR IGNORE INTO module_pages(id,content_hash,title,description,created_ms,updated_ms)
-         VALUES(?1,?2,?3,?4,?5,?5)",
-        params![page_id, content_hash, title, description, now],
-    )?;
-    let position: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position)+1,0) FROM module_page_references WHERE group_id=?1",
-        params![group.id], |r| r.get(0),
-    )?;
-    let reference_id = crate::auth::new_id("pref");
-    // The legacy bridge lands the page where the legacy model
-    // already stood it: a system placement, recorded 'auto'
-    // (design V2 §5; the bridge makes no fresh language
-    // decision of its own).
-    tx.execute(
-        "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
-         VALUES(?1,?2,?3,?4,?5,'auto')",
-        params![reference_id, group.id, page_id, position, now],
-    )?;
-    let page = page_by_reference(&tx, &reference_id)?;
-    tx.commit()?;
-    Ok(page)
 }
 
 /// Add another use of an existing global page entity. Ordinary drag/drop and
@@ -4489,8 +4449,8 @@ pub fn get_module_version_for_reference(conn: &Connection, reference_id: &str) -
 /// The entity row's `content_hash` writers, classified
 /// (fingerprint freshness, line P5-1): exactly three paths
 /// write it -- creation (`append_page` /
-/// `append_page_with_content*` / `append_imported_page`,
-/// where row and content record are born together), the
+/// `append_page_with_content*`, where row and content record
+/// are born together), the
 /// content-edit chain (`replace_page_content*`, same
 /// transaction as the content record, both hashes from the
 /// same bytes), and this metadata entry. A metadata caller
@@ -4635,8 +4595,8 @@ pub fn snapshot_page_reference(conn:&Connection,reference_id:&str)->rusqlite::Re
 ///   re-enters exact fingerprint reuse instead of dropping out
 ///   of it with an empty fingerprint. An entity that still
 ///   exists is never modified, including its content-record state:
-///   an entity without a canonical content record (legacy-bridged,
-///   or created by plain `append_page`) keeps having none.
+///   an entity without a canonical content record (e.g. created
+///   by plain `append_page`) keeps having none.
 /// - Restored references are spliced into their group's current
 ///   order at their original positions, clamped to the group's
 ///   current length, keeping their snapshot relative order; the
@@ -4694,9 +4654,8 @@ pub fn restore_page_references(conn:&mut Connection,snapshots:&[PageReferenceSna
             // The canonical content record is recreated only when
             // this restore actually resurrects the entity row. A
             // surviving entity keeps its content-record state
-            // exactly as it was: one without a record (legacy-
-            // bridged, or created by plain append_page) reads
-            // through the legacy fallback and must not gain a
+            // exactly as it was: one without a record (e.g.
+            // created by plain append_page) must not gain a
             // fabricated record as a side effect of an undo.
             if entity_inserted>0{
                 tx.execute(
@@ -5845,8 +5804,8 @@ mod tests {
 
         // A plain append_page entity has no canonical content
         // record: notes read as absent, the setter reports no
-        // record, and no empty-hash record is fabricated (one
-        // would shadow the legacy read fallback).
+        // record, and no empty-hash record is fabricated (a
+        // record is never fabricated for a record-less entity).
         let plain=append_page(&mut conn,&v1.id,"zh","plain-hash","P","").unwrap();
         assert_eq!(page_notes_text(&conn,&plain.id).unwrap(),None);
         assert_eq!(plain.notes_text,"");
@@ -5953,7 +5912,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_shared_page_ids_are_referenced_across_independent_module_versions() {
+    fn shared_page_ids_are_referenced_across_independent_module_versions() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
         conn.execute(
@@ -5964,17 +5923,13 @@ mod tests {
         let version_a = create_version(&conn, "import-a", VersionKind::Draft, None).unwrap();
         let version_b = create_version(&conn, "import-b", VersionKind::Draft, None).unwrap();
 
-        let first = append_imported_page(
-            &mut conn, &version_a.id, "zh", "page-from-shared-store",
-            "blob-sha256", "Imported page", "Page summary",
+        let first = append_page_with_content(
+            &mut conn, &version_a.id, "zh",
+            "blob-sha256", "fp-shared", "Imported page", "Page summary", "",
         ).unwrap();
-        let second = append_imported_page(
-            &mut conn, &version_b.id, "zh", "page-from-shared-store",
-            "blob-sha256", "Imported page", "Page summary",
-        ).unwrap();
+        let second = reference_page(&mut conn, &version_b.id, "zh", &first.id).unwrap();
 
-        assert_eq!(first.id, "page-from-shared-store");
-        assert_eq!(second.id, first.id, "canonical import must preserve the shared page entity id");
+        assert_eq!(second.id, first.id, "referencing must preserve the shared page entity id");
         assert_ne!(first.reference_id, second.reference_id);
         assert_ne!(first.group_id, second.group_id);
         assert_eq!(first.content_hash, "blob-sha256");
@@ -7973,7 +7928,7 @@ mod tests {
         let module=create_module(&conn,"M","").unwrap();
         let version=create_version(&conn,&module.id,VersionKind::Draft,None).unwrap();
         // Plain append_page creates an entity with no canonical
-        // content record (the legacy-bridge shape); an undo must not
+        // content record (the record-less shape); an undo must not
         // fabricate one for it.
         let a=append_page(&mut conn,&version.id,"zh","hash-a","A","").unwrap();
         assert!(page_content_hash(&conn,&a.id).unwrap().is_none());
@@ -8346,20 +8301,6 @@ impl crate::store::Store {
             .map_err(|e| e.to_string())
     }
 
-    pub fn append_imported_module_page(
-        &mut self,
-        version_id: &str,
-        language: &str,
-        page_id: &str,
-        content_hash: &str,
-        title: &str,
-        description: &str,
-    ) -> Result<Page, String> {
-        append_imported_page(
-            &mut self.conn, version_id, language, page_id, content_hash, title, description
-        ).map_err(|e| e.to_string())
-    }
-
     pub fn append_module_page(
         &mut self, version_id: &str, language: &str, content_hash: &str, title: &str, description: &str
     ) -> Result<Page, String> {
@@ -8396,7 +8337,7 @@ impl crate::store::Store {
 
     /// Speaker notes (讲稿) on a page entity's canonical content
     /// record; None when the entity has no canonical record
-    /// (legacy-bridged stock).
+    /// (record-less stock).
     pub fn get_module_page_notes_text(&self, page_id: &str) -> Result<Option<String>, String> {
         page_notes_text(&self.conn, page_id).map_err(|e| e.to_string())
     }
@@ -8491,8 +8432,8 @@ impl crate::store::Store {
     /// entity's content bytes. The entity keeps its identity and every
     /// referencing version observes the new content (handover §6.3);
     /// after this call the entity's content is canonical-owned even
-    /// when it was born through the legacy bridge. Returns the new
-    /// content hash.
+    /// when it was born through the retired legacy bridge. Returns
+    /// the new content hash.
     ///
     /// The fingerprint is NEVER taken from the caller
     /// (fingerprint freshness, design V2 §1.3 + review item
@@ -8539,32 +8480,20 @@ impl crate::store::Store {
     }
 
     /// Canonical page content, read entry: bytes come from the
-    /// entity's canonical content record when one exists. Only stock
-    /// entities created through the legacy bridge have no record;
-    /// those — and only those — are served by the single legacy read
-    /// fallback below.
+    /// entity's canonical content record, and from nowhere else.
+    /// An entity without a record has no readable content through
+    /// this entry. Stock entities born through the retired legacy
+    /// bridge kept their content in a legacy `pages` row under the
+    /// same id and were served by a read fallback here; the bridge
+    /// was demolished in phase 6 (line R13, ruling D8: the bridged
+    /// stock is abandoned, not materialized), so no fallback
+    /// remains. An edit through `update_module_page_content`
+    /// gives such an entity a canonical record, after which it
+    /// reads normally.
     pub fn get_module_page_content(&self, page_id: &str) -> Result<Option<Vec<u8>>, String> {
-        if let Some(hash) = page_content_hash(&self.conn, page_id).map_err(|e| e.to_string())? {
-            return Ok(Some(self.file_get(&hash)?));
-        }
-        self.legacy_bridge_page_content_bytes(page_id)
-    }
-
-    /// PHASE-6 DELETION POINT — the one and only legacy read fallback
-    /// for canonical page content (audit S5, line C). Stock page
-    /// entities created through the import bridge carry their content
-    /// in a legacy `pages` row under the same id; this reads those
-    /// bytes (following the legacy merge alias, as every legacy reader
-    /// does). Read-only by construction: it never writes a legacy row,
-    /// and an edit through `update_module_page_content` moves the
-    /// entity's content into canonical ownership, after which this
-    /// fallback is never consulted for it again. Delete this function
-    /// together with the legacy page store in phase 6; do not add
-    /// callers beyond `get_module_page_content`.
-    pub fn legacy_bridge_page_content_bytes(&self, page_id: &str) -> Result<Option<Vec<u8>>, String> {
-        match self.get_page(page_id)?{
-            Some(rec)=>Ok(Some(self.file_get(&rec.hash)?)),
-            None=>Ok(None),
+        match page_content_hash(&self.conn, page_id).map_err(|e| e.to_string())? {
+            Some(hash) => Ok(Some(self.file_get(&hash)?)),
+            None => Ok(None),
         }
     }
 
@@ -8724,7 +8653,7 @@ impl crate::store::Store {
         // is current). Moving the pointer at new bytes is the
         // content-edit chain's job (update_module_page_content),
         // never this entry's. Entities without a record
-        // (legacy-bridged stock) carry no second hash to
+        // (record-less stock) carry no second hash to
         // diverge from and pass unchecked.
         if let Some(recorded) = page_content_hash(&self.conn, page_id).map_err(|e| e.to_string())? {
             if recorded != content_hash {

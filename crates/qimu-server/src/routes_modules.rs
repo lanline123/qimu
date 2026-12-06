@@ -631,11 +631,12 @@ fn decode_page_content(encoded: &str) -> Result<Vec<u8>, (StatusCode, Json<Value
 }
 
 /// Read one page entity's content bytes through the canonical
-/// content service (line C): canonical-owned content is served from
-/// the entity's content record; stock bridge entities resolve through
-/// the single legacy read fallback inside the core service. The
-/// caller needs read access to at least one module that references
-/// the page (the same visibility rule as creating a reference).
+/// content service (line C): content is served from the entity's
+/// canonical content record only — the legacy bridge fallback was
+/// demolished in phase 6 (line R13, ruling D8), so an entity
+/// without a record reads as not found. The caller needs read
+/// access to at least one module that references the page (the
+/// same visibility rule as creating a reference).
 pub(crate) async fn get_module_page_content_v2(
     State(st): State<St>,
     headers: HeaderMap,

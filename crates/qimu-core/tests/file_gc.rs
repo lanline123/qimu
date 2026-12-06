@@ -190,7 +190,7 @@ fn each_canonical_content_hash_column_alone_protects() {
     let root = temp_root("canonical-either");
     let store = Store::open(&root).unwrap();
     // Held only by module_pages.content_hash: the
-    // record-less shape (a legacy-bridged entity has a
+    // record-less shape (a record-less entity has a
     // module_pages row but no module_page_contents
     // record of its own).
     let pages_only = store.file_put(b"pages-column-only-package").unwrap();

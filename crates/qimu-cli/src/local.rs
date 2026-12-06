@@ -2435,11 +2435,11 @@ fn thumb_cache_dir(root: &Path, key: &str) -> PathBuf {
 }
 
 /// 一个页面的缩略图落缓存（0.png）：canonical 页面取其实体
-/// 内容包（单页包，渲染整包）；canonical 查不到时回落旧页实体
-/// 表（未迁 canonical 的存量页）。两处都没有即无实体包报错——旧懒
-/// 导入的底稿渲染路径已随其链退役（六阶段批次 1）。`_out` 是
-/// 历史参数（原底稿路径的单页 PNG 落点），为兼容调用方保留
-/// 签名、现不再使用。
+/// 内容包（单页包，渲染整包），这是唯一的来源——旧页实体表的
+/// 回落已随桥拆除退役（六阶段线 R13、裁定 D8：桥页存量弃置），
+/// 无 canonical 内容记录即无实体包报错。旧懒导入的底稿渲染路径
+/// 已随其链退役（六阶段批次 1）。`_out` 是历史参数（原底稿路径
+/// 的单页 PNG 落点），为兼容调用方保留签名、现不再使用。
 fn render_page_thumb(ctx: &LibCtx, page_id: &str, _out: Option<&str>) -> Result<PathBuf, String> {
     let store = &ctx.store;
     let cache_dir = thumb_cache_dir(&ctx.root, page_id);
@@ -2447,13 +2447,7 @@ fn render_page_thumb(ctx: &LibCtx, page_id: &str, _out: Option<&str>) -> Result<
     if qimu_render::read_cached_png(&cached).is_some() {
         return Ok(cached);
     }
-    let pkg = match store.get_module_page_content(page_id)? {
-        Some(bytes) => Some(bytes),
-        None => match store.get_page(page_id)? {
-            Some(rec) => store.file_get(&rec.hash).ok(),
-            None => None,
-        },
-    };
+    let pkg = store.get_module_page_content(page_id)?;
     match pkg {
         // No content package anywhere: the page never landed
         // as an entity (the legacy lazy import's deck-backing
