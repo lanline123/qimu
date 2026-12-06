@@ -120,13 +120,14 @@ impl App {
             match domain {
                 TreeDomain::Content => {
                     self.content.folder_anchor = Some(dbl);
-                    if self.pick.is_none() && self.content.stack.depth() > 1 {
+                    if self.content.stack.depth() > 1 {
                         self.close_unit_detail();
                     }
                 }
                 TreeDomain::Index => {
-                    self.index.overview_filter = Some(dbl);
-                    self.index.stack.pop_to(0);
+                    // Line DF3: the canonical face's own
+                    // filter anchor takes the gesture.
+                    self.index.canonical_filter = Some(dbl);
                 }
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = Some(dbl);
@@ -149,25 +150,14 @@ impl App {
             match domain {
                 TreeDomain::Content => {
                     self.content.folder_anchor = None;
-                    if self.pick.is_none() {
-                        self.content.scroll_intent = Some(selected.clone());
-                        if self.content.stack.depth() > 1 {
-                            self.close_unit_detail();
-                        }
-                    } else if self.content.stack.depth() == 1 {
-                        // A pick session standing on the wall
-                        // itself keeps its standing landing:
-                        // the pick wall follows the click (the
-                        // session is the working surface, not
-                        // a depth to return from), and nothing
-                        // pops under it.
-                        self.content.scroll_intent = Some(selected.clone());
+                    self.content.scroll_intent = Some(selected.clone());
+                    if self.content.stack.depth() > 1 {
+                        self.close_unit_detail();
                     }
                 }
                 TreeDomain::Index => {
-                    self.index.overview_filter = None;
-                    self.index.overview_scroll = Some(selected.clone());
-                    self.index.stack.pop_to(0);
+                    self.index.canonical_filter = None;
+                    self.index.canonical_scroll = Some(selected.clone());
                 }
                 TreeDomain::ShowroomOrg => {
                     self.showroom.folder_anchor = None;
@@ -195,16 +185,10 @@ impl App {
         match domain {
             TreeDomain::Content => self.content.folder_filter = selected,
             TreeDomain::Index => {
-                // Off the overview the seat follows the tree
-                // every frame (the drill stack's derivation
-                // is the nav body's, and a drag arm's write
-                // must land); in a detail, only a gesture
-                // moves it — the pre-convergence conditional,
-                // kept.
-                let in_detail = matches!(self.index.stack.top(), IndexFrame::Detail(_));
-                if !in_detail || gestured {
-                    self.index.overview_folder = selected;
-                }
+                // Line DF3: the canonical face's seat — the
+                // locate / create / import landing — follows
+                // the tree outright.
+                self.index.canonical_folder = selected;
             }
             TreeDomain::ShowroomOrg => {
                 if self.showroom.folder != selected {
@@ -1065,99 +1049,12 @@ impl App {
                 }
             }
         }
-        // Card drag-and-drop from the content wall (user ruling
-        // 2026-11-25): while a card drag is armed, hovering a
-        // folder row of the CONTENT tree marks it as the move
-        // target (the folder drag's dashed onto frame);
-        // releasing there files the dragged batch into that
-        // folder. Only the content tree takes part — the wall
-        // lives on the content board and its units can only home
-        // in content folders (the store's home gate would refuse
-        // any other scope anyway). The sidebar renders before
-        // the wall, so consuming the drop here (and clearing
-        // the press) keeps the wall from resolving it twice.
-        // The 全部 / 未分类 rows are not in row_rects and are not
-        // drop targets.
-        if scope == "content" {
-            let card_ids: Option<Vec<String>> =
-                egui::DragAndDrop::payload::<CardDrag>(ui.ctx()).map(|p| p.ids.clone());
-            let card_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(ids), Some(pos)) = (card_ids, card_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
-                    if ui.input(|i| i.pointer.any_released()) {
-                        self.card_press = None;
-                        self.card_drag_move(ids, Some(tid), None);
-                    }
-                }
-            }
-        }
-        // Page drag-and-drop from the #31 page wall (user
-        // ruling 2026-12-02): while a page drag is armed, the
-        // same folder rows are its move targets — the hit test
-        // and the dashed onto frame are the card drag's own —
-        // and releasing on a row files the page out of its
-        // block into a new single-page block in that folder
-        // (App::page_folder_drop_move). The tree renders before
-        // the detail body, so consuming the drop here — and
-        // retiring the wall's press state on its frame — keeps
-        // the body from resolving the same release as a
-        // reorder. The 全部 / 未分类 rows are not in row_rects
-        // and are not drop targets, exactly as for card drags.
-        if scope == "content" {
-            let page_drag: Option<PageFolderDrag> =
-                egui::DragAndDrop::payload::<PageFolderDrag>(ui.ctx()).map(|p| PageFolderDrag {
-                    unit_id: p.unit_id.clone(),
-                    version_id: p.version_id.clone(),
-                    page_id: p.page_id.clone(),
-                    slot: p.slot,
-                });
-            let page_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (page_drag, page_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
-                    if ui.input(|i| i.pointer.any_released()) {
-                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                            if st.unit_id == drag.unit_id {
-                                st.page_press = None;
-                                st.page_drag = None;
-                            }
-                        }
-                        self.page_folder_drop_move(drag, tid);
-                    }
-                }
-            }
-        }
+        // (The page drag-and-drop onto folder rows that stood
+        // here retired with the legacy clipboard domain, phase
+        // 6 line R4, ruling D3: its payload had no setter left
+        // after the #31 old face retired in line R3, and its
+        // landing minted legacy single-page blocks.)
+
         // Inbox drag-and-drop from the share wall (user ruling
         // 2026-12-02: move-to-folder is one site-wide gesture,
         // and the inbox wall is its last surface): while an
@@ -1203,64 +1100,6 @@ impl App {
                     if ui.input(|i| i.pointer.any_released()) {
                         self.showroom.inbox_press = None;
                         self.inbox_folder_drop(drag.ids, tid);
-                    }
-                }
-            }
-        }
-        // Index drag-and-drop from the #20 overview wall
-        // (user ruling 2026-12-02: move-to-folder is one
-        // site-wide gesture, and the overview wall was its
-        // last unwired surface): while an index drag is
-        // armed, hovering a folder row of the INDEX tree
-        // marks it as the move target (the card drag's
-        // dashed onto frame), and releasing there files the
-        // dragged indexes into that folder through the
-        // existing move_index_to_folder route — the very
-        // backend #20.1's move dialog applies. The segment
-        // is the content tree's CardDrag segment in shape
-        // and discipline; it reads only the IndexFolderDrag
-        // payload and only under the index scope, so an
-        // index drag can never land in the content /
-        // showroom / inbox trees, nor theirs here. The
-        // sidebar renders before the wall, so consuming the
-        // drop here (and retiring the press on the overview
-        // frame) keeps the wall's housekeeping from
-        // resolving the same release as a cancel. The
-        // 全部 / 未分类 rows are not in row_rects and are
-        // not drop targets.
-        if scope == "index" {
-            let index_drag: Option<IndexFolderDrag> =
-                egui::DragAndDrop::payload::<IndexFolderDrag>(ui.ctx()).map(|p| {
-                    IndexFolderDrag {
-                        ids: p.ids.clone(),
-                    }
-                });
-            let index_pos =
-                ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()));
-            if let (Some(drag), Some(pos)) = (index_drag, index_pos) {
-                if let Some((tid, _, rect)) =
-                    row_rects.iter().find(|(_, _, r)| r.contains(pos))
-                {
-                    let (tid, rect) = (tid.clone(), *rect);
-                    let r = rect.shrink(0.5);
-                    let stroke = egui::Stroke::new(1.0, palette_color(ACCENT));
-                    let corners = [
-                        r.left_top(),
-                        r.right_top(),
-                        r.right_bottom(),
-                        r.left_bottom(),
-                        r.left_top(),
-                    ];
-                    for shape in egui::Shape::dashed_line(&corners, stroke, 5.0, 4.0) {
-                        ui.painter().add(shape);
-                    }
-                    if ui.input(|i| i.pointer.any_released()) {
-                        if let IndexFrame::Overview(ov) =
-                            self.index.stack.top_mut()
-                        {
-                            ov.press = None;
-                        }
-                        self.index_folder_drop(drag.ids, tid);
                     }
                 }
             }
@@ -1550,16 +1389,6 @@ impl App {
         let Some(edit) = self.folder_edit.take() else {
             return;
         };
-        // Undo (Ctrl+Z): a rename's pre-image is the current
-        // name in the loaded folder list; a creation's inverse
-        // needs only the new folder's id (from the response).
-        let old_name = edit.target.as_ref().and_then(|id| {
-            self.folders
-                .iter()
-                .find(|f| s(f, "id") == *id)
-                .map(|f| s(f, "name"))
-        });
-        let name_for_label = name.clone();
         match &edit.target {
             Some(id) => {
                 match self.call_work(
@@ -1569,15 +1398,6 @@ impl App {
                 ) {
                     Ok(_) => {
                         self.msg = "已重命名".into();
-                        if let Some(old) = old_name {
-                            self.push_undo(
-                                format!("重命名文件夹「{old}」"),
-                                UndoAction::FolderRenamed {
-                                    id: id.clone(),
-                                    old_name: old,
-                                },
-                            );
-                        }
                         self.reload_folders();
                     }
                     Err(e) => self.msg = format!("重命名失败：{e}"),
@@ -1594,15 +1414,8 @@ impl App {
                         "after_id": edit.after
                     })),
                 ) {
-                    Ok(v) => {
+                    Ok(_) => {
                         self.msg = "已新建文件夹".into();
-                        let new_id = s(&v, "id");
-                        if !new_id.is_empty() {
-                            self.push_undo(
-                                format!("新建文件夹「{name_for_label}」"),
-                                UndoAction::FolderCreated { id: new_id },
-                            );
-                        }
                         self.reload_folders();
                     }
                     Err(e) => self.msg = format!("新建失败：{e}"),
@@ -1619,22 +1432,6 @@ impl App {
         if !self.need_identity_local("移动文件夹") {
             return;
         }
-        // Undo snapshot (Ctrl+Z): move_folder renumbers only
-        // its own scope's tree, so the pre-image is that scope's
-        // folder positions, taken before the call.
-        let scope = self
-            .folders
-            .iter()
-            .find(|f| s(f, "id") == id)
-            .map(|f| s(f, "scope"))
-            .unwrap_or_default();
-        let undo_positions = self.local.as_ref().and_then(|l| {
-            if scope.is_empty() {
-                None
-            } else {
-                Some(l.undo_snapshot_folder_positions(&scope))
-            }
-        });
         match self.call_work(
             "POST",
             &format!("/v1/folders/{id}/move"),
@@ -1642,22 +1439,6 @@ impl App {
         ) {
             Ok(_) => {
                 self.msg = "已移动文件夹".into();
-                if let Some(positions) = undo_positions {
-                    // Post-image (multi-open §4.5): the scope's
-                    // tree positions with the move in effect —
-                    // the undo's guard image. A move never
-                    // changes the folder's scope, so the scope
-                    // read above still names the right tree.
-                    let post = self
-                        .local
-                        .as_ref()
-                        .map(|l| l.undo_snapshot_folder_positions(&scope))
-                        .unwrap_or_default();
-                    self.push_undo(
-                        "移动文件夹".to_string(),
-                        UndoAction::FolderMoved { positions, post },
-                    );
-                }
                 self.reload_folders();
             }
             Err(e) => self.msg = format!("移动失败：{e}"),
@@ -2347,20 +2128,6 @@ impl App {
                 self.folder_deleting = Some((id.clone(), mode.to_string()));
                 let gen = self.folder_del_gen;
                 let local = self.local.clone();
-                // Undo snapshot (Ctrl+Z): the delete's pre-image,
-                // captured NOW, before the worker runs — after
-                // the delete lands, the folder rows it must
-                // restore no longer exist to be read. The drain
-                // turns the snapshot into a stack entry when the
-                // delete reports success (and drops it on
-                // failure). When the delete will be served by
-                // REST fallback (no local library) there is no
-                // snapshot and no entry — the undo system's
-                // declared local-only scope.
-                self.folder_del_undo = local
-                    .as_ref()
-                    .and_then(|l| l.undo_snapshot_folder_delete(&id, mode == "trash"))
-                    .map(|snap| (id.clone(), name.clone(), snap));
                 let server = self.server.clone();
                 let token = self.token.clone();
                 let tx = self.folder_del_tx.clone();

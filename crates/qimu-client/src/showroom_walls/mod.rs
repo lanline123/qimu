@@ -640,6 +640,16 @@ impl App {
         let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
             return String::new();
         };
+        // Canon-anchored items (line SR1-b) have no legacy
+        // source index to take a cover from: the cover
+        // version is the first canonical entry's resolved
+        // version.
+        if showroom_is_canon(item) {
+            return showroom_canon_entries(item)
+                .first()
+                .map(|e| s(e, "version_id"))
+                .unwrap_or_default();
+        }
         self.cover_vid(&s(item, "source_index_id"))
     }
 
@@ -653,6 +663,21 @@ impl App {
         let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
             return false;
         };
+        // Canon-anchored items (line SR1-b): the presented
+        // entry's reported language against the caller's
+        // preference, the local_row_cover derivation.
+        if showroom_is_canon(item) {
+            let pref = self.pref_lang();
+            return showroom_canon_entries(item)
+                .first()
+                .map(|e| {
+                    let lang = s(e, "language");
+                    !pref.is_empty()
+                        && !lang.is_empty()
+                        && lang_code_of(&lang) != pref
+                })
+                .unwrap_or(false);
+        }
         self.cover_fell_back(&s(item, "source_index_id"))
     }
 
@@ -946,14 +971,6 @@ impl App {
         }
         let moved = entries.len();
         let name = s(&folder, "name");
-        self.push_undo(
-            if moved == 1 {
-                tr("把演示移入文件夹").to_string()
-            } else {
-                craft_i18n::fmt(tr("把 {n} 份演示移入文件夹"), &[("n", &moved.to_string())])
-            },
-            UndoAction::DeckFolderFiled { library, entries },
-        );
         self.changed(if library {
             Change::Library
         } else {
@@ -971,9 +988,9 @@ impl App {
 
     /// Replace the merged 全部 wall's manual seat order,
     /// persisted with the client settings like the filing
-    /// maps (the setter deck_order_move and its undo / redo
-    /// arms all run through, so a restore can never disagree
-    /// with a drop about where the order lives).
+    /// maps (the setter deck_order_move runs through here,
+    /// so a write can never disagree with a drop about
+    /// where the order lives).
     pub(super) fn set_all_wall_seats(&mut self, seats: Vec<String>) {
         if seats == self.all_wall_seats {
             return;
@@ -1041,26 +1058,17 @@ impl App {
         if next == order {
             return;
         }
-        let prev = self.all_wall_seats.clone();
         let moved = ids.len();
         self.set_all_wall_seats(next);
-        self.push_undo(
-            if moved == 1 {
-                tr("移动演示").to_string()
-            } else {
-                craft_i18n::fmt(tr("移动 {n} 份演示"), &[("n", &moved.to_string())])
-            },
-            UndoAction::DeckOrderMoved { seats: prev },
-        );
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
     }
 
     /// Replace the restored 全部 wall's manual seat
     /// order, persisted under `uni_wall_seats`:
     /// set_all_wall_seats' discipline on the 全部 wall's
-    /// own list (the setter uni_order_move and its undo /
-    /// redo arms all run through, so a restore can never
-    /// disagree with a drop about where the order lives).
+    /// own list (the setter uni_order_move runs through
+    /// here, so a write can never disagree with a drop
+    /// about where the order lives).
     pub(super) fn set_uni_seats(&mut self, seats: Vec<String>) {
         if seats == self.uni_seats {
             return;
@@ -1120,17 +1128,8 @@ impl App {
         if next == order {
             return;
         }
-        let prev = self.uni_seats.clone();
         let moved = ids.len();
         self.set_uni_seats(next);
-        self.push_undo(
-            if moved == 1 {
-                tr("移动演示").to_string()
-            } else {
-                craft_i18n::fmt(tr("移动 {n} 份演示"), &[("n", &moved.to_string())])
-            },
-            UndoAction::UniOrderMoved { seats: prev },
-        );
         self.msg = craft_i18n::fmt(tr("已移动 {n} 份演示"), &[("n", &moved.to_string())]);
     }
 
@@ -1606,14 +1605,6 @@ impl App {
         }
         let moved = entries.len();
         let name = s(&folder, "name");
-        self.push_undo(
-            if moved == 1 {
-                tr("把演示移入文件夹").to_string()
-            } else {
-                craft_i18n::fmt(tr("把 {n} 份演示移入文件夹"), &[("n", &moved.to_string())])
-            },
-            UndoAction::InboxFolderFiled { entries },
-        );
         self.changed(Change::Inbox);
         self.msg = if moved == 1 {
             craft_i18n::fmt(tr("已把演示移入文件夹「{folder}」"), &[("folder", &name)])
@@ -1631,10 +1622,10 @@ impl App {
     /// (the end when nothing is selected) — the same
     /// working order the drag seam rearranges, saved
     /// through the same 另存为我的演示 channel, so the
-    /// pinned deck itself is never written. Each pasted
-    /// page first becomes its own block （未分类） and
-    /// enters the order as a reference to that block's
-    /// current version.
+    /// pinned deck itself is never written. (The legacy
+    /// deck's own channel — each pasted page first becoming
+    /// its own legacy block — retired with the legacy
+    /// clipboard domain, line R4; see the body.)
     pub(super) fn paste_into_deck_wall(&mut self, bytes: &[u8]) {
         let Some((seat, item, display)) = (|| {
             let SrFrame::Deck(st) = self.showroom.stack.top() else {
@@ -1649,58 +1640,106 @@ impl App {
         })() else {
             return;
         };
-        // Duplicate guard (phase 2 item 3): the whole
-        // segment already sits in the working order, in
-        // order — inserting it again would double it in
-        // silence. Checked before anything is published,
-        // so a refused paste leaves no orphan blocks.
-        if let Some(frag) = fragment_page_ids(bytes) {
+        // Canon-anchored deck (line SR1-d): the fragment's
+        // pages land as canonical content and join the
+        // working order as canonical page references — the
+        // legacy per-page block publish below is the legacy
+        // deck's channel only, and a canonical deck never
+        // mints old units through it.
+        if showroom_is_canon(&item) {
+            self.paste_into_canon_deck_wall(bytes, seat, &item);
+            return;
+        }
+        // Line R4: the legacy deck's channel — the per-page
+        // legacy-block publish (paste_pages_as_refs) and its
+        // entity-sequence duplicate guard — retired with the
+        // legacy clipboard domain (ruling D3): it minted
+        // legacy units, and the legacy deck face itself is
+        // line R10's retirement scope. A paste onto a legacy
+        // deck now explains instead of landing.
+        let _ = (seat, display);
+        self.say("粘贴失败：旧格式演示不支持页面粘贴");
+    }
+
+    /// Ctrl+V landing on a CANON-anchored deck's page wall
+    /// (line SR1-d): the fragment's pages land in the local
+    /// library as canonical shared entities + references in
+    /// a fresh module draft (the fingerprint kernel reuses
+    /// every page the library already holds), and join the
+    /// deck's working order at the seat as (canonical
+    /// version, group slot) addresses — the same working
+    /// order the drag seam rearranges, saved through the
+    /// canonical save-as (`save_canonical_reordered_copy`),
+    /// so the pinned deck itself is never written. The
+    /// landing is atomic (the kernel's commit discipline):
+    /// a fragment that cannot land lands nothing, where the
+    /// legacy channel counted per-page failures.
+    pub(super) fn paste_into_canon_deck_wall(
+        &mut self,
+        bytes: &[u8],
+        seat: usize,
+        item: &Value,
+    ) {
+        let Some(local) = self.local.clone() else {
+            self.say("粘贴失败：本地库不可用");
+            return;
+        };
+        // Duplicate guard: the whole segment already sits
+        // in the deck's presented order, in order —
+        // inserting it again would double it in silence.
+        // Compared by fingerprint (the canonical entity
+        // currency), through the local library's read of the
+        // deck's own anchor; a deck whose content this
+        // library does not hold gives the guard no opinion
+        // and the paste proceeds (the legacy guard's
+        // best-effort rule). Checked before anything lands,
+        // so a refused paste leaves nothing behind.
+        if let Some(frag) = fragment_page_fps(bytes) {
             if frag.len() >= 2 {
-                let target = self.deck_pages_entity_ids(&item, &display);
-                if seq_has_run(&target, &frag) {
-                    self.msg = format!(
-                        "这 {} 页已在该演示中（同序），未重复插入",
-                        frag.len()
-                    );
-                    return;
+                if let Some(target) = local.canon_deck_page_fingerprints(item) {
+                    if seq_has_run(&target, &frag) {
+                        self.msg = format!(
+                            "这 {} 页已在该演示中（同序），未重复插入",
+                            frag.len()
+                        );
+                        return;
+                    }
                 }
             }
         }
-        let (refs, total, failed) = self.paste_pages_as_refs(bytes);
-        if refs.is_empty() {
-            if total > 0 {
-                self.say("粘贴失败：页面未能成块");
+        // The landing language: the fragment store that
+        // carried copy provenance (clip_source_page_langs)
+        // retired with the legacy clipboard domain (line
+        // R4), so external fragments land unattributed and
+        // the landing keeps its standing default.
+        match local.land_paste_fragment("剪贴板页面", bytes, None) {
+            Ok(landing) => {
+                let n = landing.pages.len();
+                if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
+                    let mut order = deck_display_pages(st);
+                    let at = seat.min(order.len());
+                    for (k, page) in landing.pages.iter().enumerate() {
+                        order.insert(
+                            at + k,
+                            ShowroomPage {
+                                version_id: landing.version_id.clone(),
+                                slot: page.position as usize,
+                                note: String::new(),
+                            },
+                        );
+                    }
+                    st.reorder = Some(order);
+                    st.selected_page = Some(at + n - 1);
+                    // A fresh change retires the previous
+                    // save's note (the legacy insert's
+                    // discipline).
+                    st.saved_copy = None;
+                }
+                self.say(format!(
+                    "已插入 {n} 页到工作序；点「另存为我的演示」生成新稿，原稿不变"
+                ));
             }
-            return;
-        }
-        let n = refs.len();
-        if let SrFrame::Deck(st) = self.showroom.stack.top_mut() {
-            let mut order = deck_display_pages(st);
-            let at = seat.min(order.len());
-            for (k, (version_id, slot)) in refs.into_iter().enumerate() {
-                order.insert(
-                    at + k,
-                    ShowroomPage {
-                        version_id,
-                        slot,
-                        note: String::new(),
-                    },
-                );
-            }
-            st.reorder = Some(order);
-            st.selected_page = Some(at + n - 1);
-            // A fresh change retires the previous save's
-            // note (deck_move_page's discipline).
-            st.saved_copy = None;
-        }
-        if failed > 0 {
-            self.say(format!(
-                "已插入 {n} 页到工作序（另有 {failed} 页失败）；点「另存为我的演示」生成新稿，原稿不变"
-            ));
-        } else {
-            self.say(format!(
-                "已插入 {n} 页到工作序；点「另存为我的演示」生成新稿，原稿不变"
-            ));
+            Err(e) => self.say(format!("粘贴失败：{e}")),
         }
     }
 
@@ -1720,40 +1759,51 @@ impl App {
     /// 本地演示 group, so the new deck is on screen when
     /// the paste lands.
     pub(super) fn paste_create_local_deck(&mut self, bytes: &[u8], from_all: bool) {
-        // Whole-sequence duplicate guard (phase 2 item 3):
-        // a fragment whose page sequence exactly matches an
-        // existing index's must not silently become a
-        // second deck of the same pages.
-        if let Some(name) = self.seq_fp_duplicate_name(bytes) {
-            self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
-            return;
-        }
         let Some(local) = self.local.clone() else {
             self.msg = "本地库不可用，无法新建本地演示".into();
             return;
         };
-        let (refs, total, failed) = self.paste_pages_as_refs(bytes);
-        if refs.is_empty() {
-            if total > 0 {
-                self.say("粘贴失败：页面未能成块");
-            }
+        // Whole-sequence duplicate guard (phase 2 item 3,
+        // canonical half — line SR1-d): a fragment whose
+        // page sequence exactly matches an existing
+        // canonical index's must not silently become a
+        // second deck of the same pages. (The legacy half of
+        // the guard — seq_fp_duplicate_name over the old
+        // model's indexes — retired with the legacy
+        // clipboard domain, line R4; the landing language
+        // that fed this query came from the same store, so
+        // the query now runs unattributed.)
+        if let Some(name) =
+            local.paste_duplicate_index_name(bytes, None)
+        {
+            self.msg = format!("同样的页序已存在索引「{name}」，未重复新建");
             return;
         }
-        // The name takes the clipboard's source label (the
-        // #7 fragment-index naming, one object kind over):
-        // a named source reads 「{source} 剪贴板演示」, an
-        // unnamed one just 「剪贴板演示」.
-        let source = self
-            .ppt_clip
-            .as_ref()
-            .map(|m| s(m, "source"))
-            .unwrap_or_default();
-        let name = if source.is_empty() || source.contains("剪贴板") {
-            "剪贴板演示".to_string()
-        } else {
-            format!("{source} 剪贴板演示")
-        };
-        match local.save_reordered_showroom_copy(&name, "", &refs) {
+        // The name once took the fragment store's source
+        // label (「{source} 剪贴板演示」); that store retired
+        // with the legacy clipboard domain (line R4), so the
+        // deck is always 「剪贴板演示」 now.
+        let name = "剪贴板演示".to_string();
+        // The canonical landing (line SR1-d): the fragment's
+        // pages become shared entities + references in a
+        // fresh module draft — fingerprint-identical pages
+        // reuse the entities the library already holds —
+        // stood up as a local deck over a canonical index.
+        // The legacy per-page block publish this replaces
+        // minted one old unit per page; nothing on this path
+        // writes legacy rows any more. The landing is
+        // atomic, so there is no per-page failure tail to
+        // report: a fragment either becomes a deck whole or
+        // leaves nothing behind.
+        let landing =
+            match local.land_paste_fragment(&name, bytes, None) {
+                Ok(landing) => landing,
+                Err(e) => {
+                    self.say(format!("粘贴失败：{e}"));
+                    return;
+                }
+            };
+        match local.save_pasted_local_deck(&name, &landing) {
             Ok(_) => {
                 if !from_all {
                     // Land on the 本地演示 group (the wall
@@ -1763,21 +1813,52 @@ impl App {
                     self.showroom.library_scroll = true;
                 }
                 self.refresh_local();
-                if failed > 0 {
-                    self.say(format!(
-                        "已新建本地演示「{name}」（{} 页，另有 {failed} 页失败），在演示厅「我的」· 本地演示",
-                        refs.len()
-                    ));
-                } else {
-                    self.say(format!(
-                        "已新建本地演示「{name}」（{} 页），在演示厅「我的」· 本地演示",
-                        refs.len()
-                    ));
-                }
+                self.say(format!(
+                    "已新建本地演示「{name}」（{} 页），在演示厅「我的」· 本地演示",
+                    landing.pages.len()
+                ));
             }
             Err(e) => self.msg = format!("新建本地演示失败：{e}"),
         }
     }
+}
+
+/// The ordered per-page fingerprints of a fragment: split
+/// into single-page packages first, then fingerprint each
+/// one. The fingerprint deliberately ignores part names
+/// (assembly renames them), so a page's fingerprint is the
+/// same read from the fragment or from a stored version.
+/// None when the fragment cannot be read at all — callers
+/// treat that as "no opinion", never as a match. (Moved
+/// here from the retired legacy clipboard domain's plan.rs,
+/// phase 6 line R4: the canonical deck-wall duplicate guard
+/// above is its one remaining consumer.)
+fn fragment_page_fps(bytes: &[u8]) -> Option<Vec<String>> {
+    let pkg = qimu_core::pptx::Package::load(bytes).ok()?;
+    let singles = qimu_core::pptx::split(&pkg).ok()?;
+    let mut fps = Vec::with_capacity(singles.len());
+    for one in &singles {
+        let slides = qimu_core::pptx::slides(one).ok()?;
+        let first = slides.first()?;
+        fps.push(qimu_core::pptx::page_fingerprint(one, &first.part));
+    }
+    Some(fps)
+}
+
+/// Whether `frag` already occurs in `target` as one
+/// contiguous run, in order (paste phase 2's duplicate
+/// guard): a whole pasted segment that is already there
+/// must not be inserted a second time in silence.
+/// Fragments of fewer than two pages never match — a
+/// single page is a reference, and one page legitimately
+/// occurs at several places of a sequence; that is the
+/// entity model's normal shape, not a duplicate segment.
+/// (Moved here with fragment_page_fps, line R4.)
+fn seq_has_run(target: &[String], frag: &[String]) -> bool {
+    if frag.len() < 2 || target.len() < frag.len() {
+        return false;
+    }
+    target.windows(frag.len()).any(|w| w == frag)
 }
 
 /// The cover a local showroom row's own payload presents:
@@ -1795,6 +1876,21 @@ impl App {
 /// when the payload resolves no entry — the caller then
 /// falls back to the source index's cover.
 pub(super) fn local_row_cover(e: &Value, pref: &str) -> Option<(String, bool)> {
+    // Canon-anchored rows (line SR1-b) carry no legacy
+    // rows: the cover version is the first canonical
+    // entry's resolved version, and the fallback flag is
+    // that entry's reported language against the
+    // preference — the same derivation the legacy row
+    // below performs from its own fields.
+    if let Some(first) = e["canon_entries"].as_array().and_then(|a| a.first()) {
+        let vid = s(first, "version_id");
+        if !vid.is_empty() {
+            let lang = s(first, "language");
+            let fell_back =
+                !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref;
+            return Some((vid, fell_back));
+        }
+    }
     let row = e["resolved_entries"].as_array()?.first()?;
     let vid = s(&row["resolved"], "id");
     if vid.is_empty() {
@@ -1809,4 +1905,31 @@ pub(super) fn local_row_cover(e: &Value, pref: &str) -> Option<(String, bool)> {
             !pref.is_empty() && !lang.is_empty() && lang_code_of(&lang) != pref
         });
     Some((vid, fell_back))
+}
+
+#[cfg(test)]
+mod canon_cover_tests {
+    use super::*;
+
+    #[test]
+    fn local_row_cover_reads_canon_entries() {
+        let item = json!({
+            "id": "shr-1",
+            "canon_index_id": "midx-1",
+            "canon_commit_id": "mc-1",
+            "canon_entries": [
+                {"version_id": "mv-1", "language": "en", "policy_json": "{}", "entry_json": "{}"}
+            ]
+        });
+        // The cover version is the first canonical entry's
+        // resolved version; presented in en, a zh preference
+        // marks the fallback, an en one does not.
+        let (vid, fell_back) = local_row_cover(&item, "zh").unwrap();
+        assert_eq!(vid, "mv-1");
+        assert!(fell_back);
+        let (_, fell_back_en) = local_row_cover(&item, "en").unwrap();
+        assert!(!fell_back_en);
+        // A legacy row without entries resolves no cover here.
+        assert!(local_row_cover(&json!({"id": "shr-2"}), "zh").is_none());
+    }
 }

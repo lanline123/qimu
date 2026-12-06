@@ -4,14 +4,17 @@ use crate::*;
 use super::*;
 
 impl App {
-    /// The #30 wall's effective block targets, resolved
-    /// exactly as deck_bar_actions resolves them for the
-    /// bar's copy / cut slots: the multi set when it is
-    /// non-empty, else the anchor selection as a one-block
-    /// set; empty on any other frame or page. The keyboard
-    /// twins of the wall copy / cut buttons (cut_key /
-    /// copy_key) read this so a chord acts on the same
-    /// selection the buttons would.
+    /// The #30 wall's effective block targets: the multi
+    /// set when it is non-empty, else the anchor selection
+    /// as a one-block set; empty on any other frame or page.
+    /// (This resolver predates the clipboard domain's
+    /// retirement — phase 6 line R4 — and survives it: the
+    /// toolbar's translate / review-mark seats, extracted to
+    /// translate_service.rs / review_mark.rs by line R0,
+    /// resolve their wall selection through it. The deck
+    /// bar's own copy / cut slots that also read it retired
+    /// in R4. unit_page_bar_ctx, the page-face sibling, had
+    /// no surviving consumer and retired in R4.)
     pub(crate) fn wall_bar_targets(&self) -> Vec<String> {
         if self.page != Page::Content {
             return Vec::new();
@@ -27,43 +30,6 @@ impl App {
                 }
             }
             _ => Vec::new(),
-        }
-    }
-
-    /// The #31 page faces' deck-bar page context (the page
-    /// wall and the version wall's working card): the shown
-    /// version's effective page targets, the shown version
-    /// itself, and whether that version may give pages up to
-    /// an in-place edit (draft / working — a published
-    /// version's pages leave only through a draft). Empty
-    /// outside an open unit detail. Shared by the bottom bar's
-    /// copy / cut / delete slots and the Delete key, so every
-    /// consumer resolves the same selection the same way.
-    pub(crate) fn unit_page_bar_ctx(&self) -> (Vec<usize>, Option<Value>, bool) {
-        if self.page != Page::Content {
-            return (Vec::new(), None, false);
-        }
-        match self.content.stack.top() {
-            ContentFrame::Unit(st) => {
-                let shown = crate::content_detail::unit_wall_shown_version(
-                    st,
-                    &self.lang_priority_codes(),
-                );
-                let pc = shown
-                    .as_ref()
-                    .map(|v| i(v, "page_count").max(0) as usize)
-                    .unwrap_or(0);
-                let targets = crate::content_detail::unit_page_targets(st, pc);
-                let editable = shown
-                    .as_ref()
-                    .map(|v| {
-                        let status = s(v, "status");
-                        status == "draft" || status == "working"
-                    })
-                    .unwrap_or(false);
-                (targets, shown, editable)
-            }
-            _ => (Vec::new(), None, false),
         }
     }
 
@@ -120,7 +86,6 @@ impl App {
                         Vec::new()
                     };
                     ids.into_iter()
-                        .filter(|id| !self.lazy_unit_page.contains_key(id))
                         .map(|id| {
                             let label = self
                                 .units
@@ -139,39 +104,7 @@ impl App {
                         .collect()
                 }
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(d) => {
-                    let label = self
-                        .indexes
-                        .iter()
-                        .find(|x| s(x, "id") == d.index_id)
-                        .map(|x| s(x, "name"))
-                        .unwrap_or_default();
-                    vec![DelTarget {
-                        kind: "index",
-                        id: d.index_id.clone(),
-                        label,
-                    }]
-                }
-                IndexFrame::Overview(ov) => ov
-                    .targets()
-                    .into_iter()
-                    .map(|id| {
-                        let label = self
-                            .indexes
-                            .iter()
-                            .find(|x| s(x, "id") == id)
-                            .map(|x| s(x, "name"))
-                            .unwrap_or_default();
-                        DelTarget {
-                            kind: "index",
-                            id,
-                            label,
-                        }
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            },
+            Page::Index => Vec::new(),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
                     // 整份语言切换 (lang-switch line C): the
@@ -362,12 +295,9 @@ impl App {
     /// is untouched and stays on the plaza wall). Each one
     /// resolves its library row id from library_refs by item
     /// id and replays the exact call the card's removed
-    /// 「移除」 button used to make. Library successes also
-    /// stay out of the undo recording below: a bookmark
-    /// removal has no local trash row to snapshot and no
-    /// wired inverse (re-adding is the pull dialog's job) —
-    /// the same class as the organization showroom rows that
-    /// drop out inside record_trash_undo.
+    /// 「移除」 button used to make. A bookmark removal has
+    /// no local trash row to snapshot (re-adding is the pull
+    /// dialog's job).
     pub(crate) fn deckbar_delete_selection(&mut self, targets: Vec<DelTarget>) {
         if targets.is_empty() {
             return;
@@ -416,43 +346,6 @@ impl App {
             .iter()
             .filter(|t| !failed.contains(t.id.as_str()))
             .collect();
-        // Undo (Ctrl+Z): the batch records as ONE entry,
-        // however it mixed. A purely local batch keeps the
-        // long-standing recording (the locally-held trash rows
-        // among the successes). A batch that removed server
-        // decks locally records a RemovedDecks entry instead:
-        // the local successes' trash rows plus the removed
-        // decks' ids, whose inverse lifts their shadows.
-        if !succeeded.is_empty() {
-            let undo_label = if succeeded.len() == 1 {
-                format!("删除「{}」", succeeded[0].label)
-            } else {
-                format!("删除 {} 项", succeeded.len())
-            };
-            if removed_org.is_empty() {
-                let pairs: Vec<(&str, &str)> = succeeded
-                    .iter()
-                    .map(|t| (t.kind, t.id.as_str()))
-                    .collect();
-                self.record_trash_undo(undo_label, &pairs);
-            } else if self.undo_suspend == 0 {
-                let rows: Vec<TrashRec> = match &self.local {
-                    Some(local) => succeeded
-                        .iter()
-                        .filter(|t| !removed_org.contains(&t.id))
-                        .filter_map(|t| local.undo_trash_find(t.kind, &t.id))
-                        .collect(),
-                    None => Vec::new(),
-                };
-                self.push_undo(
-                    undo_label,
-                    UndoAction::RemovedDecks {
-                        rows,
-                        org_ids: removed_org.clone(),
-                    },
-                );
-            }
-        }
         let mut version_gone = false;
         for t in &succeeded {
             match t.kind {
@@ -465,7 +358,6 @@ impl App {
                             st.selected_version = None;
                             st.selected_working_card = false;
                             st.selected_page = None;
-                            st.bind_panel = None;
                         }
                     }
                 }
@@ -501,22 +393,6 @@ impl App {
                     // The index is going away — take its light
                     // down with it so closed is consumed on the
                     // next frame.
-                    if matches!(self.index.stack.top(), IndexFrame::Detail(st) if st.index_id == t.id)
-                    {
-                        self.overlays
-                            .retain(|o| !matches!(o, Overlay::Light(_)));
-                    }
-                    if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                        if st.index_id == t.id {
-                            st.closed = true;
-                        }
-                    }
-                    if let IndexFrame::Overview(ov) = self.index.stack.root_mut() {
-                        ov.multi.retain(|id| id != &t.id);
-                        if ov.selected.as_deref() == Some(t.id.as_str()) {
-                            ov.selected = None;
-                        }
-                    }
                 }
                 "showroom" => {
                     // The notes view is a slot now, not a

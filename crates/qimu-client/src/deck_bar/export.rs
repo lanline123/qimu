@@ -68,28 +68,11 @@ impl App {
     /// on #21), unrendered selected ids in selection
     /// order at the tail.
     pub(crate) fn wall_export_indexes(&self) -> Vec<Value> {
-        let targets = match self.index.stack.top() {
-            IndexFrame::Overview(ov) => ov.targets(),
-            _ => return Vec::new(),
-        };
-        if targets.is_empty() {
-            return Vec::new();
-        }
-        let mut ordered: Vec<String> = Vec::new();
-        for id in self.index_overview_display_order() {
-            if targets.contains(&id) && !ordered.contains(&id) {
-                ordered.push(id);
-            }
-        }
-        for id in &targets {
-            if !ordered.contains(id) {
-                ordered.push(id.clone());
-            }
-        }
-        ordered
-            .iter()
-            .filter_map(|id| self.indexes.iter().find(|x| s(x, "id") == *id).cloned())
-            .collect()
+        // Line I-2: the overview selection this read died
+        // with the legacy wall; no deck-bar export set
+        // stands on the index page any more.
+        Vec::new()
+
     }
 
 
@@ -119,7 +102,7 @@ impl App {
                         &self.lang_priority_codes(),
                     )
                     .map(|v| {
-                            !crate::content_detail::unit_page_targets(
+                            !crate::unit_select::unit_page_targets(
                                 st,
                                 i(&v, "page_count").max(0) as usize,
                             )
@@ -197,7 +180,7 @@ impl App {
                         &self.lang_priority_codes(),
                     ) {
                         if s(&shown, "id") == stage_version_id {
-                            let targets = crate::content_detail::unit_page_targets(
+                            let targets = crate::unit_select::unit_page_targets(
                                 st,
                                 i(&shown, "page_count").max(0) as usize,
                             );
@@ -263,7 +246,7 @@ impl App {
     /// The unit detail payload for an export resolution: the
     /// open #31 frame's own payload when it is this unit's
     /// frame (no round-trip), else a direct read —
-    /// light_bind_data's channel.
+    /// light_target_data's channel.
     fn unit_detail_for_export(&mut self, unit_id: &str) -> Option<Value> {
         if self.page == Page::Content {
             if let ContentFrame::Unit(st) = self.content.stack.top() {
@@ -289,7 +272,7 @@ impl App {
         for code in self.lang_priority_codes() {
             if let Some(row) = rows
                 .iter()
-                .find(|r| crate::content_detail::lang_code_of(&r.lang) == code)
+                .find(|r| crate::unit_text::lang_code_of(&r.lang) == code)
             {
                 return Some(row);
             }
@@ -310,7 +293,7 @@ impl App {
         if let Some(shown) =
             crate::content_detail::unit_wall_shown_version(st, &self.lang_priority_codes())
         {
-            let targets = crate::content_detail::unit_page_targets(
+            let targets = crate::unit_select::unit_page_targets(
                 st,
                 i(&shown, "page_count").max(0) as usize,
             );

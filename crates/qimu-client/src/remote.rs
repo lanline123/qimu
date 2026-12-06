@@ -106,32 +106,6 @@ pub(super) enum CallReq {
     WorkChain {
         steps: Vec<ChainStep>,
     },
-    /// The language-switch application pipeline (async P3):
-    /// one Work POST of the whole batch to /v1/lang-resolve,
-    /// then one Work GET per distinct bound home unit the
-    /// resolution names. The report is
-    /// `{"resolve": v, "units": {unit_id: payload}}` — a unit
-    /// whose GET failed is simply absent from the map (the
-    /// index fill-in reads absence as its synchronous
-    /// `unwrap_or(Null)`, the deck fill-in as its skip). A
-    /// failed resolve leg fails the whole task, exactly as
-    /// the synchronous seat's first `?` did.
-    LangApply {
-        target: String,
-        items: Value,
-        /// Published-face mode (showroom line, user model
-        /// 2026-12-04 01:01/01:04): a LIVE showroom deck's
-        /// submission asks the lang-resolve route for the
-        /// published selection (anchor number, else closest,
-        /// else the priority-first language as a marked
-        /// substitute) and names that priority language for
-        /// the fallback step. The index submission and
-        /// working-face decks leave both at their defaults
-        /// and the route answers with the standing working
-        /// resolution, byte for byte.
-        published: bool,
-        priority_lang: String,
-    },
     /// The materialization pipeline (async P3): the
     /// org-copy chain's remote legs (fetch + import/open +
     /// import/group), executed by `org_copy`'s own worker
@@ -196,19 +170,9 @@ pub(super) enum RemoteKind {
     /// messages 拉取 second leg: the local mirror merge write.
     MessagesMerge,
     // ---- P1-B: surface first reads (DESIGN §1.4 A class) ----
-    /// Attachment list for a unit / index (content.rs
-    /// `load_attachments`): res_key = the parent id.
-    Attachments,
-    /// #31 open: the unit detail GET (content.rs
-    /// `open_unit_detail_with_stack`): res_key = unit id.
-    UnitOpenDetail,
-    /// #31 open: the page-bindings GET riding the same open.
-    UnitOpenBindings,
-    /// #31 reload: the unit detail GET (content.rs
-    /// `reload_unit_detail`): res_key = unit id.
-    UnitReloadDetail,
-    /// #31 reload: the page-bindings GET riding the reload.
-    UnitReloadBindings,
+    // (The #31 open/reload/attachment kinds retired with
+    // the #31 old body, line R3: #31 opens land canonical
+    // snapshots synchronously and never submit these legs.)
     /// #20.1.1 open: the index detail GET (index/detail.rs
     /// `open_index_detail_as`): res_key = index id.
     IndexOpenDetail,
@@ -227,17 +191,10 @@ pub(super) enum RemoteKind {
     /// #20.1.1 related load: the exports list GET:
     /// res_key = index id.
     IndexExports,
-    /// #20.1.1 language probe: one language's lang-resolve
-    /// harvest POST (`refresh_lang_switch`): res_key =
-    /// "{probe_seq}:{lang_code}".
-    LangProbe,
     /// Showroom deck open: the source index GET that backs a
     /// deck whose item payload carries no pages
     /// (`push_showroom_deck`): res_key = the item id.
     DeckPages,
-    /// Showroom deck language probe: the lang-resolve
-    /// harvest POST (`probe_deck_lang`): res_key = item id.
-    DeckLangProbe,
     /// Products wall: the local product list GET
     /// (`reread_products` first leg).
     ProductsList,
@@ -249,14 +206,6 @@ pub(super) enum RemoteKind {
     /// Product detail open GET (`open_product_detail`):
     /// res_key = product id.
     ProductsDetail,
-    /// Product detail language probe: the harvest
-    /// lang-resolve over all materials' items
-    /// (`probe_product_lang`); res_key = product id.
-    ProductLangProbe,
-    /// Product detail language apply: one lang-resolve
-    /// per ppt material (`pd_lang_switch`); res_key =
-    /// "{product id}:{material id}".
-    ProductLangApply,
     /// Review records: one leg of `review_records_load`:
     /// res_key = "live" | "rejected" | "sub:rejected" |
     /// "sub:expired".
@@ -340,7 +289,6 @@ pub(super) enum RemoteKind {
     SweepShowroomPending,
     SweepReviewQueue,
     SweepMySubmissions,
-    SweepAssemblies,
     SweepCachePolicy,
     SweepEnterpriseStatus,
     SweepInbox,
@@ -353,28 +301,9 @@ pub(super) enum RemoteKind {
     SweepAiStatus,
     SweepIndexMeta,
     SweepIndexCover,
-    /// Content writes (async P2-A): the #31 publish/insert
-    /// chains' legs, one kind per landing shape. Only the
-    /// genuinely remote landing rides here — a server-owned
-    /// block whose detail was read through REST; held blocks
-    /// keep the synchronous local path (see content_detail.rs).
-    /// The seed legs chain: their fill-in submits the second
-    /// leg on the same unit lane.
-    ContentSeedPublish,
-    ContentPublishWorking,
-    ContentPublishDraftHead,
-    ContentSeedInsert,
-    ContentInsertAt,
-    ContentInsertDragged,
-    /// Index submission (async P2-B): the index domain's one
-    /// genuinely remote write — `push_index_to_showroom`'s
-    /// POST /v1/submissions (real-byte package) or POST
-    /// /v1/showroom (reference submission). Both shapes share
-    /// one landing: the verdict line in `App::msg`. Rides the
-    /// `index:{id}` write lane — submissions for one index
-    /// serialize in submission order, other indexes proceed
-    /// concurrently.
-    IndexSubmit,
+    // (The content-write kinds (async P2-A) retired with
+    // the #31 old body, line R3: their only submitters were
+    // the old face's publish/insert arms.)
     /// Organization / showroom writes (async P2-C): the org
     /// structure, settings, review-adjacent and showroom
     /// surfaces' genuinely remote writes, one generic kind per
@@ -400,27 +329,8 @@ pub(super) enum RemoteKind {
     /// `App::ai_status` — unlike the 「刷新状态」 button's
     /// read (`SettingsAiStatus`), its landing never speaks.
     SettingsAiStatusSilent,
-    /// The push dialog's folder-list re-read after a folder
-    /// creation landed (async P2-C): the creation is an
-    /// `OrgWorkWrite`; this work GET refreshes the open
-    /// dialog's folder rows, its failure swallowed exactly as
-    /// the synchronous chain's `if let Ok` swallowed it.
-    OrgPushFolders,
     // ---- Pipelines and semantically sensitive chains
     // (async P3, DESIGN §5-P3) ----
-    /// Language-switch application, index face
-    /// (`apply_lang_switch`): res_key = index id; the flight
-    /// token and the application sequence ride the detail
-    /// frame's own slot fields.
-    LangApplyIndex,
-    /// Language-switch application, deck face
-    /// (`deck_lang_switch`): res_key = the deck item id; the
-    /// flight token and sequence ride the deck state.
-    LangApplyDeck,
-    /// Undo/redo replay chain (trash/undo.rs): one
-    /// `CallReq::WorkChain` per replayed arm; the continuation
-    /// rides `App::undo_ctx`.
-    UndoChain,
     /// Materialization pipeline (org_copy.rs): res_key = the
     /// showroom item id; the continuations ride
     /// `App::mat_ctx`.
@@ -457,7 +367,7 @@ pub(super) enum RemoteKind {
     /// state itself is the slot — the fill-in writes the file
     /// and advances the batch.
     ProduceBatchStep,
-    /// Share-link generation (prototype_dialogs.rs
+    /// Share-link generation (share_dialogs.rs
     /// `generate_share_link`): acquisition + artifact write +
     /// the link-share upload in one pipeline; the landing
     /// rides `App::produce_ctx`.
@@ -465,7 +375,7 @@ pub(super) enum RemoteKind {
     /// External-open subject acquisition (ext_open.rs): the
     /// bytes land in `App::produce_ctx`'s continuation.
     ShareExtOpen,
-    /// True-link claim (prototype_dialogs.rs
+    /// True-link claim (share_dialogs.rs
     /// `claim_link_and_import`'s remote half): POST claim +
     /// artifact write on the worker; the import runs in the
     /// fill-in.
@@ -478,10 +388,6 @@ pub(super) enum RemoteKind {
     /// `reload_contacts` leg): a plain REST GET whose landing
     /// rewrites the open dialog's contact rows.
     ContactsReread,
-    /// Push dialog open (prototype_dialogs.rs
-    /// `open_push_dialog`'s push-preview GET): the dialog
-    /// construction rides `App::dialog_ctx`.
-    PushOpen,
     /// Showroom view constructors (showroom.rs): the index
     /// detail GET behind `build_index_normal`; res_key = the
     /// source index id, the deck item rides the frame state.
@@ -508,35 +414,10 @@ pub(super) enum RemoteKind {
     ServerNameProbe,
 }
 
-/// Whether a kind is one of the content-write legs (P2-A):
-/// their fill-in context rides `App::content_write_ctx`,
-/// keyed by token, and is taken out at the drain's door —
-/// before the generation check, so a voided landing still
-/// cleans its context up.
-pub(super) fn is_content_write_kind(kind: RemoteKind) -> bool {
-    matches!(
-        kind,
-        RemoteKind::ContentSeedPublish
-            | RemoteKind::ContentPublishWorking
-            | RemoteKind::ContentPublishDraftHead
-            | RemoteKind::ContentSeedInsert
-            | RemoteKind::ContentInsertAt
-            | RemoteKind::ContentInsertDragged
-    )
-}
-
-/// Whether a kind is the index submission write (P2-B): its
-/// fill-in context rides `App::index_submit_ctx`, taken out
-/// at the drain's door under the same rule as the content
-/// writes (see `is_content_write_kind`).
-pub(super) fn is_index_submit_kind(kind: RemoteKind) -> bool {
-    matches!(kind, RemoteKind::IndexSubmit)
-}
-
 /// Whether a kind is one of the org/showroom writes (P2-C):
 /// their fill-in context rides `App::org_write_ctx`, taken
-/// out at the drain's door under the same rule as the
-/// content writes (see `is_content_write_kind`).
+/// out at the drain's door before the generation check,
+/// under the same rule as the other write channels.
 pub(super) fn is_org_write_kind(kind: RemoteKind) -> bool {
     matches!(kind, RemoteKind::OrgRestWrite | RemoteKind::OrgWorkWrite)
 }
@@ -551,13 +432,6 @@ pub(super) fn is_review_write_kind(kind: RemoteKind) -> bool {
             | RemoteKind::ReviewSubmissionAct
             | RemoteKind::ReviewWithdraw
     )
-}
-
-/// Whether a kind is the undo/redo replay chain (P3): its
-/// continuation rides `App::undo_ctx`, taken out at the
-/// drain's door under the same rule as the other contexts.
-pub(super) fn is_undo_kind(kind: RemoteKind) -> bool {
-    matches!(kind, RemoteKind::UndoChain)
 }
 
 /// Whether a kind is the materialization pipeline (P3): its
@@ -594,7 +468,7 @@ pub(super) fn is_produce_kind(kind: RemoteKind) -> bool {
 pub(super) fn is_dialog_kind(kind: RemoteKind) -> bool {
     matches!(
         kind,
-        RemoteKind::ShareResolve | RemoteKind::PushOpen | RemoteKind::ServerNameProbe
+        RemoteKind::ShareResolve | RemoteKind::ServerNameProbe
     )
 }
 
@@ -922,74 +796,6 @@ async fn exec_on_worker(
                 }
             }
             (knocked, Ok(json!({ "steps": done })))
-        }
-        CallReq::LangApply {
-            target,
-            items,
-            published,
-            priority_lang,
-        } => {
-            let mut body = json!({ "lang": target, "items": items });
-            if published {
-                body["mode"] = json!("published");
-                body["priority_lang"] = json!(priority_lang);
-            }
-            let (mut knocked, r) = exec_work_once(
-                &client,
-                &snap,
-                "POST",
-                "/v1/lang-resolve",
-                Some(&body),
-            )
-            .await;
-            let resolve = match r {
-                Ok(v) => v,
-                Err(e) => return (knocked, Err(e)),
-            };
-            // One GET per distinct bound home unit, in
-            // resolution order; a failed GET leaves the unit
-            // out of the map (see the variant's contract).
-            let mut seen: Vec<String> = Vec::new();
-            let mut units = serde_json::Map::new();
-            if let Some(results) = resolve.get("entries").and_then(|x| x.as_array()) {
-                for entry in results {
-                    // Bound entries name a home unit the
-                    // fill-ins fetch (both synchronous seats
-                    // GET exactly those, no others) — and so
-                    // do base-fallback "missing" entries
-                    // (user ruling 2026-12-05 01:37): their
-                    // home names the binding set's base
-                    // version, which the fill-in presents
-                    // under its 缺译 mark.
-                    let state = entry.get("state").and_then(|x| x.as_str()).unwrap_or("");
-                    let fetch = state == "bound"
-                        || (state == "missing" && !s(&entry["home"], "unit_id").is_empty());
-                    if !fetch {
-                        continue;
-                    }
-                    let uid = s(&entry["home"], "unit_id");
-                    if uid.is_empty() || seen.contains(&uid) {
-                        continue;
-                    }
-                    seen.push(uid.clone());
-                    let (k, r) = exec_work_once(
-                        &client,
-                        &snap,
-                        "GET",
-                        &format!("/v1/units/{uid}"),
-                        None,
-                    )
-                    .await;
-                    knocked |= k;
-                    if let Ok(payload) = r {
-                        units.insert(uid, payload);
-                    }
-                }
-            }
-            (
-                knocked,
-                Ok(json!({ "resolve": resolve, "units": Value::Object(units) })),
-            )
         }
         CallReq::MatPipeline(job) => {
             crate::org_copy::exec_mat_pipeline(client, snap, *job).await
@@ -1654,68 +1460,16 @@ impl App {
         SubmitResult::Flight(token)
     }
 
-    /// Submit a read-only work QUERY (a POST-shaped probe —
-    /// the lang-resolve harvests) through the TM. Queries are
-    /// not writes: nothing is created or mutated, the answer
-    /// is a computed view — so they take neither the write
-    /// lane (a probe must not queue behind an unrelated write
-    /// on the same resource) nor the GET dedup (two probes to
-    /// the same path carry different bodies and are different
-    /// questions). Staleness is the surface's own business
-    /// (probe sequence + session generation, both checked at
-    /// the fill-in). Guards mirror `remote_submit_work_get`:
-    /// the local route answers these with no connection at
-    /// all, so refusal needs both stores absent; POSTs are
-    /// not backoff-gated, exactly as `call_work` never gates
-    /// them.
-    pub(super) fn remote_submit_work_query(
-        &mut self,
-        kind: RemoteKind,
-        res_key: &str,
-        path: String,
-        body: Value,
-    ) -> SubmitResult {
-        if self.local.is_none() && self.active.is_none() {
-            return both_absent_refused();
-        }
-        let snap = self.route_snap();
-        let token = self.remote.alloc_token();
-        perf_log(&format!(
-            "remote submit token={token} kind={kind:?} gen={} POST(work-query) {path}",
-            snap.session_gen
-        ));
-        self.remote.flights.insert(
-            token,
-            Flight {
-                session_gen: snap.session_gen,
-                res_key: res_key.to_string(),
-                is_write: false,
-                get_key: None,
-                waiters: vec![(kind, res_key.to_string())],
-            },
-        );
-        self.remote.spawn_flight(
-            token,
-            snap,
-            CallReq::Work {
-                method: "POST".to_string(),
-                path,
-                body: Some(body),
-            },
-        );
-        SubmitResult::Flight(token)
-    }
-
     /// Submit a P3 chain/pipeline request (async P3): a
     /// multi-leg job the hub treats as one flight — no GET
     /// dedup (its legs are data-dependent), no write lane
     /// (the job's own legs are already strictly ordered, and
     /// its surface owns the re-entry discipline), no backoff
     /// gate (its seats were `call_work` / user-action calls,
-    /// whose writes and queries are never gated). The refusal
-    /// mirrors `remote_submit_work_query`'s: a chain whose
-    /// legs are Work calls is lawfully answered by the local
-    /// library alone, so refusal requires both stores absent.
+    /// whose writes and queries are never gated). The refusal rule:
+    /// a chain whose legs are Work calls is lawfully
+    /// answered by the local library alone, so refusal
+    /// requires both stores absent.
     /// (The cache pull's entrance carries its own stricter
     /// org-online gate, so the both-absent corner never
     /// reaches this door for it.)
@@ -1732,7 +1486,6 @@ impl App {
         // Chains never carry the backoff gate (P3 discipline):
         // the knock-point gate in exec_work_once reads the
         // snapshot flag, so it is cleared here — the
-        // language-switch application road (LangApply), the
         // produce pipelines and the cache pull must not be
         // stopped by a cooldown their legs were never gated
         // by (gate relocation 2026-12-04: the gate's move to
@@ -1940,23 +1693,6 @@ impl App {
     /// feeds it (only for real knocks), then the surface's
     /// fill-in handler runs.
     fn handle_remote_event(&mut self, ev: RemoteEvent) {
-        // A content write's fill-in context (P2-A) is taken
-        // out here, BEFORE the generation check: a landing the
-        // check below voids must still retire its context, or
-        // the unit's controls would stay locked on a write
-        // that will never land.
-        let content_ctx = if is_content_write_kind(ev.kind) {
-            self.content_write_ctx.remove(&ev.token)
-        } else {
-            None
-        };
-        // The index submission's context (P2-B) retires under
-        // the same rule.
-        let index_ctx = if is_index_submit_kind(ev.kind) {
-            self.index_submit_ctx.remove(&ev.token)
-        } else {
-            None
-        };
         // The org/showroom and review writes' contexts (P2-C)
         // retire under the same rule.
         let org_ctx = if is_org_write_kind(ev.kind) {
@@ -1973,11 +1709,6 @@ impl App {
         // a landing the generation check voids must still
         // retire its context, or the surface that submitted
         // would wait on a landing that never comes.
-        let undo_ctx = if is_undo_kind(ev.kind) {
-            self.undo_ctx.remove(&ev.token)
-        } else {
-            None
-        };
         let mat_ctx = if is_mat_kind(ev.kind) {
             self.mat_ctx.remove(&ev.token)
         } else {
@@ -2005,14 +1736,6 @@ impl App {
         };
         let pd_ctx = if ev.kind == RemoteKind::ProductCache {
             self.pd_cache_ctx.remove(&ev.token)
-        } else {
-            None
-        };
-        let pd_lang_ctx = if matches!(
-            ev.kind,
-            RemoteKind::ProductLangProbe | RemoteKind::ProductLangApply
-        ) {
-            self.pd_lang_ctx.remove(&ev.token)
         } else {
             None
         };
@@ -2119,30 +1842,19 @@ impl App {
             // identity (frame / state) before applying — the
             // generation check above is the cross-session line,
             // the surface check is the cross-page one.
-            RemoteKind::Attachments => self.on_attachments_landed(ev),
-            RemoteKind::UnitOpenDetail | RemoteKind::UnitOpenBindings => {
-                self.on_unit_open_landed(ev)
-            }
-            RemoteKind::UnitReloadDetail | RemoteKind::UnitReloadBindings => {
-                self.on_unit_reload_landed(ev)
-            }
             RemoteKind::IndexOpenDetail
             | RemoteKind::IndexLoadDetail
             | RemoteKind::IndexBranchDetail
             | RemoteKind::IndexRelatedUnit
             | RemoteKind::IndexCommits
-            | RemoteKind::IndexExports
-            | RemoteKind::LangProbe => self.on_index_read_landed(ev),
-            RemoteKind::DeckPages | RemoteKind::DeckLangProbe => {
+            | RemoteKind::IndexExports => {}
+            RemoteKind::DeckPages => {
                 self.on_deck_read_landed(ev)
             }
             RemoteKind::ProductsList
             | RemoteKind::ProductsDispatched
             | RemoteKind::ProductsFolders
             | RemoteKind::ProductsDetail => self.on_products_read_landed(ev),
-            RemoteKind::ProductLangProbe | RemoteKind::ProductLangApply => {
-                self.on_products_lang_landed(ev, pd_lang_ctx)
-            }
             RemoteKind::ReviewRecords | RemoteKind::ReviewManifest => {
                 self.on_review_read_landed(ev)
             }
@@ -2176,7 +1888,6 @@ impl App {
             | RemoteKind::SweepShowroomPending
             | RemoteKind::SweepReviewQueue
             | RemoteKind::SweepMySubmissions
-            | RemoteKind::SweepAssemblies
             | RemoteKind::SweepCachePolicy
             | RemoteKind::SweepEnterpriseStatus
             | RemoteKind::SweepInbox
@@ -2191,18 +1902,6 @@ impl App {
             | RemoteKind::SweepIndexCover => {
                 self.on_sweep_event(ev.kind, ev.res_key, ev.outcome)
             }
-            RemoteKind::ContentSeedPublish
-            | RemoteKind::ContentPublishWorking
-            | RemoteKind::ContentPublishDraftHead
-            | RemoteKind::ContentSeedInsert
-            | RemoteKind::ContentInsertAt
-            | RemoteKind::ContentInsertDragged => {
-                self.on_content_write_landed(ev.kind, ev.outcome, content_ctx)
-
-            }
-            RemoteKind::IndexSubmit => {
-                self.on_index_submit_landed(ev.outcome, index_ctx)
-            }
             // Org/showroom writes (async P2-C): one fill-in in
             // org_write.rs carries every landing shape; the
             // two silent read-backs land beside it.
@@ -2212,7 +1911,6 @@ impl App {
             RemoteKind::SettingsAiStatusSilent => {
                 self.on_ai_status_silent_landed(ev.outcome)
             }
-            RemoteKind::OrgPushFolders => self.on_push_folders_landed(ev.outcome),
             // Review writes (async P2-C): the fill-in lives in
             // review.rs beside the acts it completes.
             RemoteKind::ReviewShowroomAct
@@ -2221,9 +1919,6 @@ impl App {
                 self.on_review_write_landed(ev.kind, ev.outcome, review_ctx)
             }
             // ---- async P3: pipelines and sensitive chains ----
-            RemoteKind::LangApplyIndex => self.on_lang_apply_index_landed(ev),
-            RemoteKind::LangApplyDeck => self.on_lang_apply_deck_landed(ev),
-            RemoteKind::UndoChain => self.on_undo_chain_landed(ev.outcome, undo_ctx),
             RemoteKind::MatPipeline => self.on_mat_landed(ev.outcome, mat_ctx),
             RemoteKind::CachePull => self.on_cache_pull_landed(ev),
             RemoteKind::ProduceShowroomPptx
@@ -2241,7 +1936,7 @@ impl App {
             | RemoteKind::LinkClaim => {
                 self.on_produce_landed(ev.kind, ev.outcome, produce_ctx)
             }
-            RemoteKind::ShareResolve | RemoteKind::PushOpen | RemoteKind::ServerNameProbe => {
+            RemoteKind::ShareResolve | RemoteKind::ServerNameProbe => {
                 self.on_dialog_landed(ev.kind, ev.outcome, dialog_ctx)
             }
             RemoteKind::ContactsReread => self.on_contacts_reread_landed(ev),

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 mod bindings;
 mod draft_pages;
 mod lang;
+mod lang_settings;
 mod lifecycle;
 mod pages;
 mod publish;
@@ -30,19 +31,6 @@ mod search;
 mod units;
 mod versions;
 mod visibility;
-
-/// The result of `Store::move_pages_to_language`: the target
-/// rendition line and the working draft that now holds the
-/// pages, whether the source kept its pages (a copy off a
-/// published version) or gave them up (a move off a draft /
-/// working version), and how many pages landed.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct LangMoveOutcome {
-    pub rendition_id: String,
-    pub version_id: String,
-    pub copied: bool,
-    pub moved: usize,
-}
 
 /// The result of `Store::move_version_pages` (deferred cut,
 /// stage 1): how many pages moved, and the two version rows

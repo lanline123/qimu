@@ -33,11 +33,11 @@ pub use qimu_render::{
     cached_thumb, export_pdf, page_phash, render_edit_preview, render_frag_thumbs,
     render_stage_image, thumb_and_phash, PdfFail,
 };
-use qimu_render::{epoch_dir, read_cached_png, render_deck_page};
+use qimu_render::{epoch_dir, read_cached_png};
 
 /// Resolve one real high-resolution stage page from the local library
-/// (entity package, lazy whole-deck backing, or version fragment) —
-/// never returning a low-resolution thumbnail.
+/// (entity package or version fragment) — never returning a
+/// low-resolution thumbnail.
 pub fn local_stage_image(
     local: &crate::local_store::LocalStore,
     version_id: &str,
@@ -48,13 +48,6 @@ pub fn local_stage_image(
         if let Some(bytes) = local.page_package_bytes(&page_id) {
             if let Some(img) = render_stage_image(&bytes, 0, target_px_w) {
                 return Some(img);
-            }
-        }
-        if let Some((deck_hash, index)) = local.lazy_backing_for_page(&page_id) {
-            if let Some(deck) = local.file_bytes(&deck_hash) {
-                if let Some(img) = render_stage_image(&deck, index, target_px_w) {
-                    return Some(img);
-                }
             }
         }
     }
@@ -118,24 +111,11 @@ pub fn page_thumb(
         return Some(bytes);
     }
     let bytes = match local.page_package_bytes(page_id) {
+        // No entity package: nothing to render from — the
+        // whole-deck backing path retired with the legacy lazy
+        // import chain (phase 6 batch 1).
+        None => return None,
         Some(b) => b,
-        None => {
-            // Lazy import (user ruling 2026-11-25): the page's
-            // split has not landed, so it has no entity package
-            // yet — render its thumbnail straight from the whole
-            // deck backing it, so the card shows the real slide
-            // from the moment the deck opened. Rendering is not
-            // "using" the page: the card stays unusable until the
-            // split lands. The render is returned for the session
-            // only, deliberately NOT published into the entity's
-            // disk cache — when the split lands, `page_thumb`
-            // renders (or reuses) the entity package's own image
-            // under this key, so no deck-vs-entity pixel question
-            // can ever become permanent.
-            let (deck_hash, index) = local.lazy_backing_for_page(page_id)?;
-            let deck = local.file_bytes(&deck_hash)?;
-            return render_deck_page(&deck, index);
-        }
     };
     render_frag_thumbs(&bytes, &cache_dir).ok()?;
     let out = read_cached_png(&cache_file);

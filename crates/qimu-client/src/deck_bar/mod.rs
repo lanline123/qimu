@@ -9,21 +9,18 @@
 //! 子模块划分（2026-12-03 拆分，纯搬移、零行为改动）：
 //! - `export` — 导出组装：墙 / 索引 / 单元三路导出的字节生成与批量导出步进。
 //! - `actions` — 底栏常驻动作组（`deckbar_actions`）、占位钮与保存块。
-//! - `publish` — 发布 / 提交：发布块、提交索引到本地演示厅、申请公开。
 //! - `keys` — 键盘镜像：返回 / 删除 / 撤销 / 重做 / 粘贴 / 剪切 / 复制 / Esc。
 //! - `delete` — 删除结算：底栏删除目标的计算与执行。
-//! 新功能落点规矩：新底栏按钮的动作进 actions、其键盘镜像进 keys；新导出路先进 export；发布 / 提交进 publish；不回填 mod.rs。
+//! 新功能落点规矩：新底栏按钮的动作进 actions、其键盘镜像进 keys；新导出路先进 export；不回填 mod.rs。
 
 use super::*;
 
 mod export;
 mod actions;
-mod publish;
 mod keys;
 mod delete;
 pub(crate) use export::*;
 pub(crate) use actions::*;
-pub(crate) use publish::*;
 pub(crate) use keys::*;
 pub(crate) use delete::*;
 
@@ -242,116 +239,7 @@ impl App {
                     })
             }
         } else if self.page == Page::Index {
-            match self.index.stack.top() {
-                IndexFrame::Overview(ov) => ov.selected.as_deref().and_then(|id| {
-                    self.indexes
-                        .iter()
-                        .find(|index| s(index, "id") == id)
-                        .map(|index| BarViewTarget::Index {
-                            index_id: s(index, "id"),
-                            branch: "main".into(),
-                            name: s(index, "name"),
-                            from: 0,
-                        })
-                }),
-                IndexFrame::Detail(d) => {
-                    let targets = d.entry_targets();
-                    if targets.len() == 1 {
-                        // The target resolves against the
-                        // frame's view payload, not its raw
-                        // detail (langviews wiring fix): in a
-                        // switched language view the picked
-                        // entry's counterpart row is what the
-                        // wall shows, so the view opens on the
-                        // counterpart version — the same
-                        // source the whole-object builders
-                        // and the export arm already read.
-                        // Unswitched, the payload is the
-                        // detail itself, byte for byte.
-                        let payload = d.view_payload().0;
-                        payload
-                            .get("resolved_entries")
-                            .and_then(Value::as_array)
-                            .and_then(|entries| entries.get(targets[0]))
-                            .and_then(|entry| {
-                                let version = entry.get("resolved")?;
-                                (i(version, "page_count") >= 1).then(|| BarViewTarget::Unit {
-                                    unit_id: s(entry, "unit_id"),
-                                    title: entry
-                                        .get("unit_name")
-                                        .and_then(Value::as_str)
-                                        .filter(|name| !name.is_empty())
-                                        .map(str::to_string)
-                                        .unwrap_or_else(|| s(version, "name")),
-                                    version: version.clone(),
-                                    from: 0,
-                                    single_page: false,
-                                })
-                            })
-                    } else if targets.is_empty() {
-                        let pages: i64 = d
-                            .detail
-                            .get("resolved_entries")
-                            .and_then(Value::as_array)
-                            .map(|entries| {
-                                entries
-                                    .iter()
-                                    .map(|e| {
-                                        let total = e
-                                            .get("resolved")
-                                            .map(|r| i(r, "page_count"))
-                                            .unwrap_or(0);
-                                        match e
-                                            .get("entry")
-                                            .and_then(|en| en.get("excerpt_slots"))
-                                            .and_then(Value::as_array)
-                                        {
-                                            Some(slots) if !slots.is_empty() => {
-                                                (slots.len() as i64).min(total)
-                                            }
-                                            _ => total,
-                                        }
-                                    })
-                                    .sum()
-                            })
-                            .unwrap_or(0);
-                        (pages >= 1).then(|| BarViewTarget::Index {
-                            index_id: d.index_id.clone(),
-                            branch: if d.branch.is_empty() {
-                                "main".to_string()
-                            } else {
-                                d.branch.clone()
-                            },
-                            name: s(&d.detail["index"], "name"),
-                            from: 0,
-                        })
-                    } else {
-                        // Multi-select play (user ruling
-                        // 2026-11-30): the picked entries play
-                        // as one temporary page sequence in
-                        // detail order — detail_entry_pages
-                        // flattens them with excerpts applied,
-                        // the #7c share resolution's own list.
-                        // The flattening reads the frame's
-                        // view payload (langviews wiring
-                        // fix): in a switched language view
-                        // the sequence is the counterpart
-                        // pages the wall is showing, not the
-                        // original resolution.
-                        let payload = d.view_payload().0;
-                        let pages = detail_entry_pages(&payload, &targets);
-                        if pages.is_empty() {
-                            None
-                        } else {
-                            Some(BarViewTarget::Pages {
-                                title: s(&payload["index"], "name"),
-                                pages,
-                            })
-                        }
-                    }
-                }
-                _ => None,
-            }
+            None
         } else if self.page == Page::Content {
             match self.content.stack.top() {
                 ContentFrame::Wall(w) => {
@@ -516,29 +404,8 @@ impl App {
         None
     }
 
-    /// The surface a paste-button press lands on, spelled
-    /// for the paste log (pastefix2b): the frame the bar is
-    /// serving when the press is handled, so a logged click
-    /// can be read against the landing clip_paste chose.
-    fn paste_click_frame(&self) -> String {
-        match self.page {
-            Page::Content => match self.content.stack.top() {
-                ContentFrame::Wall(_) => format!(
-                    "Content/Wall folder={:?}",
-                    self.content.folder_filter
-                ),
-                ContentFrame::Unit(_) => "Content/Unit".to_string(),
-                _ => "Content/Other".to_string(),
-            },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Overview(_) => "Index/Overview".to_string(),
-                IndexFrame::Detail(_) => "Index/Detail".to_string(),
-                _ => "Index/Other".to_string(),
-            },
-            Page::Showroom => format!("Showroom zone={}", self.showroom.zone),
-            other => format!("Other {}", other.label()),
-        }
-    }
+    // (paste_click_frame — the paste buttons' log helper —
+    // retired with those buttons, phase 6 line R4.)
 
     pub(super) fn page_footer(&mut self, ui: &mut egui::Ui) {
         // Bar height = the tool row's 36 (user ruling
@@ -643,7 +510,7 @@ impl App {
                                     .map(|v| i(v, "page_count").max(0) as usize)
                                     .unwrap_or(0);
                                 let targets =
-                                    crate::content_detail::unit_page_targets(st, pc);
+                                    crate::unit_select::unit_page_targets(st, pc);
                                 if targets.is_empty() {
                                     None
                                 } else {
@@ -653,22 +520,7 @@ impl App {
                             _ => None,
                         }
                     } else if self.page == Page::Index {
-                        let targets = self.idx_entry_targets();
-                        if !targets.is_empty() {
-                            Some(format!("已选 {} 个条目", targets.len()))
-                        } else if let IndexFrame::Overview(ov) = self.index.stack.top() {
-                            // Overview multi set (selection
-                            // model everywhere, 2026-11-30): the
-                            // same count the deck-bar group label
-                            // carried for this wall.
-                            if ov.multi.is_empty() {
-                                None
-                            } else {
-                                Some(format!("已选 {} 个索引", ov.multi.len()))
-                            }
-                        } else {
-                            None
-                        }
+                        None
                     } else if self.page == Page::Showroom {
                         // Showroom wall multi set (same
                         // 2026-11-30 model extension).
@@ -686,37 +538,10 @@ impl App {
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(text).color(palette_color(TEXT_WEAK)));
                     }
-                    // PPT clipboard chip (prototype #deckBar's
-                    // left-side tray chip): shown only while the
-                    // clipboard holds pages; the text is the
-                    // clipboard package's clip_badge().
-                    if let Some(clip) = self.clip_badge() {
-                        ui.add_space(8.0);
-                        let font = egui::FontId::proportional(11.5);
-                        let galley = ui.painter().layout_no_wrap(
-                            clip.clone(),
-                            font.clone(),
-                            palette_color(TEXT_WEAK),
-                        );
-                        let (chip, _) = ui.allocate_exact_size(
-                            egui::vec2(galley.size().x + 16.0, 26.0),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect(
-                            chip,
-                            6.0,
-                            palette_color(HOVER_BG),
-                            egui::Stroke::new(1.0, palette_color(FIELD_BORDER)),
-                            egui::StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            chip.center(),
-                            egui::Align2::CENTER_CENTER,
-                            clip,
-                            font,
-                            palette_color(TEXT_WEAK),
-                        );
-                    }
+                    // (The PPT clipboard chip that stood here —
+                    // clip_badge over the legacy fragment store —
+                    // retired with the legacy clipboard domain,
+                    // phase 6 line R4, ruling D3.)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.add_space(22.0);
                         self.deckbar_actions(ui);

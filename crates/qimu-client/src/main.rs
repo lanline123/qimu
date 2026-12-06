@@ -7,14 +7,16 @@
 
 mod account_menu;
 mod cards;
+mod cache_crypto;
 mod chrome_icons;
-mod clipboard;
 mod community;
 mod content;
-mod content_bind;
 mod content_detail;
-mod content_drawer;
-mod content_history;
+mod unit_create;
+mod unit_header;
+mod unit_notes;
+mod unit_select;
+mod unit_text;
 mod content_light;
 mod control;
 mod deck_bar;
@@ -25,29 +27,29 @@ mod ext_open;
 mod folders;
 mod fonts;
 mod home;
+mod host_capture;
 mod http;
 mod i18n;
 mod importing;
 mod index;
 mod index_controls;
-mod index_history;
-mod index_lineage;
-mod index_merge;
-mod index_snapshot;
 mod local_env;
 mod media_ui;
 mod menu_bar;
 mod messages;
 mod migration;
 mod full_editor;
+mod page_ref_state;
+mod page_history;
 mod palette;
 mod present;
 mod produce;
 mod products_ui;
-mod prototype_dialogs;
+mod share_dialogs;
 mod refresh;
 mod remote;
 mod review;
+mod review_mark;
 mod select;
 mod seq_thumbs;
 mod server_menu;
@@ -62,14 +64,19 @@ mod stats_hello;
 mod temp_cache;
 mod thumbs;
 mod toolbar;
+mod translate_service;
 mod trash;
 mod update_check;
+mod version_labels;
 mod view_slots;
 mod widgets;
 mod workspace_controls;
 
-use clipboard::*;
+use cache_crypto::{cache_key, decrypt_bytes, encrypt_bytes};
 use content::*;
+use host_capture::{
+    paste_log, probe_has_host_slides, CaptureGate, ClipMiss, ClipResume, ClipTake,
+};
 use folders::*;
 use home::*;
 use http::*;
@@ -94,41 +101,40 @@ mod org_copy;
 mod org_write;
 mod modal_kit;
 use present::*;
-use prototype_dialogs::{
-    sanitize_file_stem, PullDialogState, PushDialogState, ShareCodeState, ShareDialogState,
+use share_dialogs::{
+    sanitize_file_stem, PullDialogState, ShareCodeState, ShareDialogState,
     ShareSentState,
 };
 
 use cards::*;
 use chrome_icons::{bar_button_style, ChromeIcon, ChromeIcons};
 use community::*;
-use content_bind::{
-    binding_group_lang, binding_targets, bound_langs_of, exact_binding, is_cross_binding,
-    occupied_binding, sort_langs_by_priority,
-    page_bind_state, version_owner, BindPanelState, CrossBindingRequest, CrossTarget,
-    PageBindState, PageBindingRequest,
-};
-use content_drawer::{
-    bind_pick_page_state, BindDrawerState, BindPickPageState, CrossActs, CrossCardHit,
-    DrawerActions, DrawerPageRef,
+use version_labels::{
+    binding_targets, bound_langs_of, cross_bound_lang_codes, is_cross_binding,
+    sort_langs_by_priority, version_owner,
 };
 use content_detail::{
-    desc_line, display_versions, lang_code_of, lang_display_name, latest_version, load_my_note,
-    my_note_key, page_desc, page_note, page_title, rendition_rows, resolve_priority_lang,
-    resolve_unit_bar_version, seed_unit_notes, set_version_scripts, settle_unit_mine_edit,
-    store_my_note, unit_note_shown, unit_notes_payload, unit_page_is_selected,
-    unit_page_note_click, unit_page_targets, unit_versions, ContentWriteCtx, DetailAct,
-    RendRow, TranslateBatch, TranslateJob, TranslatePlan, UnitDeckView, UnitState,
-    UnitVersion, UnitVisualSel,
+    rendition_rows, resolve_unit_bar_version, unit_shown_lang, RendRow, UnitState, UnitVersion,
 };
-use content_light::{light_pages_of, BindCardHit, LightCtx, LightPage, LightState};
+use translate_service::{TranslateBatch, TranslateJob, TranslatePlan};
+use unit_notes::{
+    find_version, load_my_note, my_note_key, seed_unit_notes,
+    set_version_scripts, settle_unit_mine_edit, store_my_note, unit_note_shown,
+    unit_notes_payload,
+};
+use unit_select::{
+    unit_page_is_selected, unit_page_note_click, unit_page_targets, UnitDeckView, UnitVisualSel,
+};
+use unit_text::{
+    desc_line, lang_code_of, lang_display_name, page_desc, page_id_at, page_note, page_title,
+    resolve_priority_lang,
+};
+use content_light::{light_pages_of, LightCtx, LightPage, LightState};
 use deck_bar::*;
 use drag::*;
 use ext_open::*;
 use fonts::*;
-use index_controls::{
-    swap_lang_row, IndexMoreAction, IndexOverviewControls, IndexScope, IndexSubmitCtx,
-};
+use index_controls::swap_lang_row;
 use org_floor::*;
 use org_copy::{
     MatCont, MatCtx, MatGate, MatJob, NotesCont, NotesSurface, ResolveJob, ResolveMode,
@@ -136,14 +142,12 @@ use org_copy::{
 };
 use org_write::{OrgChannel, OrgField, OrgRefresh, OrgShape, OrgWriteCtx};
 use produce::{ExtDoor, ProduceCtx, ProduceJob};
-use prototype_dialogs::{DialogCtx, NameProbeSite};
-use index_lineage::IndexGraphs;
-use index_snapshot::{CompareView, SnapshotView};
+use share_dialogs::{DialogCtx, NameProbeSite};
 use menu_bar::*;
 use palette::*;
 use qimu_core::store::{
-    FolderDeleteSnapshot, FolderPosition, IndexGraph, IndexPosition, MergeRebinds, PageBindingRec,
-    RenditionRec, SplitOutRecord, TrashRec, UnitPosition, UnitSnapshot, VerTagRec,
+    FolderDeleteSnapshot, FolderPosition, IndexPosition, MergeRebinds, PageBindingRec,
+    TrashRec, UnitPosition, UnitSnapshot, VerTagRec,
     VersionLineSnap, VersionRowSnap,
 };
 use refresh::*;
@@ -163,14 +167,13 @@ use widgets::*;
 use workspace_controls::{
     palette_color, query_component, WorkspaceControls, ENGLISH_UI, LIGHT_THEME,
 };
-use products_ui::{PdCacheCtx, PdLangCtx, ProductDetailState, ProductsFrame, ProductsState};
+use products_ui::{PdCacheCtx, ProductDetailState, ProductsFrame, ProductsState};
 use media_ui::MediaState;
 use settings_ui::SettingsState;
 
 use base64::Engine;
 use eframe::egui;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 
 
 /// Layout tokens: page content inset inside a dock frame — the
@@ -381,11 +384,8 @@ enum Overlay {
     Present(PresentState),
     PageEdit(PageEditState),
     Light(LightState),
-    PickTemplate(PickTemplateState),
     Confirm(ConfirmState),
     DeckInfo(DeckInfoState),
-    InsertOrder(InsertOrderState),
-    DraftPublish(DraftPublishState),
 }
 
 struct ConfirmState {
@@ -407,7 +407,6 @@ enum ConfirmAction {
     /// deck frame, discarding the working order (the pinned
     /// order and the item itself are never touched).
     DiscardDeckReorder,
-    MovePageBinding(PageBindingRequest),
     /// Transplant T1: the in-process PDF export hit TextLoss and
     /// the user accepted the raster-only retry (no text layer).
     /// Carries the deck bytes as assembled when the warning was
@@ -564,7 +563,6 @@ struct App {
     /// layer pointer beside the legacy home, and the root is
     /// adopted at the next launch.
     data_root_input: String,
-    pick: Option<PickState>,
     /// Cross-page deep-jump source (nav ruler 3): set when Home
     /// opens a detail on another page; that page's root then shows
     /// a back row returning here. Manual tab/menu switches clear it.
@@ -576,10 +574,22 @@ struct App {
     deck_title_edit: Option<DeckTitleEdit>,
     deck_title_edit_focus: bool,
     folder_delete_confirm: Option<(String, String)>,
-    /// Whole-deck duplicate prompt (fingerprint dedup phase
-    /// 1): set when a lazy import is held because an existing
-    /// index already carries its exact page sequence.
-    import_dup_prompt: Option<ImportDupPrompt>,
+    /// Canonical import plan awaiting confirmation (line
+    /// P5-3); `importing` stays set while it is up.
+    module_import_plan_prompt: Option<ModuleImportPlanPrompt>,
+    /// Whole-deck duplicate prompt for the canonical module
+    /// import (line P5-2): set when the open phase's page
+    /// sequence exactly matches an existing canonical index;
+    /// the open response + deck bytes ride in the payload
+    /// until the user picks open-existing / import-anyway /
+    /// cancel.
+    module_dup_prompt: Option<ModuleImportDup>,
+    /// Import index-failure records (line P5-5 records, line
+    /// P5-8 surface): None until the settings storage section
+    /// first loads them; the section reloads after every
+    /// retry / dismiss so the list always shows the server's
+    /// (or local dispatch's) current records.
+    import_index_failures: Option<Vec<Value>>,
     /// Page-merge confirmation (fingerprint dedup phase 2):
     /// set by the wall card's context menu or by a suspected
     /// pair's merge button; the dialog fetches nothing — the
@@ -637,20 +647,6 @@ struct App {
     /// display-layer only.
     light_note_h: f32,
     light_note_closed: bool,
-    /// The content-wall card currently being pressed (long-press
-    /// card drag gate); see CardPress.
-    card_press: Option<CardPress>,
-    /// The #105 cross-source page picker's state (language
-    /// modules phase 2, plan A + the drag design's docked
-    /// drawer): anchored to one stage page, rendered in place
-    /// of the light sidebar's bind face. None while closed.
-    bind_drawer: Option<BindDrawerState>,
-    /// Read-side resolution cache for cross-unit binding rows
-    /// (content_drawer::App::resolve_cross_target), keyed by
-    /// the viewing page's anchor + binding id + target page
-    /// id — a page turn keys a fresh resolution, so a target
-    /// rendition's newer version is picked up on the turn.
-    cross_cache: std::collections::HashMap<String, CrossTarget>,
     /// Folder sync dialog (user ruling 2026-11-25): open flag,
     /// the server folder list fetched when the dialog opened,
     /// and the ids the user has ticked for pulling down. Sync is
@@ -693,21 +689,6 @@ struct App {
     /// events are voided by the session-generation bump, so
     /// their fill-ins never run to close the entries.
     sweep_flights: SweepFlights,
-    /// In-flight TM content writes (async P2-A): TM token →
-    /// fill-in context for the #31 publish/insert chains'
-    /// remote landings. An entry naming a unit IS that unit's
-    /// Pending state — its publish/insert controls lock while
-    /// any entry names it; the entry retires when its event
-    /// lands (or is voided at the drain's door).
-    content_write_ctx: std::collections::HashMap<u64, ContentWriteCtx>,
-    /// In-flight TM index submissions (async P2-B): TM
-    /// token → fill-in context for `push_index_to_showroom`'s
-    /// remote landings. An entry naming an index IS that
-    /// index's submission Pending state — the push dialog's
-    /// confirm locks while any entry names it; the entry
-    /// retires when its event lands (or is voided at the
-    /// drain's door).
-    index_submit_ctx: std::collections::HashMap<u64, IndexSubmitCtx>,
     /// In-flight TM org/showroom writes (async P2-C): TM
     /// token → fill-in context for the organization, settings
     /// and showroom surfaces' remote landings (see
@@ -721,11 +702,6 @@ struct App {
     /// submission withdrawal (see review.rs). Same Pending
     /// discipline as the org writes.
     review_write_ctx: std::collections::HashMap<u64, ReviewWriteCtx>,
-    /// In-flight undo/redo replay chains (async P3): TM
-    /// token → the replayed arm's continuation (see
-    /// trash/undo.rs). The entry retires when its event
-    /// lands (or is voided at the drain's door).
-    undo_ctx: std::collections::HashMap<u64, UndoChainCtx>,
     /// In-flight materialization pipelines (async P3): TM
     /// token → the waiting entrances' continuations (see
     /// org_copy.rs). Several entrances can ride one flight
@@ -741,7 +717,7 @@ struct App {
     produce_ctx: std::collections::HashMap<u64, ProduceCtx>,
     /// In-flight dialog pipelines (async P3): TM token →
     /// the share-resolve / push-open / server-probe landing
-    /// context (see prototype_dialogs.rs and session.rs).
+    /// context (see share_dialogs.rs and session.rs).
     dialog_ctx: std::collections::HashMap<u64, DialogCtx>,
     /// Async P3: view-constructor supplementary-read
     /// continuations, keyed by flight token (showroom.rs).
@@ -749,10 +725,6 @@ struct App {
     /// Async P3: product-cache two-leg continuations, keyed
     /// by flight token (products_ui.rs).
     pd_cache_ctx: std::collections::HashMap<u64, PdCacheCtx>,
-    /// Async P3: product language probe / apply
-    /// continuations, keyed by flight token
-    /// (products_ui.rs).
-    pd_lang_ctx: std::collections::HashMap<u64, PdLangCtx>,
     msg_clear_open: bool,
     msg_clear_mode: usize, // 0 = 全部, 1 = 按类型, 2 = 按天数
     msg_clear_kind: String,
@@ -785,18 +757,7 @@ struct App {
     /// Replacement generation of the `units` table: bumped by
     /// every landing that assigns `units` (the refresh.rs
     /// funnels, the trash-delete re-read, the logout clear).
-    /// Together with `folders_gen` it keys the content wall's
-    /// derived-structure cache below — the pair moving is the
-    /// one signal that the wall's grouping inputs may have
-    /// changed (perf line P1; see content.rs WallDerived).
     units_gen: u64,
-    /// The content wall's derived display structure (folder
-    /// tree order, depths, per-folder unit groups, the
-    /// folder-less tail), precomputed once per
-    /// (folders_gen, units_gen) generation instead of being
-    /// re-cloned and re-grouped on every frame. Taken out by
-    /// the wall render and handed back under the same key.
-    wall_cache: Option<(u64, u64, WallDerived)>,
     org: Value,
     grants: Vec<Value>,
     showroom_live: Vec<Value>,
@@ -877,7 +838,6 @@ struct App {
     /// line; see load_org_copies): server item id → the
     /// copy's record (copy id + server→local version map).
     org_copies: std::collections::HashMap<String, Value>,
-    my_assemblies: Vec<Value>,
     inbox: Vec<Value>,
     group_spaces: Vec<Value>,
     /// Cache for the 全部 zone merge (see
@@ -905,45 +865,15 @@ struct App {
     cache_entries: Vec<Value>,
     cache_auto: bool,
     my_contacts: Vec<String>,
-    /// PPT clipboard sidecar meta (see `load_clip_meta`); None while
-    /// the clipboard is empty. The fragment bytes stay on disk.
-    ppt_clip: Option<Value>,
-    /// System clipboard generation sampled the moment the
-    /// standing fragment was stored (clip_store), read back
-    /// by the unified paste arbitration (clipboard.rs,
-    /// 2026-12-02) as a DISPATCH tripwire only: it routes a
-    /// paste gesture between the internal and external
-    /// channels by "whose copy is latest". It is NOT the
-    /// retired validity stamp — the fragment's validity
-    /// never depends on it (clip_take never reads it), an
-    /// external copy cannot void the fragment, and a
-    /// mismatch merely sends the gesture to the format
-    /// inspection. Session state only: None after a restart
-    /// (a persisted fragment then arbitrates by formats
-    /// alone) and after clip_clear.
-    clip_arb_seq: Option<u32>,
-    /// The paste buttons' external co-light cache
-    /// (deck_bar.rs): (sample instant, host-slides verdict)
-    /// of the last user32 format probe. Throttled to one
-    /// probe per second so the render path never leans on
-    /// the clipboard lock; only consulted while no in-app
-    /// fragment stands (a standing fragment lights the
-    /// buttons on its own).
-    clip_probe_cache: Option<(std::time::Instant, bool)>,
-    /// Deferred cut (phase 2, clipboard.rs): the standing
-    /// pending-cut registration, if any. Session state
-    /// only — the fragment it describes is the clipboard's
-    /// own, and any fresh store retires the record.
-    pending_cut: Option<crate::clipboard::PendingCut>,
-    /// Monotone generation source for pending-cut tokens.
-    pending_cut_seq: u64,
-    /// Copy provenance for the standing in-app fragment
-    /// (clipboard.rs): the copy language split's authority.
-    /// Session state only — every clipboard store retires
-    /// it, exactly like the pending cut above.
-    clip_copy_source: Option<crate::clipboard::ClipCopySource>,
+    // (The legacy PPT fragment clipboard's App state —
+    // ppt_clip / clip_arb_seq / clip_probe_cache /
+    // pending_cut(+_seq) / clip_copy_source — retired with
+    // the legacy clipboard domain, phase 6 line R4, ruling
+    // D3. The one app clipboard is the S4 Clipboard Manager
+    // in page_ref_state; host captures home there through
+    // host_capture.)
     // Bridge capture off the UI thread (paste hardening
-    // 2026-12-02, clipboard.rs): a capture runs on a worker
+    // 2026-12-02, host_capture.rs): a capture runs on a worker
     // thread because a host COM call can block indefinitely,
     // and a blocked UI thread cannot even draw the toast that
     // would explain the freeze. `clip_cap_rx` is the running
@@ -967,9 +897,9 @@ struct App {
         )>,
     >,
     clip_cap_started: Option<std::time::Instant>,
-    clip_cap_resume: Option<crate::clipboard::ClipResume>,
+    clip_cap_resume: Option<crate::host_capture::ClipResume>,
     clip_cap_outcome: Option<Result<qimu_bridge::CaptureOutcome, String>>,
-    clip_cap_armed: Option<crate::clipboard::ClipResume>,
+    clip_cap_armed: Option<crate::host_capture::ClipResume>,
     /// Clipboard generation observed when the current COM capture started.
     clip_cap_sequence: Option<u32>,
     /// Clipboard generation sampled by the capture worker the moment
@@ -1015,12 +945,17 @@ struct App {
     /// (product id, language code) — so a preference
     /// change re-keys every lookup (products_ui.rs).
     pd_covers: std::collections::HashMap<(String, String), IndexCover>,
-    index_tags: std::collections::HashMap<String, String>,
-    index_search_tags: BTreeMap<String, Vec<String>>,
     content: ContentState,
     rendering_unit: Option<String>,
     pending_unit_reload: Option<String>,
     index: IndexState,
+    /// 页面引用操作的应用级状态（规范 §十一；线 S4 建状态层、
+    /// 线 L4 挂载）：激活目标（Target Manager）与应用级剪贴板
+    /// （Clipboard Manager）的唯一持有者。各工作面一律从这里
+    /// 取同一份状态，不再各自保存目标或剪贴板——目标的范围是
+    /// 当前工作区、剪贴板的范围是整个应用，两者的生命周期
+    /// 规则都在 page_ref_state 模块内。
+    page_ref: page_ref_state::PageRefState,
     settings: SettingsState,
     /// 媒体压缩页（#107）的全部状态（media_ui.rs）。
     media: MediaState,
@@ -1034,7 +969,6 @@ struct App {
     thumb_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
     stage_tx: std::sync::mpsc::Sender<(String, Option<(u32, u32, Vec<u8>)>)>,
     stage_rx: std::sync::mpsc::Receiver<(String, Option<(u32, u32, Vec<u8>)>)>,
-    att_cache: std::collections::HashMap<String, Vec<Value>>,
     pdf_view: Option<PdfView>,
     pdf_tx: std::sync::mpsc::Sender<(
         String,
@@ -1104,7 +1038,7 @@ struct App {
     export_batch: Option<ExportBatch>,
     /// Page edit lock rows cache (phase 2): the #31
     /// version cards' 「编辑中」 badge reads the live rows
-    /// through here; content_history refreshes it on a
+    /// through here; unit_version_history refreshes it on a
     /// short cadence, never per frame.
     edit_lock_cache: Option<(std::time::Instant, Vec<Value>)>,
     /// Whole-file paste queue (paste plan §4.1): CF_HDROP
@@ -1126,27 +1060,6 @@ struct App {
     drop_import_queue: Vec<drop_import::DropImportJob>,
     os_drop_claimed: bool,
     os_drop_hint: Option<String>,
-    /// Lazy import (2026-11-25): decks still splitting, by
-    /// pending id; wrapper unit id -> (pending id, page index)
-    /// for every page not yet split (the map IS the "unusable"
-    /// set: cards in it render but cannot open, select or
-    /// insert, and clicking one boosts its split); the split
-    /// worker's command channel (None until the first pending
-    /// deck appears); the turbo flag shared with the worker;
-    /// the unsplit unit ids the wall rendered last frame
-    /// (viewport priority feed) and the set last sent.
-    lazy_pendings: std::collections::HashMap<String, LazyPendingUi>,
-    lazy_unit_page: std::collections::HashMap<String, (String, usize)>,
-    lazy_cmd_tx: Option<std::sync::mpsc::Sender<LazyCmd>>,
-    lazy_turbo: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    lazy_visible_boost: std::collections::HashSet<String>,
-    lazy_visible_sent: std::collections::HashSet<String>,
-    /// Frame-wake context the lazy threads clone: every lazy
-    /// background event is paired with a repaint request on it.
-    /// (Kept apart from `egui_ctx` below — the freeze line's
-    /// per-frame handle — so each pipeline wakes through its
-    /// own field.)
-    lazy_wake_ctx: Option<egui::Context>,
     /// egui context handle, refreshed every frame in `ui`, so a
     /// worker thread can wake the frame loop when it posts an
     /// event: the reactive loop otherwise sleeps until the next
@@ -1167,9 +1080,11 @@ struct App {
     /// generation bumps, so a previous context's marks can never
     /// be consumed against a new context's data face.
     dirty: DirtySet,
-    /// When `apply_dirty` last actually re-read a local slice —
-    /// the lazy-split throttle (design §3.1 point 1) spaces
-    /// grouped-beat re-reads from here.
+    /// When `apply_dirty` last actually re-read a local slice
+    /// (the lazy-split throttle that spaced grouped-beat
+    /// re-reads from here retired with the legacy lazy import
+    /// chain, phase 6 batch 1; the stamp remains as the frame
+    /// consumer's bookkeeping).
     last_local_reread: Option<std::time::Instant>,
     /// Cross-process visibility (multi-open line 3): the
     /// library-file stamp this process has already taken in —
@@ -1225,6 +1140,15 @@ struct App {
     /// (code, label) target-language options from the server's
     /// languages setting; codes are what renditions store.
     lang_options: Vec<(String, String)>,
+    /// The global content-language preference's in-memory
+    /// mirror (language spec 2026-12-06 §二.2, line L1):
+    /// the `content_language` setting's stored code, folded
+    /// in with every languages payload and moved at once by
+    /// a successful preference write. None before the first
+    /// pick is written (or before the first payload lands):
+    /// `pref_lang` then reads the content list's head, the
+    /// preference's initial value.
+    content_lang_pref: Option<String>,
     /// DeckCraft handoff (present migration): the managed DeckCraft
     /// desktop instance, its watcher channel and generation counter,
     /// and the auto-quit preference (persisted in present.json).
@@ -1249,31 +1173,6 @@ struct App {
     /// of the three applications, cached for the session —
     /// the deck bar reads it every frame, never re-probes.
     ext_apps: ExtAppPresence,
-    /// Session undo stack (Ctrl+Z): newest entry last. Bounded
-    /// by `undo_limit`; pushing past the limit drops the oldest
-    /// entries. Session-only — never persisted (see UndoAction).
-    undo_stack: Vec<UndoEntry>,
-    /// Session redo stack (Ctrl+Y): newest entry last, bounded
-    /// by the same `undo_limit`. Filled only by `do_undo`'s
-    /// symmetric captures; cleared whenever a new undoable
-    /// operation records (and on account reset, with the undo
-    /// stack). Session-only — never persisted (see RedoAction).
-    redo_stack: Vec<RedoEntry>,
-    /// The stack's depth limit (设置 → 演示偏好「撤回步数」,
-    /// client-settings.json `undo_limit`, default 30; 0 = off).
-    undo_limit: i64,
-    /// Recording suspension counter: composite operations
-    /// (ungroup, cut) that internally trash through the shared
-    /// trash_add funnel raise this while they run, so the funnel
-    /// does not record their sub-steps — the composite records
-    /// one entry of its own.
-    undo_suspend: u32,
-    /// Pre-image of an in-flight folder delete, captured when
-    /// the user picks a mode in the delete dialog (before the
-    /// worker thread runs): (folder id, folder name, snapshot).
-    /// The per-frame drain turns it into a stack entry when the
-    /// delete reports success and drops it on failure.
-    folder_del_undo: Option<(String, String, FolderDeleteSnapshot)>,
     /// The direct show road's resident model store
     /// (direct_show.rs): page models by content fingerprint
     /// (L1) and whole decks by content key (L2), held for
@@ -1309,7 +1208,6 @@ struct App {
     /// old SrFrame::Normal frame and the embedded_normal
     /// field are retired into them (see view_slots.rs).
     view_slots: view_slots::ViewSlots,
-    index_maintenance_return: Option<IndexMaintenanceReturn>,
     /// Toast state (the framework has no status bar): the message
     /// currently floating and when it appeared, in egui time.
     workspace_controls: WorkspaceControls,
@@ -1331,32 +1229,7 @@ struct App {
     /// the library opened fine.
     local_open_error: Option<String>,
     share_dialog: Option<ShareDialogState>,
-    create_index_dialog: Option<CreateIndexDialog>,
-    /// The version-dive's target block (the Insert /
-    /// CreateIndex wall picks): Some while the block's #31
-    /// stands open for its version choice — the pick bar
-    /// renders the dive's confirm bar there. Set only by
-    /// the dive itself, after its own opening of the detail
-    /// returns; cleared on every settle and by any fresh
-    /// unit opening that is not the dive's.
-    pick_version_for: Option<String>,
-    /// The 更换版本 session (user ruling 2026-12-04
-    /// 23:20): Some while an index entry's module #31
-    /// stands open for the version swap — the pick bar
-    /// renders the session's 确认更换 / 取消 bar there.
-    /// Set by the detail's SwapVersion dispatch; cleared
-    /// on every settle, and by the bar itself when its
-    /// frame has closed (stale).
-    version_swap: Option<VersionSwapSession>,
-    /// The wall pick's state snapshot taken just before a
-    /// card click feeds the selection (Insert / CreateIndex
-    /// picks): if the click turns out to be the first half
-    /// of a double-click, the version-dive restores it, so
-    /// diving never converges the set the user had built.
-    /// (unit id, click time, pick state).
-    pick_click_snap: Option<(String, f64, PickState)>,
     pull_dialog: Option<PullDialogState>,
-    push_dialog: Option<PushDialogState>,
     share_code_dialog: Option<ShareCodeState>,
     share_sent_dialog: Option<ShareSentState>,
 }
@@ -1453,14 +1326,15 @@ impl App {
             data_root_input: custom_data_root()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            pick: None,
             deep_source: None,
             folder_edit: None,
             folder_edit_focus: false,
             deck_title_edit: None,
             deck_title_edit_focus: false,
             folder_delete_confirm: None,
-            import_dup_prompt: None,
+            module_import_plan_prompt: None,
+            module_dup_prompt: None,
+            import_index_failures: None,
             page_merge: None,
             suspected_prompt: None,
             folder_deleting: None,
@@ -1473,9 +1347,6 @@ impl App {
             light_rail_collapsed: load_light_rail_collapsed(),
             light_note_h: load_light_note_h(),
             light_note_closed: load_light_note_closed(),
-            card_press: None,
-            bind_drawer: None,
-            cross_cache: std::collections::HashMap::new(),
             folder_sync_open: false,
             folder_sync_list: vec![],
             folder_sync_checked: std::collections::HashSet::new(),
@@ -1487,18 +1358,14 @@ impl App {
             msg_pull_since: 0,
             msg_pull_state: CallState::Idle,
             sweep_flights: SweepFlights::default(),
-            content_write_ctx: std::collections::HashMap::new(),
-            index_submit_ctx: std::collections::HashMap::new(),
             org_write_ctx: std::collections::HashMap::new(),
             review_write_ctx: std::collections::HashMap::new(),
-            undo_ctx: std::collections::HashMap::new(),
             mat_ctx: std::collections::HashMap::new(),
             mat_in_flight: std::collections::HashMap::new(),
             produce_ctx: std::collections::HashMap::new(),
             dialog_ctx: std::collections::HashMap::new(),
             ctor_ctx: std::collections::HashMap::new(),
             pd_cache_ctx: std::collections::HashMap::new(),
-            pd_lang_ctx: std::collections::HashMap::new(),
             msg_clear_open: false,
             msg_clear_mode: 0,
             msg_clear_kind: "system".to_string(),
@@ -1526,7 +1393,6 @@ impl App {
             folders_gen: 0,
             indexes_gen: 0,
             units_gen: 0,
-            wall_cache: None,
             org: json!({}),
             grants: vec![],
             showroom_live: vec![],
@@ -1541,7 +1407,6 @@ impl App {
             deck_switch_pending: None,
             org_shadowed: load_org_shadowed(),
             org_copies: load_org_copies(),
-            my_assemblies: vec![],
             inbox: vec![],
             group_spaces: vec![],
             all_zone_cache: std::cell::RefCell::new(None),
@@ -1555,12 +1420,6 @@ impl App {
             cache_entries: load_cache_index(),
             cache_auto: load_cache_auto(),
             my_contacts: load_my_contacts(),
-            ppt_clip: load_clip_meta(),
-            clip_arb_seq: None,
-            clip_probe_cache: None,
-            pending_cut: None,
-            pending_cut_seq: 0,
-            clip_copy_source: None,
             clip_cap_rx: None,
             clip_cap_started: None,
             clip_cap_resume: None,
@@ -1575,12 +1434,11 @@ impl App {
             enterprise_status: json!({ "subscribed": false, "features": {} }),
             index_covers: std::collections::HashMap::new(),
             pd_covers: std::collections::HashMap::new(),
-            index_tags: std::collections::HashMap::new(),
-            index_search_tags: BTreeMap::new(),
             content: ContentState::default(),
             rendering_unit: None,
             pending_unit_reload: None,
             index: IndexState::default(),
+            page_ref: page_ref_state::PageRefState::new(),
             settings: SettingsState {
                 grant_subject_type: "dept".into(),
                 grant_capability: "view".into(),
@@ -1604,7 +1462,6 @@ impl App {
             thumb_rx,
             stage_tx,
             stage_rx,
-            att_cache: std::collections::HashMap::new(),
             pdf_view: None,
             pdf_tx,
             pdf_rx,
@@ -1629,13 +1486,6 @@ impl App {
             drop_import_queue: Vec::new(),
             os_drop_claimed: false,
             os_drop_hint: None,
-            lazy_pendings: std::collections::HashMap::new(),
-            lazy_unit_page: std::collections::HashMap::new(),
-            lazy_cmd_tx: None,
-            lazy_turbo: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            lazy_visible_boost: std::collections::HashSet::new(),
-            lazy_visible_sent: std::collections::HashSet::new(),
-            lazy_wake_ctx: Some(cc.egui_ctx.clone()),
             egui_ctx: None,
             open_refresh_pending: false,
             dirty: DirtySet::default(),
@@ -1656,6 +1506,7 @@ impl App {
             base_lang_notice: None,
             ai_status: None,
             lang_options: Vec::new(),
+            content_lang_pref: None,
             workspace_controls: WorkspaceControls::default(),
             toast_msg: String::new(),
             toast_since: 0.0,
@@ -1676,11 +1527,6 @@ impl App {
             dc_presenter_pending_restore: None,
             present_engine: load_present_engine(),
             ext_apps: detect_ext_apps(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            undo_limit: load_undo_limit(),
-            undo_suspend: 0,
-            folder_del_undo: None,
             plaza_item_folders: load_plaza_item_folders(),
             library_item_folders: load_library_item_folders(),
             show_models: direct_show::ShowModelStore::new(),
@@ -1689,18 +1535,12 @@ impl App {
             uni_seats: load_uni_wall_seats(),
             winit_window: cc.winit_window().cloned(),
             view_slots: view_slots::ViewSlots::new(),
-            index_maintenance_return: None,
             login_open: false,
             about_open: false,
             local,
             local_open_error,
             share_dialog: None,
-            create_index_dialog: None,
-            pick_version_for: None,
-            version_swap: None,
-            pick_click_snap: None,
             pull_dialog: None,
-            push_dialog: None,
             share_code_dialog: None,
             share_sent_dialog: None,
         };
@@ -1805,12 +1645,11 @@ impl App {
                 action: ConfirmAction::Acknowledge,
             }));
         }
-        // Lazy import resume (2026-11-25): decks that were still
-        // splitting when the client last closed pick up where
-        // they stopped — their pending records are durable in
-        // the local library, so this launch re-adopts them and
-        // restarts the split worker.
-        app.lazy_resume();
+        // Canonical lazy import resume (line P5-4): the same
+        // discipline for the canonical model's pending
+        // records — a deck left mid-split by the last session
+        // finishes landing in the background.
+        app.module_lazy_resume();
         // Plaza wall backfill (2026-11-25): seed the showroom
         // wall from the local cache index before any refresh
         // runs, so a cold start with no reachable server still
@@ -1824,7 +1663,7 @@ impl App {
                 Ok("index") => {
                     if let Some(first) = app.indexes.first() {
                         let id = s(first, "id");
-                        app.open_index_detail(&id);
+                        app.open_index_face();
                     }
                 }
                 Ok("unit") => {
@@ -1920,7 +1759,7 @@ impl App {
                 if let Some(uid) = open.strip_prefix("unit:") {
                     app.open_unit_detail(uid);
                 } else if let Some(iid) = open.strip_prefix("index:") {
-                    app.open_index_detail(iid);
+                    app.open_index_face();
                 } else if let Some(item_id) = open.strip_prefix("showroom:") {
                     if let Some(item) = app
                         .showroom_live
@@ -1944,11 +1783,6 @@ impl App {
                             app.open_pull_dialog(&item, None);
                         }
                     }
-                    "push" => {
-                        if let Some(index) = app.indexes.first() {
-                            app.open_push_dialog(&s(index, "id"), &s(index, "name"));
-                        }
-                    }
                     _ => {}
                 }
             }
@@ -1963,46 +1797,6 @@ impl App {
                     }
                 }
                 app.pdf_open(&json!({ "id": att_id, "filename": "preview.pdf" }));
-            }
-            if let Ok(pick) = std::env::var("QIMU_PICK") {
-                let parts: Vec<&str> = pick.split(':').collect();
-                if parts.len() == 3 {
-                    let (mode, idx_id, n) = (parts[0], parts[1], parts[2]);
-                    app.open_index_detail(idx_id);
-                    if mode == "pages" {
-                        if let Ok(pos) = n.parse::<usize>() {
-                            let resolved = match app.index.stack.top() {
-                                IndexFrame::Detail(d) => d
-                                    .detail
-                                    .get("resolved_entries")
-                                    .and_then(|r| r.as_array())
-                                    .cloned()
-                                    .unwrap_or_default(),
-                                _ => Vec::new(),
-                            };
-                            if let Some(re) = resolved.get(pos).cloned() {
-                                let total = re
-                                    .get("resolved")
-                                    .map(|v| i(v, "page_count"))
-                                    .unwrap_or(0)
-                                    .max(0) as usize;
-                                app.start_pick_pages(pos, &re, vec![true; total]);
-                            }
-                        }
-                    } else if mode == "insert" {
-                        if let Ok(at) = n.parse::<usize>() {
-                            app.pick = Some(PickState::Insert {
-                                index_name: app.current_index_name(),
-                                at,
-                                selected: Vec::new(),
-                                replace: None,
-                                versions: Vec::new(),
-                            });
-                            app.content.stack.pop_to(0);
-                            app.page = Page::Content;
-                        }
-                    }
-                }
             }
         }
         // Startup statistics contact (contract §4.1/§4.2), once,
@@ -2288,10 +2082,7 @@ impl App {
                 ContentFrame::Wall(_) => ("30", "wall"),
                 ContentFrame::Unit(_) => ("31", "detail"),
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Overview(_) => ("20", "wall"),
-                IndexFrame::Detail(_) => ("20.1", "detail"),
-            },
+            Page::Index => ("20", "wall"),
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Wall => ("10", "wall"),
                 SrFrame::Deck(_) => ("10", "detail"),
@@ -2548,11 +2339,11 @@ impl eframe::App for App {
                         if self.showroom.inbox_anchor.as_deref() == Some(id.as_str()) {
                             self.showroom.inbox_anchor = None;
                         }
-                        if self.index.overview_folder.as_deref() == Some(id.as_str()) {
-                            self.index.overview_folder = None;
+                        if self.index.canonical_folder.as_deref() == Some(id.as_str()) {
+                            self.index.canonical_folder = None;
                         }
-                        if self.index.overview_filter.as_deref() == Some(id.as_str()) {
-                            self.index.overview_filter = None;
+                        if self.index.canonical_filter.as_deref() == Some(id.as_str()) {
+                            self.index.canonical_filter = None;
                         }
                         // Plaza assignments homed in the deleted
                         // folder follow the same lift/trash
@@ -2569,27 +2360,8 @@ impl eframe::App for App {
                         // on this UI-thread drain were the
                         // remaining delete freeze (round 2).
                         self.refresh_after_folder_delete(&mode);
-                        // Undo (Ctrl+Z): the delete landed — its
-                        // pre-image (captured when the mode was
-                        // picked) becomes a stack entry.
-                        if let Some((fid, fname, snap)) = self.folder_del_undo.take() {
-                            if fid == id {
-                                self.push_undo(
-                                    format!("删除文件夹「{fname}」"),
-                                    UndoAction::FolderDeleted { snap },
-                                );
-                            }
-                        }
                     }
                     Err(e) => {
-                        if self
-                            .folder_del_undo
-                            .as_ref()
-                            .map(|(fid, _, _)| fid == &id)
-                            .unwrap_or(false)
-                        {
-                            self.folder_del_undo = None;
-                        }
                         self.msg = format!("删除失败：{e}");
                     }
                 }
@@ -2716,38 +2488,40 @@ impl eframe::App for App {
                     // 待保存 entry for a retry (lan_share.rs).
                     self.lan_on_import_failed(g);
                 }
-                ImportEvent::LazyOpened(pending_id, dup) => {
-                    // The deck is open: its pages are on the wall
-                    // (refresh), the split state is adopted, and
-                    // the split worker takes it from here. The
-                    // "importing" latch only covered the open.
-                    let opened_name = self.importing.take().unwrap_or_default();
-                    if let Some(d) = dup {
-                        // Whole-deck duplicate (fingerprint
-                        // dedup phase 1): the deck is HELD in
-                        // the store (state "dup_hold") — adopt
-                        // nothing into the split pipeline and do
-                        // not kick the worker; the three-way
-                        // prompt decides first.
-                        self.import_dup_prompt = Some(ImportDupPrompt::from_match(
-                            &pending_id,
-                            &opened_name,
-                            &d,
+                ImportEvent::ModulePlan(g, prompt) => {
+                    // Canonical import plan prompt (line P5-3):
+                    // the deck opened with a multi-block plan and
+                    // nothing has been written; `importing`
+                    // deliberately stays set -- the import is
+                    // paused, not finished -- and the prompt's
+                    // confirm sends the terminal Done.
+                    if g == self.import_gen {
+                        self.say(format!(
+                            "「{}」包含多个章节，请确认导入计划",
+                            prompt.filename
                         ));
-                        self.changed_now(Change::LocalWork);
-                    } else {
-                        self.lazy_sync_pending(&pending_id);
-                        self.lazy_ensure_worker();
-                        self.lazy_send(LazyCmd::Kick);
-                        // Phase-1 (design §3.1 point 5): the opened
-                        // beat formally homes in the event set as
-                        // LocalWork consumed at once — the snapshot
-                        // path, with the F3 non-blocking semantics.
-                        self.changed_now(Change::LocalWork);
+                        self.module_import_plan_prompt = Some(*prompt);
                     }
                 }
-                ImportEvent::LazyProgress(info) => {
-                    self.lazy_on_progress(info);
+                ImportEvent::ModuleDuplicate(g, dup) => {
+                    // Canonical module import (line P5-2): the
+                    // open phase hit an existing index's exact
+                    // page sequence. `importing` stays set —
+                    // the import is parked, not done — until
+                    // the prompt resolves it (import-anyway
+                    // resumes to a normal Done or the plan
+                    // prompt; open-existing / cancel clear the
+                    // latch in the window).
+                    if g == self.import_gen {
+                        self.module_dup_prompt = Some(*dup);
+                    }
+                }
+                ImportEvent::ModuleLazyResumed => {
+                    // A canonical lazy import resumed at
+                    // startup finished landing (line P5-4):
+                    // refresh the walls so its pages show.
+                    self.changed(Change::Units);
+                    self.changed(Change::Indexes);
                 }
             }
             ctx.request_repaint();
@@ -2826,33 +2600,6 @@ impl eframe::App for App {
             // next frame, so keep frames coming while it loads.
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        // Lazy import viewport feed: the unsplit pages the wall
-        // rendered LAST frame are queued ahead of the background
-        // order (they also render first — a visible card asks
-        // for its thumbnail as it is drawn). One frame of lag is
-        // inherent and harmless.
-        if !self.lazy_visible_boost.is_empty()
-            && self.lazy_visible_boost != self.lazy_visible_sent
-        {
-            let pages: Vec<(String, usize)> = self
-                .lazy_visible_boost
-                .iter()
-                .filter_map(|uid| self.lazy_unit_page.get(uid).cloned())
-                .collect();
-            if !pages.is_empty() {
-                self.lazy_ensure_worker();
-                self.lazy_send(LazyCmd::Visible(pages));
-            }
-            self.lazy_visible_sent = self.lazy_visible_boost.clone();
-        }
-        self.lazy_visible_boost.clear();
-        if !self.lazy_pendings.is_empty() {
-            // Keep frames coming while a split runs so progress
-            // (and cards flipping usable) lands promptly even
-            // with no user input; the worker also wakes frames
-            // itself after every page.
-            ctx.request_repaint_after(std::time::Duration::from_millis(200));
-        }
         // Collect a finished LAN discovery scan, if one is running.
         if self.disc_rx.is_some() {
             let got = self.disc_rx.as_ref().and_then(|rx| rx.try_recv().ok());
@@ -2906,27 +2653,31 @@ impl eframe::App for App {
         // show is live.
         self.deckbar_delete_key(ui.ctx());
 
-        // Keyboard Ctrl+Z → the session undo stack (gates and
-        // execution live in shell.rs::undo_key). Same placement
-        // as the Delete key, for the same reason.
+        // Keyboard Ctrl+Z → the page-reference history (gates
+        // and execution live in deck_bar/keys.rs::undo_key).
+        // Same placement as the Delete key, for the same
+        // reason.
         self.undo_key(ui.ctx());
 
-        // Keyboard Ctrl+Y / Ctrl+Shift+Z → the session redo
-        // stack (shell.rs::redo_key). The chords are disjoint
+        // Keyboard Ctrl+Y / Ctrl+Shift+Z → the page-reference
+        // history's redo (deck_bar/keys.rs::redo_key). The
+        // chords are disjoint
         // from Ctrl+Z's (undo_key excludes Shift and never sees
         // Y), so the two handlers can run back to back.
         self.redo_key(ui.ctx());
 
-        // Keyboard Ctrl+V → the PPT paste dispatch (gates and
-        // landing live in deck_bar.rs::paste_key /
-        // clipboard.rs::paste_dispatch). Same placement as the
-        // other app-level keys, for the same reasons.
+        // Keyboard Ctrl+V → the paste dispatch (gates and
+        // landing live in deck_bar.rs::paste_key; the
+        // canonical faces divert to the unified service
+        // there, the remaining faces reach only the external
+        // / file channels since line R4). Same placement as
+        // the other app-level keys, for the same reasons.
         self.paste_key(ui.ctx());
 
-        // Keyboard Ctrl+X / Ctrl+C → the deferred-cut
-        // registration and the page copy (deck_bar.rs::
-        // cut_key / copy_key). Page selections only; the
-        // chords did not exist before phase 2.
+        // Keyboard Ctrl+X / Ctrl+C → the canonical faces'
+        // unified-clipboard registration (deck_bar.rs::
+        // cut_key / copy_key, spec §4). Page selections only;
+        // the chords did not exist before phase 2.
         self.cut_key(ui.ctx());
         self.copy_key(ui.ctx());
 
@@ -2967,7 +2718,8 @@ impl eframe::App for App {
         self.about_window(ui);
         self.folder_sync_window(ui);
         self.msg_clear_window(ui);
-        self.import_dup_window(ui);
+        self.module_import_plan_window(ui);
+        self.module_import_dup_window(ui);
         self.page_merge_window(ui);
         self.suspected_window(ui);
         self.overlay_stack_ui(ui, screen);
@@ -2993,21 +2745,11 @@ impl App {
                         self.overlays.last(),
                         Some(Overlay::Light(l)) if l.note_edit.is_some()
                     );
-                    // An armed rail drag takes the Esc next
-                    // (drag-bind design §3.2): it cancels the
-                    // drag and the press is consumed here, so
-                    // one Esc never both cancels a drag AND
-                    // closes the light under it. The add-language
-                    // panel ranks below the drag (the two never
-                    // coexist — a press cannot start inside the
-                    // panel) and above the close.
-                    let dragging = matches!(
-                        self.overlays.last(),
-                        Some(Overlay::Light(l)) if l
-                            .rail_press
-                            .as_ref()
-                            .is_some_and(|p| p.gate.armed)
-                    );
+                    // The add-language panel ranks above the
+                    // close. (An armed rail drag took the Esc
+                    // between the edit and the panel until the
+                    // rail drag retired with the binding
+                    // model, line R1.)
                     let lang_menu = matches!(
                         self.overlays.last(),
                         Some(Overlay::Light(l)) if l.lang_menu_open
@@ -3016,10 +2758,6 @@ impl App {
                         if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
                             l.note_edit = None;
                             l.note_edit_focus = false;
-                        }
-                    } else if dragging {
-                        if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
-                            l.rail_press = None;
                         }
                     } else if lang_menu {
                         if let Some(Overlay::Light(l)) = self.overlays.last_mut() {
@@ -3065,16 +2803,7 @@ impl App {
                     self.overlays.pop();
                     self.end_present(ui);
                 }
-                Some(Overlay::PickTemplate(_)) => {
-                    self.overlays.pop();
-                }
                 Some(Overlay::DeckInfo(_)) => {
-                    self.overlays.pop();
-                }
-                Some(Overlay::InsertOrder(_)) => {
-                    self.overlays.pop();
-                }
-                Some(Overlay::DraftPublish(_)) => {
                     self.overlays.pop();
                 }
                 None => {}
@@ -3139,19 +2868,13 @@ impl App {
         match ov {
             Overlay::Confirm(c) => self.confirm_ui(ui, c),
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
-            Overlay::PickTemplate(t) => self.pick_template_ui(ui, t),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),
-            // A light also survives above the index detail:
-            // #7c entry thumbnails push one directly (user
-            // ruling 2026-11-30), and ix_main_body renders it
-            // there the way ct_main_body renders it above the
-            // unit frame. The content/unit condition is the
-            // original gate, verbatim; the index/detail arm is
-            // an OR addition.
+            // The content/unit condition is the original
+            // gate, verbatim. (A matching index/detail arm
+            // died with the legacy index face, line I-2:
+            // the canonical face pushes no lights.)
             Overlay::Light(light) => ((self.page == Page::Content
                 && matches!(self.content.stack.top(), ContentFrame::Unit(_)))
-                || (self.page == Page::Index
-                    && matches!(self.index.stack.top(), IndexFrame::Detail(_)))
                 // The native sequence thumbnails view (#211)
                 // pushes its own lights from any home page
                 // (overview / walls included): without this
@@ -3164,8 +2887,6 @@ impl App {
                 || (self.page == Page::Showroom && self.deck_light_matches(&light)))
             .then_some(Overlay::Light(light)),
             Overlay::Present(p) => self.present_ui(ui, screen, p),
-            Overlay::InsertOrder(state) => self.insert_order_ui(ui, screen, state),
-            Overlay::DraftPublish(state) => self.draft_publish_ui(ui, state),
         }
     }
 
@@ -3465,7 +3186,6 @@ impl App {
                     // before popping.
                     self.back_from_showroom_detail();
                 }
-                ConfirmAction::MovePageBinding(req) => self.apply_page_binding(req),
                 ConfirmAction::PdfRasterFallback { deck, form, page, stem } => {
                     // Audit2 E-L5: raster-export the deck bytes
                     // captured when the TextLoss warning was raised.
@@ -3958,55 +3678,6 @@ fn main() {
                 ))
                 .show();
         }
-    }
-}
-
-#[cfg(test)]
-mod insert_order_tests {
-    use super::*;
-
-    fn pick(unit_id: &str) -> InsertPick {
-        InsertPick {
-            unit_id: unit_id.into(),
-            rendition_id: format!("rendition-{unit_id}"),
-            version_id: format!("version-{unit_id}"),
-            semver: "1.0.0".into(),
-        }
-    }
-
-    #[test]
-    fn selection_keeps_click_order_and_deselects() {
-        let mut selected = Vec::new();
-        for id in ["a", "b", "a", "c"] {
-            toggle_insert_pick(&mut selected, pick(id));
-        }
-        assert_eq!(
-            selected,
-            vec![pick("b"), pick("c")],
-            "reselection must append, while cancellation removes only the clicked item"
-        );
-    }
-
-    #[test]
-    fn dragging_moves_a_card_before_the_target() {
-        let mut state = InsertOrderState::new(vec![pick("a"), pick("b"), pick("c")]);
-        // Forwards: a lands immediately before c (the card at `before`).
-        state.move_card(0, 2);
-        assert_eq!(state.picks(), vec![pick("b"), pick("a"), pick("c")]);
-        // Backwards: c lands immediately before a. `move_card` takes the
-        // dragged card's stable id and the index it drops *before*, so a
-        // backwards drag lands at `before`, not after it — the old
-        // expectation here ([c, b, a]) described dropping c at the very
-        // front, which is a different target index.
-        state.move_card(2, 1);
-        assert_eq!(state.picks(), vec![pick("b"), pick("c"), pick("a")]);
-        // To the very front.
-        state.move_card(2, 0);
-        assert_eq!(state.picks(), vec![pick("c"), pick("b"), pick("a")]);
-        // Dropping onto the slot the card already sits in is a no-op,
-        // not a shift.
-        state.move_card(2, 1);
-        assert_eq!(state.picks(), vec![pick("c"), pick("b"), pick("a")]);
     }
 }
 

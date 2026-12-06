@@ -11,13 +11,6 @@ pub(super) enum HomeFrame {
     Root,
 }
 
-/// 「从模板新建」 picker state (home launcher): choose an existing
-/// index as the template; its resolved entries seed the new index's
-/// first commit.
-pub(super) struct PickTemplateState {
-    pub(super) new_name: String,
-    pub(super) template_id: String,
-}
 
 
 
@@ -80,7 +73,6 @@ impl App {
                         ("new", "新建索引", ChromeIcon::NewIndex),
                         ("sample", "打开示例项目", ChromeIcon::Showroom),
                         ("import", "导入素材…", ChromeIcon::Import),
-                        ("template", "从模板新建", ChromeIcon::Settings),
                     ];
                     ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
                     for row in actions.chunks(columns) {
@@ -106,13 +98,6 @@ impl App {
             Some("import") => {
                 self.page = Page::Content;
                 self.act_import_ppt();
-            }
-            Some("template") => {
-                let first = self.indexes.first().map(|x| s(x, "id")).unwrap_or_default();
-                self.overlays.push(Overlay::PickTemplate(PickTemplateState {
-                    new_name: String::new(),
-                    template_id: first,
-                }));
             }
             _ => {}
         }
@@ -186,7 +171,7 @@ impl App {
             match s(&r, "kind").as_str() {
                 "index" => {
                     self.page = Page::Index;
-                    self.open_index_detail(&s(&r, "id"));
+                    self.open_index_face();
                 }
                 "unit" => {
                     self.page = Page::Content;
@@ -252,7 +237,7 @@ impl App {
         {
             self.deep_source = Some(Page::Home);
             self.page = Page::Index;
-            self.open_index_detail(&s(&idx, "id"));
+            self.open_index_face();
             return;
         }
         let item = self
@@ -292,154 +277,6 @@ impl App {
         );
         items.truncate(10);
         save_client_settings(json!({ "recent_items": items }));
-    }
-
-    pub(super) fn pick_template_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        mut t: PickTemplateState,
-    ) -> Option<Overlay> {
-        let mut open = true;
-        let mut create = false;
-        let mut cancelled = false;
-        egui::Window::new(tr("从模板新建"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(380.0);
-                ui.label(
-                    egui::RichText::new(tr("选择模板（现有索引将作为模板）"))
-                        .size(12.5)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(6.0);
-                if self.indexes.is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr(
-                            "暂无可用模板：先创建一个索引，之后就能以它为模板新建。",
-                        ))
-                        .size(12.0)
-                        .color(palette_color(TEXT_WEAK)),
-                    );
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(180.0)
-                        // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for idx in self.indexes.clone() {
-                                ui.radio_value(&mut t.template_id, s(&idx, "id"), s(&idx, "name"));
-                            }
-                        });
-                }
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new(tr("新索引名称"))
-                        .size(12.5)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut t.new_name)
-                        .desired_width(360.0)
-                        .margin(egui::vec2(10.0, 6.0)),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ready = !t.new_name.trim().is_empty() && !t.template_id.is_empty();
-                        if ui
-                            .add_enabled(ready, egui::Button::new(tr("创建")))
-                            .clicked()
-                        {
-                            create = true;
-                        }
-                        if btn_default(ui, tr("取消")).clicked() {
-                            cancelled = true;
-                        }
-                    });
-                });
-            });
-        if !open || cancelled {
-            return None;
-        }
-        if create {
-            let group_id = self
-                .indexes
-                .iter()
-                .find(|x| s(x, "id") == t.template_id)
-                .map(|x| s(x, "group_id"))
-                .unwrap_or_default();
-            // The template's resolved entries: the create call takes
-            // the minimal shape; a follow-up commit restores the
-            // locked policies and page excerpts verbatim.
-            let mut entries_min: Vec<Value> = Vec::new();
-            let mut entries_raw: Vec<Value> = Vec::new();
-            if let Ok(detail) =
-                self.call_work("GET", &format!("/v1/indexes/{}", t.template_id), None)
-            {
-                if let Some(res) = detail.get("resolved_entries").and_then(|r| r.as_array()) {
-                    for re in res {
-                        if let Some(e) = re.get("entry") {
-                            entries_raw.push(e.clone());
-                            entries_min.push(json!({
-                                "unit_id": s(e, "unit_id"),
-                                "rendition_id": s(e, "rendition_id"),
-                            }));
-                        }
-                    }
-                }
-            }
-            let r = self.call_work(
-                "POST",
-                "/v1/indexes",
-                Some(json!({
-                    "name": t.new_name.trim(),
-                    "group_id": group_id,
-                    "scope": "company",
-                    "entries": entries_min,
-                })),
-            );
-            match r {
-                Ok(v) => {
-                    let new_id = s(&v, "id");
-                    if !entries_raw.is_empty() {
-                        let _ = self.call_work(
-                            "POST",
-                            &format!("/v1/indexes/{new_id}/commits"),
-                            Some(json!({
-                                "branch": "main",
-                                "message": "从模板创建",
-                                "entries": entries_raw,
-                            })),
-                        );
-                    }
-                    self.msg = "已从模板创建".into();
-                    self.page = Page::Index;
-                    // Phase-1 (design §3.1 point 17): read-after-
-                    // write — the detail open below navigates
-                    // from the refreshed lists, so consume at
-                    // once (new index's meta by id).
-                    self.mark(Change::Indexes);
-                    self.mark(Change::Units);
-                    if new_id.is_empty() {
-                        self.mark(Change::IndexMeta);
-                    } else {
-                        self.mark_index_meta(&new_id);
-                    }
-                    self.flush_dirty_now();
-                    if !new_id.is_empty() {
-                        self.open_index_detail(&new_id);
-                    }
-                    return None;
-                }
-                Err(e) => {
-                    self.msg = format!("创建失败：{e}");
-                }
-            }
-        }
-        Some(Overlay::PickTemplate(t))
     }
 
 }

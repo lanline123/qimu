@@ -1283,6 +1283,154 @@ pub fn set_notes_text(pkg: &mut Package, slide_idx: usize, text: &str) -> bool {
     true
 }
 
+/// Write speaker notes (讲稿) into the slide at `slide_idx`,
+/// creating the notes page first when the slide has none.
+/// Creation mirrors the minimal notes-part shape this codebase
+/// already reads, splits and fingerprints (a body-placeholder
+/// page under `ppt/notesSlides/`, wired from the slide's .rels
+/// and registered in `[Content_Types].xml`); the text itself
+/// is then written through [`set_notes_text`], so created and
+/// pre-existing notes pages are filled by the same writer.
+/// A slide that already HAS a notes relationship whose page
+/// cannot take text (no body placeholder) is not extended --
+/// false is returned, exactly as `set_notes_text` reports it.
+pub fn set_notes_text_or_create(pkg: &mut Package, slide_idx: usize, text: &str) -> bool {
+    if set_notes_text(pkg, slide_idx, text) {
+        return true;
+    }
+    let slide_refs = match slides(pkg) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let Some(slide) = slide_refs.get(slide_idx) else {
+        return false;
+    };
+    let slide_part = slide.part.clone();
+    let rels_part = rels_part_name(&slide_part);
+    let rels_xml = match pkg.get_text(&rels_part) {
+        Ok(x) => x,
+        Err(_) => return false,
+    };
+    let rels = parse_rels(&rels_xml);
+    if rels.iter().any(|r| craft_opc::type_is(&r.ty, "notesSlide")) {
+        return false;
+    }
+    // Parse everything fallible before mutating the package.
+    let Ok(mut rels_root) = parse_xml(&rels_xml, &rels_part) else {
+        return false;
+    };
+    let ct_xml = pkg.get_text(CONTENT_TYPES).ok();
+    let ct_root = ct_xml
+        .as_deref()
+        .and_then(|xml| parse_xml(xml, CONTENT_TYPES).ok());
+    // First free notes part name.
+    let mut n = 1usize;
+    while pkg.parts.contains_key(&format!("ppt/notesSlides/notesSlide{n}.xml")) {
+        n += 1;
+    }
+    let notes_part = format!("ppt/notesSlides/notesSlide{n}.xml");
+    // The notes page: group frame plus the body placeholder
+    // the text writer and reader both key on.
+    let mut root = El::new("p:notes");
+    root.set_attr("xmlns:p", "http://schemas.openxmlformats.org/presentationml/2006/main");
+    root.set_attr("xmlns:a", "http://schemas.openxmlformats.org/drawingml/2006/main");
+    root.set_attr("xmlns:r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships");
+    let mut csld = El::new("p:cSld");
+    let mut sptree = El::new("p:spTree");
+    let mut nvgrp = El::new("p:nvGrpSpPr");
+    let mut cnv = El::new("p:cNvPr");
+    cnv.set_attr("id", "1");
+    cnv.set_attr("name", "");
+    nvgrp.push(cnv);
+    nvgrp.push(El::new("p:cNvGrpSpPr"));
+    nvgrp.push(El::new("p:nvPr"));
+    sptree.push(nvgrp);
+    let mut grpsppr = El::new("p:grpSpPr");
+    let mut xfrm = El::new("a:xfrm");
+    let mut off = El::new("a:off");
+    off.set_attr("x", "0");
+    off.set_attr("y", "0");
+    let mut ext = El::new("a:ext");
+    ext.set_attr("cx", "0");
+    ext.set_attr("cy", "0");
+    let mut choff = El::new("a:chOff");
+    choff.set_attr("x", "0");
+    choff.set_attr("y", "0");
+    let mut chext = El::new("a:chExt");
+    chext.set_attr("cx", "0");
+    chext.set_attr("cy", "0");
+    xfrm.push(off);
+    xfrm.push(ext);
+    xfrm.push(choff);
+    xfrm.push(chext);
+    grpsppr.push(xfrm);
+    sptree.push(grpsppr);
+    let mut sp = El::new("p:sp");
+    let mut nvsp = El::new("p:nvSpPr");
+    let mut cnv2 = El::new("p:cNvPr");
+    cnv2.set_attr("id", "3");
+    cnv2.set_attr("name", "Notes Placeholder");
+    nvsp.push(cnv2);
+    nvsp.push(El::new("p:cNvSpPr"));
+    let mut nvpr = El::new("p:nvPr");
+    let mut ph = El::new("p:ph");
+    ph.set_attr("type", "body");
+    ph.set_attr("idx", "1");
+    nvpr.push(ph);
+    nvsp.push(nvpr);
+    sp.push(nvsp);
+    sp.push(El::new("p:spPr"));
+    let mut txbody = El::new("p:txBody");
+    txbody.push(El::new("a:bodyPr"));
+    txbody.push(El::new("a:lstStyle"));
+    sp.push(txbody);
+    sptree.push(sp);
+    csld.push(sptree);
+    root.push(csld);
+    let mut clrmap = El::new("p:clrMapOvr");
+    clrmap.push(El::new("a:masterClrMapping"));
+    root.push(clrmap);
+    pkg.parts.insert(notes_part, serialize_xml(&root));
+    // Wire the slide -> notes relationship under a fresh id.
+    let mut max_id = 0usize;
+    for r in &rels {
+        if let Some(num) = r
+            .id
+            .strip_prefix("rId")
+            .and_then(|s| s.parse::<usize>().ok())
+        {
+            max_id = max_id.max(num);
+        }
+    }
+    let mut rel = El::new("Relationship");
+    rel.set_attr("Id", &format!("rId{}", max_id + 1));
+    rel.set_attr(
+        "Type",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide",
+    );
+    rel.set_attr("Target", &format!("../notesSlides/notesSlide{n}.xml"));
+    rels_root.push(rel);
+    pkg.parts.insert(rels_part, serialize_xml(&rels_root));
+    // Register the part in [Content_Types].xml when it parses.
+    if let Some(mut ct_root) = ct_root {
+        let part_name = format!("/ppt/notesSlides/notesSlide{n}.xml");
+        let exists = ct_root
+            .elements()
+            .any(|el| el.is(Local("Override")) && el.attr("PartName") == Some(part_name.as_str()));
+        if !exists {
+            let mut ov = El::new("Override");
+            ov.set_attr("PartName", &part_name);
+            ov.set_attr(
+                "ContentType",
+                "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml",
+            );
+            ct_root.push(ov);
+            pkg.parts.insert(CONTENT_TYPES.to_string(), serialize_xml(&ct_root));
+        }
+    }
+    set_notes_text(pkg, slide_idx, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

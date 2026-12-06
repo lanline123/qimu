@@ -33,12 +33,22 @@ impl Store {
 
     /// Set (or refresh) a version's review mark. The source
     /// is validated against the two wordings the model
-    /// knows; the version must exist.
+    /// knows; the version must exist — in EITHER version
+    /// model: the mark table is keyed by version id alone
+    /// and the two models' id namespaces never collide
+    /// (line SR2-b: a canonical module version carries its
+    /// mark in this same table, so the faces presenting it
+    /// — the product face first — borrow the display from
+    /// the one store).
     pub fn set_review_mark(&self, version_id: &str, source: &str) -> SResult<ReviewMarkRec> {
         if source != "machine" && source != "manual" {
             return Err(format!("复核标记来源无效：{source}").into());
         }
-        self.get_version(version_id)?;
+        let exists = self.get_version(version_id).is_ok()
+            || matches!(self.get_module_version(version_id), Ok(Some(_)));
+        if !exists {
+            return Err(format!("版本不存在：{version_id}").into());
+        }
         let marked_ms = now_ms();
         self.conn
             .execute(

@@ -465,6 +465,45 @@ impl Store {
         Ok(Some((index_id, showroom_id)))
     }
 
+    /// The canonical twin of `landed_source_target` (line
+    /// SR3-a): the module index (and showroom entry) a
+    /// submitter's local index already landed as, if any. Same
+    /// mapping record (the submissions rows themselves, newest
+    /// landed row wins, keyed by submitter + source), but the
+    /// landed index must still exist as a canonical index --
+    /// canonical indexes are deleted outright (no trash overlay),
+    /// so existence is the whole validity check. A pre-SR3-a
+    /// landed row names a legacy index, which is not a canonical
+    /// carrier: this returns None for it and the landing builds
+    /// a fresh canonical index, while the entry half of the
+    /// lineage (`landed_source_entry`, anchor-agnostic) still
+    /// refreshes the source's one showroom entry onto it.
+    pub fn landed_source_canon_target(
+        &self,
+        submitter_id: &str,
+        source_index_id: &str,
+    ) -> SResult<Option<(String, Option<String>)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT landed_index_id, landed_showroom_id FROM submissions WHERE submitter_id=?1 AND source_index_id=?2 AND state='landed' AND landed_index_id IS NOT NULL ORDER BY created_ms DESC, rowid DESC LIMIT 1",
+                params![submitter_id, source_index_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((index_id, showroom_id)) = row else {
+            return Ok(None);
+        };
+        if crate::module_model::get_index(&self.conn, &index_id)
+            .map_err(db_err)?
+            .is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some((index_id, showroom_id)))
+    }
+
     /// The showroom entry a submitter's source index most recently
     /// landed as — the entry half of the lineage mapping, read
     /// WITHOUT the index-side validity checks
@@ -496,7 +535,7 @@ impl Store {
     pub fn get_showroom_any(&self, id: &str) -> SResult<Option<ShowroomRec>> {
         self.conn
             .query_row(
-                "SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id FROM showroom WHERE id=?1",
+                "SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom WHERE id=?1",
                 params![id],
                 |r| {
                     Ok(ShowroomRec {
@@ -513,6 +552,8 @@ impl Store {
                         reviewed_by: r.get(10)?,
                         reviewed_ms: r.get(11)?,
                         folder_id: r.get(12)?,
+                        canon_index_id: r.get(13)?,
+                        canon_commit_id: r.get(14)?,
                     })
                 },
             )
@@ -521,37 +562,46 @@ impl Store {
     }
 
     /// The landing transaction (design §6.3): rebuild a pending
-    /// submission's package as organization content — units,
-    /// renditions, versions, an index with its pinned commit, and
-    /// a live showroom entry — and stamp the submission landed.
+    /// submission's package as organization content and stamp
+    /// the submission landed. The package is a format-2
+    /// canonical manifest (line SR3-a manifest refactor) and
+    /// the rebuild consumes it natively: one module per
+    /// manifest module, one formal module version per manifest
+    /// version (its language groups' pages landed one by one
+    /// through the import kernel's fingerprint reuse), a
+    /// canonical index whose
+    /// entries go through the standing commit path, the index's
+    /// pin board frozen as the publish pins, and a live showroom
+    /// entry anchored on that index (line SR1-a). No legacy
+    /// unit / rendition / version / index rows are written.
     /// All database writes run inside one SQLite transaction: any
     /// failure rolls the whole landing back, leaving the
     /// submission pending (the caller records the reason via
     /// `set_submission_land_error`) and the staged package intact.
     /// Fragment bytes move through the content-addressed store
-    /// (`insert_version` → `file_put`); files written before a
-    /// rollback stay in the CAS as unreferenced orphans, harmless
-    /// by construction (content-addressed, deduplicated, never
-    /// served without a version row pointing at them). Ids are
-    /// re-minted server-side (design §9 R4); a Locked entry
-    /// re-locks onto the landed counterpart of the version the
-    /// package resolved for it. Source lineage: when the
-    /// submitter's local index already landed once (see
-    /// `landed_source_target`), the package lands as a new
-    /// commit on that same server index and refreshes its
-    /// single showroom entry, explicitly re-pinning it to the
-    /// landing's new commit and its reviewed version set — so
+    /// (the import kernel's per-page `file_put`); files written
+    /// before a rollback stay in the CAS as unreferenced
+    /// orphans, harmless by construction (content-addressed,
+    /// deduplicated, never served without a page row pointing
+    /// at them). Ids are re-minted server-side (design §9 R4);
+    /// a Locked entry re-locks onto the landed counterpart of
+    /// the version the package resolved for it. Source lineage:
+    /// when the submitter's local index already landed once
+    /// (see `landed_source_canon_target`), the package lands as
+    /// a new commit on that same canonical index and refreshes
+    /// its single showroom entry, re-anchoring it to the
+    /// landing's new commit and re-freezing its pin board — so
     /// the entry's formal version only ever changes through a
     /// reviewed landing, never by following the head — instead
     /// of minting a duplicate index and entry. When the landed
-    /// index is no longer reusable (trashed or deleted), the
-    /// package lands on a fresh index but still refreshes the
-    /// source's existing entry (see `landed_source_entry`), so
-    /// a source never owns two entries.
+    /// index is no longer reusable (deleted), the package lands
+    /// on a fresh index but still refreshes the source's
+    /// existing entry (see `landed_source_entry`), so a source
+    /// never owns two entries.
     pub fn land_submission(
         &self,
         id: &str,
-        manifest: &SubmissionManifest,
+        manifest: &CanonSubmissionManifest,
         reviewer: &str,
     ) -> SResult<(String, String)> {
         let sub = self
@@ -578,124 +628,90 @@ impl Store {
             return Err("该提交尚未通过部门审核，不能落地".into());
         }
         // Manifest consistency, checked before the transaction so
-        // a malformed package fails fast and stays pending.
-        if manifest.format != 1 {
+        // a malformed package fails fast and stays pending. The
+        // manifest is format 2, canonical-native (line SR3-a
+        // manifest refactor): a format-1 package still sitting in
+        // staging is refused by name — staged legacy packages are
+        // not migrated and not read compatibly (see the manifest
+        // type's format-history note); the submitter re-submits
+        // from a current client. The refusal is explicit and the
+        // submission stays pending with the reason recorded by
+        // the caller, never a silent drop.
+        if manifest.format == 1 {
+            return Err(
+                "提交包为旧格式（format 1），当前版本已不受理，请提交人用当前客户端重新提交"
+                    .into(),
+            );
+        }
+        if manifest.format != 2 {
             return Err("提交包格式版本不受支持".into());
         }
         if manifest.commit.entries.is_empty() {
             return Err("提交包没有任何条目".into());
         }
-        let unit_ids: HashSet<&str> = manifest.units.iter().map(|u| u.id.as_str()).collect();
-        let rendition_ids: HashSet<&str> =
-            manifest.renditions.iter().map(|r| r.id.as_str()).collect();
-        // No duplicate ids inside the manifest itself (audit
-        // N7): the landing maps below key on id, so a repeated
-        // unit id would mint a second block the map overwrites
-        // — an empty orphan in the landing group — and a
-        // repeated version id would land the same number twice
-        // on one rendition.
-        if unit_ids.len() != manifest.units.len() {
-            return Err("提交包清单不一致：内容块 id 重复".into());
-        }
-        if rendition_ids.len() != manifest.renditions.len() {
-            return Err("提交包清单不一致：rendition id 重复".into());
+        // No duplicate ids inside the manifest itself: the
+        // landing maps below key on id, so a repeated module or
+        // version id would mint a second object the map
+        // overwrites — an empty orphan in the landing group, or
+        // the same version landed twice.
+        let module_ids: HashSet<&str> =
+            manifest.modules.iter().map(|m| m.id.as_str()).collect();
+        if module_ids.len() != manifest.modules.len() {
+            return Err("提交包清单不一致：模块 id 重复".into());
         }
         let version_ids: HashSet<&str> =
             manifest.versions.iter().map(|v| v.id.as_str()).collect();
         if version_ids.len() != manifest.versions.len() {
             return Err("提交包清单不一致：版本 id 重复".into());
         }
-        for r in &manifest.renditions {
-            if !unit_ids.contains(r.unit_id.as_str()) {
-                return Err(format!(
-                    "提交包清单不一致：rendition {} 引用了未声明的内容块",
-                    r.id
-                ));
-            }
-        }
         for v in &manifest.versions {
-            if !rendition_ids.contains(v.rendition_id.as_str()) {
+            if !module_ids.contains(v.module_id.as_str()) {
                 return Err(format!(
-                    "提交包清单不一致：版本 {} 引用了未声明的 rendition",
+                    "提交包清单不一致：版本 {} 引用了未声明的模块",
                     v.id
                 ));
             }
-        }
-
-        // Only a formally published version may land. The
-        // version status set is normal | recalled | draft
-        // (model::VersionStatus): a recalled version can never
-        // be a resolution result, a draft is not yet published
-        // (and resolves like any surviving version once landed,
-        // so it must never enter as one), and an unrecognized
-        // status fails closed. The submitting client refuses
-        // all three when building the package; landing re-checks
-        // because the manifest is client-supplied. Every version
-        // in the package is an entry's resolution result, so
-        // gating the whole set gates exactly what review saw.
-        for v in &manifest.versions {
-            match v.status.as_str() {
-                "normal" => {}
-                "recalled" => {
+            // A canonical version is a multi-language bundle
+            // with exactly one page group per language; a
+            // package version with no group, a repeated
+            // language, or an empty group can never be what
+            // review saw.
+            if v.groups.is_empty() {
+                return Err(format!(
+                    "提交包清单不一致：版本 {} 没有任何语言组",
+                    v.id
+                ));
+            }
+            let mut group_langs: HashSet<String> = HashSet::new();
+            for g in &v.groups {
+                let lang = g.language.trim().to_ascii_lowercase();
+                if lang.is_empty() || !group_langs.insert(lang) {
                     return Err(format!(
-                        "提交包清单不一致：版本 {} 已被召回，不能作为条目解析结果",
+                        "提交包清单不一致：版本 {} 的语言组重复或为空",
                         v.id
                     ));
                 }
-                "draft" => {
+                if g.pages.is_empty() {
                     return Err(format!(
-                        "提交包清单不一致：版本 {} 仍是草稿，未正式发布，不能落地",
-                        v.id
+                        "提交包清单不一致：版本 {} 的语言组 {} 没有任何页面",
+                        v.id, g.language
                     ));
                 }
-                other => {
-                    return Err(format!(
-                        "提交包清单不一致：版本 {} 的状态无法识别（{other}）",
-                        v.id
-                    ));
+                for pg in &g.pages {
+                    if pg.fingerprint.is_empty() || pg.content_hash.is_empty() {
+                        return Err(format!(
+                            "提交包清单不一致：版本 {} 的语言组 {} 有页面缺少指纹或内容哈希",
+                            v.id, g.language
+                        ));
+                    }
                 }
             }
         }
         for e in &manifest.commit.entries {
-            if !unit_ids.contains(e.entry.unit_id.0.as_str())
-                || !rendition_ids.contains(e.entry.rendition_id.0.as_str())
-            {
+            if !version_ids.contains(e.entry.version_id.as_str()) {
                 return Err(
-                    "提交包清单不一致：索引条目引用了未声明的内容块或 rendition".into(),
+                    "提交包清单不一致：索引条目引用了未声明的版本".into(),
                 );
-            }
-            // Ownership, not just existence: the entry's
-            // rendition must belong to the entry's unit, and the
-            // version the entry resolved to (the exact version
-            // review saw) must belong to the entry's rendition.
-            // The submitting client checks both, but the
-            // manifest is client-supplied input — landing
-            // re-checks rather than trusting it, or a package
-            // could pair an entry with another rendition's
-            // version and land content review never saw for
-            // this entry.
-            let r = manifest
-                .renditions
-                .iter()
-                .find(|r| r.id == e.entry.rendition_id.0)
-                .ok_or_else(|| {
-                    "提交包清单不一致：索引条目引用了未声明的内容块或 rendition".to_string()
-                })?;
-            if r.unit_id != e.entry.unit_id.0 {
-                return Err(
-                    "提交包清单不一致：索引条目的 rendition 不属于其内容块".into(),
-                );
-            }
-            let v = manifest
-                .versions
-                .iter()
-                .find(|v| v.id == e.version_id)
-                .ok_or_else(|| "提交包清单不一致：索引条目引用了未声明的版本".to_string())?;
-            if v.rendition_id != e.entry.rendition_id.0 {
-                return Err(format!(
-                    "提交包清单不一致：条目解析的版本 {} 不属于其 rendition",
-                    v.id
-                ));
             }
         }
 
@@ -752,164 +768,131 @@ impl Store {
                     g.id
                 }
             };
-            let mut unit_map = std::collections::HashMap::new();
-            for u in &manifest.units {
-                let nu = self.create_unit(
-                    &u.name,
-                    None,
+            // ---- canonical build (line SR3-a manifest refactor) ----
+            // The manifest is already canonical, so the build
+            // consumes it natively: one module per manifest
+            // module, one formal version per manifest version
+            // (each language group's pages land one by one
+            // through the import kernel's per-page step), and
+            // the entries committed exactly as carried. No
+            // legacy translation remains in this path.
+            let mut module_map: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for m in &manifest.modules {
+                let module = crate::module_model::create_module_in_group(
+                    &self.conn,
+                    &m.name,
+                    &m.description,
                     &group_id,
-                    &sub.submitter_name,
-                    &u.lead_lang,
-                    &u.description,
-                )?;
-                if u.current_revision != 1 {
-                    self.conn
-                        .execute(
-                            "UPDATE units SET current_revision=?2 WHERE id=?1",
-                            params![nu.id, u.current_revision],
-                        )
-                        .map_err(db_err)?;
-                }
-                unit_map.insert(u.id.clone(), nu.id);
+                    "",
+                )
+                .map_err(db_err)?;
+                module_map.insert(m.id.clone(), module.id);
             }
-            let mut rendition_map = std::collections::HashMap::new();
-            for r in &manifest.renditions {
-                let nr =
-                    self.get_or_create_rendition(&unit_map[r.unit_id.as_str()], &r.form, &r.lang)?;
-                rendition_map.insert(r.id.clone(), nr.id);
-            }
-            let mut version_map = std::collections::HashMap::new();
+            let mut version_map: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
             for v in &manifest.versions {
-                let bytes = self.staged_file_get(id, &v.fragment_hash)?;
-                let semver = SemVer::parse(&v.semver)?;
-                // Statuses were gated before the transaction
-                // (only formally published versions land), so
-                // every version reaching this loop is "normal".
-                let nv = self.insert_version_with_scripts(
-                    &rendition_map[v.rendition_id.as_str()],
-                    semver,
-                    v.basis_revision,
-                    &v.author,
-                    &v.note,
-                    &bytes,
-                    &v.status,
-                    Some(v.scripts.as_slice()),
-                )?;
-                if nv.created_ms != v.created_ms {
-                    self.conn
-                        .execute(
-                            "UPDATE versions SET created_ms=?2 WHERE id=?1",
-                            params![nv.id, v.created_ms],
-                        )
-                        .map_err(db_err)?;
-                }
-                // The version's own language stamp rides the
-                // manifest (per-version language model): the
-                // birth above stamped it with the landed
-                // rendition's birth language, so a submitted
-                // version whose own stamp differed (a
-                // relabeled version) would silently revert to
-                // the rendition's language here — restore the
-                // stamp alongside created_ms. An empty
-                // manifest stamp restores nothing: the birth
-                // stamp stands, exactly as before the field
-                // existed.
-                if !v.lang.is_empty() && nv.lang != v.lang {
-                    self.conn
-                        .execute(
-                            "UPDATE versions SET lang=?2 WHERE id=?1",
-                            params![nv.id, v.lang],
-                        )
-                        .map_err(db_err)?;
-                }
-                version_map.insert(v.id.clone(), nv.id);
-            }
-            let mut entries: Vec<IndexEntry> = Vec::new();
-            // The reviewed version of every entry, in entry
-            // order — these become the showroom item's publish
-            // pins below, so the formal version displays exactly
-            // the set review confirmed, follow-latest entries
-            // included (the landed index commit keeps its
-            // follow-latest policies; only the showroom face is
-            // pinned).
-            let mut landed_pins: Vec<String> = Vec::new();
-            for e in &manifest.commit.entries {
-                let policy = match &e.entry.policy {
-                    crate::model::EntryPolicy::FollowLatest => {
-                        crate::model::EntryPolicy::FollowLatest
+                let module_id = module_map[v.module_id.as_str()].clone();
+                let draft = crate::module_model::create_version(
+                    &self.conn,
+                    &module_id,
+                    crate::module_model::VersionKind::Draft,
+                    None,
+                )
+                .map_err(db_err)?;
+                for g in &v.groups {
+                    let language = g.language.trim().to_ascii_lowercase();
+                    for pg in &g.pages {
+                        let bytes = self.staged_file_get(id, &pg.content_hash)?;
+                        self.land_page_package_into_version(
+                            &draft.id,
+                            &language,
+                            &bytes,
+                            &pg.fingerprint,
+                            &pg.notes_text,
+                        )?;
                     }
-                    crate::model::EntryPolicy::Locked { .. } => {
-                        crate::model::EntryPolicy::Locked {
-                            version_id: crate::model::Id(
-                                version_map[e.version_id.as_str()].clone(),
-                            ),
+                }
+                crate::module_model::formalize_version_with_number(
+                    &self.conn,
+                    &draft.id,
+                    &v.number,
+                )
+                .map_err(db_err)?;
+                // The version's birth stamp is the one the
+                // package carried (for a bundled version, its
+                // earliest member's — the packaging's rule).
+                self.conn
+                    .execute(
+                        "UPDATE module_versions SET created_ms=?2 WHERE id=?1",
+                        params![draft.id, v.created_ms],
+                    )
+                    .map_err(db_err)?;
+                version_map.insert(v.id.clone(), draft.id);
+            }
+            // Entries, in manifest order, committed as carried
+            // (their policy and payload are already the
+            // canonical entry's own). A follow-latest entry
+            // must present, in its own language, exactly the
+            // version review approved: resolved against the
+            // just-landed module under the canonical rule
+            // (greatest number among the language's carriers,
+            // baseline walk), anything else fails the whole
+            // landing and stays pending — the drift check. A
+            // locked entry pins its reviewed version by
+            // construction and needs no check. Slot collisions
+            // between entries are the commit path's own
+            // validation, applied below exactly as it applies
+            // to an editor's commit.
+            let base_order = self.base_lang_order();
+            let mut entries: Vec<crate::module_model::ModuleIndexEntry> =
+                Vec::new();
+            for e in &manifest.commit.entries {
+                let landed_version_id =
+                    version_map[e.entry.version_id.as_str()].clone();
+                let language = e.entry.language.trim().to_ascii_lowercase();
+                if crate::module_model::entry_policy_is_latest(&e.entry.policy_json)
+                {
+                    let landed_version = crate::module_model::get_version(
+                        &self.conn,
+                        &landed_version_id,
+                    )
+                    .map_err(db_err)?
+                    .ok_or_else(|| "提交包落地版本不存在".to_string())?;
+                    let resolved =
+                        crate::module_model::latest_active_formal_version_for_language(
+                            &self.conn,
+                            &landed_version.module_id,
+                            &language,
+                            &base_order,
+                        )
+                        .map_err(db_err)?;
+                    match resolved {
+                        Some(res) if res.version.id == landed_version_id => {}
+                        _ => {
+                            return Err(format!(
+                                "提交包清单不一致：跟随最新条目落地后将展示与审核不一致的版本（条目解析版本 {}）",
+                                e.entry.version_id
+                            ));
                         }
                     }
-                };
-                entries.push(IndexEntry {
-                    unit_id: crate::model::Id(unit_map[e.entry.unit_id.0.as_str()].clone()),
-                    rendition_id: crate::model::Id(
-                        rendition_map[e.entry.rendition_id.0.as_str()].clone(),
-                    ),
-                    // The landed entry is the same entry in a
-                    // new library: its language-line stamp
-                    // carries over verbatim (the landed
-                    // versions are copies of the reviewed
-                    // ones, languages unchanged).
-                    lang: e.entry.lang.clone(),
-                    policy,
-                    locked_semver: e.entry.locked_semver.clone(),
-                    excerpt_slots: e.entry.excerpt_slots.clone(),
-                    // A provisional-wait mark does not land:
-                    // the draft it waits for lives in the
-                    // source library, not in this one.
-                    provisional: None,
+                }
+                entries.push(crate::module_model::ModuleIndexEntry {
+                    version_id: landed_version_id,
+                    language,
+                    policy_json: e.entry.policy_json.clone(),
+                    entry_json: e.entry.entry_json.clone(),
                 });
-                landed_pins.push(version_map[e.version_id.as_str()].clone());
             }
-            // Follow-latest entries keep their policy — following
-            // is a post-landing behavior — but the landing itself
-            // must display exactly what review approved: resolve
-            // each landed follow-latest entry through the same
-            // path the display faces use and require the reviewed
-            // version's landed counterpart. A package whose
-            // follow-latest resolution would drift at the landing
-            // instant (extra versions of the rendition riding
-            // along, a mis-paired pin) fails and stays pending.
-            // Locked entries need no such check: they re-lock
-            // onto the reviewed version by construction.
-            for (e, landed) in manifest.commit.entries.iter().zip(entries.iter()) {
-                if landed.policy != crate::model::EntryPolicy::FollowLatest {
-                    continue;
-                }
-                let want = &version_map[e.version_id.as_str()];
-                let resolved = self.resolve_entry_version(landed)?;
-                match resolved {
-                    Some(v) if v.id == *want => {}
-                    _ => {
-                        return Err(format!(
-                            "提交包清单不一致：跟随最新条目落地后将展示与审核不一致的版本（条目解析版本 {}）",
-                            e.version_id
-                        ));
-                    }
-                }
-            }
-            let scope = if ["company", "parent_org", "dept_sub", "dept", "private"]
-                .contains(&manifest.index_scope.as_str())
-            {
-                manifest.index_scope.as_str()
-            } else {
-                "company"
-            };
             // Relay-model filing (user ruling 2026-12-04):
             // the folder name the content lived under on the
             // submitter's side resolves against this server's
-            // own trees at landing time — the index tree for
+            // own trees at landing time -- the index tree for
             // the landed index, the showroom tree for a newly
             // minted entry (an id the submitter pointed at
             // still wins for the entry). A name no folder here
             // carries leaves the content unfiled (「未分类」)
-            // for the admin to sort out — never misfiled,
+            // for the admin to sort out -- never misfiled,
             // never lost.
             let landing_index_folder =
                 self.folder_id_by_name("index", &sub.folder_name)?;
@@ -918,14 +901,19 @@ impl Store {
                 _ => self.folder_id_by_name("showroom", &sub.folder_name)?,
             };
             // Source lineage: if this submitter's local index
-            // already landed once, reuse its server index — the
-            // package becomes a new commit on its main branch
-            // below — instead of minting a duplicate index. The
-            // index keeps its original group; its name and scope
-            // follow the newly approved package.
+            // already landed once as a canonical index, reuse
+            // it -- the package becomes a new commit on it below
+            // -- instead of minting a duplicate index. The index
+            // keeps its original group and folder; its name
+            // follows the newly approved package. (A pre-SR3-a
+            // landing's legacy index is not reusable as a
+            // canonical carrier: the package then lands on a
+            // fresh canonical index, and the entry half of the
+            // lineage below still refreshes the source's one
+            // entry onto it.)
             let prior = match sub.source_index_id.as_deref() {
                 Some(src_id) if !src_id.is_empty() => {
-                    self.landed_source_target(&sub.submitter_id, src_id)?
+                    self.landed_source_canon_target(&sub.submitter_id, src_id)?
                 }
                 _ => None,
             };
@@ -933,14 +921,8 @@ impl Store {
                 Some((existing, _)) => {
                     self.conn
                         .execute(
-                            "UPDATE indexes_tbl SET name=?2, scope=?3 WHERE id=?1",
-                            params![existing.as_str(), manifest.index_name, scope],
-                        )
-                        .map_err(db_err)?;
-                    self.conn
-                        .execute(
-                            "INSERT OR IGNORE INTO index_branches(index_id, name, head_commit, created_ms, created_by) VALUES(?1,'main',NULL,?2,?3)",
-                            params![existing.as_str(), now_ms(), sub.submitter_name],
+                            "UPDATE module_indexes SET name=?2 WHERE id=?1",
+                            params![existing.as_str(), manifest.index_name],
                         )
                         .map_err(db_err)?;
                     existing.clone()
@@ -949,22 +931,20 @@ impl Store {
                     let index_id = new_id("idx");
                     self.conn
                         .execute(
-                            "INSERT INTO indexes_tbl(id, name, folder_id, group_id, maintainer, lifecycle, scope, created_ms) VALUES(?1,?2,?3,?4,?5,'active',?6,?7)",
+                            "INSERT INTO module_indexes(id, name, group_id, folder_id, created_ms) VALUES(?1,?2,?3,?4,?5)",
                             params![
                                 index_id,
                                 manifest.index_name,
-                                landing_index_folder,
                                 group_id,
-                                sub.submitter_name,
-                                scope,
+                                landing_index_folder.clone().unwrap_or_default(),
                                 now_ms()
                             ],
                         )
                         .map_err(db_err)?;
                     self.conn
                         .execute(
-                            "INSERT INTO index_branches(index_id, name, head_commit, created_ms, created_by) VALUES(?1,'main',NULL,?2,?3)",
-                            params![index_id, now_ms(), sub.submitter_name],
+                            "INSERT INTO module_index_branches(index_id, name, head_commit_id, created_ms) VALUES(?1,'main',NULL,?2)",
+                            params![index_id, now_ms()],
                         )
                         .map_err(db_err)?;
                     index_id
@@ -975,33 +955,55 @@ impl Store {
             } else {
                 manifest.commit.message.as_str()
             };
-            // The package pins one commit on the submitter's main
-            // branch; it lands as the new index's main head.
-            let commit =
-                self.create_commit(&index_id, "main", &sub.submitter_name, message, entries)?;
+            // The entries land through the standing commit path
+            // (its caller-transaction form), so every commit-time
+            // validation -- version slots, fixed purity, stable
+            // entry IDs -- applies to a landing exactly as it
+            // does to an editor's commit.
+            let commit_id = crate::module_model::commit_index_entries_tx(
+                &self.conn,
+                &index_id,
+                "main",
+                &sub.submitter_name,
+                message,
+                &entries,
+            )
+            .map_err(db_err)?;
+            // The publish freeze: the index's pin board over
+            // this commit. The board resolves each entry at
+            // freeze time, so the item publishes exactly the
+            // reviewed version set, follow-latest entries
+            // included (their drift was checked above) -- the
+            // canonical counterpart of the legacy pin set.
+            crate::module_model::set_index_pins_tx(
+                &self.conn,
+                &index_id,
+                &commit_id,
+                &base_order,
+            )
+            .map_err(db_err)?;
             // One showroom entry per landed source: a repeat
-            // landing refreshes the existing entry and re-pins it
-            // — explicitly, to this landing's newly confirmed
-            // commit and reviewed version set — instead of
-            // unpinning it into follow-the-head mode. The formal
-            // version an item publishes therefore only ever
-            // changes through a reviewed landing, never by drift:
-            // the item always points at a commit it confirmed,
-            // with the pins to match. A first landing (or an
-            // entry permanently deleted since) inserts the entry
-            // the same way.
+            // landing refreshes the existing entry and
+            // re-anchors it -- explicitly, to this landing's
+            // newly confirmed canonical index and commit --
+            // instead of unpinning it into follow-the-head mode.
+            // The formal version an item publishes therefore
+            // only ever changes through a reviewed landing,
+            // never by drift. A first landing (or an entry
+            // permanently deleted since) inserts the entry the
+            // same way.
             //
             // The existing entry is resolved independently of
             // the index-side reuse above (F3): when the landed
-            // index was trashed or deleted, `prior` is None but
-            // the lineage's entry half still names the one entry
-            // this source owns — refreshing it onto the new
-            // index/commit replaces the old live row instead of
-            // leaving it live next to a second inserted entry.
-            // The lookup also bypasses the trash overlay: a
-            // trashed entry is refreshed in place and un-trashed
-            // below, never shadowed by a duplicate that would
-            // collide with it when restored.
+            // index was deleted, `prior` is None but the
+            // lineage's entry half still names the one entry
+            // this source owns -- refreshing it onto the new
+            // index replaces the old live row instead of leaving
+            // it live next to a second inserted entry. The
+            // lookup also bypasses the trash overlay: a trashed
+            // entry is refreshed in place and un-trashed below,
+            // never shadowed by a duplicate that would collide
+            // with it when restored.
             let prior_entry_id = match &prior {
                 Some((_, entry)) => entry.clone(),
                 None => match sub.source_index_id.as_deref() {
@@ -1016,23 +1018,25 @@ impl Store {
                 .and_then(|eid| self.get_showroom_any(eid).ok().flatten());
             let item_id = match &prior_entry {
                 Some(entry) => {
-                    // Refresh content, pins and the source pointer
-                    // (the entry may still name the trashed /
-                    // deleted index it first landed with). State
+                    // Refresh content and anchor (the entry may
+                    // still carry the legacy anchor of a pre-SR3-a
+                    // landing, or a deleted index's canonical
+                    // anchor; either way it leaves with exactly
+                    // one anchor kind -- the canonical one).
+                    // State
                     // is NOT unconditionally revived (F3): a
-                    // rejected entry stays rejected — a submission
-                    // approval refreshes content, it does not
-                    // overrule the showroom face's own takedown;
-                    // re-publishing a rejected entry goes through
-                    // showroom review. Any other state publishes
-                    // as before.
+                    // rejected entry stays rejected -- a
+                    // submission approval refreshes content, it
+                    // does not overrule the showroom face's own
+                    // takedown; re-publishing a rejected entry
+                    // goes through showroom review. Any other
+                    // state publishes as before.
                     self.conn
                         .execute(
-                            "UPDATE showroom SET title=?2, intro=?3, source_index_id=?4, commit_id=?5, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
-                            params![entry.id, sub.title, sub.intro, index_id, commit.id],
+                            "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",
+                            params![entry.id, sub.title, sub.intro, index_id, commit_id],
                         )
                         .map_err(db_err)?;
-                    self.set_showroom_pins(&entry.id, &commit.id, &landed_pins)?;
                     // A trashed entry comes back as the source's
                     // single entry carrying this landing's
                     // content; leaving the overlay row in place
@@ -1045,17 +1049,16 @@ impl Store {
                     entry.id.clone()
                 }
                 None => {
-                    let rec = self.insert_showroom(
+                    let rec = self.insert_showroom_canonical(
                         &sub.title,
                         &sub.intro,
-                        Some(&index_id),
-                        Some(&commit.id),
+                        &index_id,
+                        &commit_id,
                         &sub.submitter_id,
                         "live",
                         landing_item_folder.as_deref(),
                         &sub.scope,
                     )?;
-                    self.set_showroom_pins(&rec.id, &commit.id, &landed_pins)?;
                     rec.id
                 }
             };
@@ -1130,9 +1133,7 @@ impl Store {
     /// a different unit whose lead working version holds exactly
     /// one already-split, entity-backed page; the target's
     /// working version must be fully entity-backed; and the
-    /// source passes `delete_unit_permanent`'s publish-pin guard
-    /// up front, so a merge can never half-land (page appended,
-    /// source stuck) on a pinned source.
+    /// source is dissolved by the merge itself.
     pub fn merge_unit_page_into(
         &self,
         target_id: &str,
@@ -1167,24 +1168,6 @@ impl Store {
         let src_page = src_ver.pages[0].clone();
         if src_page.id.is_empty() || self.get_page(&src_page.id)?.is_none() {
             return Err("源页面尚未实体化，不能并入".into());
-        }
-        // Publish-pin guard, up front (`delete_unit_permanent`
-        // re-checks it at the dissolve step; the store's callers
-        // are serialized, so the verdict cannot move between the
-        // two reads).
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![source_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
         }
         // --- target: resolve the landing row by the page-move
         // endpoint discipline (shared with
@@ -1418,9 +1401,7 @@ impl Store {
     /// to every line: each merged version must be fully
     /// split and every page entity-backed, all of it
     /// validated (and every fragment assembled) before
-    /// the first birth, and the publish-pin guard runs up
-    /// front, so the merge can never half-land (drafts
-    /// born, source stuck). A page-less version (an empty
+    /// the first birth. A page-less version (an empty
     /// receiving working draft) carries no pages to lose
     /// and is the one thing skipped.
     /// References standing on the merged lines are
@@ -1534,21 +1515,6 @@ impl Store {
         }
         if lines.is_empty() {
             return Err("源内容块暂无版本".into());
-        }
-        // Publish-pin guard, up front, verbatim.
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![source_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
         }
         // --- target: the lead rendition, the merge's own
         // resolution. No landing row is resolved — the
@@ -1780,10 +1746,7 @@ impl Store {
     /// it — no settle pass, no re-anchor: binding the
     /// draft to a published version later changes only
     /// the binding SET, and presentation walks the set
-    /// (user ruling 2026-12-05 01:37). Showroom pins name
-    /// version ids and follow by construction; a LIVE pin
-    /// on any source version refuses the whole merge up
-    /// front.
+    /// (user ruling 2026-12-05 01:37).
     ///
     /// The follow conversion is total (the
     /// merge-entry-loss fix): a follow whose anchor
@@ -1794,7 +1757,7 @@ impl Store {
     /// in. Whatever still cannot be placed refuses the
     /// merge — an exit invariant (`assert_entries_clear_
     /// of_unit`, shared with the two dormant merge
-    /// routes) re-scans every head and assembly before
+    /// routes) re-scans every head before
     /// the dissolve, and a stranded entry fails the
     /// whole gesture under the transaction guard.
     ///
@@ -1815,24 +1778,6 @@ impl Store {
             return Err("不能把内容块并入它自己".into());
         }
         let _src_unit = self.get_unit(source_id)?;
-        // Publish-pin guard, up front, verbatim: a live
-        // showroom entry pinning any source version
-        // refuses the whole merge (the pin names the row,
-        // and the row's published form would not survive).
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![source_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能并入；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
-        }
         // The source's full pre-image (raw rows, trash
         // overlay included — the snapshot discipline, NOT
         // the trash-filtered list_versions view).
@@ -2244,7 +2189,6 @@ impl Store {
                 },
             )?;
             rebinds.index_entries = entry_rebinds.index_entries;
-            rebinds.assembly_entries = entry_rebinds.assembly_entries;
             // --- exit invariant: no entry may still
             // stand on the source when it dissolves ---
             self.assert_entries_clear_of_unit(source_id)?;
@@ -2314,7 +2258,7 @@ impl Store {
     /// The merge exit invariant (the merge-entry-loss
     /// fix): before a merge dissolves its source unit,
     /// every entry of every branch head of every index
-    /// and of every saved assembly must stand clear of
+    /// must stand clear of
     /// the unit being dissolved — its unit pointer off
     /// the source, and its rendition not among the
     /// renditions the source still holds at this point
@@ -2326,8 +2270,8 @@ impl Store {
     /// guard, so the refusal rolls every move back and
     /// no undo record is owed — a merge never dissolves
     /// its source under a live reference. The scan
-    /// surface is the rewrite's own (branch heads and
-    /// assemblies); history commits keep their pins,
+    /// surface is the rewrite's own (branch heads);
+    /// history commits keep their pins,
     /// which the as-of resolution reaches by id.
     fn assert_entries_clear_of_unit(&self, unit_id: &str) -> SResult<()> {
         let doomed: HashSet<String> = {
@@ -2361,43 +2305,16 @@ impl Store {
                 }
             }
         }
-        let asm_rows: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, entries_json FROM assemblies")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(db_err)?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row.map_err(db_err)?);
-            }
-            v
-        };
-        for (_asm_id, entries_json) in &asm_rows {
-            let entries: Vec<IndexEntry> =
-                serde_json::from_str(entries_json).unwrap_or_default();
-            if entries.iter().any(|e| stranded(e)) {
-                return Err(
-                    "有索引条目仍指向源内容块的版本且无处改引，不能并入；请先处理这些条目"
-                        .into(),
-                );
-            }
-        }
         Ok(())
     }
 
     /// The shared entry-rewrite scan behind every merge's
     /// reference migration and the legacy provisional
     /// migration: apply `f` to every entry of every branch
-    /// head of every index and of every saved assembly; a
+    /// head of every index; a
     /// branch whose entries change gets ONE new commit
     /// (the index's own write discipline — history is
-    /// never rewritten), assemblies are rewritten in
-    /// place, and every change is recorded in the returned
+    /// never rewritten), and every change is recorded in the returned
     /// `MergeRebinds` so a composite undo can roll the
     /// migration back and a redo re-apply it. Index
     /// records name the entries as COMMITTED (the commit
@@ -2448,53 +2365,6 @@ impl Store {
                 }
             }
         }
-        let asm_rows: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, entries_json FROM assemblies")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .map_err(db_err)?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row.map_err(db_err)?);
-            }
-            v
-        };
-        for (asm_id, entries_json) in &asm_rows {
-            let entries: Vec<IndexEntry> =
-                serde_json::from_str(entries_json).unwrap_or_default();
-            let mut next = entries.clone();
-            let mut hits: Vec<(usize, IndexEntry, IndexEntry)> = Vec::new();
-            for (pos, entry) in entries.iter().enumerate() {
-                if let Some(new_entry) = f(entry) {
-                    if new_entry != *entry {
-                        hits.push((pos, entry.clone(), new_entry.clone()));
-                        next[pos] = new_entry;
-                    }
-                }
-            }
-            if hits.is_empty() {
-                continue;
-            }
-            self.conn
-                .execute(
-                    "UPDATE assemblies SET entries_json=?2 WHERE id=?1",
-                    params![asm_id, serde_json::to_string(&next).map_err(|e| e.to_string())?],
-                )
-                .map_err(db_err)?;
-            for (pos, old_entry, new_entry) in hits {
-                out.assembly_entries.push(AssemblyEntryRebind {
-                    assembly_id: asm_id.clone(),
-                    position: pos,
-                    old_entry,
-                    new_entry,
-                });
-            }
-        }
         Ok(out)
     }
 
@@ -2512,7 +2382,7 @@ impl Store {
     /// draft is gone simply loses the mark and keeps
     /// following where it stands. Runs at Store::open,
     /// best-effort and idempotent: after one clean pass no
-    /// head or assembly entry carries a mark anymore.
+    /// head entry carries a mark anymore.
     pub fn migrate_legacy_provisional_marks(&self, author: &str) -> SResult<()> {
         // First pass (read-only): count the marks and map
         // every named draft to its current home.
@@ -2546,25 +2416,6 @@ impl Store {
                 }
             }
         }
-        let asm_rows: Vec<String> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT entries_json FROM assemblies")
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))
-                .map_err(db_err)?;
-            let mut v = Vec::new();
-            for row in rows {
-                v.push(row.map_err(db_err)?);
-            }
-            v
-        };
-        for entries_json in &asm_rows {
-            let entries: Vec<IndexEntry> =
-                serde_json::from_str(entries_json).unwrap_or_default();
-            collect(&entries, &mut marked);
-        }
         if marked == 0 {
             return Ok(());
         }
@@ -2596,8 +2447,9 @@ impl Store {
     /// 17:11) — the mirror of the whole-unit merge above:
     /// where a merge dissolves a source INTO a target, the
     /// split moves a whole language line OUT into a newborn
-    /// module in the same folder, and one composite undo
-    /// (`undo_split_out_language_line`) merges it back.
+    /// module in the same folder. (The split once carried
+    /// a composite undo; that machine retired with line
+    /// R5F under ruling D4.)
     ///
     /// What moves is the WHOLE line under the standing
     /// effective-language caliber (`binding_lang_of`: the
@@ -2614,8 +2466,8 @@ impl Store {
     /// home changes, and when a whole rendition leaves, not
     /// even that (the rendition itself is re-homed).
     ///
-    /// References follow the versions they pin: index and
-    /// assembly entries naming the source module are
+    /// References follow the versions they pin: index
+    /// entries naming the source module are
     /// re-pointed at the new module exactly when the
     /// version they resolve to leaves (locked entries by
     /// their pinned version; follow-latest entries by their
@@ -2866,16 +2718,6 @@ impl Store {
             moving_ids,
             lang,
         )?;
-        let assemblies = self.split_rewrite_entry_rows(
-            "assemblies",
-            unit_id,
-            &new_id,
-            &rehomed,
-            &mixed,
-            moving_ids,
-            lang,
-        )?;
-
         let use_sel_after = self.use_sel_rows_for_versions(moving_ids)?;
         let mounts_after = self.lang_mount_rows_for_versions(moving_ids)?;
         Ok(SplitOutRecord {
@@ -2891,12 +2733,11 @@ impl Store {
             mounts_after,
             bindings_moved,
             entries,
-            assemblies,
         })
     }
 
     /// Re-point one entries-carrying table's rows
-    /// (`index_commits` / `assemblies` — both store a
+    /// (`index_commits` — stores a
     /// `Vec<IndexEntry>` as JSON) at the split-out module,
     /// returning the before / after images of every row
     /// actually rewritten. An entry moves exactly when the
@@ -3032,25 +2873,6 @@ impl Store {
     }
 
     pub fn delete_unit_permanent(&self, unit_id: &str) -> SResult<()> {
-        // Same publish-pin guard as delete_version (pin audit
-        // N1): permanently deleting a unit whose version a live
-        // showroom item pins would silently re-resolve the item
-        // onto a substitute. The staged import's wrapper units
-        // are never published, so they never trip this.
-        let pinned_live: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                params![unit_id],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if pinned_live > 0 {
-            return Err(
-                "该内容块的版本正被演示厅条目钉为正式版，不能彻底删除；请先更新该条目的演示推送或将其下架"
-                    .into(),
-            );
-        }
         if self.conn.is_autocommit() {
             let tx = self.conn.unchecked_transaction().map_err(db_err)?;
             Self::delete_unit_rows(&tx, unit_id)?;
@@ -3118,31 +2940,6 @@ impl Store {
     ) -> SResult<TrashRec> {
         if let Some(existing) = self.trash_find(kind, object_id)? {
             return Ok(existing);
-        }
-        if kind == "version" {
-            // The delete-time face of delete_version's publish-pin
-            // guard (pin audit N1, user ruling 2026-11-25): a
-            // version a live showroom item pins as its formal
-            // version is refused at the trash door itself, with
-            // the guard's own wording — hiding it would leave the
-            // item pinned to a version its owner believes deleted.
-            // The guard lives here so both faces (local dispatch
-            // and the server handler) inherit it from the one call
-            // they share; delete_version's own check is untouched.
-            let pinned_live: i64 = self
-                .conn
-                .query_row(
-                    "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
-                    params![object_id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            if pinned_live > 0 {
-                return Err(
-                    "该版本正被演示厅条目钉为正式版，不能删除；请先更新该条目的演示推送或将其下架"
-                        .into(),
-                );
-            }
         }
         let rec = TrashRec {
             id: new_id("trs"),
@@ -3234,41 +3031,16 @@ impl Store {
         let oid = rec.object_id.as_str();
         // One transaction for the whole cascade (audit M3): a
         // failure midway used to leave the object half-deleted
-        // but still listed. Pin bookkeeping (pin audit N1) is
-        // part of the cascade: a unit whose version a live item
-        // pins is refused (the same guard delete_unit_permanent
-        // carries — the baseline purge reached it through that
-        // call; the row-level split must not lose the guard),
-        // and a dying showroom item's pin rows die with it
-        // (whole pin sets of a removed item have no positional
-        // side effects on other items).
+        // but still listed.
         let tx = self.conn.unchecked_transaction().map_err(db_err)?;
         match rec.kind.as_str() {
             "unit" => {
-                let pinned_live: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id JOIN versions v ON v.id = p.version_id JOIN renditions r ON r.id = v.rendition_id WHERE r.unit_id = ?1 AND s.state = 'live'",
-                        params![oid],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_err)?;
-                if pinned_live > 0 {
-                    return Err(
-                        "该内容块的版本正被演示厅条目钉为正式版，不能彻底删除；请先更新该条目的演示推送或将其下架"
-                            .into(),
-                    );
-                }
                 Self::delete_unit_rows(&tx, oid)?;
             }
             "index" => {
                 // Showroom items sourced from this index can
                 // never resolve again; they die with it, along
                 // with their library / share rows.
-                tx.execute(
-                    "DELETE FROM showroom_pins WHERE showroom_id IN (SELECT id FROM showroom WHERE source_index_id = ?1)",
-                    params![oid],
-                )
-                .map_err(db_err)?;
                 tx.execute(
                     "DELETE FROM library_entries WHERE item_kind = 'showroom' AND item_id IN (SELECT id FROM showroom WHERE source_index_id = ?1)",
                     params![oid],
@@ -3317,11 +3089,6 @@ impl Store {
             }
             "showroom" => {
                 tx.execute(
-                    "DELETE FROM showroom_pins WHERE showroom_id = ?1",
-                    params![oid],
-                )
-                .map_err(db_err)?;
-                tx.execute(
                     "DELETE FROM library_entries WHERE item_kind = 'showroom' AND item_id = ?1",
                     params![oid],
                 )
@@ -3336,24 +3103,7 @@ impl Store {
             }
             "version" => {
                 // delete_version's cascade, inside this purge's
-                // transaction, with its publish-pin guard first
-                // (same query, same refusal): a version that went
-                // to the trash unpinned can still have been pinned
-                // since — by another item's re-push — and purging
-                // it would silently re-resolve that item.
-                let pinned_live: i64 = tx
-                    .query_row(
-                        "SELECT COUNT(*) FROM showroom_pins p JOIN showroom s ON s.id = p.showroom_id WHERE p.version_id = ?1 AND s.state = 'live'",
-                        params![oid],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_err)?;
-                if pinned_live > 0 {
-                    return Err(
-                        "该版本正被演示厅条目钉为正式版，不能彻底删除；请先更新该条目的演示推送或将其下架"
-                            .into(),
-                    );
-                }
+                // transaction.
                 tx.execute(
                     "DELETE FROM version_tags WHERE version_id=?1",
                     params![oid],

@@ -10,8 +10,8 @@
 //! subjects through the public insert APIs or raw SQL.
 
 use qimu_core::store::{
-    review_is_pending, scope_review_tier, ReviewEvent, Store, SubmissionCommit,
-    SubmissionManifest, SubmissionRec,
+    review_is_pending, scope_review_tier, CanonSubmissionCommit,
+    CanonSubmissionManifest, ReviewEvent, Store, SubmissionRec,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -105,18 +105,16 @@ fn submission(id: &str, submitter: &str, state: &str, scope: &str) -> Submission
     }
 }
 
-fn empty_manifest() -> SubmissionManifest {
-    SubmissionManifest {
-        format: 1,
+fn empty_manifest() -> CanonSubmissionManifest {
+    CanonSubmissionManifest {
+        format: 2,
         index_name: "索引".to_string(),
-        index_scope: "org".to_string(),
-        commit: SubmissionCommit {
+        commit: CanonSubmissionCommit {
             branch: "main".to_string(),
             message: String::new(),
             entries: Vec::new(),
         },
-        units: Vec::new(),
-        renditions: Vec::new(),
+        modules: Vec::new(),
         versions: Vec::new(),
     }
 }

@@ -50,59 +50,51 @@ enum Command {
         #[command(subcommand)]
         cmd: DeckCommand,
     },
-    /// Import a deck into the library (split + verified, §5.8/§3.1).
+    /// Import a deck (canonical chain): open on the server, then
+    /// commit the (possibly adjusted) plan — one new module per
+    /// block plus the auto-index; --module lands the whole deck
+    /// as drafts of an existing module instead.
     Import {
         path: String,
         #[arg(long)]
-        group: String,
-        #[arg(long)]
-        folder: Option<String>,
-        /// JSON array of {name, pages:[0-based], form, lang}; default: one
-        /// block with all pages, named after the file.
-        #[arg(long)]
-        blocks: Option<String>,
-        /// Use the server's block proposal (§5.8) instead of one block.
-        #[arg(long)]
-        propose: bool,
-    },
-    /// Propose content blocks for a deck without importing (§5.8).
-    ImportPropose {
-        path: String,
-    },
-    Units {
-        #[command(subcommand)]
-        cmd: UnitsCommand,
-    },
-    /// Publish a fragment as a new version of a unit's rendition.
-    Publish {
-        unit: String,
-        #[arg(long)]
-        file: String,
-        #[arg(long)]
-        form: Option<String>,
+        module: Option<String>,
         #[arg(long)]
         lang: Option<String>,
-        /// major | minor | patch (default minor)
+        /// Plan JSON array [{name, pages:[0-based], form, lang}];
+        /// default: the open's default plan (section blocks).
         #[arg(long)]
-        bump: Option<String>,
+        blocks: Option<String>,
         #[arg(long)]
-        note: Option<String>,
+        group: Option<String>,
         #[arg(long)]
-        new_revision: bool,
+        folder: Option<String>,
         #[arg(long)]
-        draft: bool,
+        index_folder: Option<String>,
     },
+    /// Open a deck on the server without importing: prints the
+    /// page plan, the default block plan and the whole-deck
+    /// duplicate verdict (canonical module-imports/open).
+    ImportPropose {
+        path: String,
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    /// Canonical modules (local face: `qimu lib modules …`).
+    Modules {
+        #[command(subcommand)]
+        cmd: ModulesCommand,
+    },
+    /// Canonical module versions (local face: `qimu lib versions …`).
     Versions {
         #[command(subcommand)]
-        cmd: VersionsCommand,
+        cmd: ModuleVersionsCommand,
     },
-    Index {
+    /// Canonical module indexes (local face: `qimu lib indexes …`).
+    Indexes {
         #[command(subcommand)]
-        cmd: IndexCommand,
+        cmd: IndexesCommand,
     },
-    Search {
-        query: String,
-    },
+
     Org {
         #[command(subcommand)]
         cmd: OrgCommand,
@@ -203,10 +195,6 @@ enum Command {
     },
     /// Group spaces of my custom teams.
     GroupSpace,
-    Assemblies {
-        #[command(subcommand)]
-        cmd: AssembliesCommand,
-    },
     /// Show or set the offline-cache policy (set: super admin).
     CachePolicy {
         #[arg(long)]
@@ -268,207 +256,161 @@ enum DeckCommand {
 }
 
 #[derive(Subcommand)]
-enum UnitsCommand {
+enum ModulesCommand {
     List,
-    Get {
-        id: String,
-    },
+    Get { id: String },
     Create {
         #[arg(long)]
         name: String,
         #[arg(long)]
-        group: String,
+        description: Option<String>,
         #[arg(long)]
         folder: Option<String>,
+        #[arg(long)]
+        group: Option<String>,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+    },
+    Merge {
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        target: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModuleVersionsCommand {
+    /// A module's record + version list.
+    List { module: String },
+    Get { id: String },
+    Pages {
+        id: String,
+        #[arg(long)]
+        lang: String,
+    },
+    Create { module: String },
+    /// Copy a version as a new draft (default target: its own
+    /// module, resolved through the version record).
+    Copy {
+        id: String,
+        #[arg(long)]
+        to_module: Option<String>,
+    },
+    Formalize {
+        id: String,
+        #[arg(long, default_value = "patch")]
+        inc: String,
+    },
+    /// Delete versions (to the recycle bin), one DELETE each.
+    Delete { ids: Vec<String> },
+    TrashList { module: String },
+    Restore { id: String },
+    /// Purge versions from the recycle bin, one POST each.
+    Purge { ids: Vec<String> },
+    Merge {
+        #[arg(long)]
+        subject: String,
+        #[arg(long)]
+        consumed: Vec<String>,
+    },
+    Reorder {
+        module: String,
+        #[arg(long)]
+        moved: String,
+        #[arg(long)]
+        order: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum IndexesCommand {
+    List,
+    Get { id: String },
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long)]
+        group: Option<String>,
+    },
+    /// Branch-head entries: resolved for --lang (or the base
+    /// fallback chain); --stored prints the stored rows instead.
+    Entries {
+        id: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
         #[arg(long)]
         lang: Option<String>,
+        #[arg(long)]
+        stored: bool,
     },
-    /// List a unit's per-page language bindings.
-    Bindings {
-        id: String,
-    },
-    /// Bind one page of one version to a page of another version (same unit).
-    Bind {
-        id: String,
-        #[arg(long)]
-        from_version: String,
-        #[arg(long)]
-        from_slot: i64,
-        #[arg(long)]
-        to_version: String,
-        #[arg(long)]
-        to_slot: i64,
-    },
-    Unbind {
-        id: String,
-        #[arg(long)]
-        binding: String,
-    },
-    /// AI-translate one version into a target language (draft rendition).
-    Translate {
-        id: String,
-        #[arg(long)]
-        version: String,
-        #[arg(long)]
-        to: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum VersionsCommand {
-    Recall {
-        id: String,
-    },
-    Delete {
-        id: String,
-    },
-    /// Download a version's fragment PPTX.
-    Fragment {
-        id: String,
-        #[arg(short, long)]
-        out: String,
-    },
-    Tag {
-        #[command(subcommand)]
-        cmd: TagCommand,
-    },
-    /// Show a version (incl. per-page speaker scripts).
-    Get {
-        id: String,
-    },
-    /// Replace a version's per-page scripts from a JSON file (array of
-    /// strings). Never bumps the version.
-    SetScripts {
-        id: String,
-        #[arg(long)]
-        file: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum TagCommand {
-    Add {
-        version: String,
-        #[arg(long)]
-        dim: String,
-        #[arg(long)]
-        value: String,
-        #[arg(long)]
-        strength: Option<String>,
-    },
-    List {
-        version: String,
-    },
-}
-
-#[derive(Subcommand)]
-enum IndexCommand {
-    List,
-    Get {
-        id: String,
-        #[arg(long)]
-        branch: Option<String>,
-    },
-    Create {
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        group: String,
-        #[arg(long)]
-        folder: Option<String>,
-        #[arg(long)]
-        scope: Option<String>,
-        /// Comma-separated unit_id:rendition_id pairs.
-        #[arg(long)]
-        entries: String,
-    },
-    /// Create a commit with a full entry list (JSON array of entries).
+    /// Commit entries: --entries-json carries the full
+    /// ModuleIndexEntry array (the simple latest:/fixed: specs
+    /// need a store to anchor, so they exist on the lib face).
     Commit {
         id: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
         #[arg(long)]
-        message: String,
-        #[arg(long)]
-        branch: Option<String>,
+        message: Option<String>,
         #[arg(long)]
         entries_json: String,
     },
     Commits {
         id: String,
-        #[arg(long)]
-        branch: Option<String>,
+        #[arg(long, default_value = "main")]
+        branch: String,
     },
-    Branch {
+    Branches { id: String },
+    CreateBranch {
         id: String,
         #[arg(long)]
         name: String,
         #[arg(long)]
         from: Option<String>,
     },
-    Tag {
+    Publish {
+        id: String,
+        #[arg(long, default_value = "main")]
+        branch: String,
+        #[arg(long)]
+        commit: Option<String>,
+    },
+    Pins {
         id: String,
         #[arg(long)]
-        name: String,
-        #[arg(long)]
-        branch: Option<String>,
+        lang: Option<String>,
     },
-    Lifecycle {
+    ClearPins { id: String },
+    Update {
         id: String,
         #[arg(long)]
-        state: String,
+        name: Option<String>,
+        #[arg(long)]
+        folder: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
     },
-    /// Preview an entry-level three-way merge of --from into --into.
-    MergePreview {
-        id: String,
-        #[arg(long)]
-        from: String,
-        #[arg(long)]
-        into: Option<String>,
-    },
-    /// Execute the merge; unresolved conflicts fail. --resolve key=ours|theirs (repeatable).
-    Merge {
-        id: String,
-        #[arg(long)]
-        from: String,
-        #[arg(long)]
-        into: Option<String>,
-        #[arg(long = "resolve")]
-        resolve: Vec<String>,
-    },
-    /// Merge a queue of branches one after another (serial merge queue).
-    /// A conflict stops the queue at that branch; nothing lands unless
-    /// the whole queue is clean.
-    MergeBatch {
-        id: String,
-        /// Source branch, in queue order (repeat --from to add more).
-        #[arg(long = "from", required = true)]
-        from: Vec<String>,
-        #[arg(long)]
-        into: Option<String>,
-        /// Preview only; nothing is written.
-        #[arg(long)]
-        preview: bool,
-        /// Adjudicate a conflict: "<branch>|<entry key>=ours|theirs"
-        /// (repeatable). The branch prefix keeps two branches that
-        /// conflict on the same entry separately resolvable.
-        #[arg(long = "resolve")]
-        resolve: Vec<String>,
-    },
+    Delete { id: String },
+    /// Assemble + download the index deck (server export route).
     Export {
         id: String,
         #[arg(long)]
-        branch: Option<String>,
-        #[arg(long)]
-        tag: Option<String>,
-        #[arg(long)]
         kind: Option<String>,
-        /// Write per-page speaker scripts into the notes pages.
         #[arg(long)]
-        notes: bool,
+        lang: Option<String>,
         #[arg(short, long)]
         out: String,
     },
-    Exports,
 }
+
 
 #[derive(Subcommand)]
 enum OrgCommand {
@@ -571,8 +513,12 @@ enum ShowroomCommand {
         title: String,
         #[arg(long)]
         intro: Option<String>,
+        /// Canonical index id (canon anchor; the legacy
+        /// source_index_id form retired with line I-6).
         #[arg(long)]
         index: Option<String>,
+        #[arg(long)]
+        commit: Option<String>,
     },
     Review {
         id: String,
@@ -637,25 +583,6 @@ enum LinkCommand {
         /// --import 时的目标文件夹。
         #[arg(long)]
         folder: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum AssembliesCommand {
-    List,
-    /// Create a personal assembly from entry JSON (array of index entries).
-    Create {
-        #[arg(long)]
-        name: String,
-        #[arg(long)]
-        entries_json: String,
-    },
-    Export {
-        id: String,
-        #[arg(long)]
-        kind: Option<String>,
-        #[arg(short, long)]
-        out: String,
     },
 }
 
@@ -1304,97 +1231,119 @@ fn run() -> Result<i32, String> {
             }
             DeckCommand::Apply { path } => deck_apply(&ctx, &path),
         },
-        Command::ImportPropose { path } => {
+        Command::ImportPropose { path, lang } => {
             let bytes = read_deck(&path)?;
+            let filename = path.rsplit('/').next().unwrap_or(&path);
             print(&ctx.call(
                 "POST",
-                "/v1/import/propose",
-                Some(json!({ "data_base64": b64e(&bytes) })),
+                "/v1/module-imports/open",
+                Some(json!({
+                    "filename": filename,
+                    "language": lang,
+                    "data_base64": b64e(&bytes),
+                })),
             )?);
             Ok(0)
         }
         Command::Import {
             path,
+            module,
+            lang,
+            blocks,
             group,
             folder,
-            blocks,
-            propose,
+            index_folder,
         } => {
             let bytes = read_deck(&path)?;
-            let blocks_v: Option<Value> = match (blocks, propose) {
-                (Some(s), _) => Some(serde_json::from_str(&s).map_err(|e| e.to_string())?),
-                (None, true) => {
-                    let p = ctx.call(
-                        "POST",
-                        "/v1/import/propose",
-                        Some(json!({ "data_base64": b64e(&bytes) })),
-                    )?;
-                    Some(p.get("blocks").cloned().ok_or("提块结果缺少 blocks")?)
-                }
-                (None, false) => None,
-            };
-            let r = ctx.call(
+            let filename = path.rsplit('/').next().unwrap_or(&path).to_string();
+            let opened_resp = ctx.call(
                 "POST",
-                "/v1/import",
+                "/v1/module-imports/open",
                 Some(json!({
-                    "filename": path.rsplit('/').next().unwrap_or(&path),
+                    "filename": filename,
+                    "language": lang,
                     "data_base64": b64e(&bytes),
-                    "folder_id": folder,
-                    "group_id": group,
-                    "blocks": blocks_v,
                 })),
             )?;
+            let opened = opened_resp
+                .get("opened")
+                .cloned()
+                .ok_or("打开结果缺少 opened")?;
+            let plan: Value = match &blocks {
+                Some(s) => serde_json::from_str(s).map_err(|e| e.to_string())?,
+                None => opened_resp
+                    .get("plan")
+                    .cloned()
+                    .ok_or("打开结果缺少 plan")?,
+            };
+            let r = match &module {
+                Some(module_id) => ctx.call(
+                    "POST",
+                    &format!("/v1/modules/{module_id}/import-pptx"),
+                    Some(json!({
+                        "filename": filename,
+                        "data_base64": b64e(&bytes),
+                        "opened": opened,
+                        "plan": plan,
+                    })),
+                )?,
+                None => ctx.call(
+                    "POST",
+                    "/v1/module-imports/commit",
+                    Some(json!({
+                        "filename": filename,
+                        "data_base64": b64e(&bytes),
+                        "opened": opened,
+                        "plan": plan,
+                        "group_id": group,
+                        "folder_id": folder,
+                        "index_folder_id": index_folder,
+                    })),
+                )?,
+            };
             print(&r);
             Ok(0)
         }
-        Command::Units { cmd } => {
+
+        Command::Modules { cmd } => {
             match cmd {
-                UnitsCommand::List => print(&ctx.call("GET", "/v1/units", None)?),
-                UnitsCommand::Get { id } => {
-                    print(&ctx.call("GET", &format!("/v1/units/{id}"), None)?)
+                ModulesCommand::List => print(&ctx.call("GET", "/v1/modules", None)?),
+                ModulesCommand::Get { id } => {
+                    print(&ctx.call("GET", &format!("/v1/modules/{id}"), None)?)
                 }
-                UnitsCommand::Create {
+                ModulesCommand::Create {
                     name,
-                    group,
+                    description,
                     folder,
-                    lang,
+                    group,
                 } => print(&ctx.call(
                     "POST",
-                    "/v1/units",
+                    "/v1/modules",
                     Some(json!({
-                        "name": name, "group_id": group, "folder_id": folder, "lead_lang": lang
+                        "name": name,
+                        "description": description,
+                        "folder_id": folder,
+                        "group_id": group,
                     })),
                 )?),
-                UnitsCommand::Bindings { id } => {
-                    print(&ctx.call("GET", &format!("/v1/units/{id}/page-bindings"), None)?)
-                }
-                UnitsCommand::Bind {
+                ModulesCommand::Update {
                     id,
-                    from_version,
-                    from_slot,
-                    to_version,
-                    to_slot,
+                    name,
+                    description,
                 } => print(&ctx.call(
-                    "POST",
-                    &format!("/v1/units/{id}/page-bindings"),
-                    Some(json!({
-                        "from_version_id": from_version, "from_slot": from_slot,
-                        "to_version_id": to_version, "to_slot": to_slot
-                    })),
+                    "PUT",
+                    &format!("/v1/modules/{id}"),
+                    Some(json!({ "name": name, "description": description })),
                 )?),
-                UnitsCommand::Unbind { id, binding } => print(&ctx.call(
+                ModulesCommand::Merge { source, target } => print(&ctx.call(
                     "POST",
-                    &format!("/v1/units/{id}/page-bindings/{binding}/delete"),
-                    None,
-                )?),
-                UnitsCommand::Translate { id, version, to } => print(&ctx.call(
-                    "POST",
-                    &format!("/v1/units/{id}/translate"),
-                    Some(json!({ "version_id": version, "target_lang": to })),
+                    "/v1/modules/merge",
+                    Some(json!({ "source_module_id": source, "target_module_id": target })),
                 )?),
             }
             Ok(0)
         }
+
         Command::CachePolicy { allowed, max_mb } => {
             if allowed.is_none() && max_mb.is_none() {
                 print(&ctx.call("GET", "/v1/settings/cache-policy", None)?);
@@ -1425,215 +1374,275 @@ fn run() -> Result<i32, String> {
             }
             Ok(0)
         }
-        Command::Publish {
-            unit,
-            file,
-            form,
-            lang,
-            bump,
-            note,
-            new_revision,
-            draft,
-        } => {
-            let bytes = read_deck(&file)?;
-            let r = ctx.call(
-                "POST",
-                &format!("/v1/units/{unit}/publish"),
-                Some(json!({
-                    "form": form,
-                    "lang": lang,
-                    "data_base64": b64e(&bytes),
-                    "bump": bump,
-                    "note": note,
-                    "status": if draft { "draft" } else { "normal" },
-                    "new_revision": new_revision,
-                })),
-            )?;
-            print(&r);
-            Ok(0)
-        }
         Command::Versions { cmd } => {
             match cmd {
-                VersionsCommand::Recall { id } => {
-                    print(&ctx.call("POST", &format!("/v1/versions/{id}/recall"), None)?)
+                ModuleVersionsCommand::List { module } => {
+                    print(&ctx.call("GET", &format!("/v1/modules/{module}"), None)?)
                 }
-                VersionsCommand::Delete { id } => {
-                    print(&ctx.call("POST", &format!("/v1/versions/{id}/delete"), None)?)
+                ModuleVersionsCommand::Get { id } => {
+                    print(&ctx.call("GET", &format!("/v1/module-versions/{id}"), None)?)
                 }
-                VersionsCommand::Fragment { id, out } => {
-                    let r = ctx.call("GET", &format!("/v1/versions/{id}/fragment"), None)?;
-                    let data = r
-                        .get("data_base64")
-                        .and_then(|v| v.as_str())
-                        .ok_or("响应缺少片段数据")?;
-                    std::fs::write(&out, b64d(data)?).map_err(|e| e.to_string())?;
-                    print(&json!({ "ok": true, "out": out }));
-                }
-                VersionsCommand::Tag { cmd } => match cmd {
-                    TagCommand::Add {
-                        version,
-                        dim,
-                        value,
-                        strength,
-                    } => print(&ctx.call(
-                        "POST",
-                        &format!("/v1/versions/{version}/tags"),
-                        Some(json!({ "dim": dim, "value": value, "strength": strength })),
-                    )?),
-                    TagCommand::List { version } => {
-                        print(&ctx.call("GET", &format!("/v1/versions/{version}/tags"), None)?)
-                    }
-                },
-                VersionsCommand::Get { id } => {
-                    print(&ctx.call("GET", &format!("/v1/versions/{id}"), None)?)
-                }
-                VersionsCommand::SetScripts { id, file } => {
-                    let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-                    let scripts: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+                ModuleVersionsCommand::Pages { id, lang } => print(&ctx.call(
+                    "GET",
+                    &format!("/v1/module-versions/{id}/pages?language={lang}"),
+                    None,
+                )?),
+                ModuleVersionsCommand::Create { module } => print(&ctx.call(
+                    "POST",
+                    &format!("/v1/modules/{module}/versions"),
+                    Some(json!({ "kind": "draft" })),
+                )?),
+                ModuleVersionsCommand::Copy { id, to_module } => {
+                    let target = match to_module {
+                        Some(m) => m,
+                        None => {
+                            let rec = ctx.call(
+                                "GET",
+                                &format!("/v1/module-versions/{id}"),
+                                None,
+                            )?;
+                            rec.get("version")
+                                .and_then(|v| v.get("module_id"))
+                                .and_then(|v| v.as_str())
+                                .ok_or("版本记录缺少 module_id")?
+                                .to_string()
+                        }
+                    };
                     print(&ctx.call(
-                        "PUT",
-                        &format!("/v1/versions/{id}/scripts"),
-                        Some(json!({ "scripts": scripts })),
+                        "POST",
+                        &format!("/v1/modules/{target}/versions/copy"),
+                        Some(json!({ "source_version_id": id })),
+                    )?)
+                }
+                ModuleVersionsCommand::Formalize { id, inc } => {
+                    if !matches!(inc.as_str(), "patch" | "minor" | "major") {
+                        return Err(format!("增量无效：{inc}（patch | minor | major）"));
+                    }
+                    print(&ctx.call(
+                        "POST",
+                        &format!("/v1/module-versions/{id}/formalize"),
+                        Some(json!({ "increment": inc })),
+                    )?)
+                }
+                ModuleVersionsCommand::Delete { ids } => {
+                    let mut deleted = Vec::new();
+                    for id in &ids {
+                        ctx.call("DELETE", &format!("/v1/module-versions/{id}"), None)?;
+                        deleted.push(id.clone());
+                    }
+                    print(&json!({ "ok": true, "deleted": deleted }));
+                }
+                ModuleVersionsCommand::TrashList { module } => print(&ctx.call(
+                    "GET",
+                    &format!("/v1/modules/{module}/trashed-versions"),
+                    None,
+                )?),
+                ModuleVersionsCommand::Restore { id } => print(&ctx.call(
+                    "POST",
+                    &format!("/v1/module-versions/{id}/restore"),
+                    Some(json!({})),
+                )?),
+                ModuleVersionsCommand::Purge { ids } => {
+                    let mut purged = Vec::new();
+                    for id in &ids {
+                        ctx.call(
+                            "POST",
+                            &format!("/v1/module-versions/{id}/purge"),
+                            Some(json!({})),
+                        )?;
+                        purged.push(id.clone());
+                    }
+                    print(&json!({ "ok": true, "purged": purged }));
+                }
+                ModuleVersionsCommand::Merge { subject, consumed } => print(&ctx.call(
+                    "POST",
+                    "/v1/module-versions/merge",
+                    Some(json!({
+                        "subject_version_id": subject,
+                        "consumed_version_ids": consumed,
+                    })),
+                )?),
+                ModuleVersionsCommand::Reorder {
+                    module,
+                    moved,
+                    order,
+                } => {
+                    let ids: Vec<&str> = order
+                        .split(',')
+                        .map(|t| t.trim())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    print(&ctx.call(
+                        "POST",
+                        &format!("/v1/modules/{module}/versions/reorder"),
+                        Some(json!({
+                            "moved_version_id": moved,
+                            "ordered_version_ids": ids,
+                        })),
                     )?)
                 }
             }
             Ok(0)
         }
-        Command::Index { cmd } => {
+
+        Command::Indexes { cmd } => {
             match cmd {
-                IndexCommand::List => print(&ctx.call("GET", "/v1/indexes", None)?),
-                IndexCommand::Get { id, branch } => {
-                    let q = branch.map(|b| format!("?branch={b}")).unwrap_or_default();
-                    print(&ctx.call("GET", &format!("/v1/indexes/{id}{q}"), None)?)
+                IndexesCommand::List => {
+                    print(&ctx.call("GET", "/v1/module-indexes", None)?)
                 }
-                IndexCommand::Create {
+                IndexesCommand::Get { id } => {
+                    print(&ctx.call("GET", &format!("/v1/module-indexes/{id}"), None)?)
+                }
+                IndexesCommand::Create {
                     name,
-                    group,
                     folder,
-                    scope,
-                    entries,
-                } => {
-                    let pairs: Vec<Value> = entries
-                        .split(',')
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|pair| {
-                            let mut it = pair.splitn(2, ':');
-                            json!({
-                                "unit_id": it.next().unwrap_or("").trim(),
-                                "rendition_id": it.next().unwrap_or("").trim(),
-                            })
-                        })
-                        .collect();
-                    print(&ctx.call(
-                        "POST",
-                        "/v1/indexes",
-                        Some(json!({
-                            "name": name, "group_id": group, "folder_id": folder,
-                            "scope": scope, "entries": pairs
-                        })),
-                    )?);
-                }
-                IndexCommand::Commit {
+                    group,
+                } => print(&ctx.call(
+                    "POST",
+                    "/v1/module-indexes",
+                    Some(json!({
+                        "name": name,
+                        "folder_id": folder,
+                        "group_id": group,
+                    })),
+                )?),
+                IndexesCommand::Entries {
                     id,
-                    message,
                     branch,
+                    lang,
+                    stored,
+                } => {
+                    let q = lang
+                        .as_ref()
+                        .map(|l| format!("?language={l}"))
+                        .unwrap_or_default();
+                    let r = ctx.call(
+                        "GET",
+                        &format!("/v1/module-indexes/{id}/branches/{branch}{q}"),
+                        None,
+                    )?;
+                    if stored {
+                        let rows = r
+                            .get("stored_entries")
+                            .cloned()
+                            .unwrap_or(json!([]));
+                        print(&json!({
+                            "branch": branch,
+                            "head": r.get("head"),
+                            "entries": rows,
+                        }));
+                    } else {
+                        print(&r);
+                    }
+                }
+                IndexesCommand::Commit {
+                    id,
+                    branch,
+                    message,
                     entries_json,
                 } => {
                     let entries: Value =
                         serde_json::from_str(&entries_json).map_err(|e| e.to_string())?;
                     print(&ctx.call(
                         "POST",
-                        &format!("/v1/indexes/{id}/commits"),
-                        Some(json!({ "message": message, "branch": branch, "entries": entries })),
-                    )?);
-                }
-                IndexCommand::Commits { id, branch } => {
-                    let q = branch.map(|b| format!("?branch={b}")).unwrap_or_default();
-                    print(&ctx.call("GET", &format!("/v1/indexes/{id}/commits{q}"), None)?)
-                }
-                IndexCommand::Branch { id, name, from } => print(&ctx.call(
-                    "POST",
-                    &format!("/v1/indexes/{id}/branches"),
-                    Some(json!({ "name": name, "from": from })),
-                )?),
-                IndexCommand::Tag { id, name, branch } => print(&ctx.call(
-                    "POST",
-                    &format!("/v1/indexes/{id}/tags"),
-                    Some(json!({ "name": name, "branch": branch })),
-                )?),
-                IndexCommand::Lifecycle { id, state } => print(&ctx.call(
-                    "POST",
-                    &format!("/v1/indexes/{id}/lifecycle"),
-                    Some(json!({ "lifecycle": state })),
-                )?),
-                IndexCommand::MergePreview { id, from, into } => print(&ctx.call(
-                    "POST",
-                    &format!("/v1/indexes/{id}/merge/preview"),
-                    Some(json!({ "from": from, "into": into })),
-                )?),
-                IndexCommand::Merge {
-                    id,
-                    from,
-                    into,
-                    resolve,
-                } => {
-                    let mut resolutions = serde_json::Map::new();
-                    for kv in &resolve {
-                        let mut it = kv.splitn(2, '=');
-                        resolutions.insert(
-                            it.next().unwrap_or("").to_string(),
-                            json!(it.next().unwrap_or("")),
-                        );
-                    }
-                    print(&ctx.call(
-                        "POST",
-                        &format!("/v1/indexes/{id}/merge"),
-                        Some(json!({ "from": from, "into": into, "resolutions": resolutions })),
+                        &format!("/v1/module-indexes/{id}/branches/{branch}/commits"),
+                        Some(json!({ "message": message, "entries": entries })),
                     )?)
                 }
-                IndexCommand::MergeBatch {
-                    id,
-                    from,
-                    into,
-                    preview,
-                    resolve,
-                } => {
-                    let mut per_branch: std::collections::BTreeMap<
-                        String,
-                        serde_json::Map<String, Value>,
-                    > = std::collections::BTreeMap::new();
-                    for kv in &resolve {
-                        let (lhs, val) = kv.split_once('=').ok_or_else(|| {
-                            format!("--resolve 需要“分支|条目键=ours|theirs”格式，收到 {kv}")
-                        })?;
-                        let (branch, key) = lhs.split_once('|').ok_or_else(|| {
-                            format!("--resolve 需要“分支|条目键=…”格式，收到 {kv}")
-                        })?;
-                        per_branch
-                            .entry(branch.to_string())
-                            .or_default()
-                            .insert(key.to_string(), json!(val));
-                    }
-                    let body = json!({
-                        "from": from,
-                        "into": into,
-                        "resolutions": per_branch,
-                    });
-                    let path = if preview { "merge/batch/preview" } else { "merge/batch" };
-                    print(&ctx.call("POST", &format!("/v1/indexes/{id}/{path}"), Some(body))?)
+                IndexesCommand::Commits { id, branch } => print(&ctx.call(
+                    "GET",
+                    &format!("/v1/module-indexes/{id}/branches/{branch}/commits"),
+                    None,
+                )?),
+                IndexesCommand::Branches { id } => print(&ctx.call(
+                    "GET",
+                    &format!("/v1/module-indexes/{id}/branches"),
+                    None,
+                )?),
+                IndexesCommand::CreateBranch { id, name, from } => print(&ctx.call(
+                    "POST",
+                    &format!("/v1/module-indexes/{id}/branches"),
+                    Some(json!({ "name": name, "from_branch": from })),
+                )?),
+                IndexesCommand::Publish { id, branch, commit } => {
+                    let commit_id = match commit {
+                        Some(c) => c,
+                        None => {
+                            let head = ctx.call(
+                                "GET",
+                                &format!("/v1/module-indexes/{id}/branches/{branch}"),
+                                None,
+                            )?;
+                            head.get("head")
+                                .and_then(|h| h.get("id"))
+                                .and_then(|v| v.as_str())
+                                .ok_or("分支尚无提交，无法发布")?
+                                .to_string()
+                        }
+                    };
+                    print(&ctx.call(
+                        "POST",
+                        &format!("/v1/module-indexes/{id}/pins"),
+                        Some(json!({ "commit_id": commit_id })),
+                    )?)
                 }
-                IndexCommand::Export {
+                IndexesCommand::Pins { id, lang } => {
+                    let q = lang
+                        .as_ref()
+                        .map(|l| format!("?language={l}"))
+                        .unwrap_or_default();
+                    print(&ctx.call(
+                        "GET",
+                        &format!("/v1/module-indexes/{id}/pins{q}"),
+                        None,
+                    )?)
+                }
+                IndexesCommand::ClearPins { id } => print(&ctx.call(
+                    "DELETE",
+                    &format!("/v1/module-indexes/{id}/pins"),
+                    None,
+                )?),
+                IndexesCommand::Update {
                     id,
-                    branch,
-                    tag,
+                    name,
+                    folder,
+                    note,
+                } => {
+                    // The core update is whole-record: backfill
+                    // any field the caller did not name from the
+                    // current record first.
+                    let cur = ctx.call("GET", &format!("/v1/module-indexes/{id}"), None)?;
+                    let idx = cur.get("index").cloned().unwrap_or(json!({}));
+                    let name = name
+                        .or_else(|| idx.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                        .unwrap_or_default();
+                    let folder = folder.or_else(|| {
+                        idx.get("folder_id").and_then(|v| v.as_str()).map(str::to_string)
+                    });
+                    let note = note.or_else(|| {
+                        idx.get("note").and_then(|v| v.as_str()).map(str::to_string)
+                    });
+                    print(&ctx.call(
+                        "PUT",
+                        &format!("/v1/module-indexes/{id}"),
+                        Some(json!({ "name": name, "folder_id": folder, "note": note })),
+                    )?)
+                }
+                IndexesCommand::Delete { id } => print(&ctx.call(
+                    "DELETE",
+                    &format!("/v1/module-indexes/{id}"),
+                    None,
+                )?),
+                IndexesCommand::Export {
+                    id,
                     kind,
-                    notes,
+                    lang,
                     out,
                 } => {
                     let r = ctx.call(
                         "POST",
-                        &format!("/v1/indexes/{id}/export"),
-                        Some(json!({ "branch": branch, "tag": tag, "kind": kind, "include_notes": notes })),
+                        &format!("/v1/module-indexes/{id}/export"),
+                        Some(json!({ "kind": kind, "language": lang })),
                     )?;
                     let data = r
                         .get("data_base64")
@@ -1643,18 +1652,13 @@ fn run() -> Result<i32, String> {
                     print(&json!({
                         "ok": true,
                         "out": out,
-                        "export_id": r.get("export_id"),
                         "page_count": r.get("page_count"),
                     }));
                 }
-                IndexCommand::Exports => print(&ctx.call("GET", "/v1/exports", None)?),
             }
             Ok(0)
         }
-        Command::Search { query } => {
-            print(&ctx.call("GET", &format!("/v1/search?q={query}"), None)?);
-            Ok(0)
-        }
+
         Command::Org { cmd } => {
             match cmd {
                 OrgCommand::Show => print(&ctx.call("GET", "/v1/org", None)?),
@@ -1778,10 +1782,16 @@ fn run() -> Result<i32, String> {
                     title,
                     intro,
                     index,
+                    commit,
                 } => print(&ctx.call(
                     "POST",
                     "/v1/showroom",
-                    Some(json!({ "title": title, "intro": intro, "source_index_id": index })),
+                    Some(json!({
+                        "title": title,
+                        "intro": intro,
+                        "canon_index_id": index,
+                        "canon_commit_id": commit,
+                    })),
                 )?),
                 ShowroomCommand::Review { id, state } => print(&ctx.call(
                     "POST",
@@ -2078,38 +2088,6 @@ fn run() -> Result<i32, String> {
         Command::Connect { cmd } => connect::connect_run(cmd),
         Command::GroupSpace => {
             print(&ctx.call("GET", "/v1/group-space", None)?);
-            Ok(0)
-        }
-        Command::Assemblies { cmd } => {
-            match cmd {
-                AssembliesCommand::List => print(&ctx.call("GET", "/v1/assemblies", None)?),
-                AssembliesCommand::Create { name, entries_json } => {
-                    let entries: Value =
-                        serde_json::from_str(&entries_json).map_err(|e| e.to_string())?;
-                    print(&ctx.call(
-                        "POST",
-                        "/v1/assemblies",
-                        Some(json!({ "name": name, "entries": entries })),
-                    )?)
-                }
-                AssembliesCommand::Export { id, kind, out } => {
-                    let r = ctx.call(
-                        "POST",
-                        &format!("/v1/assemblies/{id}/export"),
-                        Some(json!({ "kind": kind })),
-                    )?;
-                    let data = r
-                        .get("data_base64")
-                        .and_then(|v| v.as_str())
-                        .ok_or("响应缺少文件数据")?;
-                    std::fs::write(&out, b64d(data)?).map_err(|e| e.to_string())?;
-                    print(&json!({
-                        "ok": true,
-                        "out": out,
-                        "page_count": r.get("page_count"),
-                    }));
-                }
-            }
             Ok(0)
         }
         Command::Profile { set } => {

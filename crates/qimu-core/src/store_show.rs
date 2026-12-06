@@ -1,6 +1,6 @@
 //! Showroom-side storage, split out of `store.rs` along its
 //! section banners (structure audit 2026-12-01): showroom
-//! publish pins, exports and attachments, assemblies, the
+//! publish pins, exports and attachments, the
 //! trash and submissions. Every item is an `impl Store` block;
 //! the move is byte-equivalent and no call site changes.
 
@@ -12,183 +12,23 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 impl Store {
-    // ---------- showroom publish pins (unified content model F) ----------
+    // ---------- showroom publish pins — RETIRED (line R6) ----------
     //
-    // A showroom item is the formal, confirmed version of its
-    // source index: what the pusher saw in the push summary and
-    // confirmed is what the item publishes, permanently. The
-    // pinned commit (showroom.commit_id) already froze the entry
-    // list; the pins in `showroom_pins` freeze each entry's
-    // resolved version alongside it, one version id per entry
-    // position of that commit. Index-layer commits keep their
-    // own policies untouched (a follow-latest entry stays
-    // follow-latest in the index); the pin is consulted only at
-    // the showroom boundary — display, presentation, export and
-    // the guest funnel resolve through it, so the formal version
-    // never drifts when a block publishes a newer version.
+    // The legacy publish-pin stack (the writer
+    // `set_showroom_pins`, the resolver
+    // `resolve_showroom_entry`, the entry materializer
+    // `pinned_commit_entries` and their helpers) was
+    // retired with the legacy showroom anchor (user ruling
+    // D6, 2026-12-06: legacy-anchor stock is discarded
+    // wholesale, no conversion, no read-only retention).
+    // Canonical items publish through the module-index pin
+    // board (`set_module_index_pins`); nothing writes or
+    // resolves legacy pins anymore. The read-only probe
+    // accessors were removed by line R10 (2026-12-06);
+    // the `showroom_pins` table itself is dropped by
+    // line R14.
 
-    /// Replace an item's whole pin set (one version id per entry
-    /// position of the item's pinned commit, in entry order).
-    /// Called at publish / landing time with exactly the versions
-    /// the confirmation summary displayed.
-    ///
-    /// The replacement is atomic (pin audit N2): a savepoint
-    /// wraps the delete + inserts, so a failure mid-set can no
-    /// longer leave a torn set of half-old, half-missing pins —
-    /// standalone callers get a transaction of their own, and
-    /// callers already inside one (the landing transaction) just
-    /// nest. Every row also records the commit it belongs to:
-    /// the pin set and the item's pinned commit are written as
-    /// one fact, and readers verify the pairing instead of
-    /// applying a stale set to a newer commit by position.
-    pub fn set_showroom_pins(
-        &self,
-        item_id: &str,
-        commit_id: &str,
-        version_ids: &[String],
-    ) -> SResult<()> {
-        self.conn
-            .execute_batch("SAVEPOINT qimu_set_showroom_pins")
-            .map_err(db_err)?;
-        let attempt = (|| -> SResult<()> {
-            self.conn
-                .execute(
-                    "DELETE FROM showroom_pins WHERE showroom_id=?1",
-                    params![item_id],
-                )
-                .map_err(db_err)?;
-            for (pos, vid) in version_ids.iter().enumerate() {
-                self.conn
-                    .execute(
-                        "INSERT INTO showroom_pins(showroom_id, pos, version_id, commit_id) VALUES(?1,?2,?3,?4)",
-                        params![item_id, pos as i64, vid, commit_id],
-                    )
-                    .map_err(db_err)?;
-            }
-            Ok(())
-        })();
-        match attempt {
-            Ok(()) => {
-                self.conn
-                    .execute_batch("RELEASE qimu_set_showroom_pins")
-                    .map_err(db_err)?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self
-                    .conn
-                    .execute_batch("ROLLBACK TO qimu_set_showroom_pins");
-                let _ = self.conn.execute_batch("RELEASE qimu_set_showroom_pins");
-                Err(e)
-            }
-        }
-    }
-
-    /// An item's pins, ordered by entry position. Empty when the
-    /// item predates publish pinning (legacy rows resolve exactly
-    /// as they always did).
-    pub fn showroom_pins(&self, item_id: &str) -> SResult<Vec<String>> {
-        Ok(self
-            .showroom_pin_rows(item_id)?
-            .into_iter()
-            .map(|(vid, _)| vid)
-            .collect())
-    }
-
-    /// An item's pin rows as (version id, recorded commit id)
-    /// pairs, ordered by entry position. Rows written before pin
-    /// sets recorded their commit carry an empty commit id.
-    pub fn showroom_pin_rows(&self, item_id: &str) -> SResult<Vec<(String, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT version_id, commit_id FROM showroom_pins WHERE showroom_id=?1 ORDER BY pos",
-            )
-            .map_err(db_err)?;
-        let rows = stmt
-            .query_map(params![item_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(db_err)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(db_err)?;
-        Ok(rows)
-    }
-
-    /// Verify an item's pin set belongs to `commit_id` (pin
-    /// audit N2). A row bound to a different commit means the
-    /// item's commit and its pins were written out of step —
-    /// applying that set to this commit by position would
-    /// silently publish wrong versions, so it is an error, not a
-    /// fallback. Rows with an empty recorded commit predate the
-    /// binding and pass unverifiable (the declared legacy seam).
-    fn check_pin_commit(&self, item_id: &str, commit_id: &str) -> SResult<()> {
-        let rows = self.showroom_pin_rows(item_id)?;
-        if rows
-            .iter()
-            .any(|(_, c)| !c.is_empty() && c != commit_id)
-        {
-            return Err(
-                "演示条目的钉版与条目版本不一致（钉版集与提交失同步），请重新推送或重新落地"
-                    .into(),
-            );
-        }
-        Ok(())
-    }
-
-    /// An entry with its policy materialized onto a pinned
-    /// version: the locked-entry resolution path (including
-    /// deletion substitution) then applies verbatim. The
-    /// substitution anchor is the entry's own locked_semver when
-    /// it carries one, else the pinned version's own number.
-    fn pinned_entry(&self, entry: &IndexEntry, version_id: &str) -> IndexEntry {
-        let mut eff = entry.clone();
-        if eff.locked_semver.is_none() {
-            eff.locked_semver = self.get_version(version_id).ok().map(|v| v.semver);
-        }
-        eff.policy = crate::model::EntryPolicy::Locked {
-            version_id: crate::model::Id(version_id.to_string()),
-        };
-        eff
-    }
-
-    /// Resolve one entry the way a showroom item publishes it:
-    /// with a pin for its position, the pinned version wins;
-    /// without one, the entry's own policy decides (the legacy
-    /// behavior for items that predate pinning).
-    pub fn resolve_showroom_entry(
-        &self,
-        entry: &IndexEntry,
-        pin: Option<&str>,
-    ) -> SResult<Option<VersionRec>> {
-        match pin {
-            Some(vid) => self.resolve_entry_version(&self.pinned_entry(entry, vid)),
-            None => self.resolve_entry_version(entry),
-        }
-    }
-
-    /// A commit's entries with the item's pins applied — the
-    /// entry list export / assembly consumers must resolve for
-    /// this item. Entries without a pin pass through unchanged.
-    pub fn pinned_commit_entries(
-        &self,
-        item: &ShowroomRec,
-        commit: &CommitRec,
-    ) -> SResult<Vec<IndexEntry>> {
-        self.check_pin_commit(&item.id, &commit.id)?;
-        let pins = self.showroom_pins(&item.id)?;
-        Ok(commit
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(pos, e)| match pins.get(pos) {
-                Some(vid) => self.pinned_entry(e, vid),
-                None => e.clone(),
-            })
-            .collect())
-    }
-
-    // ---------- exports / attachments / showroom / assemblies ----------
+    // ---------- exports / attachments / showroom ----------
 
     pub fn insert_export(&self, rec: &ExportRec) -> SResult<()> {
         self.conn
@@ -407,6 +247,8 @@ impl Store {
             review_note: String::new(),
             reviewed_by: String::new(),
             reviewed_ms: 0,
+            canon_index_id: None,
+            canon_commit_id: None,
         };
         self.conn
             .execute(
@@ -422,6 +264,68 @@ impl Store {
                     rec.created_ms,
                     rec.scope,
                     rec.folder_id
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(rec)
+    }
+
+    /// Insert a showroom item anchored on a canonical module
+    /// index (line SR1-a): the item publishes the index commit
+    /// frozen in `canon_commit_id`, and its presentation reads
+    /// the index's canonical pin board through the unified
+    /// resolution chain — the legacy source/commit pair stays
+    /// empty and NO legacy `showroom_pins` rows are written
+    /// (the canonical counterpart is `module_index_pins`, set
+    /// by the caller through `Store::set_module_index_pins`).
+    /// The two anchor kinds are mutually exclusive by
+    /// construction: a row carries one or neither, never both.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_showroom_canonical(
+        &self,
+        title: &str,
+        intro: &str,
+        canon_index_id: &str,
+        canon_commit_id: &str,
+        submitted_by: &str,
+        state: &str,
+        folder_id: Option<&str>,
+        scope: &str,
+    ) -> SResult<ShowroomRec> {
+        let id = new_id("shr");
+        let rec = ShowroomRec {
+            id: id.clone(),
+            title: title.into(),
+            intro: intro.into(),
+            source_index_id: None,
+            commit_id: None,
+            submitted_by: submitted_by.into(),
+            state: state.into(),
+            created_ms: now_ms(),
+            scope: scope.to_string(),
+            folder_id: folder_id.map(|s| s.to_string()),
+            review_note: String::new(),
+            reviewed_by: String::new(),
+            reviewed_ms: 0,
+            canon_index_id: Some(canon_index_id.to_string()),
+            canon_commit_id: Some(canon_commit_id.to_string()),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO showroom(id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, folder_id, canon_index_id, canon_commit_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    rec.id,
+                    rec.title,
+                    rec.intro,
+                    rec.source_index_id,
+                    rec.commit_id,
+                    rec.submitted_by,
+                    rec.state,
+                    rec.created_ms,
+                    rec.scope,
+                    rec.folder_id,
+                    rec.canon_index_id,
+                    rec.canon_commit_id
                 ],
             )
             .map_err(db_err)?;
@@ -493,26 +397,31 @@ impl Store {
         Ok(())
     }
 
-    /// Re-point a showroom row at a new source commit (a
-    /// local re-submit updates the standing row's pinning in
-    /// place instead of duplicating it): the title follows
-    /// the source index's current name, and the caller
-    /// rewrites the pins against the new commit.
-    pub fn update_showroom_commit(
+    /// Re-point a canon-anchored showroom row at a new frozen
+    /// commit (line SR1-b): a canonical re-push updates
+    /// the standing row's anchor in place instead of
+    /// duplicating it, the title follows the index's current
+    /// name, and the caller re-freezes the pin board against
+    /// the new commit. The legacy `commit_id` column is never
+    /// touched here, and a row without a canonical anchor is
+    /// refused outright: the two anchor kinds stay mutually
+    /// exclusive, so a legacy row can never gain a canonical
+    /// anchor through the re-push path (or vice versa).
+    pub fn update_showroom_canon_anchor(
         &self,
         id: &str,
         title: &str,
-        commit_id: &str,
+        canon_commit_id: &str,
     ) -> SResult<()> {
         let n = self
             .conn
             .execute(
-                "UPDATE showroom SET title=?2, commit_id=?3 WHERE id=?1",
-                params![id, title, commit_id],
+                "UPDATE showroom SET title=?2, canon_commit_id=?3 WHERE id=?1 AND canon_index_id IS NOT NULL",
+                params![id, title, canon_commit_id],
             )
             .map_err(db_err)?;
         if n == 0 {
-            return Err("演示条目不存在".into());
+            return Err("演示条目不存在或不是 canonical 锚".into());
         }
         Ok(())
     }
@@ -521,7 +430,7 @@ impl Store {
     /// double-click rename, POST /v1/showroom/{id}/rename):
     /// the row's own title field is the deck's name — it does
     /// NOT follow the source index here (that rule belongs to
-    /// re-submission, update_showroom_commit); a rename is the
+    /// re-submission); a rename is the
     /// owner's explicit retitle of the standing row. Mirrors
     /// rename_index's shape.
     pub fn rename_showroom(&self, id: &str, title: &str, lang: Option<&str>) -> SResult<()> {
@@ -534,7 +443,7 @@ impl Store {
     pub fn list_showroom(&self, state: Option<&str>) -> SResult<Vec<ShowroomRec>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id FROM showroom ORDER BY created_ms DESC")
+            .prepare("SELECT id, title, intro, source_index_id, commit_id, submitted_by, state, created_ms, scope, review_note, reviewed_by, reviewed_ms, folder_id, canon_index_id, canon_commit_id FROM showroom ORDER BY created_ms DESC")
             .map_err(db_err)?;
         let rows = stmt
             .query_map([], |r| {
@@ -552,6 +461,8 @@ impl Store {
                     reviewed_by: r.get(10)?,
                     reviewed_ms: r.get(11)?,
                     folder_id: r.get(12)?,
+                    canon_index_id: r.get(13)?,
+                    canon_commit_id: r.get(14)?,
                 })
             })
             .map_err(db_err)?
@@ -619,130 +530,6 @@ impl Store {
             return Err("演示条目不存在".into());
         }
         Ok(())
-    }
-
-    /// Personal reorder copy (N4, user ruling 2026-11-25):
-    /// materialize a reordered page sequence of some deck as a
-    /// NEW showroom item owned by `submitted_by` — the ruling is
-    /// "调整只动自己": the source item and its pins are never
-    /// written; the copy is new rows only. The flattened order
-    /// cannot be expressed by reordering the source item's
-    /// entries (a permutation can cut across blocks), so the
-    /// copy gets its own personal index: one commit whose
-    /// entries are one Locked entry per maximal run of
-    /// consecutive pages of the same version, each entry's
-    /// excerpt slots naming its pages in the new order
-    /// (`excerpt_positions` resolves tokens in the order given,
-    /// so the run's page order is the token order; a page that
-    /// repeats inside one run starts a new entry, because one
-    /// entry's resolution dedups repeated tokens). The item
-    /// points at that commit with the same versions pinned, so
-    /// it publishes exactly the sequence the user arranged —
-    /// the pin model's semantics, reused, not extended.
-    ///
-    /// `pages` is the flattened (version_id, slot) sequence in
-    /// the new order. Every version must live in THIS store:
-    /// callers surface the copy from this store's own showroom
-    /// face, so a version held elsewhere aborts the save in the
-    /// read phase, before anything is written. The write phase
-    /// runs in one transaction (land_submission's shell), so a
-    /// failure midway leaves no half-built copy behind.
-    pub fn create_reordered_showroom_copy(
-        &self,
-        title: &str,
-        intro: &str,
-        submitted_by: &str,
-        group_id: &str,
-        maintainer: &str,
-        pages: &[(String, usize)],
-    ) -> SResult<ShowroomRec> {
-        if pages.is_empty() {
-            return Err("没有可另存的页面".into());
-        }
-        // Resolve + group (reads only): any failure here leaves
-        // the store untouched.
-        let mut entries: Vec<IndexEntry> = Vec::new();
-        let mut pins: Vec<String> = Vec::new();
-        for (version_id, slot) in pages {
-            let ver = self.get_version(version_id).map_err(|_| {
-                "这份演示的内容不在本地库中，副本保存在本地库，本次无法另存".to_string()
-            })?;
-            let page = ver.pages.get(*slot).ok_or_else(|| {
-                "页序与内容不一致，请重新打开演示后再试".to_string()
-            })?;
-            // Page-entity tokens are position-independent; rows
-            // written before page entity-ization may carry an
-            // empty id, where the positional token is the only
-            // name the page has (excerpt_positions reads both).
-            let token = if page.id.is_empty() {
-                slot.to_string()
-            } else {
-                page.id.clone()
-            };
-            let extends_last = entries.last().map_or(false, |e| {
-                matches!(&e.policy, crate::model::EntryPolicy::Locked { version_id: lv } if lv.0 == ver.id)
-                    && !e
-                        .excerpt_slots
-                        .as_ref()
-                        .map(|t| t.contains(&token))
-                        .unwrap_or(true)
-            });
-            if extends_last {
-                entries
-                    .last_mut()
-                    .unwrap()
-                    .excerpt_slots
-                    .as_mut()
-                    .unwrap()
-                    .push(token);
-            } else {
-                let rend = self.get_rendition(&ver.rendition_id)?;
-                entries.push(IndexEntry {
-                    unit_id: crate::model::Id(rend.unit_id.clone()),
-                    rendition_id: crate::model::Id(ver.rendition_id.clone()),
-                    // Creation-time language stamp: the
-                    // version this entry pins names its line.
-                    lang: self.binding_lang_of(&ver.id),
-                    policy: crate::model::EntryPolicy::Locked {
-                        version_id: crate::model::Id(ver.id.clone()),
-                    },
-                    locked_semver: Some(ver.semver.clone()),
-                    excerpt_slots: Some(vec![token]),
-                    provisional: None,
-                });
-                pins.push(ver.id.clone());
-            }
-        }
-        self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
-        let attempt = (|| -> SResult<ShowroomRec> {
-            let index =
-                self.create_index(title, None, group_id, maintainer, "company", entries)?;
-            let commit_id = self
-                .branch_head(&index.id, "main")?
-                .ok_or_else(|| "副本索引缺少提交".to_string())?;
-            let rec = self.insert_showroom(
-                title,
-                intro,
-                Some(&index.id),
-                Some(&commit_id),
-                submitted_by,
-                "live",
-                None,
-                SCOPE_ORG_PUBLIC,
-            )?;
-            self.set_showroom_pins(&rec.id, &commit_id, &pins)?;
-            Ok(rec)
-        })();
-        match attempt {
-            Ok(rec) => {
-                self.conn.execute_batch("COMMIT").map_err(db_err)?;
-                Ok(rec)
-            }
-            Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-                Err(e)
-            }
-        }
     }
 
     // ---------- trash (soft delete, prototype #trashView) ----------

@@ -116,22 +116,7 @@ impl App {
                 }),
                 ContentFrame::Wall(_) => None,
             },
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Overview(_) => None,
-                // While a #406 light tops the detail, sdClose
-                // closes the light, not the frame (deckbar_back
-                // is Light-first here too) — the label says so,
-                // exactly as the Content arm words it.
-                IndexFrame::Detail(_)
-                    if self
-                        .overlays
-                        .iter()
-                        .any(|o| matches!(o, Overlay::Light(_))) =>
-                {
-                    Some("关闭当前整页视图")
-                }
-                _ => Some("返回上一层"),
-            },
+            Page::Index => None,
             Page::Trash => match self.trash.stack.top() {
                 TrashFrame::Preview(_) => Some("返回上一层"),
                 TrashFrame::List(_) => None,
@@ -300,23 +285,6 @@ impl App {
                     // back closes the slot with its close-out,
                     // one level, before the frame itself moves.
                     self.close_normal_slot();
-                } else {
-                    // Tag first: acting on the frame must not
-                    // happen while a stack borrow is alive.
-                    let top = match self.index.stack.top() {
-                        IndexFrame::Detail(_) => 1,
-                        IndexFrame::Overview(_) => 0,
-                    };
-                    match top {
-                        1 => {
-                            if let IndexFrame::Detail(st) = self.index.stack.top_mut() {
-                                st.closed = true;
-                            }
-                        }
-                        // 0 = the overview: a first-level
-                        // page — the chain stops here.
-                        _ => {}
-                    }
                 }
             }
             Page::Trash => {
@@ -421,46 +389,32 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
-        // Index-detail entry selection takes the key first:
-        // Delete removes the selected entries from the index
-        // (the sdDel slot's precedence, same here).
-        if self.page == Page::Index
-            && !self.idx_view_switched()
-            && !self.idx_entry_targets().is_empty()
-        {
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
-            self.idx_remove_selected_entries();
-            return;
-        }
-        // #31 page selection takes the key the same way: the
-        // pages leave the shown working version — and with a
-        // published selection the key explains, but never
-        // falls through to the block-level targets behind it.
-        let (page_targets, page_shown, page_editable) = self.unit_page_bar_ctx();
-        if !page_targets.is_empty() {
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
-            if page_editable {
-                let (uid, vid) = match self.content.stack.top() {
-                    ContentFrame::Unit(st) => (
-                        st.unit_id.clone(),
-                        page_shown
-                            .as_ref()
-                            .map(|v| s(v, "id"))
-                            .unwrap_or_default(),
-                    ),
-                    _ => (String::new(), String::new()),
-                };
-                if self.clip_delete_working_pages(&uid, &vid, &page_targets) {
-                    if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                        st.page_anchor = None;
-                        st.page_sel.clear();
-                    }
+        // Canonical #31 face (line W): Delete removes the
+        // face's selected page references through the
+        // unified service, and the deletion is recorded
+        // for undo (§9). Checked before the old #31 page
+        // arm below, which a canonical frame must never
+        // reach (its selection belongs to the old model).
+        if let Some((unit_id, pages, ids)) = self.canonical_delete_ctx() {
+            ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+            });
+            match self.page_ref_delete(&pages, &ids) {
+                Ok(count) => {
+                    self.say(format!("已删除 {count} 条页面引用"));
+                    self.reload_canonical_frame(&unit_id);
                 }
-            } else {
-                self.say("已发布版本的页面不能删除（请在草稿中操作）");
+                Err(e) => self.say(format!("操作失败：{e}")),
             }
             return;
         }
+        // (The legacy #31 page arm below the canonical one —
+        // clip_delete_working_pages over the shown version —
+        // retired with the legacy clipboard domain, line R4:
+        // its target set read the old rendition payload,
+        // which the canonical detail payload no longer
+        // carries, so the arm had been inert on every live
+        // frame; canonical page deletion is the arm above.)
         let targets = self.deckbar_delete_targets();
         if targets.is_empty() {
             return;
@@ -469,8 +423,10 @@ impl App {
         self.deckbar_delete_selection(targets);
     }
 
-    /// Keyboard Ctrl+Z → the session undo stack (user ruling
-    /// 2026-11-25). Same three gates as the Delete key, for the
+    /// Keyboard Ctrl+Z → the page-reference history on
+    /// canonical faces (the old session undo stack retired
+    /// with line R5F under ruling D4). Same three gates as
+    /// the Delete key, for the
     /// same reasons:
     /// - a plain Ctrl+Z press, first press only (key repeats
     ///   are ignored: holding the chord down must not burn
@@ -491,6 +447,7 @@ impl App {
     ///   confirm or the login window at the wall behind it.
     /// An empty stack is a silent no-op. On a hit the key is
     /// consumed so nothing downstream re-reads the press.
+    /// Off the canonical faces the chord is inert.
     pub(crate) fn undo_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -520,15 +477,29 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
-        if self.undo_stack.is_empty() {
+        // Canonical page-reference faces (line W): the chord
+        // belongs to the app-level page-reference history
+        // (spec §9.5) — an empty page-reference history here
+        // is a silent no-op.
+        if self.page_ref_face_active() {
+            if crate::page_history::PAGE_REF_HISTORY
+                .lock()
+                .unwrap()
+                .can_undo()
+            {
+                ctx.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::CTRL, egui::Key::Z)
+                });
+                self.page_ref_history_key(true);
+            }
             return;
         }
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Z));
-        self.do_undo();
     }
 
     /// Keyboard Ctrl+Y (and its alias Ctrl+Shift+Z) → the
-    /// session redo stack (user ruling 2026-11-25). The gates
+    /// page-reference history's redo on canonical faces (the
+    /// old session redo stack retired with line R5F under
+    /// ruling D4). The gates
     /// are `undo_key`'s three, verbatim and for the same
     /// reasons: first press only with repeats ignored, no
     /// widget focus (a focused TextEdit keeps both chords for
@@ -585,15 +556,27 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
-        if self.redo_stack.is_empty() {
+        // Canonical page-reference faces (line W): see
+        // undo_key — Ctrl+Y / Ctrl+Shift+Z belong to the
+        // page-reference history there.
+        if self.page_ref_face_active() {
+            if crate::page_history::PAGE_REF_HISTORY
+                .lock()
+                .unwrap()
+                .can_redo()
+            {
+                ctx.input_mut(|i| i.consume_key(mods, key));
+                self.page_ref_history_key(false);
+            }
             return;
         }
-        ctx.input_mut(|i| i.consume_key(mods, key));
-        self.do_redo();
     }
 
-    /// Keyboard Ctrl+V → the PPT paste dispatch (paste plan
-    /// §2.4). Gates are `undo_key`'s three verbatim, plus the
+    /// Keyboard Ctrl+V → the paste dispatch (paste plan
+    /// §2.4; since line R4 the dispatch is the canonical
+    /// faces' service paste above plus the external / file
+    /// channels below). Gates are `undo_key`'s three
+    /// verbatim, plus the
     /// paste-specific ones the plan names:
     /// - a plain Ctrl+V press, first press only (repeats
     ///   ignored), no Shift/Alt (and no `command` exclusion —
@@ -652,41 +635,84 @@ impl App {
             paste_log("paste_key", "pressed; guard delete-dialog open -> swallowed");
             return;
         }
-        if self.import_dup_prompt.is_some()
-            || self.page_merge.is_some()
-            || self.suspected_prompt.is_some()
-        {
+        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             paste_log("paste_key", "pressed; guard follow-up prompt open -> swallowed");
             return;
         }
-        if self.pick.is_some() {
-            paste_log("paste_key", "pressed; guard pick in flight -> swallowed");
+        // Canonical #31 face (line W): paste lands through
+        // the unified page-reference service on the face's
+        // shown group (spec §5) — the fragment paste below
+        // never sees a canonical frame.
+        if self.canonical_unit_face_active() {
+            paste_log("paste_key", "pressed; canonical face -> page-ref paste");
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            self.canonical_paste_key();
             return;
         }
-        paste_log("paste_key", "pressed; all guards clear -> paste_dispatch");
+        // Canonical #20 face (line DF1): the canonical index
+        // surface is the index page's default face, so Ctrl+V
+        // there is the face's own service paste against the
+        // one app clipboard (spec SS5) — the fragment dispatch
+        // below keys its index landings on the legacy index
+        // stack and must never fire under this face.
+        if self.page == Page::Index {
+            paste_log("paste_key", "pressed; canonical index face -> service paste");
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
+            self.canonical_service_paste();
+            return;
+        }
+        // Line R4: the fragment dispatch (paste_dispatch)
+        // retired with the legacy clipboard domain (ruling
+        // D3). What remains for the faces that reach here is
+        // the external channel and the Explorer file
+        // channel, routed by the same user32 evidence the
+        // unified arbitration routed on: host slides -> the
+        // external dispatch; deck files -> the shared file
+        // landing table; anything else has no landing here
+        // (the unified clipboard's payloads belong to the
+        // canonical faces, which divert above).
+        paste_log("paste_key", "pressed; all guards clear -> external/file routing");
         ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V));
-        self.paste_dispatch();
+        let Some(landing) = self.paste_landing() else {
+            return;
+        };
+        let bridge = qimu_bridge::platform_bridge();
+        let probe = bridge.clipboard_probe();
+        if probe_has_host_slides(&probe) {
+            paste_log("paste_key", "host slide evidence -> external dispatch");
+            self.paste_dispatch_external();
+            return;
+        }
+        if probe.has_files {
+            let files = bridge.read_clipboard_files();
+            if files.iter().any(|f| {
+                f.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pptx"))
+            }) {
+                paste_log("paste_key", "deck files -> file landing table");
+                self.paste_files_landing(landing, files);
+                return;
+            }
+        }
+        self.say_clip_miss(&ClipMiss::InAppEmpty);
     }
 
-    /// Keyboard Ctrl+X → register a deferred cut over
-    /// the #31 page selection (phase 2): the fragment is
-    /// stored and the PendingCut record stands; the
-    /// source pages do not move until a paste consumes
-    /// the record (phase 3). Any shown version may be the
-    /// source (internalclip fix 2026-12-02 — the record
-    /// names a published version as-is and the landings
-    /// resolve its endpoint to the working draft). With
-    /// no page selection the chord falls through to the
-    /// #30 wall's block selection (the same fix): the
-    /// keyboard twin of the bar's wall cut button, same
-    /// clip_copy_units immediate-trash semantics and the
-    /// same post-success multi clear. With neither, the
-    /// chord does nothing and is not consumed. The gates
-    /// are paste_key's: first press only with repeats
-    /// ignored, no widget focus (a focused TextEdit keeps
-    /// Ctrl+X for its own text), no modal dialog,
-    /// follow-up prompt or pick in flight. On a hit the
-    /// press is consumed.
+    /// Keyboard Ctrl+X → cut the canonical #31 face's
+    /// page selection into the unified clipboard (spec
+    /// §4): the selection registers as a Cut payload and
+    /// the source references leave only when a paste
+    /// consumes them. (The legacy fragment deferred cut
+    /// and the #30 wall block fall-through retired with
+    /// the legacy clipboard domain, phase 6 line R4,
+    /// ruling D3: every live Unit frame is canonical, and
+    /// the wall's selection belongs to the canonical
+    /// workspace, whose operations are in-face.) With no
+    /// canonical selection the chord does nothing and is
+    /// not consumed. The gates are paste_key's: first
+    /// press only with repeats ignored, no widget focus
+    /// (a focused TextEdit keeps Ctrl+X for its own text),
+    /// no modal dialog, follow-up prompt or pick in
+    /// flight. On a hit the press is consumed.
     pub(crate) fn cut_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -716,63 +742,37 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
-        if self.import_dup_prompt.is_some()
-            || self.page_merge.is_some()
-            || self.suspected_prompt.is_some()
-        {
+        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
-        if self.pick.is_some() {
-            return;
-        }
-        let (targets, shown, _) = self.unit_page_bar_ctx();
-        if targets.is_empty() {
-            // #30 wall block selection (internalclip fix
-            // 2026-12-02): the bar button's wall arm, keyed —
-            // same store-then-trash call, and on success the
-            // same multi clear the button performs on the
-            // Wall frame (the anchor selection is the
-            // button's to leave standing too).
-            let wall = self.wall_bar_targets();
-            if wall.is_empty() {
+        // Canonical #31 face (line W): the chord registers
+        // the face's click-ordered page selection in the app
+        // clipboard (spec §4) — the old fragment clipboard
+        // below never sees a canonical frame.
+        if let Some((items, source)) = self.canonical_clip_source() {
+            if items.is_empty() {
                 return;
             }
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
-            if self.clip_copy_units(&wall, true) {
-                if let ContentFrame::Wall(w) = self.content.stack.top_mut() {
-                    w.multi.clear();
-                }
-            }
+            let count = items.len();
+            self.page_ref.clipboard.set_cut(items, source);
+            self.say(format!(
+                "已剪切 {count} 页：粘贴成功后来源引用才会移除"
+            ));
             return;
         }
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::X));
-        let prep = match self.content.stack.top() {
-            ContentFrame::Unit(st) => Some((
-                st.unit_id.clone(),
-                shown.as_ref().map(|v| s(v, "id")).unwrap_or_default(),
-            )),
-            _ => None,
-        };
-        if let Some((uid, vid)) = prep {
-            if !uid.is_empty() && !vid.is_empty() {
-                self.clip_register_pending_cut(&uid, &vid, &targets);
-            }
-        }
+        // No canonical selection: the chord does nothing
+        // and is not consumed (the legacy fall-throughs
+        // retired with the domain, see the doc above).
     }
 
-    /// Keyboard Ctrl+C → copy the #31 page selection to
-    /// the PPT clipboard (phase 2): the keyboard twin of
-    /// the bar's copy button for page selections — any
-    /// version serves, copying out of a published
-    /// snapshot is a read. The store inside retires any
-    /// standing pending cut (clip_store's rule: a fresh
-    /// copy replaces the clipboard, so the cut record
-    /// describing the old fragment retires with it).
-    /// Gates and consumption are cut_key's. With no page
-    /// selection the chord falls through to the #30
-    /// wall's block selection (internalclip fix
-    /// 2026-12-02), the bar button's wall copy keyed —
-    /// no selection state changes on a copy.
+    /// Keyboard Ctrl+C → copy the canonical #31 face's
+    /// page selection into the unified clipboard (spec
+    /// §4): the selection registers as a Copy payload.
+    /// (The legacy fragment copy and the #30 wall block
+    /// fall-through retired with the legacy clipboard
+    /// domain, phase 6 line R4, ruling D3 — see cut_key.)
+    /// Gates and consumption are cut_key's.
     pub(crate) fn copy_key(&mut self, ctx: &egui::Context) {
         let pressed = ctx.input(|i| {
             i.events.iter().any(|e| match e {
@@ -802,40 +802,25 @@ impl App {
         if self.delete_key_dialog_open() {
             return;
         }
-        if self.import_dup_prompt.is_some()
-            || self.page_merge.is_some()
-            || self.suspected_prompt.is_some()
-        {
+        if self.page_merge.is_some() || self.suspected_prompt.is_some() {
             return;
         }
-        if self.pick.is_some() {
-            return;
-        }
-        let (targets, shown, _) = self.unit_page_bar_ctx();
-        if targets.is_empty() {
-            // #30 wall block selection (internalclip fix
-            // 2026-12-02): the bar button's wall copy arm,
-            // keyed — same clip_copy_units call.
-            let wall = self.wall_bar_targets();
-            if wall.is_empty() {
+        // Canonical #31 face (line W): see cut_key — the
+        // chord registers the click-ordered page selection
+        // in the app clipboard as a copy (spec §4).
+        if let Some((items, source)) = self.canonical_clip_source() {
+            if items.is_empty() {
                 return;
             }
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
-            self.clip_copy_units(&wall, false);
+            let count = items.len();
+            self.page_ref.clipboard.set_copy(items, source);
+            self.say(format!("已复制 {count} 页"));
             return;
         }
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::C));
-        let prep = match (self.content.stack.top(), &shown) {
-            (ContentFrame::Unit(st), Some(shown)) => Some((
-                st.unit_id.clone(),
-                s(shown, "id"),
-                self.unit_name(&st.unit_id),
-            )),
-            _ => None,
-        };
-        if let Some((uid, vid, source)) = prep {
-            self.clip_copy_pages(&uid, &vid, &targets, &source);
-        }
+        // No canonical selection: the chord does nothing
+        // and is not consumed (the legacy fall-throughs
+        // retired with the domain, see cut_key).
     }
 
     /// Whether an in-progress pointer/keyboard interaction owns
@@ -847,114 +832,29 @@ impl App {
     /// while any of them is live, or one Esc would both cancel
     /// the interaction AND pop the frame behind it.
     fn esc_interaction_active(&self) -> bool {
-        // The version-dive's Esc belongs to the pick bar's
-        // confirm bar in #31 (it cancels the dive and
-        // returns to the wall pick), never to the app's
-        // back chain.
-        if self.pick_version_target().is_some() {
+        if self.folder_press.is_some() {
             return true;
         }
-        // The 更换版本 session (user ruling 2026-12-04
-        // 23:20): Esc is the swap bar's own cancel while
-        // the session's #31 stands on top — the pick bar
-        // consumes the key in its render pass, so the
-        // app-level back key stands down. Scoped to the
-        // session's frame: anywhere else the session is
-        // stale and the bar drops it on its next render.
-        if let Some(session) = &self.version_swap {
-            if matches!(
-                self.content.stack.top(),
-                ContentFrame::Unit(st) if st.unit_id == session.unit_id
-            ) {
-                return true;
-            }
-        }
-        if self.card_press.is_some() || self.folder_press.is_some() {
-            return true;
-        }
-        // The #105 bind session (user ruling 2026-12-03):
-        // Esc is the session's own — it steps back a dive
-        // level or cancels back to the light — consumed by
-        // the hosting face in its own render pass (the wall
-        // and the unit detail), so the app-level back key
-        // stands down while the session is live.
-        if matches!(self.pick, Some(PickState::Bind { .. })) {
-            return true;
-        }
-        // The #20 → #30 create pick (user ruling 2026-12-02):
-        // Esc cancels the pick and returns to #20 — the pick
-        // bar consumes the key in its own render pass, so the
-        // app-level back key stands down while it is live,
-        // the Bind discipline above.
-        if matches!(self.pick, Some(PickState::CreateIndex { .. })) {
-            return true;
-        }
-        // The Insert pick （重选页面 / 插入条目， user
-        // report 2026-12-04): Esc cancels the pick back to
-        // the index detail — the pick bar consumes the key
-        // in its own render pass, so the app-level back key
-        // stands down while it is live, the CreateIndex
-        // discipline above. (Before this arm the key fell
-        // through to the back path, whose label is None at
-        // the wall root — Esc read as dead in the pick.)
-        if matches!(self.pick, Some(PickState::Insert { .. })) {
-            return true;
-        }
-        // The swap pick （模块更换， user ruling 2026-12-04):
-        // the same discipline — at the wall the pick bar
-        // consumes Esc as the swap's cancel; inside the
-        // version dive the pick_version_target arm above has
-        // already claimed the key (the dive steps back to
-        // the wall, the session alive).
-        if matches!(self.pick, Some(PickState::SwapModule { .. })) {
-            return true;
-        }
-        // The #105 bind drawer (phase 2): while it matches the
-        // open light's page, Esc belongs to it — an armed or
-        // pending drag cancels, a bare drawer closes — and
-        // must not fall through to closing the light itself
-        // (the drawer face settles the key in its own pass).
-        if let Some(drawer) = &self.bind_drawer {
-            if self.overlays.iter().any(|o| match o {
-                Overlay::Light(l) => drawer.matches(l),
-                _ => false,
-            }) {
-                return true;
-            }
-        }
+        // (The #105 bind session and bind drawer owned Esc
+        // here too until both retired with the binding
+        // model, line R1.)
         if let ContentFrame::Unit(st) = self.content.stack.top() {
-            if st.page_press.is_some()
-                || st.page_drag.is_some()
-                || st.wp_press.is_some()
-                || st.wp_drag.is_some()
-                || st.hist_add_press.is_some()
-                || st.hist_add_drag.is_some()
-                || st.vh_press.is_some()
-                || st.vh_drag.is_some()
-                || st.renum_edit.is_some()
-                || st.meta_edit.is_some()
-                || st.pinned_seam.is_some()
-                || st.vh_pinned_seam.is_some()
-            {
+            // (The old face's page/version-wall presses, drags
+            // and seam pins owned Esc here too until they
+            // retired with the #31 old body, line R3; the
+            // canonical face's interactions live in the
+            // page-ref state layer, not this frame.)
+            if st.meta_edit.is_some() {
                 return true;
             }
         }
-        // A pinned paste seam on the content wall retires with
-        // this same press in the render pass (paste plan §2.2).
-        if let ContentFrame::Wall(st) = self.content.stack.top() {
-            if st.pinned_seam.is_some() {
-                return true;
-            }
-        }
+        // (The content wall's pinned paste seam owned Esc
+        // here too until it retired with the legacy
+        // clipboard domain, line R4.)
         // A pinned insertion seam on the index detail's entry
         // wall retires with this same press in the render pass
         // (B line — the content wall's rule above, carried to
         // the entry wall's pin).
-        if let IndexFrame::Detail(st) = self.index.stack.top() {
-            if st.pinned_seam.is_some() {
-                return true;
-            }
-        }
         if let SrFrame::Deck(st) = self.showroom.stack.top() {
             if st.page_press.is_some() || st.page_drag.is_some() {
                 return true;
@@ -1057,14 +957,10 @@ impl App {
             || self.folder_delete_confirm.is_some()
             || self.share_dialog.is_some()
             || self.pull_dialog.is_some()
-            || self.push_dialog.is_some()
             || self.workspace_controls.menu_open()
         {
             return true;
         }
-        match self.index.stack.top() {
-            IndexFrame::Detail(st) => st.more_action.is_some() || st.merge_dialog.is_some(),
-            _ => false,
-        }
+        false
     }
 }

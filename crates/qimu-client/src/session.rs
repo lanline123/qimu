@@ -1256,18 +1256,6 @@ impl App {
         // flights are voided by the generation bump above,
         // so no fill-in will ever close their entries.
         self.sweep_flights.clear();
-        // Async P2-A: content-write fill-in contexts belong
-        // to the old identity too. Queued writes of the old
-        // generation are dropped unexecuted by the lane pump
-        // and in-flight landings are voided by the generation
-        // check — clearing the table here is what retires
-        // their Pending locks with the context.
-        self.content_write_ctx.clear();
-        // Async P2-B: index-submission fill-in contexts
-        // belong to the old identity too — same retirement
-        // as the content writes above (their Pending locks
-        // must not outlive the context that armed them).
-        self.index_submit_ctx.clear();
         // Async P2-C: org/showroom and review write contexts
         // belong to the old identity under the same rule.
         self.org_write_ctx.clear();
@@ -1339,7 +1327,6 @@ impl App {
         self.submissions_pending.clear();
         self.my_submissions.clear();
         self.sub_reject = None;
-        self.my_assemblies.clear();
         self.inbox.clear();
         self.group_spaces.clear();
         self.my_teams.clear();
@@ -1360,7 +1347,6 @@ impl App {
         // Dialogs and previews carrying org content.
         self.share_dialog = None;
         self.pull_dialog = None;
-        self.push_dialog = None;
         self.share_code_dialog = None;
         self.share_sent_dialog = None;
         self.pdf_view = None;
@@ -1373,14 +1359,6 @@ impl App {
         self.overlays
             .retain(|o| !matches!(o, Overlay::DeckInfo(_) | Overlay::Confirm(_)));
         self.folder_delete_confirm = None;
-        // Undo stack: entries snapshot the previous context's
-        // local operations; an account reset starts the stack
-        // empty (the same discipline as the DirtySet reset), and
-        // a pending folder-delete snapshot belongs to the old
-        // context too.
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.folder_del_undo = None;
         // Message center: the mirror list is visibility-filtered
         // by owner, so the previous identity's list must not
         // linger; the pull cursor belongs to that identity too
@@ -1458,15 +1436,8 @@ impl App {
         self.showroom.inbox_anchor = None;
         // Derived caches (refetched / rebuilt on next refresh).
         self.index_covers.clear();
-        self.index_tags.clear();
-        self.index_search_tags.clear();
-        self.att_cache.clear();
         // Navigation hygiene for the index and workspace faces
         // (view state only — the data itself is local, below).
-        self.index.stack = NavStack::new(IndexFrame::Overview(OverviewState::default()));
-        self.index.overview_folder = None;
-        self.index.overview_filter = None;
-        self.index.overview_scroll = None;
         self.workspace_controls = WorkspaceControls::default();
         // Working lists: local-library property while it is open
         // (refresh_local owns them); server-fed in the fallback.

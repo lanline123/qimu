@@ -128,7 +128,7 @@ pub fn lan_share_on() -> bool {
         .unwrap_or(true)
 }
 
-/// 待接收记录（lan_resolved_item 形状，见客户端 prototype_dialogs.rs）。
+/// 待接收记录（lan_resolved_item 形状，见客户端 share_dialogs.rs）。
 pub fn pending_list() -> Vec<Value> {
     read_client_settings()
         .get("lan_pending_shares")
@@ -188,16 +188,6 @@ fn announce_packet(device_id: &str, name: &str) -> Value {
         "t": "announce", "v": 1,
         "device_id": device_id, "name": name, "tcp": LAN_TCP_PORT,
     })
-}
-
-/// 广播一次 announce（presence）。
-pub fn announce_once() -> Result<(), String> {
-    let s = udp_bind()?;
-    let pkt = announce_packet(&device_id(), &device_name());
-    let bytes = serde_json::to_vec(&pkt).map_err(|e| e.to_string())?;
-    s.send_to(&bytes, ("255.255.255.255", LAN_UDP_PORT))
-        .map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// 监听窗口内收集 announce，返回去重后的设备列表。

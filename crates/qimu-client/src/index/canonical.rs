@@ -1,0 +1,4670 @@
+//! #20.1.1 索引面的 canonical 数据面（线 E，四阶段客户端迁移）。
+//!
+//! 读走 canonical resolved 读口（带 language 参数，线 A2），写走
+//! canonical commit 口（条目 ID 携带规则见线 O：调用方原样回传
+//! 读到的 entry_id）。策略标读存储条目的原 policy（解析读从不
+//! 改写 policy）；呈现语言＝全局内容语言偏好（线 L2：本面无私有
+//! 呈现语言，工具栏是唯一切换口），切换只换呈现、永不写提交。
+//!
+//! 交互状态按《页面索引、页面引用操作与剪贴板机制设计规范》
+//! （2026-12-06）§三/§五：激活目标与锚点用共享状态层
+//! `crate::page_ref_state`（线 S4）的 Target Manager /
+//! SeamAnchor / 粘贴计划类型——互斥枚举、逻辑锚点（列表身份
+//! ＋前后条目 ID）、§3.5 生命周期方法都在该模块，本面不自建
+//! 第二套目标状态。目标与剪贴板的唯一持有者是 App 级
+//! `App::page_ref`（线 L4 挂载）：本面从那里取同一份状态。
+//! 复制/剪切/粘贴的执行实现在本文件末尾一节（线 L4 接通，
+//! 含 §4.5 的（模块，版本）粘贴——用户裁定 2026-12-06
+//! 01:21），UI 调用点全部汇入那三个函数（规范 §8.3）。
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Pure helpers on canonical entry values
+// ---------------------------------------------------------------------------
+
+/// The stored policy's mode, read leniently like the core: a
+/// `{"mode":"latest"}` object or a bare `"latest"` string is
+/// follow-latest; anything else is a fixed pin.
+pub(super) fn canonical_policy_is_latest(policy_json: &str) -> bool {
+    if policy_json.trim() == "latest" {
+        return true;
+    }
+    serde_json::from_str::<Value>(policy_json)
+        .ok()
+        .and_then(|v| {
+            v.get("mode")
+                .and_then(Value::as_str)
+                .map(|m| m.trim().eq_ignore_ascii_case("latest"))
+        })
+        .unwrap_or(false)
+}
+
+/// An entry's JSON payload object (entry identity lives here).
+pub(super) fn canonical_entry_payload(entry: &Value) -> Value {
+    entry
+        .get("entry_json")
+        .and_then(Value::as_str)
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+/// The stable entry ID (line O). Every commit hands back exactly
+/// the ID it read; the core keeps it or mints a fresh one.
+pub(super) fn canonical_entry_id(entry: &Value) -> String {
+    canonical_entry_payload(entry)
+        .get("entry_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The module an entry belongs to, from its payload.
+pub(super) fn canonical_entry_module_id(entry: &Value) -> String {
+    canonical_entry_payload(entry)
+        .get("module_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The version slot an entry occupies in its index (rulings
+/// 2026-12-06 02:15/02:19, superseding line O's
+/// one-entry-per-module rule): entry granularity is the module
+/// VERSION. A follow-latest entry takes its module's single
+/// latest slot; a fixed entry takes the slot of the version it
+/// pins, keyed by the stable version ID — never the display
+/// number. The two kinds never collide, not even when the
+/// latest entry currently resolves to the very version a fixed
+/// entry pins: they are different reference strategies.
+pub(super) fn canonical_entry_slot(
+    module_id: &str,
+    version_id: &str,
+    policy_json: &str,
+) -> (String, String) {
+    if canonical_policy_is_latest(policy_json) {
+        (module_id.to_string(), "latest".to_string())
+    } else {
+        (module_id.to_string(), format!("fixed:{version_id}"))
+    }
+}
+
+/// The slot of a stored entry (or a commit row of one).
+pub(super) fn canonical_stored_entry_slot(entry: &Value) -> (String, String) {
+    canonical_entry_slot(
+        &canonical_entry_module_id(entry),
+        &s(entry, "version_id"),
+        &s(entry, "policy_json"),
+    )
+}
+
+/// The first candidate slot that is already taken — by a
+/// stored entry or by an earlier candidate (a clipboard
+/// payload must not collide with itself either). Callers fail
+/// the whole operation on a hit: a duplicate slot is a
+/// duplicate entry, never a silent overwrite (SS7.2).
+pub(super) fn canonical_first_slot_collision(
+    taken: &[(String, String)],
+    candidates: &[(String, String)],
+) -> Option<(String, String)> {
+    let mut occupied: Vec<(String, String)> = taken.to_vec();
+    for slot in candidates {
+        if occupied.contains(slot) {
+            return Some(slot.clone());
+        }
+        occupied.push(slot.clone());
+    }
+    None
+}
+
+/// The version slot one insert-panel pick would occupy
+/// (ruling 2026-12-06 03:26): `None` is the module's latest
+/// slot, `Some(version_id)` the fixed slot of that version —
+/// the same slot space `canonical_entry_slot` keys stored
+/// entries by, so panel pre-checks and the core commit check
+/// speak one language.
+pub(super) fn canonical_pick_slot(
+    module_id: &str,
+    version_id: Option<&str>,
+) -> (String, String) {
+    match version_id {
+        None => (module_id.to_string(), "latest".to_string()),
+        Some(version_id) => (module_id.to_string(), format!("fixed:{version_id}")),
+    }
+}
+
+/// Why one insert-panel option cannot be offered, when it
+/// cannot (ruling 2026-12-06 03:26): the option's slot is
+/// already held by a stored entry of the target index, so
+/// the panel greys it out and names the reason instead of
+/// letting the confirm fail at commit. Slots are per
+/// strategy: a held latest slot never blocks a fixed option
+/// — not even the fixed option naming the very version the
+/// latest entry currently resolves to — and a held fixed
+/// slot never blocks the latest option. Presentation only:
+/// the core slot check in `commit_index_entries` stays the
+/// authoritative backstop (the panel builds no second
+/// duplicate logic of its own; it reads the same slot keys).
+pub(super) fn canonical_pick_block_reason(
+    taken: &[(String, String)],
+    module_id: &str,
+    version_id: Option<&str>,
+) -> Option<&'static str> {
+    if !taken.contains(&canonical_pick_slot(module_id, version_id)) {
+        return None;
+    }
+    if version_id.is_none() {
+        Some("该模块已有一条保持最新条目")
+    } else {
+        Some("该版本已在本索引中")
+    }
+}
+
+/// Parse-and-patch an entry payload's embedded version ID (line
+/// O's invariant: patch the payload, never rebuild it, so the
+/// entry ID and every other field survive verbatim).
+pub(super) fn canonical_patch_payload_version(entry_json: &str, version_id: &str) -> String {
+    let mut payload: Value = serde_json::from_str(entry_json).unwrap_or_else(|_| json!({}));
+    payload["version_id"] = json!(version_id);
+    payload.to_string()
+}
+
+/// The PUT body for an index-level management write (line
+/// DF4, gap G4): always the full (name, folder_id, note)
+/// triple. Both route faces treat an absent field as empty,
+/// so a confirm that sent only the field it edited would
+/// blank the other two.
+pub(super) fn canonical_index_update_body(name: &str, folder_id: &str, note: &str) -> Value {
+    json!({ "name": name, "folder_id": folder_id, "note": note })
+}
+
+/// The POST /v1/showroom body a publish-panel confirm sends
+/// (line SR3-c): SR1-a's canonical anchor pair plus the
+/// panel's two frozen choices — the showroom folder it
+/// files under and the publication scope picked at publish
+/// time (user ruling 2026-12-06 11:03). The scope is the
+/// §7.8 tier the panel names, or `private` when the
+/// 「同时公开到组织」 switch stands off — the legacy push
+/// dialog's exact mapping, so both publish doors freeze the
+/// same audience for the same choices. Absent optionals
+/// stay absent: no commit rides the entry's own head
+/// default, an empty folder leaves the item unfiled, an
+/// empty intro sends nothing.
+pub(super) fn canonical_publish_body(publish: &CanonicalPublish) -> Value {
+    let scope = if publish.public {
+        publish.scope.clone()
+    } else {
+        "private".to_string()
+    };
+    let mut body = json!({
+        "title": publish.title,
+        "canon_index_id": publish.index_id,
+        "scope": scope,
+    });
+    if let Some(cid) = &publish.commit_id {
+        body["canon_commit_id"] = json!(cid);
+    }
+    if !publish.folder_id.is_empty() {
+        body["folder_id"] = json!(publish.folder_id);
+    }
+    let intro = publish.intro.trim();
+    if !intro.is_empty() {
+        body["intro"] = json!(intro);
+    }
+    body
+}
+
+/// The POST body for creating a canonical index (line G3):
+/// the name, plus the folder landing when the index is filed
+/// into a folder — nothing else. There is deliberately no
+/// group and no scope on this body (ruling 2026-12-06
+/// 11:00): a new index is a LOCAL object, born in the local
+/// library only, and the local route files it under the
+/// library's own default group; no visibility is derived
+/// from anything the create carries. Sharing is a later,
+/// explicit act — push the index to the showroom and
+/// publish; the scope is chosen at publish time (ruling
+/// 2026-12-06 11:03).
+pub(super) fn canonical_create_index_body(name: &str, folder_id: &str) -> Value {
+    let mut body = json!({ "name": name });
+    if !folder_id.is_empty() {
+        body["folder_id"] = json!(folder_id);
+    }
+    body
+}
+
+/// Build the first-commit rows for a NEW index from prepared
+/// picks (line G3): each item is one pick with its module's
+/// version list and the landing language the pick's anchor
+/// resolved to (the insert confirm's two per-pick reads,
+/// prepared by the caller). The build is whole-order: a
+/// version-slot collision INSIDE the selection, or a pick
+/// that builds no row (no formal version, a draft named as a
+/// fixed pin, no usable language), fails the entire creation
+/// before anything is written — the slot keys are the
+/// panel's own (`canonical_pick_slot`), the same keys the
+/// core's commit check enforces (rulings 2026-12-06
+/// 02:15/02:19), so face and core speak one language. An
+/// empty selection builds an empty row set: the name-only
+/// create.
+pub(super) fn canonical_create_entries(
+    prepared: &[(CanonicalPick, Vec<Value>, String)],
+) -> Result<Vec<Value>, String> {
+    let slots: Vec<(String, String)> = prepared
+        .iter()
+        .map(|(pick, _, _)| canonical_pick_slot(&pick.module_id, pick.version_id.as_deref()))
+        .collect();
+    if canonical_first_slot_collision(&[], &slots).is_some() {
+        return Err("所选条目中有重复的版本槽：同一模块的保持最新、或同一版本，只能选一次".to_string());
+    }
+    let mut rows = Vec::with_capacity(prepared.len());
+    for (pick, versions, language) in prepared {
+        if language.is_empty() {
+            return Err("所选版本没有可用语言".to_string());
+        }
+        let Some(row) = canonical_pick_entry(versions, pick.version_id.as_deref(), language) else {
+            return Err("所选模块暂无正式版，或所选版本不可用".to_string());
+        };
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+/// One commit row built from a stored entry, verbatim: the
+/// caller hands back exactly what it read, entry_id included.
+pub(super) fn canonical_commit_row(entry: &Value) -> Value {
+    json!({
+        "version_id": s(entry, "version_id"),
+        "language": s(entry, "language"),
+        "policy_json": s(entry, "policy_json"),
+        "entry_json": s(entry, "entry_json"),
+    })
+}
+
+/// One stored entry in the history layer's shape (line G9):
+/// the same four fields the commit row carries, as the core
+/// struct the entry-set records hold.
+pub(super) fn canonical_history_entry(
+    entry: &Value,
+) -> qimu_core::module_model::ModuleIndexEntry {
+    qimu_core::module_model::ModuleIndexEntry {
+        version_id: s(entry, "version_id"),
+        language: s(entry, "language"),
+        policy_json: s(entry, "policy_json"),
+        entry_json: s(entry, "entry_json"),
+    }
+}
+
+/// The clipboard form of one stored entry (line L4): the
+/// whole commit row's fields, so a later paste can rebuild
+/// the row verbatim (a move) or stripped of its identity (a
+/// copy).
+pub(super) fn canonical_clip_entry(entry: &Value) -> crate::page_ref_state::ClipEntry {
+    crate::page_ref_state::ClipEntry {
+        entry_id: canonical_entry_id(entry),
+        module_id: canonical_entry_module_id(entry),
+        version_id: s(entry, "version_id"),
+        language: s(entry, "language"),
+        policy_json: s(entry, "policy_json"),
+        entry_json: s(entry, "entry_json"),
+    }
+}
+
+/// A commit row for a COPIED entry: everything verbatim
+/// except the payload's entry_id, which is removed — an
+/// incoming ID is honoured only when the parent head holds
+/// it, and a copy must be born with a fresh one (line O).
+/// Parse-and-patch, never rebuild (line O's invariant).
+pub(super) fn canonical_copied_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
+    let mut payload: Value =
+        serde_json::from_str(&clip.entry_json).unwrap_or_else(|_| json!({}));
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("entry_id");
+    }
+    json!({
+        "version_id": clip.version_id,
+        "language": clip.language,
+        "policy_json": clip.policy_json,
+        "entry_json": payload.to_string(),
+    })
+}
+
+/// A commit row for a MOVED entry: the stored row verbatim,
+/// entry_id included. Inside the same index the core's
+/// parent-head rule keeps the ID (the entry survives the
+/// move); across indexes the same rule mints a fresh ID
+/// there while the source entry is removed by the follow-up
+/// commit.
+pub(super) fn canonical_moved_entry_row(clip: &crate::page_ref_state::ClipEntry) -> Value {
+    json!({
+        "version_id": clip.version_id,
+        "language": clip.language,
+        "policy_json": clip.policy_json,
+        "entry_json": clip.entry_json,
+    })
+}
+
+/// The commit row a pasted version becomes (ruling
+/// 2026-12-06 01:21): an entry that references the module
+/// and pins the very version that was cut — policy locked,
+/// unconditionally (the pick flow's landing rule does not
+/// apply here; the user named this version). The payload
+/// starts empty; the core stamps module/version/language
+/// and a fresh entry_id into it at commit.
+pub(super) fn canonical_version_paste_row(version_id: &str, language: &str) -> Value {
+    json!({
+        "version_id": version_id,
+        "language": language,
+        "policy_json": "{\"mode\":\"locked\"}",
+        "entry_json": "{}",
+    })
+}
+
+/// The landing language a pages read resolved to: the
+/// response's `language` is the ACTUAL display language (the
+/// requested preference walked through the base-language
+/// chain), as opposed to any group the version merely carries
+/// first in storage order (line L2 / audit G-11).
+pub(super) fn canonical_landing_language(pages: Option<&Value>) -> String {
+    pages.map(|p| s(p, "language")).unwrap_or_default()
+}
+
+/// Splice `new_rows` into `rows` at `at` (clamped to the
+/// list), preserving the incoming order (SS5.1/SS7.1).
+pub(super) fn canonical_spliced_rows(rows: &[Value], at: usize, new_rows: &[Value]) -> Vec<Value> {
+    let at = at.min(rows.len());
+    let mut out = Vec::with_capacity(rows.len() + new_rows.len());
+    out.extend_from_slice(&rows[..at]);
+    out.extend_from_slice(new_rows);
+    out.extend_from_slice(&rows[at..]);
+    out
+}
+
+/// The policy toggle (rulings 2026-12-05 16:10, 2026-12-06
+/// 00:18): a follow-latest entry locks onto the version the
+/// resolved read presents *in the current presentation
+/// language* — what you see is what gets pinned. A locked entry
+/// releases back to follow-latest with its stored anchor
+/// untouched. The stored entry supplies identity and payload;
+/// only the lock target comes from the resolved row.
+pub(super) fn canonical_toggled_entry(stored: &Value, resolved: &Value) -> Value {
+    let mut row = canonical_commit_row(stored);
+    if canonical_policy_is_latest(&s(stored, "policy_json")) {
+        let pinned = s(resolved, "version_id");
+        row["version_id"] = json!(pinned);
+        row["policy_json"] = json!("{\"mode\":\"locked\"}");
+        row["entry_json"] = json!(canonical_patch_payload_version(&s(stored, "entry_json"), &pinned));
+    } else {
+        row["policy_json"] = json!("{\"mode\":\"latest\"}");
+    }
+    row
+}
+
+/// Why a card's policy toggle cannot be offered, when it
+/// cannot (version-slot rulings 2026-12-06 02:15/02:19; the
+/// pre-check line O2's report asked for): toggling rewrites the
+/// entry into the module's OTHER slot kind — a follow-latest
+/// entry locks onto the version its resolved read presents
+/// (fixed:<presented>), a locked entry releases into the
+/// module's latest slot. When a sibling entry already holds
+/// that target slot, the core commit would refuse the whole
+/// write, so the card greys the toggle out up front and names
+/// the reason instead of letting the click fail after the
+/// fact. This is presentation only — the core slot check in
+/// `commit_index_entries` stays the final backstop. The entry
+/// itself never blocks its own toggle: its current slot is the
+/// other kind by construction, and it is excluded by ID
+/// regardless.
+pub(super) fn canonical_toggle_block_reason(
+    stored_entries: &[Value],
+    stored: &Value,
+    resolved: &Value,
+) -> Option<&'static str> {
+    let target = canonical_stored_entry_slot(&canonical_toggled_entry(stored, resolved));
+    let own_id = canonical_entry_id(stored);
+    let held = stored_entries
+        .iter()
+        .filter(|e| canonical_entry_id(e) != own_id)
+        .any(|e| canonical_stored_entry_slot(e) == target);
+    if !held {
+        return None;
+    }
+    if target.1 == "latest" {
+        Some("该模块已有一条保持最新条目")
+    } else {
+        Some("该版本已在本索引中")
+    }
+}
+
+/// The module's latest active formal version ID: the greatest
+/// version number among the formal rows of a module detail read
+/// (trashed and consumed rows never reach the listing).
+pub(super) fn canonical_latest_formal(versions: &[Value]) -> Option<String> {
+    versions
+        .iter()
+        .filter(|v| s(v, "kind") == "formal")
+        .max_by_key(|v| semver_key(&s(v, "number")))
+        .map(|v| s(v, "id"))
+}
+
+/// The landing rule for an entry that newly joins an index or
+/// changes module/version (rulings 2026-12-04 23:28/23:30):
+/// landing on the module's latest formal version builds a
+/// follow-latest entry; landing anywhere older pins that
+/// version. Drafts are never a landing (fixed-purity, ruling
+/// 2026-12-06 00:12), so a draft choice yields None.
+pub(super) fn canonical_landing_entry(
+    versions: &[Value],
+    chosen_version_id: &str,
+    language: &str,
+) -> Option<Value> {
+    let chosen = versions.iter().find(|v| s(v, "id") == chosen_version_id)?;
+    if s(chosen, "kind") != "formal" {
+        return None;
+    }
+    let latest = canonical_latest_formal(versions)?;
+    let policy = if latest == chosen_version_id {
+        "{\"mode\":\"latest\"}"
+    } else {
+        "{\"mode\":\"locked\"}"
+    };
+    Some(json!({
+        "version_id": chosen_version_id,
+        "language": language,
+        "policy_json": policy,
+        "entry_json": "{}",
+    }))
+}
+
+/// The commit row for one insert-panel pick, built from the
+/// strategy the user EXPLICITLY chose in the panel's second
+/// stage (ruling 2026-12-06 03:26) — deliberately not the
+/// landing rule of `canonical_landing_entry`: a fixed pick
+/// naming the module's current latest formal still pins that
+/// version (a locked row), because the user asked for the
+/// fixed slot, and the latest slot is a different slot that
+/// may coexist with it. A latest pick anchors on the latest
+/// formal with a follow-latest policy. Drafts are never a
+/// fixed pick (fixed-purity): they yield None, as does an
+/// unknown version ID.
+pub(super) fn canonical_pick_entry(
+    versions: &[Value],
+    version_id: Option<&str>,
+    language: &str,
+) -> Option<Value> {
+    match version_id {
+        None => {
+            let latest = canonical_latest_formal(versions)?;
+            Some(json!({
+                "version_id": latest,
+                "language": language,
+                "policy_json": "{\"mode\":\"latest\"}",
+                "entry_json": "{}",
+            }))
+        }
+        Some(version_id) => {
+            let chosen = versions.iter().find(|v| s(v, "id") == version_id)?;
+            if s(chosen, "kind") != "formal" {
+                return None;
+            }
+            Some(json!({
+                "version_id": version_id,
+                "language": language,
+                "policy_json": "{\"mode\":\"locked\"}",
+                "entry_json": "{}",
+            }))
+        }
+    }
+}
+
+/// The strategy a module starts with when its name is picked
+/// (ruling 2026-12-06 03:26: latest by default, keeping the
+/// panel's established habit): the follow-latest strategy
+/// while the module's latest slot is free; when that slot is
+/// taken, the newest formal whose fixed slot is still free;
+/// None when the module has no free slot (or no formal at
+/// all) — the name click then changes nothing, and every
+/// option under the module renders greyed with its reason.
+pub(super) fn canonical_pick_default(
+    taken: &[(String, String)],
+    module_id: &str,
+    versions: &[Value],
+) -> Option<Option<String>> {
+    if canonical_pick_block_reason(taken, module_id, None).is_none()
+        && canonical_latest_formal(versions).is_some()
+    {
+        return Some(None);
+    }
+    versions
+        .iter()
+        .filter(|v| s(v, "kind") == "formal")
+        .filter(|v| canonical_pick_block_reason(taken, module_id, Some(&s(v, "id"))).is_none())
+        .max_by_key(|v| semver_key(&s(v, "number")))
+        .map(|v| Some(s(v, "id")))
+}
+
+/// One shared missing-translation predicate (ruling 2026-12-06
+/// 00:19): the resolved read landed in a language other than
+/// the presentation language — whether the pinned version lacks
+/// the language or no version carries it at all, the card wears
+/// the same single mark.
+pub(super) fn canonical_missing_translation(resolved: &Value, presentation_language: &str) -> bool {
+    let want = presentation_language.trim().to_ascii_lowercase();
+    if want.is_empty() {
+        return false;
+    }
+    let landed = s(resolved, "language").trim().to_ascii_lowercase();
+    !landed.is_empty() && landed != want
+}
+
+/// Pair stored entries with their resolved counterparts by
+/// entry_id (position is only a fallback for rows that carry no
+/// ID). The working face renders the resolved row and commits
+/// from the stored row; the pair is the unit of the card.
+pub(super) fn canonical_pair_entries(stored: &[Value], resolved: &[Value]) -> Vec<(Value, Value)> {
+    let mut used = vec![false; resolved.len()];
+    let mut pairs = Vec::with_capacity(stored.len());
+    for (i, stored_entry) in stored.iter().enumerate() {
+        let id = canonical_entry_id(stored_entry);
+        let mut pick = None;
+        if !id.is_empty() {
+            for (j, resolved_entry) in resolved.iter().enumerate() {
+                if !used[j] && canonical_entry_id(resolved_entry) == id {
+                    pick = Some(j);
+                    break;
+                }
+            }
+        }
+        let pick = pick.or_else(|| {
+            if i < resolved.len() && !used[i] {
+                Some(i)
+            } else {
+                (0..resolved.len()).find(|&j| !used[j])
+            }
+        });
+        match pick {
+            Some(j) => {
+                used[j] = true;
+                pairs.push((stored_entry.clone(), resolved[j].clone()));
+            }
+            None => pairs.push((stored_entry.clone(), stored_entry.clone())),
+        }
+    }
+    pairs
+}
+
+// ---------------------------------------------------------------------------
+// Activation target semantics (spec SS3.2/SS3.3/SS3.5, SS5)
+// ---------------------------------------------------------------------------
+
+/// This face's list identity in the shared state layer: the
+/// index workspace's entry list for one branch.
+pub(super) fn canonical_list_id_for(index_id: &str, branch: &str) -> crate::page_ref_state::ListId {
+    crate::page_ref_state::ListId::new(
+        crate::page_ref_state::WorkspaceKind::Index,
+        format!("{index_id}#{branch}"),
+    )
+}
+
+/// Where a paste into this list would land, composed from the
+/// shared layer's paste plan (spec SS5) and anchor resolution
+/// (SS3.4, copy side): the seam's resolved position, or right
+/// after the active card. No target — or a target belonging to
+/// another list — yields None, and the paste fails: never a
+/// default append to the end. Position only; executing the
+/// paste is the operation service's job (service seam below).
+pub(super) fn canonical_paste_position(
+    entries: &[Value],
+    target: &crate::page_ref_state::ActivationTarget,
+    list: &crate::page_ref_state::ListId,
+) -> Option<usize> {
+    use crate::page_ref_state::{AnchorResolution, PasteTargetPlan};
+    match crate::page_ref_state::resolve_paste_target(target, crate::page_ref_state::WorkspaceKind::Index) {
+        PasteTargetPlan::NoTarget => None,
+        PasteTargetPlan::AtSeam { anchor, .. } => {
+            if anchor.list != *list {
+                return None;
+            }
+            let ids: Vec<String> = entries.iter().map(canonical_entry_id).collect();
+            match anchor.resolve_for_copy(&ids) {
+                AnchorResolution::Exact(at) | AnchorResolution::Degraded(at) => Some(at),
+                AnchorResolution::Invalid => None,
+            }
+        }
+        PasteTargetPlan::AfterCard { card, .. } => {
+            if card.list != *list {
+                return None;
+            }
+            entries
+                .iter()
+                .position(|e| canonical_entry_id(e) == card.reference_id)
+                .map(|p| p + 1)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Folder sections of the index list (line DF3, gap G1)
+// ---------------------------------------------------------------------------
+
+/// One folder section of the canonical index list: the
+/// shared group header's data (the folder's ancestor-chain
+/// label, its note slot, its tree depth) over the section's
+/// index rows. The pseudo sections mirror the legacy
+/// wall's: the folder-less bucket (key "__root__", label
+/// 「根目录」) and a bucket whose folder is gone (label
+/// 「未分类」) carry no note slot — `note: None` is also
+/// what marks a section as having no real folder behind
+/// it, so the empty-folder placeholder never paints for
+/// them.
+pub(super) struct CanonicalIndexSection {
+    pub(super) key: String,
+    pub(super) label: String,
+    pub(super) note: Option<String>,
+    pub(super) depth: usize,
+    pub(super) rows: Vec<Value>,
+}
+
+/// The folder set a filter anchor displays (the dual-state
+/// caliber, user ruling 2026-12-04): the anchor's whole
+/// subtree in the index scope — the folder itself plus
+/// every descendant — with each folder still sectioned
+/// separately downstream. The Some("") 未分类 anchor yields
+/// just the empty id, so folder-less indexes alone pass.
+/// An anchor whose folder has left the table degrades to
+/// the singleton set. The legacy wall computes the same
+/// set off the App (index_selection_folder_set); this is
+/// its pure form over the folder table, for this face.
+pub(super) fn canonical_folder_subtree(
+    folders: &[Value],
+    anchor: &str,
+) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    set.insert(anchor.to_string());
+    if anchor.is_empty() {
+        // 未分类: the sentinel names the folder-less bucket
+        // only — top-level folders carry parent_id "" too
+        // and are NOT its children.
+        return set;
+    }
+    let mut frontier = vec![anchor.to_string()];
+    while let Some(parent) = frontier.pop() {
+        for f in folders
+            .iter()
+            .filter(|f| s(f, "scope") == "index" && s(f, "parent_id") == parent)
+        {
+            let id = s(f, "id");
+            if set.insert(id.clone()) {
+                frontier.push(id);
+            }
+        }
+    }
+    set
+}
+
+/// Section order ranks over the folder table (the legacy
+/// partition's derivation, mirrored): index-scope folders
+/// in a stable `sort` order, walked depth-first down the
+/// parent chain; a folder the walk never reaches (a cyclic
+/// or orphaned parent chain) keeps its sorted place at the
+/// end.
+fn canonical_folder_rank(folders: &[Value]) -> std::collections::HashMap<String, usize> {
+    let mut scoped: Vec<&Value> = folders
+        .iter()
+        .filter(|f| s(f, "scope") == "index")
+        .collect();
+    scoped.sort_by_key(|f| i(f, "sort"));
+    fn walk(folders: &[&Value], parent: &str, out: &mut Vec<String>) {
+        for f in folders {
+            if s(f, "parent_id") == parent {
+                out.push(s(f, "id"));
+                let id = s(f, "id");
+                walk(folders, &id, out);
+            }
+        }
+    }
+    let mut order: Vec<String> = Vec::new();
+    walk(&scoped, "", &mut order);
+    for f in &scoped {
+        let id = s(f, "id");
+        if !order.contains(&id) {
+            order.push(id);
+        }
+    }
+    order
+        .iter()
+        .enumerate()
+        .map(|(at, id)| (id.clone(), at))
+        .collect()
+}
+
+/// Group canonical indexes into folder sections for the
+/// list (line DF3, gap G1): the legacy wall's partition
+/// caliber (index_controls::partition_overview_indexes)
+/// carried to this face's rows — the header label / note /
+/// depth come from that module's shared helpers, so the
+/// two walls cannot drift apart on the header's field
+/// caliber. The differences are this model's own: no
+/// lifecycle split (a canonical index has no history
+/// state) and no overview-controls filtering (this face
+/// has no scope / status / search controls); the only
+/// admission is `visible`, the filter anchor's subtree set
+/// (None admits every folder). An admitted real folder
+/// with no index under it still heads a section — empty
+/// folders show their group header (user ruling
+/// 2026-12-05, the #30 caliber) — and the render hangs
+/// the empty-folder placeholder under it. Within a
+/// section: the folder's main index first, then seat order
+/// (canonical rows carry no seat, so the incoming list
+/// order stands) — exactly the legacy sort key. Sections
+/// follow the folder tree; a dangling-folder bucket sits
+/// after every known folder, the folder-less bucket last.
+pub(super) fn canonical_index_sections(
+    indexes: &[Value],
+    folders: &[Value],
+    priority: &[String],
+    visible: Option<&std::collections::HashSet<String>>,
+) -> Vec<CanonicalIndexSection> {
+    let main_pairs = index_controls::main_index_pairs(folders);
+    let mut buckets: Vec<(String, String, Vec<Value>)> = Vec::new();
+    // Bucket lookup by key, and the section label — the
+    // folder's ancestor chain — computed only when a
+    // bucket is created, once per distinct folder.
+    let mut bucket_at: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for item in indexes.iter() {
+        let folder_id = s(item, "folder_id");
+        if let Some(set) = visible {
+            if !set.contains(&folder_id) {
+                continue;
+            }
+        }
+        let key = if folder_id.is_empty() {
+            "__root__".to_string()
+        } else {
+            folder_id.clone()
+        };
+        if let Some(&at) = bucket_at.get(&key) {
+            buckets[at].2.push(item.clone());
+        } else {
+            // A bucket whose folder is gone from the table
+            // keeps the standing 「未分类」 name.
+            let label = if folder_id.is_empty() {
+                "根目录".to_string()
+            } else {
+                match folders.iter().find(|f| s(f, "id") == folder_id) {
+                    Some(f) => index_controls::folder_chain_label(folders, f, priority),
+                    None => "未分类".to_string(),
+                }
+            };
+            bucket_at.insert(key.clone(), buckets.len());
+            buckets.push((key, label, vec![item.clone()]));
+        }
+    }
+    let mut sections: Vec<CanonicalIndexSection> = Vec::new();
+    for (key, label, mut rows) in buckets {
+        rows.sort_by_key(|item| {
+            let id = s(item, "id");
+            let fid = s(item, "folder_id");
+            let seat = i(item, "seat");
+            (!main_pairs.contains(&(fid, id)), seat == 0, seat)
+        });
+        let (note, depth) = index_controls::section_header_extras(folders, &key);
+        sections.push(CanonicalIndexSection {
+            key,
+            label,
+            note,
+            depth,
+            rows,
+        });
+    }
+    // Empty folders still head a section (see the doc
+    // above): every admitted index folder no index
+    // bucketed under joins as a header-only section; the
+    // rank sort below files it into tree order like any
+    // other section.
+    for f in folders.iter().filter(|f| s(f, "scope") == "index") {
+        let id = s(f, "id");
+        if id.is_empty() || bucket_at.contains_key(&id) {
+            continue;
+        }
+        if let Some(set) = visible {
+            if !set.contains(&id) {
+                continue;
+            }
+        }
+        let (note, depth) = index_controls::section_header_extras(folders, &id);
+        sections.push(CanonicalIndexSection {
+            label: index_controls::folder_chain_label(folders, f, priority),
+            note,
+            depth,
+            rows: Vec::new(),
+            key: id,
+        });
+    }
+    let rank = canonical_folder_rank(folders);
+    sections.sort_by_key(|sec| match rank.get(&sec.key) {
+        Some(&at) => (0usize, at),
+        None if sec.key == "__root__" => (2, 0),
+        None => (1, 0),
+    });
+    sections
+}
+
+// ---------------------------------------------------------------------------
+// The surface
+// ---------------------------------------------------------------------------
+
+/// One entry card's precomputed render data: the working face
+/// renders from locals and collects actions, so no call happens
+/// inside an egui closure.
+struct CanonicalCardData {
+    stored: Value,
+    resolved: Value,
+    module_name: String,
+    version_number: String,
+    page_titles: Vec<String>,
+    page_count: usize,
+    missing_translation: bool,
+    is_latest: bool,
+}
+
+enum CanonicalAction {
+    SelectIndex(String),
+    OpenWorkFace,
+    OpenHistoryList,
+    OpenPinsFace,
+    ActivateSeam {
+        before: Option<String>,
+        after: Option<String>,
+    },
+    ActivateCard(String),
+    ClearTarget,
+    TogglePolicy(usize),
+    MoveEntry(usize, bool),
+    DeleteEntry(usize),
+    OpenReplace(String),
+    OpenVersion(String),
+    CopyEntry(String),
+    CutEntry(String),
+    Paste,
+    OpenPick,
+    TogglePickModule(String),
+    TogglePickVersion {
+        module_id: String,
+        version_id: Option<String>,
+    },
+    ConfirmPick,
+    CancelPick,
+    /// Open the one-step create dialog (line G3): the pick
+    /// target switches to a NEW index and the folder landing
+    /// seeds from the face's seat.
+    OpenCreateIndex,
+    /// Set the create dialog's folder landing (a draft
+    /// choice; the write happens at the confirm).
+    SetCreateFolder(String),
+    /// Confirm the create dialog: create the index locally,
+    /// then land its first commit with the picked entries.
+    ConfirmCreateIndex,
+    /// Close the create dialog without creating anything.
+    CancelCreateIndex,
+    ReplaceWith {
+        entry_id: String,
+        module_id: String,
+        version_id: Option<String>,
+    },
+    ChangeVersion {
+        entry_id: String,
+        version_id: String,
+    },
+    ClosePickers,
+    OpenHistory(String),
+    CloseHistory,
+    PublishPins(String),
+    ClearPins,
+    /// Push the index to the showroom through SR1-a's
+    /// canonical entry (line SR1-b): the showroom item
+    /// anchors on (module index, frozen commit) and the
+    /// freeze lands on the pin board — no legacy anchor, no
+    /// legacy pins. The payload names the commit to freeze;
+    /// None rides the entry's own default (the main-branch
+    /// head at submit time). Re-pushing is the re-anchor
+    /// path: the standing item's client submit goes through
+    /// this same entry, never the legacy re-submit.
+    /// Line SR3-c: the click no longer fires the push — it
+    /// opens the publish panel (folder + publication scope,
+    /// chosen at publish time per the user ruling of
+    /// 2026-12-06 11:03), and ConfirmPublish sends it.
+    PushShowroom(Option<String>),
+    /// Confirm the open publish panel: one POST /v1/showroom
+    /// carrying the panel's frozen folder + scope choices.
+    ConfirmPublish,
+    /// Close the publish panel without pushing.
+    CancelPublish,
+    /// Open one index-level management dialog (rename /
+    /// note / move folder / delete, line DF4 gap G4) for the
+    /// named index, snapshotting its stored fields.
+    OpenIndexManage {
+        index_id: String,
+        kind: CanonicalIndexManageKind,
+    },
+    /// Confirm the open rename / note dialog: one PUT with
+    /// the dialog's full (name, folder_id, note) triple.
+    ConfirmIndexManage,
+    /// Move the dialog's index into the named folder (the
+    /// move dialog's pick IS the write).
+    MoveIndexToFolder(String),
+    /// Confirm the open delete dialog: the hard DELETE.
+    ConfirmDeleteIndex,
+    CancelIndexManage,
+}
+
+impl App {
+    fn canonical_list_id(&self) -> crate::page_ref_state::ListId {
+        canonical_list_id_for(
+            &self.index.canonical_selected_id.clone().unwrap_or_default(),
+            &self.index.canonical_branch,
+        )
+    }
+
+    /// The language a newly created entry for `version_id`
+    /// lands in (spec SS6; line L2 / audit G-11): the version's
+    /// ACTUAL display language — the global content-language
+    /// preference resolved through the base-language chain by
+    /// the pages read. Empty when the preference chain resolves
+    /// to no group of this version at all; callers then fall
+    /// back to the version's first group as the creation record.
+    fn canonical_resolved_landing_language(&mut self, version_id: &str) -> String {
+        let pref = self.pref_lang();
+        if pref.is_empty() || version_id.is_empty() {
+            return String::new();
+        }
+        let resp = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-versions/{version_id}/pages?language={pref}"),
+                None,
+            )
+            .ok();
+        canonical_landing_language(resp.as_ref())
+    }
+
+    /// Commit a full stored-entry set through the canonical
+    /// commit door. Rows are built from stored entries verbatim
+    /// (entry IDs ride along; the core keeps or mints them).
+    fn canonical_commit_entries(&mut self, index_id: &str, rows: Vec<Value>, message: &str) -> bool {
+        let branch = self.index.canonical_branch.clone();
+        let body = json!({ "message": message, "entries": rows });
+        match self.call_work(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+            Some(body),
+        ) {
+            Ok(_) => {
+                self.msg = "已提交".to_string();
+                true
+            }
+            Err(e) => {
+                self.msg = format!("提交失败：{e}");
+                false
+            }
+        }
+    }
+
+    /// The stored entries of one branch head, read without
+    /// this face's presentation-language shaping (the plain
+    /// branch GET the cross-index move's source verification
+    /// already uses). After a commit this is the head as it
+    /// actually landed — the entry IDs the core minted are in
+    /// it — which is what a history record must carry.
+    fn canonical_stored_entries_on(&mut self, index_id: &str, branch: &str) -> Vec<Value> {
+        let head = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{index_id}/branches/{branch}"),
+                None,
+            )
+            .ok();
+        head.as_ref()
+            .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    }
+
+    /// Record one landed entry operation in the app-level
+    /// history (line G9): `changes` are (index, branch, before
+    /// rows, after rows) in stored-entry shape, the after rows
+    /// re-read from the head as committed. One call per user
+    /// operation — a cross-index move passes both sets and
+    /// becomes ONE history entry on the shared stack, next to
+    /// the page-reference records; there is no second history.
+    /// A change whose before equals its after is not recorded.
+    fn canonical_record_entry_history(
+        &self,
+        changes: Vec<(String, String, Vec<Value>, Vec<Value>)>,
+    ) {
+        let sets: Vec<crate::page_history::IndexEntrySetChange> = changes
+            .into_iter()
+            .map(|(index_id, branch, before, after)| {
+                crate::page_history::IndexEntrySetChange {
+                    index_id,
+                    branch,
+                    before: before.iter().map(canonical_history_entry).collect(),
+                    after: after.iter().map(canonical_history_entry).collect(),
+                }
+            })
+            .collect();
+        if sets.iter().all(|set| set.before == set.after) {
+            return;
+        }
+        crate::page_history::PAGE_REF_HISTORY
+            .lock()
+            .unwrap()
+            .record(crate::page_history::RefOpRecord::Entries { sets });
+    }
+
+    pub(super) fn canonical_index_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let modules = self
+            .call_work("GET", "/v1/modules", None)
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let module_names: std::collections::HashMap<String, String> = modules
+            .iter()
+            .map(|m| (s(m, "id"), s(m, "name")))
+            .collect();
+        // The nav tree's selection derivation reads the open
+        // canonical index's home folder from this map (line
+        // DF3): refreshed with every list read, the way the
+        // legacy derivation read the Detail frame's index.
+        self.index.canonical_index_folders = indexes
+            .iter()
+            .map(|ix| (s(ix, "id"), s(ix, "folder_id")))
+            .collect();
+
+        let mut actions: Vec<CanonicalAction> = Vec::new();
+
+        // Esc cancels the pending clipboard (spec SS4.2/SS4.5:
+        // a cut state — including one that would downgrade at
+        // #20 — is cancelled by Esc and by nothing else).
+        // Overlays own Esc while any is open, so this face only
+        // answers when the overlay stack is empty.
+        if self.overlays.is_empty()
+            && !self.page_ref.clipboard.is_empty()
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.page_ref.clipboard.escape();
+            self.msg = "已取消剪贴板中的待粘贴内容".to_string();
+        }
+
+        // Line DF1: no "back to the legacy wall" exit — this
+        // face IS the index page's wall now; leaving the page
+        // runs through the sidebar like every other page.
+        ui.horizontal(|ui| {
+            ui.heading("索引（新基座）");
+        });
+        ui.separator();
+
+        let mut create = false;
+        ui.horizontal(|ui| {
+            ui.label("新索引");
+            let name_resp = ui.add(
+                egui::TextEdit::singleline(&mut self.index.canonical_new_name)
+                    .hint_text("输入索引名称")
+                    .desired_width(260.0),
+            );
+            if self.index.canonical_name_focus {
+                name_resp.request_focus();
+                self.index.canonical_name_focus = false;
+            }
+            create = ui.button("创建索引").clicked();
+        });
+        if create {
+            // The face's create is the one-step dialog
+            // (line G3): name + folder landing + module
+            // picks, one confirm. The name field above is
+            // the dialog's name draft.
+            actions.push(CanonicalAction::OpenCreateIndex);
+        }
+        ui.add_space(8.0);
+
+        // The list's folder sections (line DF3, gap G1):
+        // the sidebar seats land here — the one-shot scroll
+        // intent is taken now and spent inside the scroll
+        // area, the filter anchor admits its subtree, and
+        // the partition is this frame's pure function of
+        // the list read and the folder table.
+        let canonical_scroll = self.index.canonical_scroll.take();
+        let canonical_filter = self.index.canonical_filter.clone();
+        let folder_set = canonical_filter
+            .as_ref()
+            .map(|anchor| canonical_folder_subtree(&self.folders, anchor));
+        let sections = canonical_index_sections(
+            &indexes,
+            &self.folders,
+            &self.lang_priority_codes(),
+            folder_set.as_ref(),
+        );
+        let listed = sections.iter().map(|sec| sec.rows.len()).sum::<usize>();
+        // The empty-folder placeholder's button intents,
+        // collected during the section render and spent
+        // after it (the legacy wall's discipline: the
+        // actions navigate or open the file picker, neither
+        // belongs inside the scroll render).
+        let mut empty_new: Option<(String, String)> = None;
+        let mut empty_import: Option<String> = None;
+        // The index-level management dialog (line DF4, gap
+        // G4) stands above the two columns: it is face-level
+        // state, reachable from both the wall and the detail
+        // header whichever sub-face is showing.
+        if self.index.canonical_index_manage.is_some() {
+            self.canonical_index_manage_panel(ui, &mut actions);
+        }
+        // The publish-to-showroom panel (line SR3-c) stands
+        // beside it on the same ground: face-level state,
+        // reachable from the pin face and the history face
+        // alike, holding the folder + audience choices the
+        // push will freeze.
+        if self.index.canonical_publish.is_some() {
+            self.canonical_publish_panel(ui, &mut actions);
+        }
+        // The one-step create dialog (line G3) stands at the
+        // same face level: name draft (the top bar's field),
+        // folder landing, and the two-stage pick in
+        // new-index mode.
+        if self.index.canonical_create_open {
+            self.canonical_create_panel(ui, &modules, &mut actions);
+        }
+
+        let selected_id = self.index.canonical_selected_id.clone();
+        ui.columns(2, |cols| {
+            cols[0].set_min_width(240.0);
+            cols[0].heading(format!("索引列表（{}）", listed));
+            egui::ScrollArea::vertical()
+                .id_salt("canonical-index-list")
+                .show(&mut cols[0], |ui| {
+                    // The scroll landing (see the take at
+                    // the top): Some(None) rides to the top;
+                    // a named folder's section header
+                    // scrolls up below.
+                    if matches!(canonical_scroll, Some(None)) {
+                        ui.scroll_to_cursor(Some(egui::Align::TOP));
+                    }
+                    if sections.is_empty() && canonical_filter.is_some() {
+                        ui.label(
+                            egui::RichText::new(tr("当前筛选下没有索引"))
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    for (at, sec) in sections.iter().enumerate() {
+                        if at > 0 {
+                            // 8 here plus the 4 after each
+                            // section totals the walls' 12px
+                            // block gap.
+                            ui.add_space(8.0);
+                        }
+                        // The shared group header (user
+                        // ruling 2026-12-05: every wall's
+                        // group headers take the #30 form —
+                        // the folder's ancestor-chain label,
+                        // its note beside it, the full-width
+                        // rule; no count rides along).
+                        let sec_hdr = group_header(
+                            ui,
+                            &sec.label,
+                            sec.note.as_deref(),
+                            sec.depth,
+                            |_| {},
+                        );
+                        // The click's scroll landing: the
+                        // section whose folder the sidebar
+                        // click named — the folder-less
+                        // bucket's section answers to the
+                        // 未分类 sentinel. Section headers
+                        // always build (this list never
+                        // virtualizes), so the rect is real.
+                        if let Some(Some(want)) = &canonical_scroll {
+                            let hit = if want.is_empty() {
+                                sec.key == "__root__"
+                            } else {
+                                sec.key == *want
+                            };
+                            if hit {
+                                ui.scroll_to_rect(sec_hdr, Some(egui::Align::TOP));
+                            }
+                        }
+                        // An empty real folder's placeholder
+                        // (user ruling 2026-12-05, the #30
+                        // form, painted as the legacy wall
+                        // paints it): a bordered frame under
+                        // the group header carrying the two
+                        // create entries for THIS folder —
+                        // 新建索引 seats the face here and
+                        // focuses the name field, 导入 PPT
+                        // runs the picker import whose built
+                        // index files here. Only the standing
+                        // grouped list shows it: never under
+                        // a filter anchor, never for the
+                        // pseudo sections (note None marks
+                        // them — no folder behind them to
+                        // file into), and only when the
+                        // folder holds no index at all. The
+                        // frame takes the list column's full
+                        // width; the measured, centred button
+                        // pair is the old wall's verbatim.
+                        if canonical_filter.is_none()
+                            && sec.note.is_some()
+                            && sec.rows.is_empty()
+                        {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 64.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_stroke(
+                                rect,
+                                6.0,
+                                egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
+                                egui::StrokeKind::Middle,
+                            );
+                            let mut want_new = false;
+                            let mut want_import = false;
+                            ui.scope_builder(
+                                egui::UiBuilder::new().max_rect(rect),
+                                |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space((rect.height() - 28.0) / 2.0);
+                                        // Both button widths are
+                                        // measured up front to
+                                        // centre the pair (the
+                                        // #30 placeholder's
+                                        // doctrine): an
+                                        // unmeasured row in a
+                                        // centred column lays
+                                        // out from the left
+                                        // edge.
+                                        let new_label = tr("新建索引");
+                                        let new_galley = ui.painter().layout_no_wrap(
+                                            new_label.to_string(),
+                                            egui::FontId::proportional(12.5),
+                                            egui::Color32::WHITE,
+                                        );
+                                        let new_w = new_galley.size().x + 20.0;
+                                        let import_label = tr("导入 PPT");
+                                        let import_galley = ui.painter().layout_no_wrap(
+                                            import_label.to_string(),
+                                            egui::FontId::proportional(12.5),
+                                            egui::Color32::WHITE,
+                                        );
+                                        let import_w = import_galley.size().x + 20.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let w = ui.available_width();
+                                            ui.add_space(
+                                                (w - new_w - 8.0 - import_w).max(0.0) / 2.0,
+                                            );
+                                            if btn_primary(ui, new_label).clicked() {
+                                                want_new = true;
+                                            }
+                                            ui.add_space(8.0);
+                                            if btn_default(ui, import_label).clicked() {
+                                                want_import = true;
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+                            // The button scope must not size
+                            // this block (the #30
+                            // placeholder's lesson): re-assert
+                            // the frame's own advance — the
+                            // placeholder occupies exactly its
+                            // frame height in the flow.
+                            ui.advance_cursor_after_rect(rect);
+                            if want_new {
+                                empty_new = Some((sec.key.clone(), sec.label.clone()));
+                            }
+                            if want_import {
+                                empty_import = Some(sec.key.clone());
+                            }
+                        }
+                        for index in &sec.rows {
+                            let id = s(index, "id");
+                            let selected = selected_id.as_deref() == Some(id.as_str());
+                            let label = if selected {
+                                egui::RichText::new(s(index, "name"))
+                                    .strong()
+                                    .color(palette_color(ACCENT_DEEP))
+                            } else {
+                                egui::RichText::new(s(index, "name"))
+                            };
+                            ui.horizontal(|ui| {
+                                let resp = ui.selectable_label(selected, label);
+                                if resp.clicked() {
+                                    actions.push(CanonicalAction::SelectIndex(id.clone()));
+                                }
+                                // Index-level management (line
+                                // DF4, gap G4): the wall's menu
+                                // entry to the same four actions
+                                // the detail header offers.
+                                resp.context_menu(|ui| {
+                                    ui.set_min_width(140.0);
+                                    if ui.button("重命名").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::Rename,
+                                        });
+                                    }
+                                    if ui.button("编辑备注").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::Note,
+                                        });
+                                    }
+                                    if ui.button("移动到文件夹").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::MoveFolder,
+                                        });
+                                    }
+                                    if ui.button("删除索引").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: id.clone(),
+                                            kind: CanonicalIndexManageKind::Delete,
+                                        });
+                                    }
+                                });
+                                // The note follows the name as
+                                // small text — the legacy wall's
+                                // note placement.
+                                let note = s(index, "note");
+                                if !note.is_empty() {
+                                    ui.label(egui::RichText::new(note).small().weak());
+                                }
+                            });
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+
+            let right = &mut cols[1];
+            let Some(index_id) = selected_id.clone() else {
+                right.label("从左侧选择一个索引，或在上方新建。");
+                return;
+            };
+            // Detail header (line DF4, gap G4): the open
+            // index's name with its note following as small
+            // text, and the four management actions — the
+            // detail-side entry to the same dialogs the wall's
+            // right-click menu opens.
+            if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
+                right.horizontal(|ui| {
+                    ui.label(egui::RichText::new(s(current, "name")).strong());
+                    let note = s(current, "note");
+                    if !note.is_empty() {
+                        ui.label(egui::RichText::new(note).small().weak());
+                    }
+                });
+                right.horizontal(|ui| {
+                    if ui.small_button("重命名").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::Rename,
+                        });
+                    }
+                    if ui.small_button("编辑备注").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::Note,
+                        });
+                    }
+                    if ui.small_button("移动到文件夹").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::MoveFolder,
+                        });
+                    }
+                    if ui.small_button("删除索引").clicked() {
+                        actions.push(CanonicalAction::OpenIndexManage {
+                            index_id: index_id.clone(),
+                            kind: CanonicalIndexManageKind::Delete,
+                        });
+                    }
+                });
+                right.add_space(4.0);
+            }
+            // Face switch: working face / history / pin board.
+            right.horizontal(|ui| {
+                let on_work = self.index.canonical_history.is_none() && !self.index.canonical_pins_open;
+                if ui
+                    .selectable_label(on_work, "工作面")
+                    .clicked()
+                {
+                    actions.push(CanonicalAction::OpenWorkFace);
+                }
+                if ui
+                    .selectable_label(self.index.canonical_history.is_some(), "历史版本")
+                    .clicked()
+                {
+                    actions.push(CanonicalAction::OpenHistoryList);
+                }
+                if ui
+                    .selectable_label(self.index.canonical_pins_open, "钉板（发布面）")
+                    .clicked()
+                {
+                    actions.push(CanonicalAction::OpenPinsFace);
+                }
+            });
+            right.separator();
+            if self.index.canonical_pins_open {
+                self.canonical_pins_face(right, &index_id, &module_names, &mut actions);
+            } else if self.index.canonical_history.is_some() {
+                self.canonical_history_face(right, &index_id, &module_names, &mut actions);
+            } else {
+                self.canonical_work_face(right, &index_id, &modules, &module_names, &mut actions);
+            }
+        });
+
+        // The empty-folder placeholder's buttons, spent now
+        // that the render is done. 新建索引 stands the face
+        // in the clicked folder first — the seat IS the
+        // create landing (CreateIndex files there, below) —
+        // and puts the name field in focus; 导入 PPT runs
+        // the index-landing picker import for it, the very
+        // canonical funnel a drop on this folder in #20
+        // runs (line P5-8).
+        if let Some((fid, label)) = empty_new {
+            self.index.canonical_folder = Some(fid.clone());
+            self.index.canonical_name_focus = true;
+            // The placeholder's folder becomes the create
+            // dialog's default landing (line G3): the seat
+            // the button stood in is the folder the new
+            // index is born in, preselected in the dialog.
+            self.canonical_open_create_index(Some(fid));
+            self.msg = format!("在上方输入名称，新索引将建在「{label}」");
+        }
+        if let Some(fid) = empty_import {
+            self.act_import_ppt_for_index(fid);
+        }
+
+        self.canonical_apply_actions(actions, &indexes, &modules);
+    }
+
+    /// Open the one-step create dialog (line G3) with the
+    /// given folder as its landing — or, with None, the
+    /// face's current folder seat (line DF3). Every entry
+    /// point (the face's create button, the empty-folder
+    /// placeholder, `act_new_index` from the toolbar / menus
+    /// / home) funnels through here, so the dialog always
+    /// starts from the same clean state: an empty pick
+    /// selection and no other picker standing.
+    pub(super) fn canonical_open_create_index(&mut self, folder: Option<String>) {
+        let seat = self
+            .index
+            .canonical_folder
+            .clone()
+            .filter(|f| !f.is_empty());
+        self.index.canonical_create_folder = folder
+            .filter(|f| !f.is_empty())
+            .or(seat)
+            .unwrap_or_default();
+        self.index.canonical_create_open = true;
+        self.index.canonical_pick_selection.clear();
+        self.index.canonical_pick_open = false;
+        self.index.canonical_replace_for = None;
+        self.index.canonical_version_for = None;
+    }
+
+    /// The one-step create dialog (line G3): the folder
+    /// landing over the two-stage pick in new-index mode;
+    /// the name is the top bar's draft field above. One
+    /// confirm creates the index in the LOCAL library and
+    /// lands its first commit with the picked entries. No
+    /// scope or visibility control stands here (ruling
+    /// 2026-12-06 11:00): an index is born local; sharing is
+    /// the later, explicit showroom push, where the scope
+    /// is chosen at publish time (ruling 2026-12-06 11:03).
+    fn canonical_create_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        modules: &[Value],
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("新建索引（本地）").strong());
+            ui.label("在上方填写名称，索引建在本机库中；需要共享时，把建好的索引推送为演示，再在发布时选择公开范围。");
+            ui.label("建在文件夹：");
+            let priority = self.lang_priority_codes();
+            let current = self.index.canonical_create_folder.clone();
+            if ui.selectable_label(current.is_empty(), "未分类（根目录）").clicked() {
+                actions.push(CanonicalAction::SetCreateFolder(String::new()));
+            }
+            for folder in &self.folders {
+                if s(folder, "scope") != "index" {
+                    continue;
+                }
+                let fid = s(folder, "id");
+                if fid.is_empty() {
+                    continue;
+                }
+                let label = index_controls::folder_chain_label(&self.folders, folder, &priority);
+                if ui.selectable_label(current == fid, label).clicked() {
+                    actions.push(CanonicalAction::SetCreateFolder(fid));
+                }
+            }
+        });
+        ui.add_space(6.0);
+        self.canonical_pick_panel(ui, modules, &[], actions, true);
+    }
+
+    /// The index-level management dialog (line DF4, gap G4),
+    /// drawn as one of this face's inline group panels, in the
+    /// pick panels' idiom. The dialog state is taken out for
+    /// the draw (its text drafts are edited in place) and put
+    /// back unless the draw dismissed it; the confirm actions
+    /// run afterwards in `canonical_apply_actions` and read
+    /// the restored state.
+    fn canonical_index_manage_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(mut manage) = self.index.canonical_index_manage.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            match manage.kind {
+                CanonicalIndexManageKind::Rename => {
+                    ui.label(egui::RichText::new("重命名索引").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut manage.name)
+                            .hint_text("输入索引名称")
+                            .desired_width(260.0),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            actions.push(CanonicalAction::ConfirmIndexManage);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+                CanonicalIndexManageKind::Note => {
+                    ui.label(egui::RichText::new(format!("编辑备注 · {}", manage.name)).strong());
+                    ui.add(
+                        egui::TextEdit::multiline(&mut manage.note)
+                            .hint_text("备注显示在索引名之后")
+                            .desired_width(320.0)
+                            .desired_rows(2),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("保存").clicked() {
+                            actions.push(CanonicalAction::ConfirmIndexManage);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+                CanonicalIndexManageKind::MoveFolder => {
+                    ui.label(egui::RichText::new(format!("移动到文件夹 · {}", manage.name)).strong());
+                    let priority = self.lang_priority_codes();
+                    if ui
+                        .selectable_label(manage.folder_id.is_empty(), "未分类（根目录）")
+                        .clicked()
+                    {
+                        actions.push(CanonicalAction::MoveIndexToFolder(String::new()));
+                    }
+                    for folder in &self.folders {
+                        let fid = s(folder, "id");
+                        if fid.is_empty() {
+                            continue;
+                        }
+                        let path = index_controls::resolve_folder_path(&self.folders, &fid, &priority);
+                        let label = if path.is_empty() { fid.clone() } else { path };
+                        if ui.selectable_label(manage.folder_id == fid, label).clicked() {
+                            actions.push(CanonicalAction::MoveIndexToFolder(fid));
+                        }
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::CancelIndexManage);
+                        keep = false;
+                    }
+                }
+                CanonicalIndexManageKind::Delete => {
+                    ui.label(egui::RichText::new(format!("删除索引「{}」？", manage.name)).strong());
+                    ui.label("该索引的全部条目、提交历史与钉板将一并删除，不可恢复。被引用的模块与版本不受影响。");
+                    ui.horizontal(|ui| {
+                        if ui.button("删除").clicked() {
+                            actions.push(CanonicalAction::ConfirmDeleteIndex);
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(CanonicalAction::CancelIndexManage);
+                            keep = false;
+                        }
+                    });
+                }
+            }
+        });
+        if keep {
+            self.index.canonical_index_manage = Some(manage);
+        }
+        ui.add_space(6.0);
+    }
+
+    /// The publish-to-showroom panel (line SR3-c): the two
+    /// decisions the legacy push dialog froze into a
+    /// submission — which showroom folder the item files
+    /// under, and how wide the audience is when it publishes
+    /// — made HERE, at publish time (user ruling 2026-12-06
+    /// 11:03: the scope is chosen when the demo is published,
+    /// approved by the corresponding admin, and only then
+    /// visible inside the chosen range). The tier wording
+    /// mirrors the legacy dialog's verbatim, so both publish
+    /// doors word the same tier the same way; the confirm
+    /// POSTs the choices through SR1-a's canonical entry and
+    /// the item enters the standing two-gate review chain at
+    /// the gate its scope names. The panel is a draft like
+    /// the management dialog: a failed push restores it with
+    /// the choices intact, and a language rebuild retires it
+    /// with the face's other interaction state.
+    fn canonical_publish_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(mut publish) = self.index.canonical_publish.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!("发布到演示厅 · {}", publish.title)).strong(),
+            );
+            ui.add_space(4.0);
+            // ── Where it lands ──
+            ui.label("发布到文件夹");
+            let priority = self.lang_priority_codes();
+            if ui
+                .selectable_label(publish.folder_id.is_empty(), "未分类（演示厅根）")
+                .clicked()
+            {
+                publish.folder_id = String::new();
+            }
+            for folder in &self.folders {
+                if s(folder, "scope") != "showroom" {
+                    continue;
+                }
+                let fid = s(folder, "id");
+                if fid.is_empty() {
+                    continue;
+                }
+                let path = index_controls::resolve_folder_path(&self.folders, &fid, &priority);
+                let label = if path.is_empty() { fid.clone() } else { path };
+                if ui.selectable_label(publish.folder_id == fid, label).clicked() {
+                    publish.folder_id = fid;
+                }
+            }
+            ui.add_space(6.0);
+            // ── How wide ──
+            ui.label("同时公开到组织");
+            ui.checkbox(
+                &mut publish.public,
+                "发布后立即向组织公开（否则仅来源分组与收到分享的人可见）",
+            );
+            if publish.public {
+                for (value, title, hint) in [
+                    ("org_public", "全公司", "公司全体成员可见，游客亦可浏览"),
+                    ("parent_org", "上级组织", "本人所在部门的上级节点及其子部门"),
+                    ("dept_sub", "本部门及子部门", "本人所在部门与下级部门"),
+                    ("dept", "仅本部门", "只给本人所在部门的直属成员"),
+                ] {
+                    if ui
+                        .selectable_label(
+                            publish.scope == value,
+                            format!("{title} · {hint}"),
+                        )
+                        .clicked()
+                    {
+                        publish.scope = value.to_string();
+                    }
+                }
+                let groups: Vec<(String, String)> = self
+                    .my_teams
+                    .iter()
+                    .map(|g| (s(g, "id"), s(g, "name")))
+                    .filter(|(id, _)| !id.is_empty())
+                    .collect();
+                if !groups.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label("或指定群组");
+                    for (gid, name) in &groups {
+                        let value = format!(
+                            "{}{}",
+                            qimu_core::store::SCOPE_GROUP_PREFIX,
+                            gid
+                        );
+                        if ui
+                            .selectable_label(publish.scope == value, name.as_str())
+                            .clicked()
+                        {
+                            publish.scope = value;
+                        }
+                    }
+                }
+            } else {
+                ui.label("不公开：条目仍在演示厅，但只有来源内容分组内的成员与收到你分享的人看得到。");
+            }
+            ui.add_space(6.0);
+            // ── The note ──
+            ui.label("发布说明");
+            ui.add(
+                egui::TextEdit::multiline(&mut publish.intro)
+                    .hint_text("本次发布说明")
+                    .desired_width(320.0)
+                    .desired_rows(2),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("确认发布").clicked() {
+                    actions.push(CanonicalAction::ConfirmPublish);
+                }
+                if ui.button("取消").clicked() {
+                    actions.push(CanonicalAction::CancelPublish);
+                    keep = false;
+                }
+            });
+        });
+        if keep {
+            self.index.canonical_publish = Some(publish);
+        }
+        ui.add_space(6.0);
+    }
+
+    /// The working face (#20.1.1): entry cards read through the
+    /// canonical resolved read for the presentation language;
+    /// every write goes back through the commit door built from
+    /// the stored entries.
+    fn canonical_work_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        modules: &[Value],
+        module_names: &std::collections::HashMap<String, String>,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let branch = self.index.canonical_branch.clone();
+        // Presentation language is the global content-language
+        // preference (line L2 / spec SS2.2): this face holds no
+        // language of its own, so a toolbar switch lands here on
+        // the very next frame (before line L2 the face's private
+        // canonical_lang made the toolbar a no-op on this face).
+        let lang = self.pref_lang();
+        let mut head_path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+        if !lang.is_empty() {
+            head_path.push_str(&format!("?language={lang}"));
+        }
+        let head = self.call_work("GET", &head_path, None).ok();
+        let stored_entries = head
+            .as_ref()
+            .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let resolved_entries = head
+            .as_ref()
+            .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let head_commit_id = head
+            .as_ref()
+            .and_then(|h| h.get("head"))
+            .map(|c| s(c, "id"))
+            .unwrap_or_default();
+
+        ui.horizontal(|ui| {
+            // The presentation language is the global preference
+            // (line L2): named here for orientation, switched only
+            // from the toolbar — this face offers no switch
+            // of its own.
+            ui.label(format!(
+                "呈现语言：{}（全局偏好）",
+                if lang.is_empty() { "默认".to_string() } else { lang.clone() }
+            ));
+            ui.add_space(12.0);
+            ui.label(format!("分支 {branch}"));
+            if !head_commit_id.is_empty() {
+                ui.label(format!("头部 {}", &head_commit_id[..head_commit_id.len().min(8)]));
+            }
+        });
+        ui.separator();
+
+        // Precompute card data (reads happen here, not in closures).
+        let pairs = canonical_pair_entries(&stored_entries, &resolved_entries);
+        let mut cards: Vec<CanonicalCardData> = Vec::with_capacity(pairs.len());
+        for (stored, resolved) in pairs {
+            let resolved_id = s(&resolved, "version_id");
+            let version_number = self
+                .call_work("GET", &format!("/v1/module-versions/{resolved_id}"), None)
+                .ok()
+                .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
+                .unwrap_or_default();
+            let presentation = if lang.is_empty() {
+                s(&resolved, "language")
+            } else {
+                lang.clone()
+            };
+            let pages = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-versions/{resolved_id}/pages?language={presentation}"),
+                    None,
+                )
+                .ok();
+            let (page_titles, page_count, landed_language) = match &pages {
+                Some(p) => {
+                    let list = p
+                        .get("pages")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    (
+                        list.iter().take(3).map(|pg| s(pg, "title")).collect::<Vec<_>>(),
+                        list.len(),
+                        s(p, "language"),
+                    )
+                }
+                None => (Vec::new(), 0, String::new()),
+            };
+            // One shared mark (ruling 2026-12-06 00:19): the
+            // pages actually presented landed in another language
+            // than requested, whichever fallback produced them.
+            let missing_translation = if lang.is_empty() {
+                false
+            } else if !landed_language.is_empty() {
+                landed_language.to_ascii_lowercase() != lang.to_ascii_lowercase()
+            } else {
+                canonical_missing_translation(&resolved, &lang)
+            };
+            cards.push(CanonicalCardData {
+                module_name: module_names
+                    .get(&canonical_entry_module_id(&stored))
+                    .cloned()
+                    .unwrap_or_else(|| canonical_entry_module_id(&stored)),
+                version_number,
+                page_titles,
+                page_count,
+                missing_translation,
+                is_latest: canonical_policy_is_latest(&s(&stored, "policy_json")),
+                stored,
+                resolved,
+            });
+        }
+
+        // Target toolbar: the one activation target (spec SS3.2)
+        // and the paste entry point (spec SS5).
+        let target_text = match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::None => "当前目标：无（粘贴将失败）".to_string(),
+            crate::page_ref_state::ActivationTarget::Seam(_) => "当前目标：插入缝".to_string(),
+            crate::page_ref_state::ActivationTarget::Card(card) => {
+                format!("当前目标：卡片 {}", &card.reference_id[..card.reference_id.len().min(8)])
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(target_text);
+            if ui.button("粘贴").clicked() {
+                actions.push(CanonicalAction::Paste);
+            }
+            if *self.page_ref.target.current() != crate::page_ref_state::ActivationTarget::None
+                && ui.button("清除目标").clicked()
+            {
+                actions.push(CanonicalAction::ClearTarget);
+            }
+        });
+        ui.separator();
+
+        // Pickers render above the list; opening or cancelling
+        // them never touches the target (spec SS3.5).
+        if self.index.canonical_pick_open {
+            self.canonical_pick_panel(ui, modules, &stored_entries, actions, false);
+        }
+        if let Some(entry_id) = self.index.canonical_replace_for.clone() {
+            self.canonical_replace_panel(ui, &entry_id, modules, &stored_entries, actions);
+        }
+        if let Some(entry_id) = self.index.canonical_version_for.clone() {
+            self.canonical_version_panel(ui, &entry_id, &stored_entries, actions);
+        }
+
+        let list_id = self.canonical_list_id();
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-entry-list")
+            .show(ui, |ui| {
+                for i in 0..=cards.len() {
+                    // Seam i sits before card i (the last seam
+                    // trails the list). Its anchor is the
+                    // neighbouring entry IDs, never the index i.
+                    let before = if i == 0 {
+                        None
+                    } else {
+                        Some(canonical_entry_id(&cards[i - 1].stored))
+                    };
+                    let after = if i < cards.len() {
+                        Some(canonical_entry_id(&cards[i].stored))
+                    } else {
+                        None
+                    };
+                    self.canonical_seam_ui(ui, &list_id, before, after, actions);
+                    if i == cards.len() {
+                        break;
+                    }
+                    let card = &cards[i];
+                    let entry_id = canonical_entry_id(&card.stored);
+                    let is_active_card = matches!(
+                        self.page_ref.target.current(),
+                        crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
+                    );
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let title = format!("{} · {}", card.module_name, {
+                                if card.version_number.is_empty() {
+                                    "草稿".to_string()
+                                } else {
+                                    format!("v{}", card.version_number)
+                                }
+                            });
+                            let title_text = if is_active_card {
+                                egui::RichText::new(title).strong().color(palette_color(ACCENT_DEEP))
+                            } else {
+                                egui::RichText::new(title).strong()
+                            };
+                            if ui.selectable_label(is_active_card, title_text).clicked() {
+                                actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
+                            }
+                            if card.missing_translation {
+                                chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                            }
+                            ui.label(format!("{} 页", card.page_count));
+                        });
+                        for title in &card.page_titles {
+                            ui.label(format!("· {title}"));
+                        }
+                        ui.horizontal(|ui| {
+                            // The policy toggle: the label is the
+                            // stored policy (the resolved read
+                            // never rewrites it), the lock target
+                            // is the presented version. When a
+                            // sibling entry already holds the slot
+                            // the toggle would move this entry
+                            // into, the button renders disabled
+                            // with the reason on hover instead of
+                            // letting the click fail at commit.
+                            let policy_label = if card.is_latest { "保持最新" } else { "版本锁定" };
+                            let toggle_block = canonical_toggle_block_reason(
+                                &stored_entries,
+                                &card.stored,
+                                &card.resolved,
+                            );
+                            let toggle = ui.add_enabled(
+                                toggle_block.is_none(),
+                                egui::Button::new(policy_label),
+                            );
+                            let toggle = match toggle_block {
+                                Some(reason) => toggle.on_disabled_hover_text(reason),
+                                None => toggle,
+                            };
+                            if toggle.clicked() {
+                                actions.push(CanonicalAction::TogglePolicy(i));
+                            }
+                            if ui.small_button("↑").clicked() {
+                                actions.push(CanonicalAction::MoveEntry(i, true));
+                            }
+                            if ui.small_button("↓").clicked() {
+                                actions.push(CanonicalAction::MoveEntry(i, false));
+                            }
+                            if ui.button("模块更换").clicked() {
+                                actions.push(CanonicalAction::OpenReplace(entry_id.clone()));
+                            }
+                            if ui.button("更换版本").clicked() {
+                                actions.push(CanonicalAction::OpenVersion(entry_id.clone()));
+                            }
+                            if ui.button("复制").clicked() {
+                                actions.push(CanonicalAction::CopyEntry(entry_id.clone()));
+                            }
+                            if ui.button("剪切").clicked() {
+                                actions.push(CanonicalAction::CutEntry(entry_id.clone()));
+                            }
+                            if ui.button("删除").clicked() {
+                                actions.push(CanonicalAction::DeleteEntry(i));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+                if cards.is_empty() {
+                    ui.label("暂无条目：点击任意插入缝上的 ＋ 选择模块加入。");
+                }
+            });
+    }
+
+    /// One insertion seam (spec SS3.1): the circular + and the
+    /// seam body are two different interaction zones — the +
+    /// opens the module picker for this position, the body only
+    /// activates the position as the paste/insert target.
+    fn canonical_seam_ui(
+        &self,
+        ui: &mut egui::Ui,
+        list_id: &crate::page_ref_state::ListId,
+        before: Option<String>,
+        after: Option<String>,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let anchor = crate::page_ref_state::SeamAnchor {
+            list: list_id.clone(),
+            before: before.clone(),
+            after: after.clone(),
+        };
+        let active = matches!(
+            self.page_ref.target.current(),
+            crate::page_ref_state::ActivationTarget::Seam(current) if *current == anchor
+        );
+        ui.horizontal(|ui| {
+            if ui.small_button("＋").clicked() {
+                // The + claims its own seam as the insertion
+                // position and opens the picker; the position is
+                // kept through the whole pick flow (spec SS3.5).
+                actions.push(CanonicalAction::ActivateSeam {
+                    before: before.clone(),
+                    after: after.clone(),
+                });
+                actions.push(CanonicalAction::OpenPick);
+            }
+            let width = (ui.available_width() - 8.0).max(24.0);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::click());
+            let color = if active {
+                palette_color(ACCENT_DEEP)
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            ui.painter().line_segment(
+                [rect.left_center(), rect.right_center()],
+                egui::Stroke::new(if active { 2.0 } else { 1.0 }, color),
+            );
+            if response.clicked() {
+                actions.push(CanonicalAction::ActivateSeam { before, after });
+            }
+        });
+    }
+
+    /// One strategy option under a module in the insert
+    /// panel: numbered and lit while it is among the picks,
+    /// greyed out with the reason on hover while a stored
+    /// entry holds its slot, a plain selectable label
+    /// otherwise.
+    fn canonical_pick_chip(
+        &self,
+        ui: &mut egui::Ui,
+        taken: &[(String, String)],
+        module_id: &str,
+        version_id: Option<String>,
+        text: &str,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let order = self
+            .index
+            .canonical_pick_selection
+            .iter()
+            .position(|p| p.module_id == module_id && p.version_id == version_id);
+        if let Some(pos) = order {
+            if ui
+                .selectable_label(true, format!("{}. {}", pos + 1, text))
+                .clicked()
+            {
+                actions.push(CanonicalAction::TogglePickVersion {
+                    module_id: module_id.to_string(),
+                    version_id,
+                });
+            }
+            return;
+        }
+        match canonical_pick_block_reason(taken, module_id, version_id.as_deref()) {
+            Some(reason) => {
+                ui.add_enabled(false, egui::Button::new(text))
+                    .on_disabled_hover_text(reason);
+            }
+            None => {
+                if ui.selectable_label(false, text).clicked() {
+                    actions.push(CanonicalAction::TogglePickVersion {
+                        module_id: module_id.to_string(),
+                        version_id,
+                    });
+                }
+            }
+        }
+    }
+
+    /// The seam-initiated insert picker (the #30 pick form's
+    /// canonical counterpart), version-level since the ruling
+    /// of 2026-12-06 03:26: two stages in one panel — first
+    /// the module (its name starts it with the default
+    /// strategy, follow-latest), then the version strategies
+    /// under it: the latest slot, or one fixed slot per
+    /// formal version (drafts are never offered as fixed
+    /// options). One module may contribute several picks, one
+    /// per free slot; confirmation inserts every pick at the
+    /// seam in click order — the position decides only the
+    /// sequence position, never the version. An option whose
+    /// slot a stored entry already holds renders greyed with
+    /// the reason; that greying is a pre-check only, the core
+    /// commit stays the authoritative slot check.
+    fn canonical_pick_panel(
+        &self,
+        ui: &mut egui::Ui,
+        modules: &[Value],
+        stored_entries: &[Value],
+        actions: &mut Vec<CanonicalAction>,
+        for_new_index: bool,
+    ) {
+        let taken: Vec<(String, String)> = stored_entries
+            .iter()
+            .map(canonical_stored_entry_slot)
+            .collect();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            let heading = if for_new_index {
+                "选择要放入新索引的模块与版本（按点击顺序）"
+            } else {
+                "选择要插入的模块与版本（按点击顺序插入）"
+            };
+            ui.label(egui::RichText::new(heading).strong());
+            for module in modules {
+                let module_id = s(module, "id");
+                let detail = self
+                    .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                    .ok();
+                let versions = detail
+                    .as_ref()
+                    .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                let formal: Vec<&Value> = versions
+                    .iter()
+                    .filter(|v| s(v, "kind") == "formal")
+                    .collect();
+                let pick_count = self
+                    .index
+                    .canonical_pick_selection
+                    .iter()
+                    .filter(|p| p.module_id == module_id)
+                    .count();
+                ui.horizontal(|ui| {
+                    let label = if pick_count > 0 {
+                        format!("{}（已选 {} 条）", s(module, "name"), pick_count)
+                    } else {
+                        s(module, "name")
+                    };
+                    if ui.selectable_label(pick_count > 0, label).clicked() {
+                        actions.push(CanonicalAction::TogglePickModule(module_id.clone()));
+                    }
+                    if formal.is_empty() {
+                        ui.label("暂无正式版");
+                    }
+                });
+                if formal.is_empty() {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    self.canonical_pick_chip(ui, &taken, &module_id, None, "保持最新", actions);
+                    for version in &formal {
+                        let text = format!("固定 v{}", s(version, "number"));
+                        self.canonical_pick_chip(
+                            ui,
+                            &taken,
+                            &module_id,
+                            Some(s(version, "id")),
+                            &text,
+                            actions,
+                        );
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                if for_new_index {
+                    if ui.button("创建索引").clicked() {
+                        actions.push(CanonicalAction::ConfirmCreateIndex);
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::CancelCreateIndex);
+                    }
+                } else {
+                    if ui.button("确认插入").clicked() {
+                        actions.push(CanonicalAction::ConfirmPick);
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::CancelPick);
+                    }
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    /// Module replacement (single-select): the replacement lands
+    /// on the chosen module's latest formal version, or on a
+    /// specific formal version picked here (the #31 drill-in's
+    /// canonical counterpart).
+    fn canonical_replace_panel(
+        &self,
+        ui: &mut egui::Ui,
+        entry_id: &str,
+        modules: &[Value],
+        stored_entries: &[Value],
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let current_module = stored_entries
+            .iter()
+            .find(|e| canonical_entry_id(e) == entry_id)
+            .map(canonical_entry_module_id)
+            .unwrap_or_default();
+        // Slot-aware offering (rulings 2026-12-06
+        // 02:15/02:19): the replacement takes the landing
+        // slot of what it lands on — the module's latest slot
+        // for the latest formal, a fixed slot for any older
+        // formal. A target is offered only when that slot is
+        // free among the OTHER entries; a module present via
+        // other versions can still receive this entry.
+        let taken: Vec<(String, String)> = stored_entries
+            .iter()
+            .filter(|e| canonical_entry_id(e) != entry_id)
+            .map(canonical_stored_entry_slot)
+            .collect();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("模块更换（单选）").strong());
+            for module in modules {
+                let module_id = s(module, "id");
+                if module_id == current_module {
+                    continue;
+                }
+                let Some(detail) = self
+                    .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                    .ok()
+                else {
+                    continue;
+                };
+                let versions = detail
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let latest = canonical_latest_formal(&versions);
+                let slot_of = |version_id: &str| {
+                    if latest.as_deref() == Some(version_id) {
+                        (module_id.clone(), "latest".to_string())
+                    } else {
+                        (module_id.clone(), format!("fixed:{version_id}"))
+                    }
+                };
+                let latest_free =
+                    !taken.contains(&(module_id.clone(), "latest".to_string()));
+                let formal: Vec<&Value> = versions
+                    .iter()
+                    .filter(|v| s(v, "kind") == "formal")
+                    .collect();
+                if !latest_free && !formal.iter().any(|v| !taken.contains(&slot_of(&s(v, "id")))) {
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(s(module, "name"));
+                    if latest_free && ui.button("换为此模块（最新版）").clicked() {
+                        actions.push(CanonicalAction::ReplaceWith {
+                            entry_id: entry_id.to_string(),
+                            module_id: module_id.clone(),
+                            version_id: None,
+                        });
+                    }
+                });
+                for version in formal {
+                    if taken.contains(&slot_of(&s(version, "id"))) {
+                        continue;
+                    }
+                    if ui
+                        .small_button(format!("换为 v{}", s(version, "number")))
+                        .clicked()
+                    {
+                        actions.push(CanonicalAction::ReplaceWith {
+                            entry_id: entry_id.to_string(),
+                            module_id: module_id.clone(),
+                            version_id: Some(s(version, "id")),
+                        });
+                    }
+                }
+            }
+            if ui.button("取消").clicked() {
+                actions.push(CanonicalAction::ClosePickers);
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    /// Version change (the #31带条 form's canonical counterpart):
+    /// formal versions only; the landing rule decides the policy.
+    fn canonical_version_panel(
+        &self,
+        ui: &mut egui::Ui,
+        entry_id: &str,
+        stored_entries: &[Value],
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(entry) = stored_entries
+            .iter()
+            .find(|e| canonical_entry_id(e) == entry_id)
+        else {
+            return;
+        };
+        let module_id = canonical_entry_module_id(entry);
+        let current_version = s(entry, "version_id");
+        // Versions whose landing slot a sibling entry of the
+        // same module already occupies are not offered
+        // (rulings 2026-12-06 02:15/02:19): landing there
+        // would be a duplicate entry. This entry's own slot
+        // does not block it.
+        let taken: Vec<(String, String)> = stored_entries
+            .iter()
+            .filter(|e| canonical_entry_id(e) != entry_id)
+            .map(canonical_stored_entry_slot)
+            .collect();
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(egui::RichText::new("更换版本（正式版）").strong());
+            if let Some(detail) = self
+                .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                .ok()
+            {
+                let versions = detail
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let latest = canonical_latest_formal(&versions);
+                for version in versions.iter().filter(|v| s(v, "kind") == "formal") {
+                    let version_id = s(version, "id");
+                    let slot = if latest.as_deref() == Some(version_id.as_str()) {
+                        (module_id.clone(), "latest".to_string())
+                    } else {
+                        (module_id.clone(), format!("fixed:{version_id}"))
+                    };
+                    if taken.contains(&slot) {
+                        continue;
+                    }
+                    let label = format!(
+                        "v{}{}",
+                        s(version, "number"),
+                        if version_id == current_version { "（当前）" } else { "" }
+                    );
+                    if ui.button(label).clicked() {
+                        actions.push(CanonicalAction::ChangeVersion {
+                            entry_id: entry_id.to_string(),
+                            version_id,
+                        });
+                    }
+                }
+            }
+            if ui.button("取消").clicked() {
+                actions.push(CanonicalAction::ClosePickers);
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    /// The history face (#20.1.3's canonical counterpart): commit
+    /// list, then a read-only resolved read of one commit through
+    /// the same chain as the working face (ruling 2026-12-06
+    /// 00:16 — a trashed fixed target lands on the latest formal
+    /// here too, so published content can drift with deletions).
+    fn canonical_history_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        module_names: &std::collections::HashMap<String, String>,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let branch = self.index.canonical_branch.clone();
+        let lang = self.pref_lang();
+        let open = self.index.canonical_history.clone().unwrap_or_default();
+        if open.is_empty() {
+            let commits = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+                    None,
+                )
+                .ok()
+                .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            ui.label(format!("历史提交（{}）", commits.len()));
+            egui::ScrollArea::vertical()
+                .id_salt("canonical-commit-list")
+                .show(ui, |ui| {
+                    for commit in &commits {
+                        let commit_id = s(commit, "id");
+                        let label = format!(
+                            "{} · {}",
+                            s(commit, "message"),
+                            &commit_id[..commit_id.len().min(8)]
+                        );
+                        if ui.selectable_label(false, label).clicked() {
+                            actions.push(CanonicalAction::OpenHistory(commit_id));
+                        }
+                    }
+                });
+            return;
+        }
+        ui.horizontal(|ui| {
+            if text_action(ui, "‹ 返回历史列表", palette_color(ACCENT_DEEP), 13.0) {
+                actions.push(CanonicalAction::CloseHistory);
+            }
+            if ui.button("发布此提交到钉板").clicked() {
+                actions.push(CanonicalAction::PublishPins(open.clone()));
+            }
+            if ui.button("推送此提交到演示厅").clicked() {
+                actions.push(CanonicalAction::PushShowroom(Some(open.clone())));
+            }
+        });
+        ui.separator();
+        let mut path = format!("/v1/module-indexes/{index_id}/commits/{open}");
+        if !lang.is_empty() {
+            path.push_str(&format!("?language={lang}"));
+        }
+        let entries = self
+            .call_work("GET", &path, None)
+            .ok()
+            .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-history-entries")
+            .show(ui, |ui| {
+                for entry in &entries {
+                    let module_id = canonical_entry_module_id(entry);
+                    let name = module_names
+                        .get(&module_id)
+                        .cloned()
+                        .unwrap_or(module_id);
+                    let number = self
+                        .call_work(
+                            "GET",
+                            &format!("/v1/module-versions/{}", s(entry, "version_id")),
+                            None,
+                        )
+                        .ok()
+                        .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
+                        .unwrap_or_default();
+                    let policy = if canonical_policy_is_latest(&s(entry, "policy_json")) {
+                        "保持最新"
+                    } else {
+                        "版本锁定"
+                    };
+                    ui.label(format!("{name} · v{number} · {policy}"));
+                }
+            });
+    }
+
+    /// The pin board (the published face): the frozen set beside
+    /// its entries resolved through the unified chain, so drift
+    /// after deletions/consumptions is visible, never hidden.
+    fn canonical_pins_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        module_names: &std::collections::HashMap<String, String>,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let lang = self.pref_lang();
+        let mut path = format!("/v1/module-indexes/{index_id}/pins");
+        if !lang.is_empty() {
+            path.push_str(&format!("?language={lang}"));
+        }
+        let pins = self.call_work("GET", &path, None).ok();
+        let pin_set = pins
+            .as_ref()
+            .and_then(|p| p.get("pin_set").cloned())
+            .unwrap_or(Value::Null);
+        let entries = pins
+            .as_ref()
+            .and_then(|p| p.get("entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        if pin_set.is_null() {
+            ui.label("尚未发布到钉板。");
+            let branch = self.index.canonical_branch.clone();
+            let head_commit_id = self
+                .call_work("GET", &format!("/v1/module-indexes/{index_id}/branches/{branch}"), None)
+                .ok()
+                .and_then(|h| h.get("head").map(|c| s(c, "id")))
+                .unwrap_or_default();
+            if !head_commit_id.is_empty() && ui.button("发布当前头部").clicked() {
+                actions.push(CanonicalAction::PublishPins(head_commit_id.clone()));
+            }
+            if !head_commit_id.is_empty() && ui.button("推送到演示厅").clicked() {
+                actions.push(CanonicalAction::PushShowroom(None));
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            let commit_id = s(&pin_set, "commit_id");
+            ui.label(format!(
+                "钉板提交 {}",
+                &commit_id[..commit_id.len().min(8)]
+            ));
+            if ui.button("清除钉板").clicked() {
+                actions.push(CanonicalAction::ClearPins);
+            }
+            if ui.button("推送到演示厅").clicked() {
+                actions.push(CanonicalAction::PushShowroom(Some(commit_id.clone())));
+            }
+        });
+        ui.separator();
+        let frozen = pin_set
+            .get("pins")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-pin-entries")
+            .show(ui, |ui| {
+                for (i, entry) in entries.iter().enumerate() {
+                    let module_id = canonical_entry_module_id(entry);
+                    let name = module_names
+                        .get(&module_id)
+                        .cloned()
+                        .unwrap_or(module_id);
+                    let number = self
+                        .call_work(
+                            "GET",
+                            &format!("/v1/module-versions/{}", s(entry, "version_id")),
+                            None,
+                        )
+                        .ok()
+                        .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
+                        .unwrap_or_default();
+                    let frozen_id = frozen
+                        .get(i)
+                        .map(|p| s(p, "version_id"))
+                        .unwrap_or_default();
+                    let drift = if frozen_id == s(entry, "version_id") {
+                        String::new()
+                    } else {
+                        "（已随解析链漂移）".to_string()
+                    };
+                    ui.label(format!("{name} · v{number}{drift}"));
+                }
+            });
+    }
+
+    /// The selected index's stored + resolved head entries,
+    /// refetched for action application.
+    fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
+        let branch = self.index.canonical_branch.clone();
+        // The resolved half answers in the presentation language
+        // (the global preference, line L2), so acts that read it
+        // — the policy toggle above all — act on what
+        // the user actually sees (ruling 2026-12-06 00:18).
+        let lang = self.pref_lang();
+        let mut path = format!("/v1/module-indexes/{index_id}/branches/{branch}");
+        if !lang.is_empty() {
+            path.push_str(&format!("?language={lang}"));
+        }
+        let head = self.call_work("GET", &path, None).ok();
+        (
+            head.as_ref()
+                .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+            head.as_ref()
+                .and_then(|h| h.get("entries").and_then(Value::as_array).cloned())
+                .unwrap_or_default(),
+        )
+    }
+
+    fn canonical_apply_actions(&mut self, actions: Vec<CanonicalAction>, indexes: &[Value], _modules: &[Value]) {
+        for action in actions {
+            match action {
+                CanonicalAction::SelectIndex(id) => {
+                    if self.index.canonical_selected_id.as_deref() != Some(id.as_str()) {
+                        self.index.canonical_selected_id = Some(id);
+                        self.page_ref.target.leave_workspace();
+                        self.index.canonical_history = None;
+                        self.index.canonical_pins_open = false;
+                        self.index.canonical_pick_open = false;
+                        self.index.canonical_create_open = false;
+                        self.index.canonical_replace_for = None;
+                        self.index.canonical_version_for = None;
+                    }
+                }
+                CanonicalAction::OpenCreateIndex => {
+                    self.canonical_open_create_index(None);
+                }
+                CanonicalAction::SetCreateFolder(folder_id) => {
+                    self.index.canonical_create_folder = folder_id;
+                }
+                CanonicalAction::CancelCreateIndex => {
+                    // No target was ever armed for the
+                    // create dialog (it has no insertion
+                    // position), so closing it is purely the
+                    // dialog's own state.
+                    self.index.canonical_create_open = false;
+                    self.index.canonical_pick_selection.clear();
+                }
+                CanonicalAction::ConfirmCreateIndex => {
+                    let name = self.index.canonical_new_name.trim().to_string();
+                    if name.is_empty() {
+                        self.msg = "请先填写索引名称".to_string();
+                        continue;
+                    }
+                    // Prepare every pick BEFORE any write —
+                    // the insert confirm's per-pick reads: the
+                    // module's versions, then the landing
+                    // language the pick's anchor version
+                    // resolves to (the global preference
+                    // through the base-language chain; the
+                    // version's first group only when the
+                    // chain resolves to no group at all). The
+                    // pure build below then validates the
+                    // WHOLE selection at once: a slot
+                    // collision inside it, or a pick that
+                    // builds no row, fails the creation with
+                    // nothing written anywhere.
+                    let picks = self.index.canonical_pick_selection.clone();
+                    let mut prepared: Vec<(CanonicalPick, Vec<Value>, String)> =
+                        Vec::with_capacity(picks.len());
+                    for pick in picks {
+                        let detail = self
+                            .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                            .ok();
+                        let versions = detail
+                            .as_ref()
+                            .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                            .unwrap_or_default();
+                        let anchor = match &pick.version_id {
+                            Some(version_id) => Some(version_id.clone()),
+                            None => canonical_latest_formal(&versions),
+                        };
+                        let mut language = anchor
+                            .as_deref()
+                            .map(|a| self.canonical_resolved_landing_language(a))
+                            .unwrap_or_default();
+                        if language.is_empty() {
+                            if let Some(anchor) = &anchor {
+                                language = self
+                                    .call_work("GET", &format!("/v1/module-versions/{anchor}"), None)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("languages")
+                                            .and_then(Value::as_array)
+                                            .and_then(|ls| ls.first())
+                                            .map(|l| s(l, "language"))
+                                    })
+                                    .unwrap_or_default();
+                            }
+                        }
+                        prepared.push((pick, versions, language));
+                    }
+                    let rows = match canonical_create_entries(&prepared) {
+                        Ok(rows) => rows,
+                        Err(e) => {
+                            self.msg = format!("创建失败：{e}");
+                            continue;
+                        }
+                    };
+                    // The create itself: name + folder
+                    // landing only — no group, no scope
+                    // (ruling 2026-12-06 11:00). The local
+                    // dispatch answers this in the local
+                    // library; with the library closed the
+                    // seat refuses it in local words. It
+                    // never lands on a server.
+                    let body = canonical_create_index_body(
+                        &name,
+                        &self.index.canonical_create_folder.clone(),
+                    );
+                    match self.call_work("POST", "/v1/module-indexes", Some(body)) {
+                        Ok(v) => {
+                            let id = v.get("index").map(|ix| s(ix, "id")).unwrap_or_default();
+                            self.index.canonical_new_name.clear();
+                            self.index.canonical_create_open = false;
+                            self.index.canonical_pick_selection.clear();
+                            if id.is_empty() {
+                                self.msg = "索引已创建".to_string();
+                                continue;
+                            }
+                            self.index.canonical_selected_id = Some(id.clone());
+                            self.page_ref.target.leave_workspace();
+                            if rows.is_empty() {
+                                self.msg = "索引已创建".to_string();
+                            } else if self.canonical_commit_entries(&id, rows, "创建索引") {
+                                self.msg = "索引已创建".to_string();
+                            } else {
+                                // The create landed; only the
+                                // first commit failed. The
+                                // empty index stands locally
+                                // and can be filled from its
+                                // own face — say exactly that
+                                // (the commit helper already
+                                // named the failure; this is
+                                // the state it left behind).
+                                self.msg = "索引已创建（暂无条目）：条目提交失败，可在索引中继续添加".to_string();
+                            }
+                        }
+                        Err(e) => self.msg = format!("创建索引失败：{e}"),
+                    }
+                }
+                CanonicalAction::OpenWorkFace => {
+                    self.index.canonical_history = None;
+                    self.index.canonical_pins_open = false;
+                }
+                CanonicalAction::OpenHistoryList => {
+                    self.index.canonical_history = Some(String::new());
+                    self.index.canonical_pins_open = false;
+                }
+                CanonicalAction::OpenPinsFace => {
+                    self.index.canonical_pins_open = true;
+                    self.index.canonical_history = None;
+                }
+                CanonicalAction::OpenIndexManage { index_id, kind } => {
+                    // Snapshot the index's stored fields from
+                    // the list this frame already read; the
+                    // dialog edits the snapshot and a confirm
+                    // writes the whole record back (line DF4).
+                    let Some(record) = indexes.iter().find(|ix| s(ix, "id") == index_id) else { continue };
+                    self.index.canonical_index_manage = Some(CanonicalIndexManage {
+                        index_id,
+                        kind,
+                        name: s(record, "name"),
+                        folder_id: s(record, "folder_id"),
+                        note: s(record, "note"),
+                    });
+                }
+                CanonicalAction::ConfirmIndexManage => {
+                    let Some(manage) = self.index.canonical_index_manage.take() else { continue };
+                    let body = canonical_index_update_body(&manage.name, &manage.folder_id, &manage.note);
+                    match self.call_work("PUT", &format!("/v1/module-indexes/{}", manage.index_id), Some(body)) {
+                        Ok(_) => {
+                            self.msg = if manage.kind == CanonicalIndexManageKind::Note {
+                                "备注已保存".to_string()
+                            } else {
+                                "索引已更新".to_string()
+                            };
+                        }
+                        Err(e) => {
+                            self.msg = format!("保存失败：{e}");
+                            self.index.canonical_index_manage = Some(manage);
+                        }
+                    }
+                }
+                CanonicalAction::MoveIndexToFolder(folder_id) => {
+                    let Some(mut manage) = self.index.canonical_index_manage.take() else { continue };
+                    manage.folder_id = folder_id;
+                    let body = canonical_index_update_body(&manage.name, &manage.folder_id, &manage.note);
+                    match self.call_work("PUT", &format!("/v1/module-indexes/{}", manage.index_id), Some(body)) {
+                        Ok(_) => self.msg = "索引已移动".to_string(),
+                        Err(e) => {
+                            self.msg = format!("移动失败：{e}");
+                            self.index.canonical_index_manage = Some(manage);
+                        }
+                    }
+                }
+                CanonicalAction::ConfirmDeleteIndex => {
+                    let Some(manage) = self.index.canonical_index_manage.take() else { continue };
+                    match self.call_work("DELETE", &format!("/v1/module-indexes/{}", manage.index_id), None) {
+                        Ok(_) => {
+                            if self.index.canonical_selected_id.as_deref() == Some(manage.index_id.as_str()) {
+                                self.index.canonical_selected_id = None;
+                                self.index.canonical_history = None;
+                                self.index.canonical_pins_open = false;
+                                self.index.canonical_pick_open = false;
+                                self.index.canonical_create_open = false;
+                                self.index.canonical_pick_selection.clear();
+                                self.index.canonical_replace_for = None;
+                                self.index.canonical_version_for = None;
+                                self.page_ref.target.leave_workspace();
+                            }
+                            self.msg = "索引已删除".to_string();
+                        }
+                        Err(e) => {
+                            self.msg = format!("删除失败：{e}");
+                            self.index.canonical_index_manage = Some(manage);
+                        }
+                    }
+                }
+                CanonicalAction::CancelIndexManage => {
+                    self.index.canonical_index_manage = None;
+                }
+                CanonicalAction::ActivateSeam { before, after } => {
+                    let anchor = crate::page_ref_state::SeamAnchor {
+                        list: self.canonical_list_id(),
+                        before,
+                        after,
+                    };
+                    self.page_ref.target.activate_seam(anchor);
+                }
+                CanonicalAction::ActivateCard(entry_id) => {
+                    let list = self.canonical_list_id();
+                    self.page_ref.target.activate_card(list, entry_id);
+                }
+                CanonicalAction::ClearTarget => {
+                    self.page_ref.target.clear();
+                }
+                CanonicalAction::TogglePolicy(i) => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, resolved) = self.canonical_head_entries(&index_id);
+                    if i >= stored.len() {
+                        continue;
+                    }
+                    let pairs = canonical_pair_entries(&stored, &resolved);
+                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                    rows[i] = canonical_toggled_entry(&pairs[i].0, &pairs[i].1);
+                    if self.canonical_commit_entries(&index_id, rows, "切换条目策略") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                    }
+                }
+                CanonicalAction::MoveEntry(i, up) => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, _) = self.canonical_head_entries(&index_id);
+                    if i >= stored.len() || (up && i == 0) || (!up && i + 1 >= stored.len()) {
+                        continue;
+                    }
+                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                    if up {
+                        rows.swap(i, i - 1);
+                    } else {
+                        rows.swap(i, i + 1);
+                    }
+                    if self.canonical_commit_entries(&index_id, rows, "调整条目顺序") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                    }
+                }
+                CanonicalAction::DeleteEntry(i) => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, _) = self.canonical_head_entries(&index_id);
+                    if i >= stored.len() {
+                        continue;
+                    }
+                    let removed_id = canonical_entry_id(&stored[i]);
+                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                    rows.remove(i);
+                    if self.canonical_commit_entries(&index_id, rows, "删除条目") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                        let list = self.canonical_list_id();
+                        self.page_ref.target.reference_deleted(&list, &removed_id);
+                    }
+                }
+                CanonicalAction::OpenReplace(entry_id) => {
+                    self.index.canonical_replace_for = Some(entry_id);
+                    self.index.canonical_version_for = None;
+                    self.index.canonical_pick_open = false;
+                }
+                CanonicalAction::OpenVersion(entry_id) => {
+                    self.index.canonical_version_for = Some(entry_id);
+                    self.index.canonical_replace_for = None;
+                    self.index.canonical_pick_open = false;
+                }
+                CanonicalAction::ClosePickers => {
+                    self.index.canonical_replace_for = None;
+                    self.index.canonical_version_for = None;
+                }
+                CanonicalAction::OpenPick => {
+                    self.page_ref.target.picker_opened();
+                    self.index.canonical_pick_open = true;
+                    self.index.canonical_create_open = false;
+                    self.index.canonical_pick_selection.clear();
+                    self.index.canonical_replace_for = None;
+                    self.index.canonical_version_for = None;
+                }
+                CanonicalAction::TogglePickModule(module_id) => {
+                    if module_id.is_empty() {
+                        continue;
+                    }
+                    // The module name toggles the module's
+                    // whole presence in the panel (ruling
+                    // 2026-12-06 03:26): while it has picks
+                    // the click clears them all; while it has
+                    // none it starts the module with its
+                    // default strategy — follow-latest while
+                    // that slot is free (see
+                    // canonical_pick_default).
+                    if self
+                        .index
+                        .canonical_pick_selection
+                        .iter()
+                        .any(|p| p.module_id == module_id)
+                    {
+                        self.index
+                            .canonical_pick_selection
+                            .retain(|p| p.module_id != module_id);
+                        continue;
+                    }
+                    // The taken slots the default strategy
+                    // is chosen against: the target index's
+                    // stored entries for an insert — none at
+                    // all when the panel targets a NEW index
+                    // (line G3: a fresh index holds nothing,
+                    // so every slot is free and no index
+                    // needs to be open).
+                    let taken: Vec<(String, String)> = if self.index.canonical_create_open {
+                        Vec::new()
+                    } else {
+                        let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                        let (stored, _) = self.canonical_head_entries(&index_id);
+                        stored.iter().map(canonical_stored_entry_slot).collect()
+                    };
+                    let detail = self
+                        .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                        .ok();
+                    let versions = detail
+                        .as_ref()
+                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                        .unwrap_or_default();
+                    if let Some(version_id) =
+                        canonical_pick_default(&taken, &module_id, &versions)
+                    {
+                        self.index.canonical_pick_selection.push(CanonicalPick {
+                            module_id,
+                            version_id,
+                        });
+                    }
+                }
+                CanonicalAction::TogglePickVersion { module_id, version_id } => {
+                    let selection = &mut self.index.canonical_pick_selection;
+                    if let Some(pos) = selection
+                        .iter()
+                        .position(|p| p.module_id == module_id && p.version_id == version_id)
+                    {
+                        selection.remove(pos);
+                    } else {
+                        selection.push(CanonicalPick { module_id, version_id });
+                    }
+                }
+                CanonicalAction::CancelPick => {
+                    // Cancelling the picker keeps the insertion
+                    // position (spec SS3.5).
+                    self.page_ref.target.picker_cancelled();
+                    self.index.canonical_pick_open = false;
+                    self.index.canonical_pick_selection.clear();
+                }
+                CanonicalAction::ConfirmPick => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let list_id = self.canonical_list_id();
+                    let anchor = match self.page_ref.target.current() {
+                        crate::page_ref_state::ActivationTarget::Seam(anchor) if anchor.list == list_id => anchor.clone(),
+                        _ => {
+                            self.msg = "插入失败：没有激活的插入缝".to_string();
+                            continue;
+                        }
+                    };
+                    let (stored, _) = self.canonical_head_entries(&index_id);
+                    let entry_ids: Vec<String> = stored.iter().map(canonical_entry_id).collect();
+                    let at = match anchor.resolve_for_copy(&entry_ids) {
+                        crate::page_ref_state::AnchorResolution::Exact(at)
+                        | crate::page_ref_state::AnchorResolution::Degraded(at) => at,
+                        crate::page_ref_state::AnchorResolution::Invalid => {
+                            // Both anchors gone: fail, keep the
+                            // target and the picker (SS3.4/SS3.5).
+                            self.msg = "插入失败：锚点已失效，请重新选择位置".to_string();
+                            continue;
+                        }
+                    };
+                    // Every pick names its own version slot
+                    // (rulings 2026-12-06 02:15/02:19 +
+                    // 03:26): a pick is skipped when a stored
+                    // entry — or an earlier pick of this same
+                    // confirmation — already holds that slot.
+                    // The panel greys held slots out up front;
+                    // this pass re-derives the same keys, and
+                    // the core commit re-checks authoritatively
+                    // (no second duplicate logic anywhere).
+                    let taken: Vec<(String, String)> = stored
+                        .iter()
+                        .map(canonical_stored_entry_slot)
+                        .collect();
+                    let mut claimed: Vec<(String, String)> = Vec::new();
+                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                    let mut inserted = 0usize;
+                    let mut skipped: Vec<String> = Vec::new();
+                    for pick in self.index.canonical_pick_selection.clone() {
+                        let slot = canonical_pick_slot(&pick.module_id, pick.version_id.as_deref());
+                        if taken.contains(&slot) || claimed.contains(&slot) {
+                            skipped.push(pick.module_id.clone());
+                            continue;
+                        }
+                        let detail = self
+                            .call_work("GET", &format!("/v1/modules/{}", pick.module_id), None)
+                            .ok();
+                        let versions = detail
+                            .as_ref()
+                            .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                            .unwrap_or_default();
+                        // The version the pick lands on: its
+                        // pinned formal, or the module's latest
+                        // formal for a follow-latest pick.
+                        let anchor = match &pick.version_id {
+                            Some(version_id) => Some(version_id.clone()),
+                            None => canonical_latest_formal(&versions),
+                        };
+                        let Some(anchor) = anchor else {
+                            skipped.push(pick.module_id.clone());
+                            continue;
+                        };
+                        // The landing language is the target
+                        // version's ACTUAL display language: the
+                        // global preference resolved through the
+                        // base-language chain by the pages read
+                        // (spec SS6; line L2 / audit G-11) —
+                        // never the version's storage-order first
+                        // group. Only when the preference chain
+                        // resolves to no group at all does the
+                        // first group remain, as the creation
+                        // record of an otherwise unpresentable
+                        // version.
+                        let mut language = self.canonical_resolved_landing_language(&anchor);
+                        if language.is_empty() {
+                            language = self
+                                .call_work("GET", &format!("/v1/module-versions/{anchor}"), None)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("languages")
+                                        .and_then(Value::as_array)
+                                        .and_then(|ls| ls.first())
+                                        .map(|l| s(l, "language"))
+                                })
+                                .unwrap_or_default();
+                        }
+                        if language.is_empty() {
+                            skipped.push(pick.module_id.clone());
+                            continue;
+                        }
+                        let Some(entry) =
+                            canonical_pick_entry(&versions, pick.version_id.as_deref(), &language)
+                        else {
+                            skipped.push(pick.module_id.clone());
+                            continue;
+                        };
+                        rows.insert(at + inserted, entry);
+                        claimed.push(slot);
+                        inserted += 1;
+                    }
+                    if inserted == 0 {
+                        self.msg = "没有可插入的内容（所选版本槽已存在或暂无正式版）".to_string();
+                        continue;
+                    }
+                    if self.canonical_commit_entries(&index_id, rows, "插入条目") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                        // A successful insert consumes the
+                        // insertion position (spec SS3.5).
+                        self.index.canonical_pick_open = false;
+                        self.index.canonical_pick_selection.clear();
+                        self.page_ref.target.insert_succeeded();
+                        if !skipped.is_empty() {
+                            self.msg = format!("已插入 {inserted} 条，跳过 {} 条", skipped.len());
+                        }
+                    }
+                }
+                CanonicalAction::ReplaceWith {
+                    entry_id,
+                    module_id,
+                    version_id,
+                } => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, _) = self.canonical_head_entries(&index_id);
+                    let Some(pos) = stored.iter().position(|e| canonical_entry_id(e) == entry_id) else { continue };
+                    let detail = self
+                        .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                        .ok();
+                    let versions = detail
+                        .as_ref()
+                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                        .unwrap_or_default();
+                    let chosen = version_id.or_else(|| canonical_latest_formal(&versions));
+                    let Some(chosen) = chosen else {
+                        self.msg = "更换失败：目标模块暂无正式版".to_string();
+                        continue;
+                    };
+                    let Some(mut row) = canonical_landing_entry(&versions, &chosen, &s(&stored[pos], "language")) else {
+                        self.msg = "更换失败：所选版本不是正式版".to_string();
+                        continue;
+                    };
+                    // The slot keeps its identity: the payload is
+                    // patched to carry the same entry_id (and the
+                    // new module/version), never rebuilt (line O).
+                    row["entry_json"] = json!(json!({
+                        "entry_id": entry_id,
+                        "module_id": module_id,
+                        "version_id": chosen,
+                    }).to_string());
+                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                    rows[pos] = row;
+                    if self.canonical_commit_entries(&index_id, rows, "更换条目模块") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                        self.index.canonical_replace_for = None;
+                    }
+                }
+                CanonicalAction::ChangeVersion { entry_id, version_id } => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, _) = self.canonical_head_entries(&index_id);
+                    let Some(pos) = stored.iter().position(|e| canonical_entry_id(e) == entry_id) else { continue };
+                    let module_id = canonical_entry_module_id(&stored[pos]);
+                    let detail = self
+                        .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                        .ok();
+                    let versions = detail
+                        .as_ref()
+                        .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                        .unwrap_or_default();
+                    let Some(latest) = canonical_latest_formal(&versions) else { continue };
+                    // The landing rule: the latest formal follows
+                    // latest; anything older pins (fixed-purity:
+                    // the picker only offers formals).
+                    let policy = if version_id == latest {
+                        "{\"mode\":\"latest\"}"
+                    } else {
+                        "{\"mode\":\"locked\"}"
+                    };
+                    let mut row = canonical_commit_row(&stored[pos]);
+                    row["version_id"] = json!(version_id);
+                    row["policy_json"] = json!(policy);
+                    row["entry_json"] = json!(canonical_patch_payload_version(&s(&stored[pos], "entry_json"), &version_id));
+                    let mut rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                    rows[pos] = row;
+                    if self.canonical_commit_entries(&index_id, rows, "更换条目版本") {
+                        let branch = self.index.canonical_branch.clone();
+                        let after = self.canonical_stored_entries_on(&index_id, &branch);
+                        self.canonical_record_entry_history(vec![(
+                            index_id.clone(),
+                            branch,
+                            stored,
+                            after,
+                        )]);
+                        self.index.canonical_version_for = None;
+                    }
+                }
+                CanonicalAction::OpenHistory(commit_id) => {
+                    self.index.canonical_history = Some(commit_id);
+                }
+                CanonicalAction::CloseHistory => {
+                    self.index.canonical_history = Some(String::new());
+                }
+                CanonicalAction::PublishPins(commit_id) => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/module-indexes/{index_id}/pins"),
+                        Some(json!({ "commit_id": commit_id })),
+                    ) {
+                        Ok(_) => self.msg = "已发布到钉板".to_string(),
+                        Err(e) => self.msg = format!("发布失败：{e}"),
+                    }
+                }
+                CanonicalAction::ClearPins => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    match self.call_work("DELETE", &format!("/v1/module-indexes/{index_id}/pins"), None) {
+                        Ok(_) => self.msg = "钉板已清除".to_string(),
+                        Err(e) => self.msg = format!("清除钉板失败：{e}"),
+                    }
+                }
+                CanonicalAction::PushShowroom(commit_id) => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let title = indexes
+                        .iter()
+                        .find(|x| s(x, "id") == index_id)
+                        .map(|x| s(x, "name"))
+                        .unwrap_or_default();
+                    // Line SR3-c: the click opens the publish
+                    // panel instead of firing — where the item
+                    // files and how wide it publishes are the
+                    // publisher's choices, made at publish
+                    // time (ruling 2026-12-06 11:03). The
+                    // defaults mirror the legacy push dialog's
+                    // opening state (unfiled, public switch on,
+                    // widest tier), so a publisher who changes
+                    // nothing gets the historical push.
+                    self.index.canonical_publish = Some(CanonicalPublish {
+                        index_id,
+                        title,
+                        commit_id,
+                        folder_id: String::new(),
+                        public: true,
+                        scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+                        intro: String::new(),
+                    });
+                }
+                CanonicalAction::ConfirmPublish => {
+                    let Some(publish) = self.index.canonical_publish.take() else { continue };
+                    let body = canonical_publish_body(&publish);
+                    match self.call_work("POST", "/v1/showroom", Some(body)) {
+                        Ok(v) => {
+                            // The answer's state names the gate
+                            // the item entered: a local submit
+                            // lands live in the library's own
+                            // showroom; an organization submit
+                            // waits at its scope's gate, and the
+                            // message says which — the publisher
+                            // must never read a queued item as
+                            // published.
+                            self.msg = match s(&v, "state").as_str() {
+                                "pending_dept" => "已提交发布，等待部门审核".to_string(),
+                                "pending_admin" => {
+                                    "已提交发布，等待管理员发布".to_string()
+                                }
+                                _ => "已推送到演示厅".to_string(),
+                            };
+                        }
+                        Err(e) => {
+                            // The panel reopens with the choices
+                            // intact (the management dialog's
+                            // failure discipline): the failure
+                            // speaks, nothing is half-pushed.
+                            self.msg = format!("推送到演示厅失败：{e}");
+                            self.index.canonical_publish = Some(publish);
+                        }
+                    }
+                }
+                CanonicalAction::CancelPublish => {
+                    self.index.canonical_publish = None;
+                }
+                CanonicalAction::Paste => {
+                    self.canonical_service_paste();
+                }
+                CanonicalAction::CopyEntry(entry_id) => {
+                    let list = self.canonical_list_id();
+                    self.page_ref.target.activate_card(list, entry_id);
+                    self.canonical_service_copy();
+                }
+                CanonicalAction::CutEntry(entry_id) => {
+                    let list = self.canonical_list_id();
+                    self.page_ref.target.activate_card(list, entry_id);
+                    self.canonical_service_cut();
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pasteboard execution (spec SS4/SS5/SS7; SS8.3: every entry
+// point funnels into these functions and nowhere else),
+// against the ONE app-level clipboard (App::page_ref, line
+// L4). Three payload kinds arrive (page_ref_state::ClipPayload):
+//   - Versions — the SS4.5 unit as ruled 2026-12-06 01:21 is
+//     (module, version): pasting mints one fixed entry per
+//     version, in selection order, pinned at the cut version.
+//     Versions never leave their module, so a cut pasted here
+//     is executed as a copy and reported as
+//     PasteOutcome::CutDowngradedToIndex: the source stays,
+//     the cut state is NOT consumed, repeat pastes stay
+//     possible, only Esc cancels it.
+//   - Entries — this face's own currency: a copy mints fresh
+//     entries (payload entry_id stripped; the core issues new
+//     IDs, line O); a cut is a true move — within this index
+//     by re-seating the same rows in one commit, across
+//     indexes by committing the target first and the source
+//     removal second (SS7.3: never delete the source before
+//     the target exists).
+//   - PageRefs — page-level content does NOT enter #20 (the
+//     01:21 ruling: pages circulate between page groups
+//     only), so that paste fails with the state untouched.
+// Every failure leaves the target and the clipboard exactly
+// as they were (SS5.2/SS7.3); outcomes are reported through
+// PageRefState::on_paste_outcome so each side consumes by
+// its own table.
+// ---------------------------------------------------------------------------
+
+impl App {
+    /// Copy the active card's entry into the app clipboard
+    /// (SS4.3): the source entry stays; every paste mints a
+    /// fresh entry carrying a fresh ID.
+    fn canonical_service_copy(&mut self) {
+        let Some(clip) = self.canonical_active_clip_entry() else {
+            self.msg = "复制失败：先点击一张条目卡片".to_string();
+            return;
+        };
+        let list = self.canonical_list_id();
+        self.page_ref.clipboard.set_copy_entries(vec![clip], list);
+        self.msg = "已复制条目：到目标索引激活插入位置后粘贴".to_string();
+    }
+
+    /// Cut the active card's entry (SS4.4): registration only —
+    /// the entry leaves its source index in the paste that
+    /// truly moves it, never before.
+    fn canonical_service_cut(&mut self) {
+        let Some(clip) = self.canonical_active_clip_entry() else {
+            self.msg = "剪切失败：先点击一张条目卡片".to_string();
+            return;
+        };
+        let list = self.canonical_list_id();
+        self.page_ref.clipboard.set_cut_entries(vec![clip], list);
+        self.msg = "已剪切条目：到目标位置粘贴即完成移动".to_string();
+    }
+
+    /// The stored entry behind the active card, when the
+    /// active target is a card of THIS face's list.
+    fn canonical_active_clip_entry(&mut self) -> Option<crate::page_ref_state::ClipEntry> {
+        let index_id = self.index.canonical_selected_id.clone()?;
+        let list = self.canonical_list_id();
+        let entry_id = match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::Card(card) if card.list == list => {
+                card.reference_id.clone()
+            }
+            _ => return None,
+        };
+        let (stored, _) = self.canonical_head_entries(&index_id);
+        stored
+            .iter()
+            .find(|e| canonical_entry_id(e) == entry_id)
+            .map(canonical_clip_entry)
+    }
+
+    /// The face's paste entry point — also the deck bar's
+    /// (line DF1: Ctrl+V and the paste buttons route here
+    /// while this face stands, never to the fragment landings
+    /// keyed on the legacy index stack).
+    pub(crate) fn canonical_service_paste(&mut self) {
+        use crate::page_ref_state::ClipPayload;
+        let Some(index_id) = self.index.canonical_selected_id.clone() else {
+            return;
+        };
+        // Spec SS5, last row: no target, paste fails — never
+        // a default append to the end of the list. A failed
+        // paste consumes nothing on either side (SS5.2).
+        if matches!(
+            self.page_ref.paste_plan(crate::page_ref_state::WorkspaceKind::Index),
+            crate::page_ref_state::PasteTargetPlan::NoTarget
+        ) {
+            self.msg = "粘贴失败：没有激活的插入位置或卡片（规范 §五：不默认追加到末尾）".to_string();
+            return;
+        }
+        let Some(clip) = self.page_ref.clipboard.current().cloned() else {
+            self.msg = "粘贴失败：剪贴板为空".to_string();
+            return;
+        };
+        let (stored, _) = self.canonical_head_entries(&index_id);
+        let list_id = self.canonical_list_id();
+        let Some(at) =
+            canonical_paste_position(&stored, self.page_ref.target.current(), &list_id)
+        else {
+            self.msg = "粘贴失败：激活目标已失效（规范 §3.4）".to_string();
+            return;
+        };
+        match &clip.payload {
+            ClipPayload::PageRefs(_) => {
+                self.msg = "粘贴失败：页面引用不能粘贴到索引——跨到 #20 的单位是（模块，版本）（裁定 2026-12-06 01:21）".to_string();
+            }
+            ClipPayload::Versions(versions) => {
+                self.canonical_paste_versions(&index_id, &stored, at, &clip, versions);
+            }
+            ClipPayload::Entries(entries) => {
+                self.canonical_paste_entries(&index_id, &stored, at, &clip, entries);
+            }
+        }
+    }
+
+    /// SS4.5 paste execution (rulings 2026-12-06 01:21 and
+    /// 02:15/02:19): one fixed entry per cut version, in
+    /// selection order — entry granularity is the module
+    /// VERSION, so several versions of one module land as
+    /// several entries. All validation happens before the
+    /// single commit (SS7.2): the payload is one module's
+    /// versions, every version an active formal with a
+    /// language group, and no version's fixed slot already
+    /// occupied in this index — occupied meaning a fixed
+    /// entry pinning that very version (a follow-latest entry
+    /// of the module is a different slot and never blocks).
+    /// Any failure fails the whole paste: no partial entries
+    /// land, the target and the clipboard stay untouched.
+    fn canonical_paste_versions(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        at: usize,
+        clip: &crate::page_ref_state::ClipboardState,
+        versions: &[crate::page_ref_state::ClipVersion],
+    ) {
+        use crate::page_ref_state::{ClipOp, PasteOutcome};
+        let Some(first) = versions.first() else {
+            self.msg = "粘贴失败：剪贴板为空".to_string();
+            return;
+        };
+        let module_id = first.module_id.clone();
+        if versions.iter().any(|v| v.module_id != module_id) {
+            self.msg = "粘贴失败：版本载荷跨越多个模块".to_string();
+            return;
+        }
+        // Every version is validated before anything commits.
+        // Each must still be an active formal (fixed-purity,
+        // ruling 2026-12-06 00:12): never a draft, never one
+        // sitting in the recycle bin. The core re-validates all
+        // of this at commit (consumed versions included); this
+        // read also yields the entry's language and the display
+        // number for messages.
+        let mut prepared: Vec<(String, String, String)> = Vec::new();
+        for cut in versions {
+            let version_id = cut.version_id.clone();
+            let Some(detail) = self
+                .call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+                .ok()
+            else {
+                self.msg = "粘贴失败：所剪版本已不存在".to_string();
+                return;
+            };
+            let version = detail.get("version").cloned().unwrap_or(Value::Null);
+            if s(&version, "id") != version_id || s(&version, "module_id") != module_id {
+                self.msg = "粘贴失败：所剪版本已不存在".to_string();
+                return;
+            }
+            let trashed = version
+                .get("trashed_ms")
+                .is_some_and(|t| !t.is_null());
+            if s(&version, "kind") != "formal" || trashed {
+                self.msg = "粘贴失败：固定条目只能指向活动正式版（草稿与回收站版本不可钉）".to_string();
+                return;
+            }
+            let languages: Vec<String> = detail
+                .get("languages")
+                .and_then(Value::as_array)
+                .map(|ls| {
+                    ls.iter()
+                        .map(|l| s(l, "language"))
+                        .filter(|l| !l.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // The pasted entry's language is the pinned
+            // version's ACTUAL display language under the
+            // global preference, resolved through the base
+            // chain (line L2 / audit G-11) — not a
+            // face-private language and not the storage-order
+            // first group; the first group remains only when
+            // the preference chain resolves to no group at
+            // all. Resolved per version: each pasted entry
+            // lands in its own version's actual language.
+            let resolved_language = self.canonical_resolved_landing_language(&version_id);
+            let language = if !resolved_language.is_empty() {
+                resolved_language
+            } else {
+                languages.first().cloned().unwrap_or_default()
+            };
+            if language.is_empty() {
+                self.msg = "粘贴失败：所剪版本没有任何语言页面组".to_string();
+                return;
+            }
+            prepared.push((version_id, s(&version, "number"), language));
+        }
+        // Slot check: each pasted version takes its
+        // fixed:<version_id> slot (keyed by the stable ID,
+        // never the display number). A slot already held — by
+        // a stored entry, or by an earlier version of this
+        // very payload — makes the paste a duplicate entry:
+        // fail whole, before any commit.
+        let taken: Vec<(String, String)> =
+            stored.iter().map(canonical_stored_entry_slot).collect();
+        let candidates: Vec<(String, String)> = prepared
+            .iter()
+            .map(|(version_id, _, _)| (module_id.clone(), format!("fixed:{version_id}")))
+            .collect();
+        if let Some((_, slot)) = canonical_first_slot_collision(&taken, &candidates) {
+            let version_id = slot.strip_prefix("fixed:").unwrap_or(&slot);
+            let number = prepared
+                .iter()
+                .find(|(id, _, _)| id == version_id)
+                .map(|(_, number, _)| number.as_str())
+                .unwrap_or(version_id);
+            self.msg = format!(
+                "粘贴失败：版本 {number} 已在本索引中（同一模块的同一版本只能有一条固定条目）"
+            );
+            return;
+        }
+        let new_rows: Vec<Value> = prepared
+            .iter()
+            .map(|(version_id, _, language)| canonical_version_paste_row(version_id, language))
+            .collect();
+        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        let rows = canonical_spliced_rows(&rows, at, &new_rows);
+        if self.canonical_commit_entries(index_id, rows, "粘贴版本为条目") {
+            let branch = self.index.canonical_branch.clone();
+            let after = self.canonical_stored_entries_on(index_id, &branch);
+            self.canonical_record_entry_history(vec![(
+                index_id.to_string(),
+                branch,
+                stored.to_vec(),
+                after,
+            )]);
+            // Downgrade bookkeeping (SS4.5/SS5.2): a cut
+            // pasted here executed as a copy — reporting
+            // CutDowngradedToIndex is exactly what keeps the
+            // clipboard side from consuming the cut state.
+            let outcome = if clip.op == ClipOp::Cut {
+                PasteOutcome::CutDowngradedToIndex
+            } else {
+                PasteOutcome::CopySucceeded
+            };
+            self.page_ref.on_paste_outcome(outcome);
+            self.msg = if clip.op == ClipOp::Cut {
+                format!(
+                    "已粘贴 {} 条固定条目（各钉所剪版本）；来源版本保留，剪切状态未消费，可重复粘贴",
+                    prepared.len()
+                )
+            } else {
+                format!("已粘贴 {} 条固定条目（各钉所复制版本）", prepared.len())
+            };
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+        }
+    }
+
+    /// Entry-payload paste execution (line L4). A copy mints
+    /// new entries; a cut is a true move — within this index
+    /// by re-seating the same rows in one commit, across
+    /// indexes by committing the target first and the source
+    /// removal second (SS7.3). Version-slot collisions fail
+    /// the whole paste before any commit (SS7.2, and the
+    /// core's per-slot commit validation, rulings 2026-12-06
+    /// 02:15/02:19): same module + same pinned version, or a
+    /// second follow-latest entry of a module. A module's
+    /// OTHER versions never block, and fixed entries never
+    /// block a follow-latest entry, nor the reverse.
+    fn canonical_paste_entries(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        at: usize,
+        clip: &crate::page_ref_state::ClipboardState,
+        entries: &[crate::page_ref_state::ClipEntry],
+    ) {
+        use crate::page_ref_state::{ClipOp, PasteOutcome};
+        if entries.is_empty() {
+            self.msg = "粘贴失败：剪贴板为空".to_string();
+            return;
+        }
+        match clip.op {
+            ClipOp::Copy => {
+                let taken: Vec<(String, String)> =
+                    stored.iter().map(canonical_stored_entry_slot).collect();
+                let candidates: Vec<(String, String)> = entries
+                    .iter()
+                    .map(|e| canonical_entry_slot(&e.module_id, &e.version_id, &e.policy_json))
+                    .collect();
+                if canonical_first_slot_collision(&taken, &candidates).is_some() {
+                    self.msg = "粘贴失败：所复制条目与本索引已有条目占用同一版本槽（同一模块的同一版本、或保持最新，各只能有一条）".to_string();
+                    return;
+                }
+                let new_rows: Vec<Value> =
+                    entries.iter().map(canonical_copied_entry_row).collect();
+                let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+                let rows = canonical_spliced_rows(&rows, at, &new_rows);
+                if self.canonical_commit_entries(index_id, rows, "粘贴条目（复制）") {
+                    let branch = self.index.canonical_branch.clone();
+                    let after = self.canonical_stored_entries_on(index_id, &branch);
+                    self.canonical_record_entry_history(vec![(
+                        index_id.to_string(),
+                        branch,
+                        stored.to_vec(),
+                        after,
+                    )]);
+                    self.page_ref.on_paste_outcome(PasteOutcome::CopySucceeded);
+                    self.msg = format!("已粘贴 {} 条新条目", entries.len());
+                } else {
+                    self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+                }
+            }
+            ClipOp::Cut => {
+                if clip.source == self.canonical_list_id() {
+                    self.canonical_move_entries_within(index_id, stored, entries);
+                } else {
+                    self.canonical_move_entries_across(index_id, stored, at, clip, entries);
+                }
+            }
+        }
+    }
+
+    /// A cut pasted back into its own index: the entries are
+    /// re-seated, not recreated — one commit carries the
+    /// whole list with their payloads verbatim, so their IDs
+    /// survive (the core's parent-head rule). The landing
+    /// position resolves against the list WITHOUT the moving
+    /// entries: the seam anchor degrades by the copy rules
+    /// (SS3.4); a card target that is itself moving fails.
+    fn canonical_move_entries_within(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        entries: &[crate::page_ref_state::ClipEntry],
+    ) {
+        use crate::page_ref_state::{ActivationTarget, AnchorResolution, PasteOutcome};
+        let cut_ids: Vec<String> = entries.iter().map(|e| e.entry_id.clone()).collect();
+        // Source verification by ID (SS6.2): every cut entry
+        // must still be in this head; unrelated reordering of
+        // the other entries is irrelevant.
+        let stored_ids: Vec<String> = stored.iter().map(canonical_entry_id).collect();
+        if cut_ids.iter().any(|id| !stored_ids.contains(id)) {
+            self.msg = "粘贴失败：所剪条目已不在本索引中".to_string();
+            return;
+        }
+        let remaining: Vec<Value> = stored
+            .iter()
+            .filter(|e| !cut_ids.contains(&canonical_entry_id(e)))
+            .cloned()
+            .collect();
+        let remaining_ids: Vec<String> =
+            remaining.iter().map(canonical_entry_id).collect();
+        let at = match self.page_ref.target.current() {
+            ActivationTarget::Seam(anchor) => match anchor.resolve_for_copy(&remaining_ids) {
+                AnchorResolution::Exact(at) | AnchorResolution::Degraded(at) => at,
+                AnchorResolution::Invalid => {
+                    self.msg = "粘贴失败：激活目标已失效（规范 §3.4）".to_string();
+                    return;
+                }
+            },
+            ActivationTarget::Card(card) => {
+                match remaining_ids.iter().position(|id| id == &card.reference_id) {
+                    Some(pos) => pos + 1,
+                    None => {
+                        self.msg = "粘贴失败：激活卡片正是所剪条目本身".to_string();
+                        return;
+                    }
+                }
+            }
+            ActivationTarget::None => {
+                self.msg = "粘贴失败：没有激活的插入位置或卡片（规范 §五）".to_string();
+                return;
+            }
+        };
+        let moved: Vec<Value> = entries.iter().map(canonical_moved_entry_row).collect();
+        let rows: Vec<Value> = remaining.iter().map(canonical_commit_row).collect();
+        let rows = canonical_spliced_rows(&rows, at, &moved);
+        if self.canonical_commit_entries(index_id, rows, "移动条目") {
+            let branch = self.index.canonical_branch.clone();
+            let after = self.canonical_stored_entries_on(index_id, &branch);
+            self.canonical_record_entry_history(vec![(
+                index_id.to_string(),
+                branch,
+                stored.to_vec(),
+                after,
+            )]);
+            self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+            self.msg = format!("已移动 {} 条条目", entries.len());
+        } else {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+        }
+    }
+
+    /// A cut pasted from another index (or branch): a true
+    /// move across lists. The order follows SS7.3 — the
+    /// target commit lands first; only then is the source
+    /// head rewritten without the moved entries. If the
+    /// source rewrite fails after the target landed, the
+    /// split is reported honestly and the cut state is NOT
+    /// consumed.
+    fn canonical_move_entries_across(
+        &mut self,
+        index_id: &str,
+        stored: &[Value],
+        at: usize,
+        clip: &crate::page_ref_state::ClipboardState,
+        entries: &[crate::page_ref_state::ClipEntry],
+    ) {
+        use crate::page_ref_state::PasteOutcome;
+        // The source list key is "{index_id}#{branch}" (this
+        // face's own ListId shape); anything else is not an
+        // entry source this face can rewrite.
+        let Some((source_index, source_branch)) = clip.source.key.rsplit_once('#') else {
+            self.msg = "粘贴失败：剪切来源不是索引条目列表".to_string();
+            return;
+        };
+        if clip.source.kind != crate::page_ref_state::WorkspaceKind::Index
+            || source_index.is_empty()
+        {
+            self.msg = "粘贴失败：剪切来源不是索引条目列表".to_string();
+            return;
+        }
+        let taken: Vec<(String, String)> =
+            stored.iter().map(canonical_stored_entry_slot).collect();
+        let candidates: Vec<(String, String)> = entries
+            .iter()
+            .map(|e| canonical_entry_slot(&e.module_id, &e.version_id, &e.policy_json))
+            .collect();
+        if canonical_first_slot_collision(&taken, &candidates).is_some() {
+            self.msg = "粘贴失败：所剪条目与目标索引已有条目占用同一版本槽（同一模块的同一版本、或保持最新，各只能有一条）".to_string();
+            return;
+        }
+        // Source verification by ID (SS6.2) against the
+        // source head as it stands NOW.
+        let source_head = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{source_index}/branches/{source_branch}"),
+                None,
+            )
+            .ok();
+        let source_stored = source_head
+            .as_ref()
+            .and_then(|h| h.get("stored_entries").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let source_ids: Vec<String> =
+            source_stored.iter().map(canonical_entry_id).collect();
+        if entries.iter().any(|e| !source_ids.contains(&e.entry_id)) {
+            self.msg = "粘贴失败：所剪条目已不在来源索引中".to_string();
+            return;
+        }
+        let moved: Vec<Value> = entries.iter().map(canonical_moved_entry_row).collect();
+        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        let rows = canonical_spliced_rows(&rows, at, &moved);
+        if !self.canonical_commit_entries(index_id, rows, "粘贴条目（移动自其他索引）") {
+            self.page_ref.on_paste_outcome(PasteOutcome::Failed);
+            return;
+        }
+        // The target half has landed, so its history change is
+        // already certain, whatever the source half does next
+        // (line G9).
+        let target_branch = self.index.canonical_branch.clone();
+        let target_after = self.canonical_stored_entries_on(index_id, &target_branch);
+        let mut changes = vec![(
+            index_id.to_string(),
+            target_branch,
+            stored.to_vec(),
+            target_after,
+        )];
+        // The target exists; now the source removal (SS7.3's
+        // second half), through a branch-explicit commit that
+        // does not depend on this face's current selection.
+        let cut_ids: Vec<String> = entries.iter().map(|e| e.entry_id.clone()).collect();
+        let source_rows: Vec<Value> = source_stored
+            .iter()
+            .filter(|e| !cut_ids.contains(&canonical_entry_id(e)))
+            .map(canonical_commit_row)
+            .collect();
+        if self.canonical_commit_entries_on(
+            source_index,
+            source_branch,
+            source_rows,
+            "移出条目（移动到其他索引）",
+        ) {
+            // Both halves landed: ONE history entry carrying
+            // both sets, so one undo restores both heads.
+            let source_after = self.canonical_stored_entries_on(source_index, source_branch);
+            changes.push((
+                source_index.to_string(),
+                source_branch.to_string(),
+                source_stored,
+                source_after,
+            ));
+            self.canonical_record_entry_history(changes);
+            self.page_ref.on_paste_outcome(PasteOutcome::CutMoveSucceeded);
+            self.msg = format!("已移动 {} 条条目到本索引", entries.len());
+        } else {
+            // The honest split (SS7.3): record only the half
+            // that landed -- the target insert -- so undo can
+            // still take it back out.
+            self.canonical_record_entry_history(changes);
+            self.msg = "条目已粘贴到本索引，但来源索引的移除失败——剪切状态已保留，请核对来源索引".to_string();
+        }
+    }
+
+    /// A commit on an explicit branch, without this face's
+    /// presentation-language response shaping: the commit
+    /// content is identical (the language field only shapes
+    /// the response's resolved read), so cross-index move
+    /// bookkeeping can write a foreign head without touching
+    /// the face's own branch/language state.
+    fn canonical_commit_entries_on(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+        rows: Vec<Value>,
+        message: &str,
+    ) -> bool {
+        let body = json!({ "message": message, "entries": rows });
+        match self.call_work(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+            Some(body),
+        ) {
+            Ok(_) => true,
+            Err(e) => {
+                self.msg = format!("提交失败：{e}");
+                false
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, version: &str, policy: &str) -> Value {
+        json!({
+            "version_id": version,
+            "language": "zh",
+            "policy_json": policy,
+            "entry_json": format!("{{\"entry_id\":\"{id}\",\"module_id\":\"m1\",\"version_id\":\"{version}\"}}"),
+        })
+    }
+
+    fn versions_fixture() -> Vec<Value> {
+        vec![
+            json!({ "id": "v1", "kind": "formal", "number": "1.0.0" }),
+            json!({ "id": "v2", "kind": "formal", "number": "1.1.0" }),
+            json!({ "id": "v3", "kind": "draft", "number": null }),
+        ]
+    }
+
+    #[test]
+    fn index_update_body_always_carries_the_full_triple() {
+        // Line DF4 (gap G4): a rename confirm sends the
+        // untouched folder and note along, a note confirm the
+        // untouched name and folder — both route faces treat
+        // an absent field as empty, so a partial body would
+        // blank the fields the user did not mean to touch.
+        let rename = canonical_index_update_body("新名", "folder-1", "原备注");
+        assert_eq!(rename["name"], "新名");
+        assert_eq!(rename["folder_id"], "folder-1");
+        assert_eq!(rename["note"], "原备注");
+        let note = canonical_index_update_body("原名", "", "改后的备注");
+        assert_eq!(note["name"], "原名");
+        assert_eq!(note["folder_id"], "");
+        assert_eq!(note["note"], "改后的备注");
+    }
+
+    fn publish_fixture() -> CanonicalPublish {
+        CanonicalPublish {
+            index_id: "midx-1".to_string(),
+            title: "演示索引".to_string(),
+            commit_id: None,
+            folder_id: String::new(),
+            public: true,
+            scope: "org_public".to_string(),
+            intro: String::new(),
+        }
+    }
+
+    #[test]
+    fn publish_body_freezes_the_panels_choices() {
+        // Line SR3-c (ruling 2026-12-06 11:03): the scope is
+        // chosen at publish time and rides the push — the
+        // panel's tier passes through verbatim, the named
+        // commit and folder ride when set, and absent
+        // optionals stay absent (the entry's own defaults:
+        // head commit, unfiled, no intro).
+        let mut publish = publish_fixture();
+        publish.scope = "dept".to_string();
+        publish.commit_id = Some("mc-1".to_string());
+        publish.folder_id = "sf-1".to_string();
+        publish.intro = "  本次发布说明  ".to_string();
+        let body = canonical_publish_body(&publish);
+        assert_eq!(body["title"], "演示索引");
+        assert_eq!(body["canon_index_id"], "midx-1");
+        assert_eq!(body["canon_commit_id"], "mc-1");
+        assert_eq!(body["folder_id"], "sf-1");
+        assert_eq!(body["scope"], "dept");
+        assert_eq!(body["intro"], "本次发布说明");
+
+        let bare = canonical_publish_body(&publish_fixture());
+        assert_eq!(bare["scope"], "org_public");
+        assert!(bare.get("canon_commit_id").is_none());
+        assert!(bare.get("folder_id").is_none());
+        assert!(bare.get("intro").is_none());
+    }
+
+    #[test]
+    fn publish_body_switch_off_is_the_private_tier() {
+        // The legacy push dialog's exact mapping: the
+        // 「同时公开到组织」 switch off publishes at `private`
+        // whatever tier stands picked behind it — the tier
+        // choice is inert until the switch is on.
+        let mut publish = publish_fixture();
+        publish.public = false;
+        publish.scope = "dept_sub".to_string();
+        assert_eq!(canonical_publish_body(&publish)["scope"], "private");
+        // A group tier passes through untouched when public.
+        publish.public = true;
+        publish.scope = "group:g-7".to_string();
+        assert_eq!(canonical_publish_body(&publish)["scope"], "group:g-7");
+    }
+
+    #[test]
+    fn toggle_lock_pins_the_presented_version() {
+        // Ruling 2026-12-06 00:18: locking pins the version the
+        // resolved read presents in the presentation language —
+        // here the stored entry points at v1 (its stored
+        // language's latest) while the English presentation
+        // resolved to v9; the lock must land on v9.
+        let stored = entry("e1", "v1", "{\"mode\":\"latest\"}");
+        let resolved = entry("e1", "v9", "{\"mode\":\"latest\"}");
+        let row = canonical_toggled_entry(&stored, &resolved);
+        assert_eq!(s(&row, "version_id"), "v9");
+        assert_eq!(s(&row, "policy_json"), "{\"mode\":\"locked\"}");
+        // Identity survives: the payload still carries e1.
+        assert_eq!(canonical_entry_id(&row), "e1");
+        assert!(s(&row, "entry_json").contains("\"version_id\":\"v9\""));
+    }
+
+    #[test]
+    fn toggle_unlock_releases_to_latest_keeping_the_anchor() {
+        let stored = entry("e1", "v1", "{\"mode\":\"locked\"}");
+        let resolved = entry("e1", "v1", "{\"mode\":\"locked\"}");
+        let row = canonical_toggled_entry(&stored, &resolved);
+        assert_eq!(s(&row, "policy_json"), "{\"mode\":\"latest\"}");
+        assert_eq!(s(&row, "version_id"), "v1", "unlock never moves the stored anchor");
+        assert_eq!(canonical_entry_id(&row), "e1");
+    }
+
+    #[test]
+    fn toggle_blocked_when_a_sibling_holds_the_target_slot() {
+        // The toggle pre-check (line FIX1, on line O2's
+        // report): the click must not be offered when the
+        // core would refuse it for a slot collision — the
+        // button greys out with a reason instead.
+        // A locked entry releasing would take the module's
+        // latest slot, which a sibling already holds.
+        let latest = entry("e1", "v2", "{\"mode\":\"latest\"}");
+        let locked = entry("e2", "v1", "{\"mode\":\"locked\"}");
+        let entries = vec![latest.clone(), locked.clone()];
+        assert_eq!(
+            canonical_toggle_block_reason(&entries, &locked, &locked),
+            Some("该模块已有一条保持最新条目")
+        );
+        // A latest entry locking onto the version it presents
+        // (v2) is free while no sibling pins v2...
+        assert_eq!(canonical_toggle_block_reason(&entries, &latest, &latest), None);
+        // ...and blocked once a sibling pins that very version.
+        let pinned_v2 = entry("e3", "v2", "{\"mode\":\"locked\"}");
+        let entries = vec![latest.clone(), pinned_v2];
+        assert_eq!(
+            canonical_toggle_block_reason(&entries, &latest, &latest),
+            Some("该版本已在本索引中")
+        );
+    }
+
+    #[test]
+    fn toggle_free_when_the_target_slot_is_unheld() {
+        // No sibling on the target slot: the toggle stays
+        // available in both directions, an entry never blocks
+        // itself, and another module's entries never block —
+        // slots are per (module, slot kind).
+        let latest = entry("e1", "v2", "{\"mode\":\"latest\"}");
+        let entries = vec![latest.clone()];
+        assert_eq!(canonical_toggle_block_reason(&entries, &latest, &latest), None);
+        let locked = entry("e2", "v1", "{\"mode\":\"locked\"}");
+        let entries = vec![locked.clone()];
+        assert_eq!(canonical_toggle_block_reason(&entries, &locked, &locked), None);
+        let foreign_latest = json!({
+            "version_id": "v1",
+            "language": "zh",
+            "policy_json": "{\"mode\":\"latest\"}",
+            "entry_json": "{\"entry_id\":\"e9\",\"module_id\":\"m2\",\"version_id\":\"v1\"}",
+        });
+        let entries = vec![locked.clone(), foreign_latest];
+        assert_eq!(canonical_toggle_block_reason(&entries, &locked, &locked), None);
+    }
+
+    #[test]
+    fn missing_translation_mark_is_shared_by_both_fallback_kinds() {
+        // Ruling 2026-12-06 00:19: a fixed version lacking the
+        // language and a latest entry with no version in the
+        // language both surface through the same predicate.
+        let fixed_landed_elsewhere = entry("e1", "v1", "{\"mode\":\"locked\"}");
+        let mut fixed_landed_elsewhere = fixed_landed_elsewhere;
+        fixed_landed_elsewhere["language"] = json!("zh");
+        assert!(canonical_missing_translation(&fixed_landed_elsewhere, "en"));
+        let latest_landed_elsewhere = entry("e2", "v2", "{\"mode\":\"latest\"}");
+        let mut latest_landed_elsewhere = latest_landed_elsewhere;
+        latest_landed_elsewhere["language"] = json!("zh");
+        assert!(canonical_missing_translation(&latest_landed_elsewhere, "en"));
+        let landed = entry("e3", "v3", "{\"mode\":\"latest\"}");
+        let mut landed = landed;
+        landed["language"] = json!("en");
+        assert!(!canonical_missing_translation(&landed, "en"));
+        assert!(!canonical_missing_translation(&landed, ""));
+    }
+
+    #[test]
+    fn commit_row_carries_the_entry_id_verbatim() {
+        let stored = entry("e-stable", "v1", "{\"mode\":\"latest\"}");
+        let row = canonical_commit_row(&stored);
+        assert_eq!(canonical_entry_id(&row), "e-stable");
+        assert_eq!(s(&row, "entry_json"), s(&stored, "entry_json"));
+    }
+
+    #[test]
+    fn seam_anchor_resolution_follows_spec_3_4() {
+        // Spec SS3.4 (copy side) + SS14 F, through the shared
+        // state layer's SeamAnchor exactly as ConfirmPick uses it.
+        use crate::page_ref_state::{AnchorResolution, SeamAnchor};
+        let ids: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let anchor = |before: Option<&str>, after: Option<&str>| SeamAnchor {
+            list: canonical_list_id_for("ix", "main"),
+            before: before.map(str::to_string),
+            after: after.map(str::to_string),
+        };
+        assert_eq!(anchor(Some("a"), Some("b")).resolve_for_copy(&ids), AnchorResolution::Exact(1));
+        assert!(matches!(anchor(Some("gone"), Some("b")).resolve_for_copy(&ids), AnchorResolution::Degraded(1)), "before gone: land before the after-anchor");
+        assert!(matches!(anchor(Some("a"), Some("gone")).resolve_for_copy(&ids), AnchorResolution::Degraded(1)), "after gone: land after the before-anchor");
+        assert_eq!(anchor(Some("gone"), Some("also-gone")).resolve_for_copy(&ids), AnchorResolution::Invalid);
+        assert_eq!(anchor(None, Some("a")).resolve_for_copy(&ids), AnchorResolution::Exact(0), "head seam");
+        assert_eq!(anchor(Some("c"), None).resolve_for_copy(&ids), AnchorResolution::Exact(3), "tail seam");
+        assert_eq!(anchor(None, None).resolve_for_copy(&[]), AnchorResolution::Exact(0), "empty list seam");
+        // Cut side is strict (SS3.4): any anchor loss is invalid.
+        assert_eq!(anchor(Some("gone"), Some("b")).resolve_for_cut(&ids), AnchorResolution::Invalid);
+    }
+
+    #[test]
+    fn paste_position_composes_plan_and_anchor() {
+        // Spec SS5 + SS14 B: seam -> its position, card -> right
+        // after it, no target -> failure (never append).
+        use crate::page_ref_state::{ActivationTarget, CardTarget, SeamAnchor};
+        let entries = vec![entry("a", "v1", "{}"), entry("b", "v1", "{}")];
+        let list = canonical_list_id_for("ix", "main");
+        assert_eq!(canonical_paste_position(&entries, &ActivationTarget::None, &list), None);
+        let card = ActivationTarget::Card(CardTarget { list: list.clone(), reference_id: "a".to_string() });
+        assert_eq!(canonical_paste_position(&entries, &card, &list), Some(1));
+        let seam = ActivationTarget::Seam(SeamAnchor {
+            list: list.clone(),
+            before: Some("a".to_string()),
+            after: Some("b".to_string()),
+        });
+        assert_eq!(canonical_paste_position(&entries, &seam, &list), Some(1));
+        let foreign = ActivationTarget::Card(CardTarget {
+            list: canonical_list_id_for("other", "main"),
+            reference_id: "a".to_string(),
+        });
+        assert_eq!(canonical_paste_position(&entries, &foreign, &list), None, "another list's target is no target here");
+    }
+
+    #[test]
+    fn target_manager_lifecycle_as_used_by_this_face() {
+        // Spec SS3.2/SS3.5 + SS14 A, through the manager this
+        // face holds: one mutex target; card replaces seam;
+        // deleting the targeted entry clears it; leaving the
+        // workspace clears it; picker hooks keep it.
+        use crate::page_ref_state::{ActivationTarget, SeamAnchor, TargetManager};
+        let list = canonical_list_id_for("ix", "main");
+        let mut target = TargetManager::new();
+        target.activate_seam(SeamAnchor { list: list.clone(), before: None, after: Some("a".to_string()) });
+        assert!(matches!(target.current(), ActivationTarget::Seam(_)));
+        target.picker_opened();
+        target.picker_cancelled();
+        assert!(matches!(target.current(), ActivationTarget::Seam(_)), "the pick flow never clears the position");
+        target.activate_card(list.clone(), "a");
+        assert!(matches!(target.current(), ActivationTarget::Card(_)), "card click replaces the seam");
+        target.reference_deleted(&list, "other");
+        assert!(matches!(target.current(), ActivationTarget::Card(_)), "unrelated removal keeps the target");
+        target.reference_deleted(&list, "a");
+        assert_eq!(target.current(), &ActivationTarget::None, "deleting the targeted entry clears it");
+        target.activate_card(list.clone(), "a");
+        target.leave_workspace();
+        assert_eq!(target.current(), &ActivationTarget::None);
+    }
+
+    #[test]
+    fn landing_rule_latest_follows_and_older_pins() {
+        let versions = versions_fixture();
+        let at_latest = canonical_landing_entry(&versions, "v2", "zh").unwrap();
+        assert_eq!(s(&at_latest, "policy_json"), "{\"mode\":\"latest\"}");
+        let at_older = canonical_landing_entry(&versions, "v1", "zh").unwrap();
+        assert_eq!(s(&at_older, "policy_json"), "{\"mode\":\"locked\"}");
+        assert!(canonical_landing_entry(&versions, "v3", "zh").is_none(), "drafts are never a landing (fixed-purity)");
+    }
+
+    #[test]
+    fn landing_language_is_the_resolved_actual_language() {
+        // Line L2 / audit G-11 + spec SS6: a new entry lands in
+        // the language the pages read RESOLVED to (the global
+        // preference walked through the base chain — here
+        // English was requested and the read fell back to
+        // Chinese), never a storage-order first group the caller
+        // might have at hand.
+        let fell_back = json!({ "requested_language": "en", "language": "zh", "fallback": true, "pages": [] });
+        assert_eq!(canonical_landing_language(Some(&fell_back)), "zh");
+        let direct = json!({ "requested_language": "en", "language": "en", "fallback": false, "pages": [] });
+        assert_eq!(canonical_landing_language(Some(&direct)), "en");
+        assert_eq!(canonical_landing_language(None), "");
+    }
+
+    #[test]
+    fn version_paste_row_pins_the_cut_version() {
+        // Ruling 2026-12-06 01:21: the entry a version paste
+        // mints references the module and pins the very
+        // version that was cut — locked policy even when the
+        // version happens to be the module's latest (the pick
+        // flow's landing rule does not apply here).
+        let row = canonical_version_paste_row("v-old", "zh");
+        assert_eq!(s(&row, "version_id"), "v-old");
+        assert_eq!(s(&row, "language"), "zh");
+        assert_eq!(s(&row, "policy_json"), "{\"mode\":\"locked\"}");
+        // No identity claimed: the core stamps a fresh
+        // entry_id into the empty payload at commit.
+        assert_eq!(canonical_entry_id(&row), "");
+    }
+
+    #[test]
+    fn entry_slots_follow_the_version_slot_ruling() {
+        // Rulings 2026-12-06 02:15/02:19: the slot is keyed
+        // by strategy — one latest slot per module, one fixed
+        // slot per pinned version ID. A latest entry never
+        // shares a slot with a fixed entry, not even one
+        // pinning the version the latest entry resolves to.
+        let fixed_v1 = entry("e1", "v1", "{\"mode\":\"locked\"}");
+        let fixed_v2 = entry("e2", "v2", "{\"mode\":\"locked\"}");
+        let latest = entry("e3", "v1", "{\"mode\":\"latest\"}");
+        assert_eq!(
+            canonical_stored_entry_slot(&fixed_v1),
+            ("m1".to_string(), "fixed:v1".to_string())
+        );
+        assert_eq!(
+            canonical_stored_entry_slot(&latest),
+            ("m1".to_string(), "latest".to_string())
+        );
+        assert_ne!(
+            canonical_stored_entry_slot(&fixed_v1),
+            canonical_stored_entry_slot(&latest),
+            "latest and fixed:v1 are different slots even when both name v1"
+        );
+        assert_ne!(
+            canonical_stored_entry_slot(&fixed_v1),
+            canonical_stored_entry_slot(&fixed_v2),
+            "different pinned versions are different slots"
+        );
+    }
+
+    #[test]
+    fn slot_collision_blocks_only_the_same_slot() {
+        // The paste-layer duplicate check (acceptance 4/6 at
+        // this layer): a candidate fails only when its exact
+        // slot is taken — by a stored entry or by an earlier
+        // candidate of the same payload.
+        let fixed = |v: &str| ("m1".to_string(), format!("fixed:{v}"));
+        let latest = ("m1".to_string(), "latest".to_string());
+        // Stored fixed:v1 blocks fixed:v1 only.
+        let taken = vec![fixed("v1")];
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[fixed("v1")]),
+            Some(fixed("v1"))
+        );
+        assert_eq!(canonical_first_slot_collision(&taken, &[fixed("v2")]), None);
+        assert_eq!(canonical_first_slot_collision(&taken, &[latest.clone()]), None);
+        // Stored latest blocks a second latest only.
+        let taken = vec![latest.clone()];
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[latest]),
+            Some(("m1".to_string(), "latest".to_string()))
+        );
+        assert_eq!(canonical_first_slot_collision(&taken, &[fixed("v1")]), None);
+        // Multi-version paste (acceptance 6): one of three
+        // pasted versions already occupies its slot — the
+        // collision is found, and the caller fails the whole
+        // paste before committing anything.
+        let taken = vec![fixed("v2")];
+        assert_eq!(
+            canonical_first_slot_collision(&taken, &[fixed("v1"), fixed("v2"), fixed("v3")]),
+            Some(fixed("v2"))
+        );
+        // A payload colliding with itself is also caught.
+        assert_eq!(
+            canonical_first_slot_collision(&[], &[fixed("v1"), fixed("v1")]),
+            Some(fixed("v1"))
+        );
+    }
+
+    #[test]
+    fn version_paste_rows_keep_each_versions_identity() {
+        // Acceptance 7 at the row level: a multi-version
+        // paste builds one row per version, in selection
+        // order, each pinning its own version.
+        let stored = vec![entry("e0", "v9", "{\"mode\":\"locked\"}")];
+        let rows: Vec<Value> = stored.iter().map(canonical_commit_row).collect();
+        let new_rows = vec![
+            canonical_version_paste_row("v1", "zh"),
+            canonical_version_paste_row("v2", "zh"),
+        ];
+        let rows = canonical_spliced_rows(&rows, 1, &new_rows);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(s(&rows[1], "version_id"), "v1");
+        assert_eq!(s(&rows[1], "policy_json"), "{\"mode\":\"locked\"}");
+        assert_eq!(s(&rows[2], "version_id"), "v2");
+        assert_eq!(s(&rows[2], "policy_json"), "{\"mode\":\"locked\"}");
+    }
+
+    #[test]
+    fn pick_entry_follows_the_explicit_strategy() {
+        // Ruling 2026-12-06 03:26: the panel's second stage
+        // names the strategy and the built row obeys it
+        // exactly — above all, a fixed pick naming the
+        // module's current latest formal (v2 here) stays a
+        // pin. The landing rule would have made it
+        // follow-latest; the pick flow must not, because the
+        // latest slot and the fixed:v2 slot are different
+        // slots that coexist.
+        let versions = versions_fixture();
+        let latest = canonical_pick_entry(&versions, None, "zh").unwrap();
+        assert_eq!(s(&latest, "version_id"), "v2");
+        assert_eq!(s(&latest, "policy_json"), "{\"mode\":\"latest\"}");
+        let fixed_newest = canonical_pick_entry(&versions, Some("v2"), "zh").unwrap();
+        assert_eq!(s(&fixed_newest, "version_id"), "v2");
+        assert_eq!(s(&fixed_newest, "policy_json"), "{\"mode\":\"locked\"}");
+        let fixed_older = canonical_pick_entry(&versions, Some("v1"), "zh").unwrap();
+        assert_eq!(s(&fixed_older, "version_id"), "v1");
+        assert_eq!(s(&fixed_older, "policy_json"), "{\"mode\":\"locked\"}");
+        // Drafts are never a fixed option (fixed-purity), and
+        // an unknown version builds nothing.
+        assert!(canonical_pick_entry(&versions, Some("v3"), "zh").is_none());
+        assert!(canonical_pick_entry(&versions, Some("gone"), "zh").is_none());
+    }
+
+    #[test]
+    fn pick_block_reason_greys_only_the_held_slot() {
+        // Ruling 2026-12-06 03:26 acceptance: an occupied
+        // slot greys out with its reason while the module's
+        // other slots stay offerable. In particular a held
+        // latest slot does NOT grey the fixed option naming
+        // the very version the latest entry resolves to.
+        let slot = |kind: &str| ("m1".to_string(), kind.to_string());
+        let taken = vec![slot("latest")];
+        assert_eq!(
+            canonical_pick_block_reason(&taken, "m1", None),
+            Some("该模块已有一条保持最新条目")
+        );
+        assert_eq!(canonical_pick_block_reason(&taken, "m1", Some("v1")), None);
+        let taken = vec![slot("fixed:v1")];
+        assert_eq!(
+            canonical_pick_block_reason(&taken, "m1", Some("v1")),
+            Some("该版本已在本索引中")
+        );
+        assert_eq!(canonical_pick_block_reason(&taken, "m1", None), None);
+        assert_eq!(canonical_pick_block_reason(&taken, "m1", Some("v2")), None);
+        // Another module's held slots never grey this module.
+        assert_eq!(canonical_pick_block_reason(&taken, "m2", Some("v1")), None);
+        // A full house — the state after inserting latest +
+        // fixed:v1 + fixed:v2 of one module — greys every
+        // option of that module: a second identical round has
+        // nothing left to offer, before the core ever has to
+        // refuse it (its own refusal is covered in core).
+        let taken = vec![slot("latest"), slot("fixed:v1"), slot("fixed:v2")];
+        assert!(canonical_pick_block_reason(&taken, "m1", None).is_some());
+        assert!(canonical_pick_block_reason(&taken, "m1", Some("v1")).is_some());
+        assert!(canonical_pick_block_reason(&taken, "m1", Some("v2")).is_some());
+    }
+
+    #[test]
+    fn pick_default_is_latest_then_the_newest_free_fixed() {
+        // Ruling 2026-12-06 03:26: picking a module starts
+        // it at follow-latest by default; only when that slot
+        // is taken does the default fall to the newest formal
+        // whose fixed slot is still free. Drafts never start
+        // a module.
+        let versions = versions_fixture();
+        assert_eq!(canonical_pick_default(&[], "m1", &versions), Some(None));
+        let taken = vec![("m1".to_string(), "latest".to_string())];
+        assert_eq!(
+            canonical_pick_default(&taken, "m1", &versions),
+            Some(Some("v2".to_string())),
+            "v2 (1.1.0) is the newest formal and its fixed slot is free"
+        );
+        let taken = vec![
+            ("m1".to_string(), "latest".to_string()),
+            ("m1".to_string(), "fixed:v2".to_string()),
+        ];
+        assert_eq!(
+            canonical_pick_default(&taken, "m1", &versions),
+            Some(Some("v1".to_string()))
+        );
+        let taken = vec![
+            ("m1".to_string(), "latest".to_string()),
+            ("m1".to_string(), "fixed:v2".to_string()),
+            ("m1".to_string(), "fixed:v1".to_string()),
+        ];
+        assert_eq!(canonical_pick_default(&taken, "m1", &versions), None);
+        let drafts = vec![json!({ "id": "v3", "kind": "draft", "number": null })];
+        assert_eq!(canonical_pick_default(&[], "m1", &drafts), None);
+    }
+
+    #[test]
+    fn pick_slots_are_the_commit_slots() {
+        // The panel's greying and the core's authoritative
+        // check share one slot space: the slot of the row a
+        // pick builds is exactly the slot the panel tested,
+        // so an offered pick can only be refused by the core
+        // when the index changed underneath the panel.
+        let versions = versions_fixture();
+        for version_id in [None, Some("v1"), Some("v2")] {
+            let row = canonical_pick_entry(&versions, version_id, "zh").unwrap();
+            assert_eq!(
+                canonical_entry_slot("m1", &s(&row, "version_id"), &s(&row, "policy_json")),
+                canonical_pick_slot("m1", version_id),
+            );
+        }
+    }
+
+    #[test]
+    fn copied_entry_row_drops_the_entry_id_but_keeps_the_rest() {
+        // Line L4 + line O: a copy must be born with a fresh
+        // ID, so the payload's entry_id is stripped — by
+        // parse-and-patch, so every other payload field
+        // survives verbatim.
+        let stored = entry("e-stable", "v1", "{\"mode\":\"locked\"}");
+        let clip = canonical_clip_entry(&stored);
+        assert_eq!(clip.entry_id, "e-stable");
+        let row = canonical_copied_entry_row(&clip);
+        assert_eq!(canonical_entry_id(&row), "", "the copy claims no ID");
+        let payload = canonical_entry_payload(&row);
+        assert_eq!(
+            payload.get("module_id").and_then(Value::as_str),
+            Some("m1"),
+            "the patch keeps the payload's other fields"
+        );
+        assert_eq!(
+            payload.get("version_id").and_then(Value::as_str),
+            Some("v1")
+        );
+        assert_eq!(s(&row, "policy_json"), s(&stored, "policy_json"));
+    }
+
+    #[test]
+    fn moved_entry_row_keeps_the_payload_verbatim() {
+        // A move carries the stored row untouched: same-index
+        // moves keep the entry_id by the core's parent-head
+        // rule, and the patch discipline (line O) is what
+        // makes that possible — the payload is never rebuilt.
+        let stored = entry("e-stable", "v1", "{\"mode\":\"latest\"}");
+        let clip = canonical_clip_entry(&stored);
+        let row = canonical_moved_entry_row(&clip);
+        assert_eq!(s(&row, "entry_json"), s(&stored, "entry_json"));
+        assert_eq!(canonical_entry_id(&row), "e-stable");
+    }
+
+    #[test]
+    fn spliced_rows_insert_in_order_at_the_position() {
+        // SS5.1/SS7.1: multi-row pastes land contiguously, in
+        // the incoming (selection) order, at the resolved
+        // position — never re-sorted, never appended by
+        // default.
+        let rows = vec![entry("a", "v1", "{}"), entry("b", "v1", "{}")];
+        let new = vec![entry("x", "v2", "{}"), entry("y", "v2", "{}")];
+        let out = canonical_spliced_rows(&rows, 1, &new);
+        let ids: Vec<String> = out.iter().map(canonical_entry_id).collect();
+        assert_eq!(ids, ["a", "x", "y", "b"]);
+        let out = canonical_spliced_rows(&rows, 99, &new);
+        let ids: Vec<String> = out.iter().map(canonical_entry_id).collect();
+        assert_eq!(ids, ["a", "b", "x", "y"], "the position clamps to the tail");
+    }
+
+    #[test]
+    fn pairing_follows_entry_id_not_position() {
+        let stored = vec![entry("a", "v1", "{}"), entry("b", "v2", "{}")];
+        let resolved = vec![entry("b", "v2", "{}"), entry("a", "v1", "{}")];
+        let pairs = canonical_pair_entries(&stored, &resolved);
+        assert_eq!(canonical_entry_id(&pairs[0].1), "a");
+        assert_eq!(canonical_entry_id(&pairs[1].1), "b");
+    }
+
+    // ------------------------------------------------------------------
+    // Folder sections of the index list (line DF3, gap G1/G8)
+    // ------------------------------------------------------------------
+
+    fn section_folders() -> Vec<Value> {
+        vec![
+            json!({ "id": "fa", "scope": "index", "parent_id": "", "name": "甲", "note": "甲备注", "sort": 2 }),
+            json!({ "id": "fb", "scope": "index", "parent_id": "fa", "name": "乙", "note": "", "sort": 1 }),
+            json!({ "id": "fc", "scope": "index", "parent_id": "", "name": "丙", "note": "", "sort": 1 }),
+            json!({ "id": "fz", "scope": "content", "parent_id": "", "name": "他域", "note": "", "sort": 0 }),
+        ]
+    }
+
+    fn section_indexes() -> Vec<Value> {
+        vec![
+            json!({ "id": "i-b", "name": "乙夹索引", "folder_id": "fb" }),
+            json!({ "id": "i-root", "name": "无夹索引", "folder_id": "" }),
+            json!({ "id": "i-a", "name": "甲夹索引", "folder_id": "fa" }),
+            json!({ "id": "i-gone", "name": "悬空索引", "folder_id": "f-gone" }),
+        ]
+    }
+
+    fn section_keys(sections: &[CanonicalIndexSection]) -> Vec<String> {
+        sections.iter().map(|sec| sec.key.clone()).collect()
+    }
+
+    #[test]
+    fn sections_group_by_folder_with_chain_labels_notes_and_tree_order() {
+        // Field caliber of the shared group header (user
+        // ruling 2026-12-05): the label is the ancestor
+        // chain joined with "/", the note rides beside it
+        // (a real folder's empty note still opens the
+        // slot), the pseudo sections carry no note slot,
+        // and the sections follow the folder tree — 丙
+        // (sort 1) before 甲 (sort 2), 甲's child directly
+        // after it — with the dangling bucket after every
+        // known folder and the folder-less bucket last.
+        let sections = canonical_index_sections(
+            &section_indexes(),
+            &section_folders(),
+            &[],
+            None,
+        );
+        assert_eq!(
+            section_keys(&sections),
+            ["fc", "fa", "fb", "f-gone", "__root__"]
+        );
+        let by_key = |key: &str| sections.iter().find(|sec| sec.key == key).unwrap();
+        assert_eq!(by_key("fa").label, "甲");
+        assert_eq!(by_key("fa").note.as_deref(), Some("甲备注"));
+        assert_eq!(by_key("fa").depth, 0);
+        assert_eq!(by_key("fb").label, "甲/乙");
+        assert_eq!(by_key("fb").note.as_deref(), Some(""));
+        assert_eq!(by_key("fb").depth, 1);
+        assert_eq!(by_key("f-gone").label, "未分类");
+        assert_eq!(by_key("f-gone").note, None);
+        assert_eq!(by_key("__root__").label, "根目录");
+        assert_eq!(by_key("__root__").note, None);
+        // 丙 holds no index: it still heads a header-only
+        // section (empty folders show their group header).
+        assert!(by_key("fc").rows.is_empty());
+        assert_eq!(by_key("fc").note.as_deref(), Some(""));
+        // The other scope's folder never sections here.
+        assert!(!section_keys(&sections).contains(&"fz".to_string()));
+        // Rows land in their folders' sections.
+        assert_eq!(s(&by_key("fb").rows[0], "id"), "i-b");
+        assert_eq!(s(&by_key("fa").rows[0], "id"), "i-a");
+        assert_eq!(s(&by_key("__root__").rows[0], "id"), "i-root");
+        assert_eq!(s(&by_key("f-gone").rows[0], "id"), "i-gone");
+    }
+
+    #[test]
+    fn sections_main_index_first_then_list_order_within_a_folder() {
+        // The legacy partition's within-section key carried
+        // over: the folder's main index first, the rest in
+        // list order (canonical rows carry no seat).
+        let mut folders = section_folders();
+        folders[0]["main_index_id"] = json!("i-a2");
+        let indexes = vec![
+            json!({ "id": "i-a1", "name": "一", "folder_id": "fa" }),
+            json!({ "id": "i-a2", "name": "二", "folder_id": "fa" }),
+            json!({ "id": "i-a3", "name": "三", "folder_id": "fa" }),
+        ];
+        let sections = canonical_index_sections(&indexes, &folders, &[], None);
+        let fa = sections.iter().find(|sec| sec.key == "fa").unwrap();
+        let ids: Vec<String> = fa.rows.iter().map(|row| s(row, "id")).collect();
+        assert_eq!(ids, ["i-a2", "i-a1", "i-a3"]);
+    }
+
+    #[test]
+    fn subtree_set_covers_descendants_the_sentinel_and_a_missing_anchor() {
+        let folders = section_folders();
+        let set = canonical_folder_subtree(&folders, "fa");
+        assert!(set.contains("fa") && set.contains("fb"));
+        assert!(!set.contains("fc"), "a sibling subtree stays out");
+        assert!(!set.contains(""), "the root bucket is not a descendant");
+        // The 未分类 sentinel names the folder-less bucket
+        // only — top-level folders are not its children.
+        let set = canonical_folder_subtree(&folders, "");
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(""));
+        // An anchor whose folder left the table degrades to
+        // the singleton set (its own strict behavior).
+        let set = canonical_folder_subtree(&folders, "f-gone");
+        assert_eq!(set.len(), 1);
+        assert!(set.contains("f-gone"));
+    }
+
+    #[test]
+    fn sections_under_a_filter_show_only_the_anchors_subtree() {
+        // The double-click filter state on this face: the
+        // anchor's subtree sections, each folder sectioned
+        // separately; folders outside the subtree — and
+        // their header-only sections — stay out entirely.
+        let folders = section_folders();
+        let set = canonical_folder_subtree(&folders, "fa");
+        let sections =
+            canonical_index_sections(&section_indexes(), &folders, &[], Some(&set));
+        assert_eq!(section_keys(&sections), ["fa", "fb"]);
+        // The sentinel filter passes folder-less indexes
+        // alone.
+        let set = canonical_folder_subtree(&folders, "");
+        let sections =
+            canonical_index_sections(&section_indexes(), &folders, &[], Some(&set));
+        assert_eq!(section_keys(&sections), ["__root__"]);
+        assert_eq!(sections[0].rows.len(), 1);
+    }
+
+    #[test]
+    fn create_index_body_carries_name_and_folder_only() {
+        // Line G3 (ruling 2026-12-06 11:00): the create
+        // body is name + the folder landing — never a group
+        // (the local library files its own creates) and
+        // never a scope (an index is born local; the scope
+        // is chosen when a showroom deck is published).
+        let filed = canonical_create_index_body("季度索引", "folder-1");
+        assert_eq!(filed["name"], "季度索引");
+        assert_eq!(filed["folder_id"], "folder-1");
+        assert!(filed.get("group_id").is_none());
+        assert!(filed.get("scope").is_none());
+        let root = canonical_create_index_body("季度索引", "");
+        assert_eq!(root["name"], "季度索引");
+        assert!(root.get("folder_id").is_none());
+        assert!(root.get("group_id").is_none());
+        assert!(root.get("scope").is_none());
+    }
+
+    #[test]
+    fn create_entries_latest_and_fixed_picks_coexist() {
+        // The version-slot ruling (2026-12-06 02:19) at the
+        // create door: one module may contribute its latest
+        // slot AND fixed slots to the same new index — even
+        // the fixed slot naming the very version the latest
+        // entry currently anchors on.
+        let versions = versions_fixture();
+        let prepared = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v2".to_string()) }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v1".to_string()) }, versions, "zh".to_string()),
+        ];
+        let rows = canonical_create_entries(&prepared).expect("the three slots are distinct");
+        assert_eq!(rows.len(), 3);
+        // The latest pick anchors on the newest formal with
+        // a follow-latest policy (canonical_pick_entry's
+        // explicit-strategy rule).
+        assert_eq!(s(&rows[0], "version_id"), "v2");
+        assert_eq!(s(&rows[0], "policy_json"), "{\"mode\":\"latest\"}");
+        // A fixed pick on that same version still pins it.
+        assert_eq!(s(&rows[1], "version_id"), "v2");
+        assert_eq!(s(&rows[1], "policy_json"), "{\"mode\":\"locked\"}");
+        assert_eq!(s(&rows[2], "version_id"), "v1");
+        assert_eq!(s(&rows[2], "policy_json"), "{\"mode\":\"locked\"}");
+    }
+
+    #[test]
+    fn create_entries_slot_collision_fails_the_whole_order() {
+        // Line G3's whole-order rule (rulings 2026-12-06
+        // 02:15/02:19): a duplicate slot inside the
+        // selection fails the creation outright — no
+        // partial row set is ever produced.
+        let versions = versions_fixture();
+        let dup_latest = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+        ];
+        assert!(canonical_create_entries(&dup_latest).is_err());
+        let dup_fixed = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v1".to_string()) }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v1".to_string()) }, versions, "zh".to_string()),
+        ];
+        assert!(canonical_create_entries(&dup_fixed).is_err());
+    }
+
+    #[test]
+    fn create_entries_unbuildable_pick_fails_the_whole_order() {
+        // A fixed pick naming a draft (fixed-purity, ruling
+        // 2026-12-06 00:12), or a pick whose anchor resolved
+        // to no language at all, fails the whole creation —
+        // the index is not created half-filled.
+        let versions = versions_fixture();
+        let draft_pin = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions.clone(), "zh".to_string()),
+            (CanonicalPick { module_id: "m1".to_string(), version_id: Some("v3".to_string()) }, versions.clone(), "zh".to_string()),
+        ];
+        assert!(canonical_create_entries(&draft_pin).is_err());
+        let no_language = vec![
+            (CanonicalPick { module_id: "m1".to_string(), version_id: None }, versions, "".to_string()),
+        ];
+        assert!(canonical_create_entries(&no_language).is_err());
+        // And the empty selection is the name-only create:
+        // it builds no rows and is not an error.
+        assert_eq!(canonical_create_entries(&[]).map(|r| r.len()), Ok(0));
+    }
+
+    #[test]
+    fn canonical_folder_seats_start_unset() {
+        // Line DF3 state: the face's folder seat, filter
+        // anchor and scroll intent all start unset, and no
+        // index folder is known before the first list read.
+        let st = IndexState::default();
+        assert!(st.canonical_folder.is_none());
+        assert!(st.canonical_filter.is_none());
+        assert!(st.canonical_scroll.is_none());
+        assert!(st.canonical_index_folders.is_empty());
+        assert!(!st.canonical_name_focus);
+    }
+}

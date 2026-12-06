@@ -154,41 +154,6 @@ fn same_unit_counterpart_binds_and_lands_home() {
 }
 
 #[test]
-fn follow_latest_resolves_the_target_language_across_rendition_forms() {
-    let root = temp_root("follow-cross-form");
-    seed(
-        &root,
-        &format!(
-            "INSERT INTO units(id, name, group_id, maintainer, created_ms) VALUES('u1', 'U1', 'g1', 'tester', 1);
-             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-zh', 'u1', 'std', 'zh');
-             INSERT INTO renditions(id, unit_id, form, lang) VALUES('r-en', 'u1', 'alt', 'en');
-             {}
-             {}",
-            version_sql("v-zh", "r-zh", "1.0.0", 1, &["pg_zh"], "zh"),
-            version_sql("v-en", "r-en", "1.1.0", 2, &["pg_en"], "en"),
-        ),
-    );
-    let store = Store::open(&root).unwrap();
-    let mut follow = item("v-zh");
-    follow.follow_latest = true;
-
-    let out = store.lang_switch_resolve(&[follow], "en");
-    assert_eq!(out.available_langs, vec!["zh".to_string(), "en".to_string()]);
-    let result = &out.entries[0];
-    assert_eq!(result.state, "bound");
-    assert_eq!(result.home.as_ref().unwrap().version_id, "v-en");
-    let entry = result.entry.as_ref().unwrap();
-    assert_eq!(entry.rendition_id.0, "r-en");
-    assert!(matches!(
-        &entry.policy,
-        EntryPolicy::Locked { version_id } if version_id.0 == "v-en"
-    ));
-
-    drop(store);
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
 fn cross_unit_counterpart_never_joins_a_set() {
     let root = temp_root("cross");
     seed(
@@ -296,14 +261,6 @@ fn cross_unit_home_resolves_but_never_switches() {
     store
         .add_cross_page_binding("u1", "v-zh4", 0, "v-e-old", 0, "pg_f_en", "tester")
         .unwrap();
-
-    // The generalized public resolver itself is
-    // unchanged by the set model: pg_f_en lives only in
-    // the historical 1.0.0 of ITS module — that version
-    // is its home, never the block's latest.
-    let home = store.resolve_page_home("pg_f_en", &[]).unwrap();
-    assert_eq!(home.version_id, "v-e-old");
-    assert_eq!(home.unit_id, "u3");
 
     // But a switch never crosses modules: the English
     // versions belong to u3, not to this entry's module,

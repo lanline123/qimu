@@ -316,7 +316,6 @@ impl App {
                 if let ContentFrame::Wall(w) = self.content.stack.root_mut() {
                     w.selected = Some(unit_id.clone());
                     w.multi.clear();
-                    w.empty_selected = None;
                     w.scroll_to_unit = Some(unit_id);
                 }
             }
@@ -325,7 +324,7 @@ impl App {
             // block's #31 and activate that version card, the
             // pick_version_dive write-back shape (the working
             // form mirrors the working card's own click:
-            // content_history.rs writes all three fields).
+            // unit_version_history.rs writes all three fields).
             Some(local_store::PageHome::UnitVersion {
                 unit_id,
                 rendition_id,

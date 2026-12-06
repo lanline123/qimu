@@ -82,7 +82,7 @@ pub(super) enum ProduceJob {
     /// itself is the fill-in's, before it reads the upload
     /// verdict — the link fields settle there).
     ShareAcquire {
-        subject: crate::prototype_dialogs::ShareSubject,
+        subject: crate::share_dialogs::ShareSubject,
         upload: bool,
         named: bool,
         title: String,
@@ -118,10 +118,10 @@ pub(super) enum ProduceCtx {
         dest: std::path::PathBuf,
     },
     ShareLink {
-        state: Box<crate::prototype_dialogs::ShareDialogState>,
+        state: Box<crate::share_dialogs::ShareDialogState>,
     },
     LinkClaim {
-        state: Box<crate::prototype_dialogs::ShareCodeState>,
+        state: Box<crate::share_dialogs::ShareCodeState>,
         /// true = the 打开分享链接 branch, false = 保存分享链接
         /// (their success lines differ; everything else is
         /// shared).
@@ -312,7 +312,6 @@ impl App {
                     ),
                     Err(e) => format!("导出失败：{e}"),
                 };
-                self.load_index_detail();
             }
             ProduceCtx::IndexBarPptx { path } => {
                 self.msg = match (err, bytes) {
@@ -800,11 +799,14 @@ pub(super) async fn exec_produce(
                     });
                     if upload && named {
                         let kind = match &subject {
-                            crate::prototype_dialogs::ShareSubject::Item(_) => "deck",
-                            crate::prototype_dialogs::ShareSubject::Pages { .. } => "pages",
-                            crate::prototype_dialogs::ShareSubject::Index { .. } => "index",
-                            crate::prototype_dialogs::ShareSubject::Version { .. } => "version",
-                            crate::prototype_dialogs::ShareSubject::Product { .. } => "product",
+                            crate::share_dialogs::ShareSubject::Item(_) => "deck",
+                            crate::share_dialogs::ShareSubject::Pages { .. } => "pages",
+                            crate::share_dialogs::ShareSubject::Index { .. } => "index",
+                            crate::share_dialogs::ShareSubject::ModuleIndex { .. } => {
+                                "index"
+                            }
+                            crate::share_dialogs::ShareSubject::Version { .. } => "version",
+                            crate::share_dialogs::ShareSubject::Product { .. } => "product",
                         };
                         let file_name =
                             format!("{}.pptx", sanitize_file_stem(&title));
@@ -1228,12 +1230,94 @@ async fn share_index_bytes_w(
     }
 }
 
+/// A canonical product material's deck bytes (line
+/// SR2-b): the LocalStore assembly from core's canonical
+/// export snapshot when this library holds the target,
+/// else the server's material export of the same
+/// snapshot — one byte source (canon_export_material)
+/// whichever seat assembles it. The twin seat
+/// (share_dialogs.rs) carries the same leg.
+async fn share_canonical_material_bytes(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    product_id: &str,
+    material_id: &str,
+    ref_kind: &str,
+    ref_id: &str,
+    knocked: &mut bool,
+) -> Result<Vec<u8>, String> {
+    if let Some(local) = &snap.local {
+        match local.assemble_product_material_deck(ref_kind, ref_id) {
+            Some(Ok((bytes, _))) => return Ok(bytes),
+            Some(Err(e)) => {
+                eprintln!("[qimu] 本地组装 canonical 材料失败，回退服务端导出：{e}");
+            }
+            None => {}
+        }
+    }
+    let v = client
+        .call(
+            &snap.server,
+            snap.token.as_deref(),
+            "POST",
+            &format!("/v1/products/{product_id}/materials/{material_id}/export"),
+            Some(json!({})),
+        )
+        .await
+        .map_err(|f| f.into_string())?;
+    *knocked = true;
+    let data = v
+        .get("data_base64")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
+    b64d(data)
+}
+
+/// A canonical index's deck bytes (line SR3-d): the
+/// LocalStore assembly from core's canonical export
+/// snapshot when this library holds the index, else the
+/// server's index export of the same snapshot — one byte
+/// source whichever seat assembles it. The twin seat
+/// (share_dialogs.rs) carries the same leg.
+async fn share_module_index_bytes_w(
+    client: &RemoteClient,
+    snap: &RouteSnap,
+    index_id: &str,
+    knocked: &mut bool,
+) -> Result<Vec<u8>, String> {
+    if let Some(local) = &snap.local {
+        match local.assemble_product_material_deck("module_index", index_id) {
+            Some(Ok((bytes, _))) => return Ok(bytes),
+            Some(Err(e)) => {
+                eprintln!("[qimu] 本地组装 canonical 索引失败，回退服务端导出：{e}");
+            }
+            None => {}
+        }
+    }
+    let v = client
+        .call(
+            &snap.server,
+            snap.token.as_deref(),
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/export"),
+            Some(json!({})),
+        )
+        .await
+        .map_err(|f| f.into_string())?;
+    *knocked = true;
+    let data = v
+        .get("data_base64")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| "服务端导出未返回文件内容".to_string())?;
+    b64d(data)
+}
+
 /// The share family's acquisition, ported subject by
 /// subject (the sync acquirers' bodies, leg for leg).
 /// Returns the bytes and the subject's display title (the
 /// external-open doors' return).
 ///
-/// P4 twin note: the sync seat (prototype_dialogs.rs's
+/// P4 twin note: the sync seat (share_dialogs.rs's
 /// share_*_bytes family over present/hosted.rs's
 /// load_unit_version_deck) is still live for the inline
 /// consumers; the two seats were audited leg-for-leg
@@ -1244,7 +1328,7 @@ async fn share_index_bytes_w(
 async fn acquire_subject(
     client: &RemoteClient,
     snap: &RouteSnap,
-    subject: &crate::prototype_dialogs::ShareSubject,
+    subject: &crate::share_dialogs::ShareSubject,
     knocked: &mut bool,
 ) -> Result<(Vec<u8>, String), String> {
     let (bytes, title) = acquire_subject_unchecked(client, snap, subject, knocked).await?;
@@ -1264,10 +1348,10 @@ async fn acquire_subject(
 async fn acquire_subject_unchecked(
     client: &RemoteClient,
     snap: &RouteSnap,
-    subject: &crate::prototype_dialogs::ShareSubject,
+    subject: &crate::share_dialogs::ShareSubject,
     knocked: &mut bool,
 ) -> Result<(Vec<u8>, String), String> {
-    use crate::prototype_dialogs::ShareSubject;
+    use crate::share_dialogs::ShareSubject;
     match subject {
         ShareSubject::Item(item) => {
             let bytes = share_item_bytes(client, snap, &s(item, "id"), knocked).await?;
@@ -1320,6 +1404,13 @@ async fn acquire_subject_unchecked(
                 share_index_bytes_w(client, snap, index_id, branch, knocked).await?;
             Ok((bytes, title.clone()))
         }
+        ShareSubject::ModuleIndex {
+            title, index_id, ..
+        } => {
+            let bytes =
+                share_module_index_bytes_w(client, snap, index_id, knocked).await?;
+            Ok((bytes, title.clone()))
+        }
         ShareSubject::Version {
             title,
             version,
@@ -1354,16 +1445,19 @@ async fn acquire_subject_unchecked(
                     continue;
                 }
                 let bytes = match s(m, "ref_kind").as_str() {
-                    "deck" => {
-                        share_item_bytes(client, snap, &s(m, "ref_id"), knocked)
-                            .await?
-                    }
-                    "index" => {
-                        share_index_bytes_w(
+                    // Canonical materials (line SR2-b):
+                    // their pages enter the product deck
+                    // from the canonical export snapshot —
+                    // before this leg they were silently
+                    // skipped and the product shared short.
+                    "module_index" | "module_version" => {
+                        share_canonical_material_bytes(
                             client,
                             snap,
+                            product_id,
+                            &s(m, "id"),
+                            &s(m, "ref_kind"),
                             &s(m, "ref_id"),
-                            "main",
                             knocked,
                         )
                         .await?

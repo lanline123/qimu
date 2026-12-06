@@ -337,6 +337,15 @@ impl Store {
                 Err(_) => false,
             },
             None => false,
+        } || match &item.canon_index_id {
+            // Canonical anchor (line SR1-a): the canonical
+            // index's group is the item's source for visibility,
+            // exactly as the legacy source index's group is.
+            Some(id) => match self.get_module_index(id) {
+                Ok(Some(index)) => self.can_see_group(user, &index.group_id)?,
+                _ => false,
+            },
+            None => false,
         };
         if item.submitted_by == user.id {
             return Ok(item.source_index_id.is_none() || source_visible);
@@ -518,6 +527,22 @@ impl Store {
             || self.share_reaches_user(user, "index", &index.id)?)
     }
 
+    /// The canonical-index twin of `index_access` (line
+    /// SR3-d): a module index is reachable when its group is
+    /// visible to the user, or when a live share of the index
+    /// itself reaches them — the share is the access grant,
+    /// the same caliber the legacy funnels apply. This is
+    /// the access funnel of the share value domain's
+    /// `module_index` kind (creation, revalidation, export).
+    pub fn module_index_access(
+        &self,
+        user: &UserRec,
+        index: &crate::module_model::ModuleIndex,
+    ) -> SResult<bool> {
+        Ok(self.can_see_group(user, &index.group_id)?
+            || self.share_reaches_user(user, "module_index", &index.id)?)
+    }
+
     /// Guest (anonymous) visibility of a showroom item (org-model
     /// G2/G3): live, and carrying the org_public scope. That is the
     /// whole of the anonymous visible set this phase (DESIGN §2.3).
@@ -563,24 +588,13 @@ impl Store {
             let Some(commit) = self.guest_item_commit(&item)? else {
                 continue;
             };
-            // The published version set of an item is its pinned
-            // resolution: a newer block version the item does not
-            // publish is not guest-reachable through it.
-            let pin_rows = self.showroom_pin_rows(&item.id)?;
-            // Pins bound to a different commit than the item's
-            // current one are a write-side desync: the item
-            // publishes nothing through them — never guess a
-            // version set at the guest boundary.
-            if pin_rows
-                .iter()
-                .any(|(_, c)| !c.is_empty() && c != &commit.id)
-            {
-                continue;
-            }
-            let pins: Vec<String> = pin_rows.into_iter().map(|(vid, _)| vid).collect();
-            for (pos, e) in commit.entries.iter().enumerate() {
-                let pin = pins.get(pos).map(|s| s.as_str());
-                if let Some(v) = self.resolve_showroom_entry(e, pin)? {
+            // The published version set of an item is its
+            // entries' own resolution (the publish-pin layer
+            // was retired with the legacy showroom anchor,
+            // line R6): a version the item's entries do not
+            // resolve to is not guest-reachable through it.
+            for e in commit.entries.iter() {
+                if let Some(v) = self.resolve_entry_version(e)? {
                     // Published means formally published: a
                     // resolution landing on a draft (a legacy
                     // unpinned entry following latest onto an

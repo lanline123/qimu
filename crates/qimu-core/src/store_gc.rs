@@ -15,9 +15,22 @@
 //!   that registers a standalone file at birth:
 //!   `pages.hash`, `page_variants.hash`,
 //!   `versions.fragment_hash`, `exports.deck_hash`,
-//!   `pending_imports.deck_hash`, `attachments.hash`,
-//!   `link_shares.file_hash` and
-//!   `media_derivatives.derived_hash`. Because trash is
+//!   `attachments.hash`,
+//!   `link_shares.file_hash`,
+//!   `media_derivatives.derived_hash` and the canonical
+//!   model's `module_pages.content_hash` and
+//!   `module_page_contents.content_hash`. The canonical
+//!   pair is load-bearing, not decorative: since the
+//!   page-content ownership move (line C), a canonical
+//!   page's content package is registered ONLY in those
+//!   two columns — a mark set without them reads every
+//!   canonical page blob as an orphan and deletes it
+//!   once the grace window lapses (hazard line GC1,
+//!   2026-12-06). `module_page_contents.fingerprint` is
+//!   deliberately NOT a source, for the same reason as
+//!   `fragment_media` below: it is a computed identity
+//!   over slide contents, never a `file_put` key, so no
+//!   standalone file is registered under it. Because trash is
 //!   a marker (rows stay), historical/withdrawn version
 //!   rows stay, and pins/entries resolve through version
 //!   rows, every still-reachable reference is in one of
@@ -124,18 +137,26 @@ fn is_file_hash(s: &str) -> bool {
 impl Store {
     /// The mark set: every hash any live row points at a
     /// standalone file with. See the module docs for the
-    /// table list and the two judgment calls (media-hash
-    /// columns counted in, `fragment_media` left out).
+    /// table list and the judgment calls (media-hash
+    /// columns counted in, `fragment_media` and the
+    /// canonical fingerprint left out).
     pub fn referenced_file_hashes(&self) -> SResult<HashSet<String>> {
         const SOURCES: &[(&str, &str)] = &[
             ("pages", "hash"),
             ("page_variants", "hash"),
             ("versions", "fragment_hash"),
             ("exports", "deck_hash"),
-            ("pending_imports", "deck_hash"),
             ("attachments", "hash"),
             ("link_shares", "file_hash"),
             ("media_derivatives", "derived_hash"),
+            // Canonical page content (module docs): a
+            // canonical page entity's content package is
+            // registered only in these two columns —
+            // `module_pages` carries it for every entity,
+            // `module_page_contents` for entities whose
+            // content the canonical model itself owns.
+            ("module_pages", "content_hash"),
+            ("module_page_contents", "content_hash"),
             // Conservative (module docs): media originals
             // are not standalone files today, but a hash in
             // this domain is treated as in use on doubt.

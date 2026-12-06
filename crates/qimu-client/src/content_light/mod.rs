@@ -1,7 +1,7 @@
-//! #105 大图预览（Light）域：模块详情的大图预览与语言绑定面。
+//! #105 大图预览（Light）域：模块详情的大图预览与语言模块面。
 //!
 //! 子模块落点（新功能按域落位，不许把新域塞回任一文件尾部）：
-//! - `state`：LightState 家族类型、打开入口、绑定数据与语言模块派生；
+//! - `state`：LightState 家族类型、打开入口与语言模块派生；
 //! - `views`：整块 Deck 视图壳（缩略/备注分发）与开关生命周期；
 //! - `notes`：备注视图本体与讲稿保存/提交；
 //! - `stage`：大图舞台的全分辨率页渲染；
@@ -24,5 +24,5 @@ mod views;
 mod stage;
 mod light_ui;
 
-pub(super) use state::{LightPage, LightCtx, light_pages_of, LightState, LangModule, PlusPending, BindCut, BindCardHit};
+pub(super) use state::{LightPage, LightCtx, light_pages_of, LightState, LangModule};
 pub(crate) use state::obj_name_resolved;

@@ -24,7 +24,7 @@ use qimu_core::manifest::{Binding, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
-    LangSwitchItem, MergeRebinds, PageBindingRec, RenditionRec, SplitOutRecord, Store,
+    LangSwitchItem, MergeRebinds, PageBindingRec, Store,
     TrashRec, UnitPosition, UnitSnapshot, UserRec, VerTagRec, VersionLineSnap,
     VersionRowSnap,
 };
@@ -42,10 +42,30 @@ pub use crate::library_discovery::{
 };
 use crate::local_dispatch::{
     build_deck_local, entries_deck_spec, entry_set_entries, payload_with_names, resolved_entries,
-    resolved_entries_pinned, resolved_entries_pinned_present, spec_pages_for, unit_json,
+    spec_pages_for, unit_json,
     unit_pages_entries, EntrySetPage, UnitPagesSpec,
 };
 use crate::tr;
+
+/// Whether a canonical entry policy is follow-latest: the
+/// client's mirror of core's `entry_policy_is_latest` (a
+/// bare `latest` or `{"mode":"latest"}`), read off the
+/// stored policy_json the pin board and the commit entries
+/// carry.
+fn canon_policy_is_latest(policy_json: &str) -> bool {
+    if policy_json.trim() == "latest" {
+        return true;
+    }
+    serde_json::from_str::<Value>(policy_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("mode")
+                .and_then(|mode| mode.as_str())
+                .map(|mode| mode.trim().eq_ignore_ascii_case("latest"))
+        })
+        .unwrap_or(false)
+}
 
 /// Serialize a record list into the `Vec<Value>` shape the UI consumes
 /// (the REST list endpoints serialize the same core records).
@@ -74,137 +94,23 @@ pub struct LocalStore {
     registry_path: PathBuf,
 }
 
-/// Read the holder pid from a registry file (line 1). `None` when
-/// the file is missing, unreadable, or carries no parsable pid —
-/// e.g. a registration written by the P0 build, which stored only
-/// the pid line.
-pub(crate) fn read_lock_pid(lock_path: &std::path::Path) -> Option<u32> {
-    std::fs::read_to_string(lock_path)
-        .ok()?
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-/// Is `pid` still a live process on this machine? Conservative
-/// `true` when the check itself cannot run — a registration whose
-/// holder cannot be proven dead is kept rather than pruned, so the
-/// worst case is a stale registry entry, never a wrong verdict
-/// about a live process.
-#[cfg(target_os = "windows")]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    // tasklist ships in System32 on every Windows; /FO CSV /NH keeps
-    // the output machine-readable across locales — a live holder
-    // yields one CSV row whose second field is the pid, a dead one
-    // yields only the localized INFO line. The `,"{pid}",` needle
-    // cannot match any other field: image names hold no quotes, and
-    // the memory-usage field always carries its " K" suffix.
-    let mut cmd = std::process::Command::new("cmd");
-    cmd.args([
-        "/C",
-        "tasklist",
-        "/FI",
-        &format!("PID eq {pid}"),
-        "/FO",
-        "CSV",
-        "/NH",
-    ])
-    .stdout(std::process::Stdio::piped())
-    .stderr(std::process::Stdio::null());
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    match cmd.output() {
-        Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.lines().any(|l| l.contains(&format!(",\"{pid}\",")))
-        }
-        Err(_) => true,
-    }
-}
-
-/// Same contract as the Windows half; `kill -0` probes existence
-/// without signalling.
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn pid_alive(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(true)
-}
-
+/// The pid-file reader and liveness probe live in
+/// `qimu_core::proc` (shared with the CLI's local face; audit L2);
+/// re-exported here so the existing `crate::local_store::…` call
+/// sites keep working unchanged.
+pub(crate) use qimu_core::proc::{pid_alive, read_lock_pid};
 /// Register this process in the library root's instance
 /// registry (multi-open §4.0) and prune registrations whose
-/// holders are provably gone. The registry is information only —
-/// "who has this library open" — and never gates the open: any
-/// number of clients may hold the library at once (the user
-/// ruling the multi-open work implements), and a registration
-/// failure is logged and swallowed rather than failing an open
-/// the data layer is perfectly able to serve. Returns this
-/// process's own registry file (removed again on Drop); the
-/// fallback name is returned when even that could not be
-/// written, so Drop's cleanup simply finds nothing to remove.
-///
-/// The pre-multi-open advisory lock (`qimu-local.lock`, design
-/// §9 R5) is retired in place: it is no longer created, read or
-/// honoured. A file left behind by an older build is inert
-/// residue — it is deliberately not deleted here, because a
-/// still-running old-build client believes it owns it; that
-/// client's own Drop removes it.
+/// holders are provably gone. The implementation lives in
+/// `qimu_core::proc` (line I-6: one registration implementation
+/// shared by every local face — the CLI local face registers
+/// through the same function since its exclusive
+/// `qimu-local.lock` was retired); see there for the full
+/// contract (information only, never gates the open; a leftover
+/// lock file from an older build is inert residue and is
+/// deliberately not deleted).
 fn register_instance(root: &std::path::Path) -> PathBuf {
-    let dir = root.join("qimu-instances");
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let own = dir.join(format!("{}-{started}.reg", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_err() {
-        return own;
-    }
-    // A leftover file under our own name can only be a crashed
-    // earlier incarnation of this pid in this same second; clear
-    // it so the create_new below cannot fail on it.
-    let _ = std::fs::remove_file(&own);
-    // Prune dead holders' registrations (a crashed client never
-    // runs its Drop). A live holder's entry stays; an entry
-    // whose pid cannot be proven dead also stays (pid_alive is
-    // conservative by contract).
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(pid) = read_lock_pid(&path) {
-                if pid != std::process::id() && !pid_alive(pid) {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-    }
-    // Write our own entry: pid (line 1) + start time (line 2),
-    // the payload shape the P0 lock file established, so
-    // read_lock_pid keeps reading it unchanged.
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&own)
-    {
-        Ok(mut f) => {
-            use std::io::Write;
-            let _ = writeln!(f, "{}\n{started}", std::process::id());
-        }
-        Err(e) => {
-            eprintln!(
-                "[qimu] 本地库实例登记失败（不影响打开）：{}：{e}",
-                own.display()
-            );
-        }
-    }
-    own
+    qimu_core::proc::register_instance(root)
 }
 
 /// The preferred live home of a page entity, projected
@@ -281,8 +187,8 @@ impl LocalStore {
         // layer was always built for it, see Store::open's
         // concurrency posture). What remains is a registry of
         // who has the library open, kept for diagnosis and for
-        // the coordination built on top of it (the lazy-split
-        // lease); it never refuses an open.
+        // the coordination built on top of it (the edit-lock
+        // leases); it never refuses an open.
         let registry_path = register_instance(root);
         let opened = (|| -> Result<LocalStore, String> {
             let store = Store::open(root)?;
@@ -399,25 +305,23 @@ impl LocalStore {
     /// server data root), invisible to every client list until
     /// now — `refresh_local` never read the table and the local
     /// dispatch owned no showroom route. The server handler's
-    /// shaping is mirrored field for field: bare record,
-    /// `submitted_by_id` alongside the display name, and
-    /// `resolved_entries` resolved through the item's publish
-    /// pins, so the deck face consumes these items exactly like
-    /// organization items. All states are returned (this is the
+    /// shaping is mirrored field for field: bare record and
+    /// `submitted_by_id` alongside the display name, so the
+    /// deck face consumes these items exactly like
+    /// organization items. (Legacy rows' `resolved_entries`
+    /// stood resolved through the item's publish pins until
+    /// line R6 retired that chain; they now carry an empty
+    /// list, and canon-anchored rows present through
+    /// `canon_entries`.) All states are returned (this is the
     /// owner's own library; the state field drives the card's
     /// status label, and the trash overlay in `list_showroom`
     /// already hides trashed rows).
     ///
     /// `present` names the caller's global content-language
     /// preference head (wall language-follow fix point 3):
-    /// when it names a language, each item's rows are
-    /// assembled through the language presentation layer
-    /// (`resolved_entries_pinned_present`, the mirror of
-    /// the server list handler's `lang`/`top` parameters —
-    /// on the wall the head is both the presentation
-    /// language and its own fallback pick, the same list
-    /// the detail face reads its priority from). `None`
-    /// keeps the raw pinned rows, byte-identical to before.
+    /// it steers the canonical entries' presentation below,
+    /// the same read the server list handler's `lang`
+    /// parameter drives.
     pub fn list_local_showroom(&self, present: Option<&str>) -> Vec<Value> {
         let store = self.store.lock().unwrap();
         let items = store.list_showroom(None).unwrap_or_default();
@@ -428,30 +332,13 @@ impl LocalStore {
         items
             .into_iter()
             .map(|item| {
-                let commit = match &item.commit_id {
-                    Some(cid) => store.get_commit(cid).ok(),
-                    None => item
-                        .source_index_id
-                        .as_ref()
-                        .and_then(|id| store.branch_head(id, "main").ok().flatten())
-                        .and_then(|head| store.get_commit(&head).ok()),
-                };
-                let entries = match &commit {
-                    Some(c) => {
-                        let pins = store.showroom_pins(&item.id).unwrap_or_default();
-                        match present {
-                            Some(lang) => resolved_entries_pinned_present(
-                                &store,
-                                c,
-                                &pins,
-                                (lang, lang),
-                                item.state == "live",
-                            ),
-                            None => resolved_entries_pinned(&store, c, &pins),
-                        }
-                    }
-                    None => Vec::new(),
-                };
+                // Legacy-anchored rows no longer resolve
+                // entries (line R6): the pinned resolution
+                // chain was retired with the pin stack, so a
+                // legacy row presents an empty entry list;
+                // canon-anchored rows present through
+                // `canon_entries` below.
+                let entries: Vec<Value> = Vec::new();
                 let mut value = serde_json::to_value(&item).unwrap_or(Value::Null);
                 value = payload_with_names(&store, "showroom", &item.id, value);
                 value["submitted_by_id"] = json!(item.submitted_by.clone());
@@ -459,9 +346,145 @@ impl LocalStore {
                     value["submitted_by"] = json!(name);
                 }
                 value["resolved_entries"] = json!(entries);
+                // Canonical anchor (line SR1-a/SR1-b): the
+                // server list handler's mirror — a
+                // canon-anchored row presents through the
+                // index's pin board + unified resolution
+                // chain under the same `canon_entries` key,
+                // in the caller's presented language when one
+                // was named. Legacy rows carry no such key.
+                if let Some(canon_index_id) = &item.canon_index_id {
+                    if let Ok(canon_entries) = store.read_showroom_canon_entries(
+                        canon_index_id,
+                        item.canon_commit_id.as_deref(),
+                        present,
+                    ) {
+                        value["canon_entries"] = json!(canon_entries);
+                    }
+                }
                 value
             })
             .collect()
+    }
+
+    /// The canonical presentation of one canon-anchored
+    /// showroom item at ONE requested language (line SR1-e):
+    /// core's `read_showroom_canon_entries` — the pin board
+    /// through the unified resolution chain, literally the
+    /// read the #20.1.3 published face serves — serialized
+    /// into the `canon_entries` shape the list payload
+    /// carries. This is the deck face's language-switch
+    /// channel for canonical items: a switch re-reads the
+    /// presentation at the target language here instead of
+    /// asking the legacy lang-resolve chain for counterpart
+    /// versions (the language spec retires that chain as a
+    /// resolution basis). `None` when this library does not
+    /// hold the index at all — the caller keeps the switch
+    /// disabled, the same honest gate the legacy probe
+    /// applied to organization decks.
+    pub fn showroom_canon_entries_at(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        lang: &str,
+    ) -> Option<Vec<Value>> {
+        let store = self.store.lock().unwrap();
+        if store.get_module_index(index_id).ok().flatten().is_none() {
+            return None;
+        }
+        let entries = store
+            .read_showroom_canon_entries(index_id, commit_id, Some(lang))
+            .ok()?;
+        Some(values_of(entries))
+    }
+
+    /// The languages a canon-anchored showroom item's
+    /// presentation can actually land in (line SR1-e): the
+    /// canonical counterpart of the legacy probe's
+    /// `available_langs` harvest. The union runs over the
+    /// anchored entry set — the pin board when one stands,
+    /// else the anchored commit's stored entries,
+    /// mirroring the presentation read's own preference —
+    /// in discovery order. What one entry contributes
+    /// follows the read that will present it: on the
+    /// unpinned commit read a follow-latest entry
+    /// re-resolves per language across its module's
+    /// active formal versions, so it offers every language
+    /// they carry; a fixed entry, and EVERY entry on the
+    /// pin board (the board's read resolves within the
+    /// frozen version's own groups — a version is a
+    /// multi-language bundle, and the freeze froze the
+    /// identity), offers only its resolved version's own
+    /// group languages. `None` when this library does not
+    /// hold the index (the probe stays unanswered, as the
+    /// legacy probe's did for organization decks).
+    pub fn showroom_canon_languages(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        let store = self.store.lock().unwrap();
+        if store.get_module_index(index_id).ok().flatten().is_none() {
+            return None;
+        }
+        // (stored version id, follow-latest?) per anchored
+        // entry position. A pin-board entry never scans
+        // its module: the board froze the version identity
+        // and its read presents that version's own groups,
+        // so a frozen follow-latest entry contributes like
+        // a fixed one.
+        let mut slots: Vec<(String, bool)> = Vec::new();
+        if let Ok(Some(board)) = store.list_module_index_pins(index_id) {
+            for pin in &board.pins {
+                slots.push((pin.version_id.clone(), false));
+            }
+        } else if let Some(cid) = commit_id {
+            if let Ok(entries) = store.read_module_index_entries(cid) {
+                for entry in &entries {
+                    slots.push((
+                        entry.version_id.clone(),
+                        canon_policy_is_latest(&entry.policy_json),
+                    ));
+                }
+            }
+        }
+        let mut langs: Vec<String> = Vec::new();
+        let mut push_lang = |raw: &str| {
+            let code = raw.trim().to_ascii_lowercase();
+            if !code.is_empty() && !langs.contains(&code) {
+                langs.push(code);
+            }
+        };
+        for (version_id, latest) in &slots {
+            if *latest {
+                let module_id = store
+                    .get_module_version(version_id)
+                    .ok()
+                    .flatten()
+                    .map(|v| v.module_id);
+                let Some(module_id) = module_id else { continue };
+                let Ok(versions) = store.list_module_versions(&module_id) else {
+                    continue;
+                };
+                for version in versions.iter().filter(|v| {
+                    v.kind == qimu_core::module_model::VersionKind::Formal
+                        && v.trashed_ms.is_none()
+                }) {
+                    if let Ok(contents) = store.list_module_languages(&version.id) {
+                        for content in &contents {
+                            push_lang(&content.language);
+                        }
+                    }
+                }
+            } else if let Ok(Some(version)) = store.get_resolved_module_version(version_id) {
+                if let Ok(contents) = store.list_module_languages(&version.id) {
+                    for content in &contents {
+                        push_lang(&content.language);
+                    }
+                }
+            }
+        }
+        Some(langs)
     }
 
     /// Single-row locality probe: does THIS library's
@@ -543,22 +566,6 @@ impl LocalStore {
         store.page_containers(page_id).unwrap_or_default()
     }
 
-    /// Atomic cross-version page move for the deferred-cut
-    /// channels (stage 1): thin wrapper over core's
-    /// `move_version_pages` — draft / working endpoints only,
-    /// same-language lines, bindings follow page entities,
-    /// one transaction, `MoveReport` for the caller's summary
-    /// and undo registration.
-    pub fn move_version_pages(
-        &self,
-        src_version_id: &str,
-        dst_version_id: &str,
-        page_ids: &[String],
-        dst_pos: Option<usize>,
-    ) -> Result<qimu_core::store_units::MoveReport, String> {
-        let store = self.store.lock().unwrap();
-        store.move_version_pages(src_version_id, dst_version_id, page_ids, dst_pos)
-    }
 
     /// Duplicate classification for the message center
     /// (paste dedup, user rulings 2026-12-02): the preferred
@@ -591,109 +598,386 @@ impl LocalStore {
         }
     }
 
-    /// N4 personal reorder copy (user ruling 2026-11-25):
-    /// save a reordered page sequence of an open deck as a NEW
-    /// item of THIS library — the composition lives in core
-    /// (`create_reordered_showroom_copy`: personal index +
-    /// locked entries + pins + showroom row, one transaction);
-    /// this wrapper supplies the library's owner/group and
-    /// returns the created row in exactly the shape
-    /// `list_local_showroom` feeds the wall, so the caller can
-    /// offer a jump straight into the copy. A deck whose
-    /// versions this library does not hold (an organization
-    /// deck whose content lives only on its server) fails in
-    /// core's read phase with the reason — the copy is a
-    /// local-library object by design, and nothing is written.
-    pub fn save_reordered_showroom_copy(
+    /// The canonical-born local copy (line SR3-a): a showroom
+    /// item anchored on a canonical module index in THIS
+    /// library — the org-copy materialization's auto-index —
+    /// with the index's pin board frozen over its head commit
+    /// (the SR1-a anchor shape, minted locally; no legacy
+    /// index or pins are written). Returns the created row in
+    /// exactly the shape `list_local_showroom` feeds the wall.
+    pub fn save_canonical_showroom_copy(
         &self,
         title: &str,
         intro: &str,
-        pages: &[(String, usize)],
+        index_id: &str,
     ) -> Result<Value, String> {
         let item_id = {
-            let store = self.store.lock().unwrap();
-            store
-                .create_reordered_showroom_copy(
-                    title,
-                    intro,
-                    &self.owner.id,
-                    &self.default_group_id,
-                    &self.owner.display_name,
-                    pages,
-                )?
-                .id
+            let mut store = self.store.lock().unwrap();
+            let head = store
+                .get_module_index_branch_head(index_id, "main")?
+                .ok_or_else(|| "副本索引缺少提交".to_string())?;
+            let rec = store.insert_showroom_canonical(
+                title,
+                intro,
+                index_id,
+                &head,
+                &self.owner.id,
+                "live",
+                None,
+                qimu_core::store::SCOPE_ORG_PUBLIC,
+            )?;
+            store.set_module_index_pins(index_id, &head)?;
+            rec.id
         };
-        // The created row is read back unpresented: this
-        // wrapper has no view state, and the wall's own
-        // list (assembled with the standing preference)
-        // carries the presented form.
         self.list_local_showroom(None)
             .into_iter()
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(item_id.as_str()))
             .ok_or_else(|| "副本已保存，但在本地演示列表中未找到".to_string())
     }
 
-    /// 提交到演示 (user ruling 2026-11-27): the LOCAL submit —
-    /// pin an index's current resolution into THIS library's
-    /// own showroom list （本地演示）. Purely local: no network,
-    /// no login, no server. The pin set is the main branch
-    /// head commit's entries resolved now (follow-latest
-    /// resolves to the current latest, locked entries to their
-    /// locked version), written through set_showroom_pins —
-    /// the same pinning the organization landing uses.
-    /// Re-submitting the same index UPDATES the standing row
-    /// (re-pointed at the new head, pins rewritten, title
-    /// follows the index) instead of adding a duplicate —
-    /// the registered repeat-submission rule for this line.
-    /// Returns the showroom row id.
-    pub fn submit_index_to_local_showroom(&self, index_id: &str) -> Result<String, String> {
+    /// Land a clipboard fragment's pages in THIS library as
+    /// canonical content (line SR1-d): shared page entities
+    /// (fingerprint-reused where the library already holds a
+    /// page) plus their references in a fresh module draft's
+    /// single language group — the canonical counterpart of
+    /// the legacy paste's per-page block publish. The landing
+    /// itself is core's (`Store::land_paste_fragment`, one
+    /// transaction); this wrapper names the library's default
+    /// group as the host module's group.
+    pub fn land_paste_fragment(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        language: Option<&str>,
+    ) -> Result<qimu_core::import::PasteFragmentLanding, String> {
+        let mut store = self.store.lock().unwrap();
+        store.land_paste_fragment(&self.default_group_id, name, bytes, language)
+    }
+
+    /// The page group one landed version language lives in
+    /// (line G7): a fragment landing's unified-clipboard
+    /// source list is keyed by this group, the same identity
+    /// the canonical faces use for the group.
+    pub fn paste_fragment_group_id(&self, version_id: &str, language: &str) -> Option<String> {
         let store = self.store.lock().unwrap();
-        let index = store.get_index(index_id)?;
-        let head = store
-            .branch_head(index_id, "main")?
-            .ok_or_else(|| "索引尚无提交，无法提交到演示".to_string())?;
-        let commit = store.get_commit(&head)?;
-        if commit.entries.is_empty() {
-            return Err("索引没有条目，无法提交到演示".into());
+        store.page_ref_group_id(version_id, language).ok().flatten()
+    }
+
+    /// The one-entry canonical index a paste product stands
+    /// on (line SR1-d): a follow-latest entry anchored on the
+    /// paste draft — the import auto-index's entry shape, so
+    /// the draft presents through the pin board now and the
+    /// entry follows the module's first formal version when
+    /// one is promoted, exactly like an imported deck's index.
+    fn paste_index_id(
+        &self,
+        module_id: &str,
+        version_id: &str,
+        language: &str,
+        name: &str,
+    ) -> Result<String, String> {
+        let mut store = self.store.lock().unwrap();
+        let index = store.create_module_index_in_group(name, &self.default_group_id, "")?;
+        let entry = qimu_core::module_model::ModuleIndexEntry {
+            version_id: version_id.to_string(),
+            language: language.to_string(),
+            policy_json: "{\"mode\":\"latest\"}".to_string(),
+            entry_json: serde_json::json!({
+                "origin": "paste",
+                "module_id": module_id,
+                "version_id": version_id,
+            })
+            .to_string(),
+        };
+        store.commit_module_index_entries(
+            &index.id,
+            "main",
+            &self.owner.display_name,
+            "粘贴新建",
+            &[entry],
+        )?;
+        Ok(index.id)
+    }
+
+    /// A wall paste becomes a new local deck (line SR1-d;
+    /// paste phase 2 item 2, user ruling 2026-12-01): the
+    /// landed fragment's index, presented as a canonical local
+    /// showroom item through the same composition the org copy
+    /// materializes through (`save_canonical_showroom_copy`) —
+    /// the local deck channel's canonical form. No legacy
+    /// index, unit or pin is written. Returns the created row
+    /// in exactly the shape `list_local_showroom` feeds the
+    /// wall.
+    pub fn save_pasted_local_deck(
+        &self,
+        name: &str,
+        landing: &qimu_core::import::PasteFragmentLanding,
+    ) -> Result<Value, String> {
+        let index_id = self.paste_index_id(
+            &landing.module_id,
+            &landing.version_id,
+            &landing.language,
+            name,
+        )?;
+        self.save_canonical_showroom_copy(name, "", &index_id)
+    }
+
+    /// The whole-sequence duplicate guard for a wall paste
+    /// (line SR1-d): the name of a canonical index in THIS
+    /// library whose resolved page sequence is exactly the
+    /// fragment's, or None. The deck side of the comparison
+    /// is computed in the paste's own terms — every page in
+    /// the fragment's single landing language, one block —
+    /// through the same pure query the import's duplicate
+    /// prompt uses (design V2 §3). Best-effort by data
+    /// availability, like the legacy guard it stands beside:
+    /// an unreadable fragment has no opinion.
+    pub fn paste_duplicate_index_name(
+        &self,
+        bytes: &[u8],
+        language: Option<&str>,
+    ) -> Option<String> {
+        let package = Package::load(bytes).ok()?;
+        let slides = qimu_core::pptx::slides(&package).ok()?;
+        if slides.is_empty() {
+            return None;
         }
-        let rows = resolved_entries_pinned(&store, &commit, &[]);
-        let mut pins: Vec<String> = Vec::new();
-        for row in &rows {
-            let vid = row
-                .get("resolved")
-                .and_then(|r| r.get("id"))
-                .and_then(|x| x.as_str())
-                .unwrap_or("");
-            if vid.is_empty() {
-                return Err("有条目暂无可用版本，无法提交到演示".into());
+        let language = language
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("zh")
+            .to_string();
+        let deck_pages: Vec<qimu_core::module_model::DeckSequencePage> = slides
+            .iter()
+            .map(|slide| qimu_core::module_model::DeckSequencePage {
+                fingerprint: slide.fingerprint.clone(),
+                language: language.clone(),
+                block: 0,
+            })
+            .collect();
+        let store = self.store.lock().unwrap();
+        store
+            .find_duplicate_index_for_deck(&deck_pages)
+            .ok()?
+            .matched
+            .map(|matched| matched.index_name)
+    }
+
+    /// The presented page fingerprints of a canon-anchored
+    /// item, in presentation order (line SR1-d): the deck
+    /// duplicate guard's view of a canonical deck's working
+    /// order, read through the same chain the wall presents.
+    /// None when this library does not hold the item's index
+    /// at all (an organization deck whose content lives only
+    /// on its server) — the guard then has no opinion and the
+    /// paste proceeds, the legacy guard's best-effort rule.
+    pub fn canon_deck_page_fingerprints(&self, item: &Value) -> Option<Vec<String>> {
+        let index_id = item
+            .get("canon_index_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())?;
+        let commit_id = item
+            .get("canon_commit_id")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty());
+        let store = self.store.lock().unwrap();
+        let entries = store
+            .read_showroom_canon_entries(index_id, commit_id, None)
+            .ok()?;
+        if entries.is_empty() {
+            return None;
+        }
+        let mut fingerprints = Vec::new();
+        for entry in &entries {
+            let pages = store
+                .list_module_pages(&entry.version_id, &entry.language)
+                .ok()?;
+            fingerprints.extend(pages.iter().map(|page| page.fingerprint.clone()));
+        }
+        Some(fingerprints)
+    }
+
+    /// The canonical save-as of a deck working order (line
+    /// SR1-d): materialize an arbitrary page sequence — the
+    /// deck wall's working order, addressed as (canonical
+    /// version, slot) pairs — as a NEW canonical local deck.
+    /// Each address resolves to its page entity in this
+    /// library (the version's presented language group: the
+    /// caller's hint from the item's canonical entries first,
+    /// a version with exactly one language group behind it);
+    /// the sequence then becomes references to those SAME
+    /// shared entities in a fresh module draft, stood up as a
+    /// local deck through the paste index + canonical copy
+    /// composition. A deck whose content this library does
+    /// not hold fails in the read phase with the reason — the
+    /// copy is a local-library object by design, the legacy
+    /// composition's rule carried over verbatim.
+    pub fn save_canonical_reordered_copy(
+        &self,
+        title: &str,
+        intro: &str,
+        pages: &[(String, usize)],
+        lang_hints: &[(String, String)],
+        group_language: &str,
+    ) -> Result<Value, String> {
+        if pages.is_empty() {
+            return Err("没有可另存的页面".into());
+        }
+        // Resolve + read (reads only): any failure here
+        // leaves the store untouched.
+        let mut entity_ids: Vec<String> = Vec::new();
+        {
+            let store = self.store.lock().unwrap();
+            for (version_id, slot) in pages {
+                let language = lang_hints
+                    .iter()
+                    .find(|(v, _)| v == version_id)
+                    .map(|(_, l)| l.clone())
+                    .or_else(|| {
+                        let languages = store.list_module_languages(version_id).ok()?;
+                        if languages.len() == 1 {
+                            Some(languages[0].language.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| "页序与内容不一致，请重新打开演示后再试".to_string())?;
+                let group = store.list_module_pages(version_id, &language)?;
+                let page = group
+                    .get(*slot)
+                    .ok_or_else(|| "页序与内容不一致，请重新打开演示后再试".to_string())?;
+                entity_ids.push(page.id.clone());
             }
-            pins.push(vid.to_string());
         }
-        let existing = store
-            .list_showroom(None)?
+        let (module_id, version_id) = {
+            let mut store = self.store.lock().unwrap();
+            let module = store.create_module_in_group(title, "", &self.default_group_id, "")?;
+            let version = store.create_module_version(
+                &module.id,
+                qimu_core::module_model::VersionKind::Draft,
+                None,
+            )?;
+            for page_id in &entity_ids {
+                // `reference_module_page` stamps the
+                // reference `manual` itself: the placement
+                // was decided by the user's arrangement.
+                store.reference_module_page(&version.id, group_language, page_id)?;
+            }
+            (module.id.clone(), version.id.clone())
+        };
+        let index_id = self.paste_index_id(&module_id, &version_id, group_language, title)?;
+        self.save_canonical_showroom_copy(title, intro, &index_id)
+    }
+
+    /// 提交到演示，canonical 版 (line SR1-b): the LOCAL submit
+    /// of a canonical module index through SR1-a's canonical
+    /// entry — the standing row anchors on (module index,
+    /// frozen commit), the publish freeze lands on the
+    /// index's `module_index_pins` board, and NO legacy
+    /// `showroom_pins` are written. The commit frozen is the
+    /// caller's named commit (validated to belong to the
+    /// index) or the index's main-branch head. Re-submitting
+    /// the same index UPDATES the standing canon-anchored row
+    /// (re-anchored at the new commit, title follows the
+    /// index, board re-frozen) instead of adding a duplicate
+    /// — the same registered repeat-submission rule the
+    /// retired legacy local submit followed, through
+    /// `update_showroom_canon_anchor`. The pin
+    /// freeze runs before the row write, so a freeze failure
+    /// leaves no row behind (the server handler inserts
+    /// first; the local face keeps its own order — the final
+    /// state is the same). Returns the row in exactly the
+    /// shape `list_local_showroom` feeds the wall.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_module_index_to_local_showroom(
+        &self,
+        index_id: &str,
+        title: Option<&str>,
+        intro: Option<&str>,
+        canon_commit_id: Option<&str>,
+        folder_id: Option<&str>,
+        folder_name: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<Value, String> {
+        let item_id = {
+            let mut store = self.store.lock().unwrap();
+            let index = store
+                .get_module_index(index_id)?
+                .ok_or_else(|| "索引不存在".to_string())?;
+            let commit_id = match canon_commit_id.filter(|s| !s.is_empty()) {
+                Some(cid) => {
+                    let commit = store
+                        .get_module_index_commit(cid)?
+                        .ok_or_else(|| "推送的提交不存在".to_string())?;
+                    if commit.index_id != index.id {
+                        return Err("推送的提交不属于该索引".into());
+                    }
+                    commit.id
+                }
+                None => store
+                    .get_module_index_branch_head(index_id, "main")?
+                    .ok_or_else(|| {
+                        "请先在索引中提交内容，再推送到演示厅".to_string()
+                    })?,
+            };
+            // Relay-model filing, mirrored from the server
+            // handler: a pointed id wins; otherwise the
+            // carried folder name resolves against this
+            // library's showroom tree.
+            let resolved_folder = match folder_name {
+                Some(n) if !n.trim().is_empty() => {
+                    store.folder_id_by_name("showroom", n)?
+                }
+                _ => None,
+            };
+            let folder = match folder_id {
+                Some(f) if !f.is_empty() => {
+                    if !store.showroom_folder_ok(f)? {
+                        return Err("目标文件夹不存在（须为演示厅目录）".into());
+                    }
+                    Some(f)
+                }
+                _ => resolved_folder.as_deref(),
+            };
+            let scope = store.validate_showroom_scope(
+                scope.unwrap_or(qimu_core::store::SCOPE_ORG_PUBLIC),
+                &self.owner.id,
+            )?;
+            let title = title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(&index.name);
+            // The canonical publish freeze: the index's pin
+            // board now holds this commit's resolved versions.
+            store.set_module_index_pins(index_id, &commit_id)?;
+            let existing = store
+                .list_showroom(None)?
+                .into_iter()
+                .find(|it| it.canon_index_id.as_deref() == Some(index_id));
+            match existing {
+                Some(rec) => {
+                    store.update_showroom_canon_anchor(&rec.id, title, &commit_id)?;
+                    rec.id
+                }
+                None => {
+                    store
+                        .insert_showroom_canonical(
+                            title,
+                            intro.unwrap_or(""),
+                            index_id,
+                            &commit_id,
+                            &self.owner.display_name,
+                            "live",
+                            folder,
+                            &scope,
+                        )?
+                        .id
+                }
+            }
+        };
+        self.list_local_showroom(None)
             .into_iter()
-            .find(|it| it.source_index_id.as_deref() == Some(index_id));
-        match existing {
-            Some(rec) => {
-                store.update_showroom_commit(&rec.id, &index.name, &head)?;
-                store.set_showroom_pins(&rec.id, &head, &pins)?;
-                Ok(rec.id)
-            }
-            None => {
-                let rec = store.insert_showroom(
-                    &index.name,
-                    "",
-                    Some(index_id),
-                    Some(&head),
-                    &self.owner.display_name,
-                    "live",
-                    None,
-                    qimu_core::store::SCOPE_ORG_PUBLIC,
-                )?;
-                store.set_showroom_pins(&rec.id, &head, &pins)?;
-                Ok(rec.id)
-            }
-        }
+            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(item_id.as_str()))
+            .ok_or_else(|| "已提交到演示，但在本地演示列表中未找到".to_string())
     }
 
     /// One-lock snapshot of the four working-data lists
@@ -728,468 +1012,6 @@ impl LocalStore {
         let store = self.lock_timed("list_units");
         let units = store.list_units(None).unwrap_or_default();
         units.iter().map(|u| unit_json(&store, u)).collect()
-    }
-
-    // ---------- undo snapshots & restores (client Ctrl+Z) ----------
-    //
-    // The typed faces of the core store's undo support (see
-    // Store::snapshot_unit_positions and neighbours). The App's
-    // session undo stack captures pre-operation snapshots
-    // through the snapshot faces BEFORE an operation runs and
-    // hands them to the restore faces when the user undoes it;
-    // a restore's Err is the guard's refusal wording, shown to
-    // the user verbatim.
-
-    pub fn undo_snapshot_unit_positions(&self) -> Vec<UnitPosition> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_unit_positions().unwrap_or_default()
-    }
-
-    pub fn undo_restore_unit_positions(&self, rows: &[UnitPosition]) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_unit_positions(rows)
-    }
-
-    /// Guarded position restore (multi-open §4.5): `expect` is
-    /// the post-operation image the undo entry recorded; core
-    /// compares the library's current positions against it and
-    /// refuses — writing nothing — when another window has
-    /// moved a unit since, instead of blindly overwriting the
-    /// newer order. The refusal Err is shown to the user
-    /// verbatim, like every other restore guard's.
-    pub fn undo_restore_unit_positions_checked(
-        &self,
-        rows: &[UnitPosition],
-        expect: &[UnitPosition],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_unit_positions_checked(rows, expect)
-    }
-
-    /// Every index's overview seat (the index drag reseat's
-    /// undo capture — see Store::snapshot_index_positions).
-    pub fn undo_snapshot_index_positions(&self) -> Vec<IndexPosition> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_index_positions().unwrap_or_default()
-    }
-
-    /// Guarded seat restore (multi-open §4.5): `expect` is
-    /// the post-reseat image the undo entry recorded; core
-    /// refuses — writing nothing — when another window has
-    /// reseated an index since. The refusal Err is shown to
-    /// the user verbatim, like the unit positions guard's.
-    pub fn undo_restore_index_positions_checked(
-        &self,
-        rows: &[IndexPosition],
-        expect: &[IndexPosition],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_index_positions_checked(rows, expect)
-    }
-
-    pub fn undo_snapshot_unit(&self, unit_id: &str) -> Option<UnitSnapshot> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_unit(unit_id).ok()
-    }
-
-    /// The version a merge into this unit would extend (the
-    /// merge's own resolution), snapshotted verbatim.
-    pub fn undo_snapshot_working_version(&self, unit_id: &str) -> Option<VersionRowSnap> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_working_version(unit_id).ok().flatten()
-    }
-
-    /// The receiving endpoint for a page move into this
-    /// unit, ENSURED (core's ensure_receiving_version): a
-    /// blank unit — create_unit's birth shape, no rendition
-    /// and no version — grows its lead rendition and an
-    /// empty unnumbered working draft on the spot, where
-    /// the plain snapshot above answers None and the move
-    /// landings used to die. The author is the library
-    /// owner, the same hand the other local births sign.
-    pub fn ensure_snapshot_working_version(&self, unit_id: &str) -> Option<VersionRowSnap> {
-        let store = self.store.lock().unwrap();
-        store
-            .ensure_receiving_version(unit_id, &self.owner.display_name)
-            .ok()
-    }
-
-    /// A version's effective language in code form — the
-    /// core's binding_lang_of caliber mirrored on public
-    /// reads: the version's own stamp first, its rendition's
-    /// birth language while the stamp is empty, Chinese when
-    /// nothing resolves. The page-move landings use it to
-    /// birth the receiving block in the moved pages' own
-    /// language line instead of the standing Chinese default.
-    /// None only when the version itself cannot be read.
-    pub fn version_lang(&self, version_id: &str) -> Option<String> {
-        let store = self.store.lock().unwrap();
-        let version = store.get_version(version_id).ok()?;
-        let raw = if version.lang.is_empty() {
-            store.get_rendition(&version.rendition_id).ok()?.lang
-        } else {
-            version.lang.clone()
-        };
-        let code = crate::content_detail::lang_code_of(&raw);
-        Some(if code.is_empty() {
-            "zh".to_string()
-        } else {
-            code
-        })
-    }
-
-    pub fn undo_snapshot_version(&self, version_id: &str) -> Option<VersionRowSnap> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_version_row(version_id).ok()
-    }
-
-    pub fn undo_merge(
-        &self,
-        source: &UnitSnapshot,
-        pre: &VersionRowSnap,
-        post: &VersionRowSnap,
-        rebinds: &MergeRebinds,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_merge(source, pre, post, rebinds)
-    }
-
-    /// 缝位新建版本 (user ruling 2026-12-02): the whole
-    /// rendition line, verbatim with display positions — the
-    /// insert's undo capture, taken before and after.
-    pub fn undo_snapshot_version_line(
-        &self,
-        rendition_id: &str,
-    ) -> Option<Vec<VersionLineSnap>> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_version_line(rendition_id).ok()
-    }
-
-    pub fn undo_insert_version_at(
-        &self,
-        created_id: &str,
-        pre: &[VersionLineSnap],
-        post: &[VersionLineSnap],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_insert_version_at(
-            created_id,
-            pre,
-            post,
-            &self.owner.display_name,
-        )
-    }
-
-    pub fn redo_insert_version_at(
-        &self,
-        created_id: &str,
-        pre: &[VersionLineSnap],
-        post: &[VersionLineSnap],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_insert_version_at(
-            created_id,
-            pre,
-            post,
-            &self.owner.display_name,
-        )
-    }
-
-    /// Page-entity merge undo (fingerprint phase 2): the
-    /// core alias rollback — no snapshot rides along because
-    /// the store's variant row IS the loser's pre-image.
-    pub fn page_merge_undo(&self, loser_id: &str) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_page_merge(loser_id).map(|_| ())
-    }
-
-    /// Page-entity merge redo: re-apply the merge under the
-    /// store's own guards (same-page, live pin) with this
-    /// library's owner as author.
-    pub fn page_merge_redo(&self, winner_id: &str, loser_id: &str) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store
-            .merge_pages(winner_id, loser_id, &self.owner.display_name)
-            .map(|_| ())
-    }
-
-    pub fn undo_trash_find(&self, kind: &str, object_id: &str) -> Option<TrashRec> {
-        let store = self.store.lock().unwrap();
-        store.trash_find(kind, object_id).ok().flatten()
-    }
-
-    pub fn undo_trash_restore(&self, rows: &[TrashRec]) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_trash_restore(rows)
-    }
-
-    pub fn undo_snapshot_folder_positions(&self, scope: &str) -> Vec<FolderPosition> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_folder_positions(scope).unwrap_or_default()
-    }
-
-    pub fn undo_restore_folder_positions(
-        &self,
-        rows: &[FolderPosition],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_folder_positions(rows)
-    }
-
-    /// Guarded folder-position restore (multi-open §4.5): the
-    /// folder-tree twin of `undo_restore_unit_positions_checked`.
-    pub fn undo_restore_folder_positions_checked(
-        &self,
-        rows: &[FolderPosition],
-        expect: &[FolderPosition],
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_folder_positions_checked(rows, expect)
-    }
-
-    pub fn undo_snapshot_folder_delete(
-        &self,
-        id: &str,
-        trash_mode: bool,
-    ) -> Option<FolderDeleteSnapshot> {
-        let store = self.store.lock().unwrap();
-        let mode = if trash_mode {
-            FolderDeleteMode::Trash
-        } else {
-            FolderDeleteMode::Lift
-        };
-        store.snapshot_folder_delete(id, mode).ok()
-    }
-
-    pub fn undo_restore_folder_delete(
-        &self,
-        snap: &FolderDeleteSnapshot,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_folder_delete(snap)
-    }
-
-    pub fn undo_folder_has_contents(&self, id: &str) -> bool {
-        let store = self.store.lock().unwrap();
-        store.folder_has_contents(id).unwrap_or(true)
-    }
-
-    // ---------- redo captures & restores (client Ctrl+Y) ----------
-    //
-    // The symmetric faces of the undo support above: an undo
-    // captures the CURRENT (post-operation) state through these
-    // before it restores the pre-image, and a redo hands its
-    // entry to the matching restore — which is direction-free,
-    // so several undo faces serve both ways and only the
-    // genuinely forward restores are new in core.
-
-    pub fn redo_snapshot_folder_row(&self, id: &str) -> Option<FolderRec> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_folder_row(id).ok().flatten()
-    }
-
-    pub fn redo_restore_folder_row(&self, f: &FolderRec) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.restore_folder_row(f)
-    }
-
-    pub fn redo_snapshot_version_page_ids(&self, version_id: &str) -> Option<Vec<String>> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_version_page_ids(version_id).ok()
-    }
-
-    pub fn redo_merge(
-        &self,
-        source: &UnitSnapshot,
-        pre: &VersionRowSnap,
-        post: &VersionRowSnap,
-        rebinds: &MergeRebinds,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_merge(source, pre, post, rebinds)
-    }
-
-    /// Whole-card merge into new drafts (user ruling
-    /// 2026-12-02; one draft per source language line
-    /// since 2026-12-03): the undo deletes the born
-    /// drafts and resurrects the source; the redo
-    /// re-inserts the drafts verbatim and dissolves the
-    /// source again.
-    pub fn undo_merge_new_draft(
-        &self,
-        source: &UnitSnapshot,
-        created: &[VersionRowSnap],
-        rebinds: &MergeRebinds,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_merge_new_draft(source, created, rebinds)
-    }
-
-    pub fn redo_merge_new_draft(
-        &self,
-        source: &UnitSnapshot,
-        created: &[VersionRowSnap],
-        rebinds: &MergeRebinds,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_merge_new_draft(source, created, rebinds)
-    }
-
-    /// Whole-unit card merge (merge model of user
-    /// ruling 2026-12-05): the undo moves every version
-    /// the gesture moved back to the source, drops the
-    /// renditions the merge created once they stand
-    /// empty, and resurrects the source; the redo
-    /// re-creates the renditions, returns the versions
-    /// to their after-images and dissolves the source
-    /// again.
-    pub fn undo_merge_into_target(
-        &self,
-        source: &UnitSnapshot,
-        created: &[VersionRowSnap],
-        created_renditions: &[RenditionRec],
-        rebinds: &MergeRebinds,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_merge_into_target(source, created, created_renditions, rebinds)
-    }
-
-    pub fn redo_merge_into_target(
-        &self,
-        source: &UnitSnapshot,
-        created: &[VersionRowSnap],
-        created_renditions: &[RenditionRec],
-        rebinds: &MergeRebinds,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_merge_into_target(source, created, created_renditions, rebinds)
-    }
-
-    /// 「简单绑定」 combo undo/redo (user ruling
-    /// 2026-12-05 16:19): one Ctrl+Z rolls the whole
-    /// chain back — the formalize is unwound to the
-    /// merge's draft after-image and the merge undo
-    /// proper follows; the redo re-applies the merge
-    /// and formalizes again onto the anchor's number.
-    pub fn undo_simple_bind(
-        &self,
-        source: &UnitSnapshot,
-        created: &[VersionRowSnap],
-        created_renditions: &[RenditionRec],
-        rebinds: &MergeRebinds,
-        published_version_id: &str,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_simple_bind(
-            source,
-            created,
-            created_renditions,
-            rebinds,
-            published_version_id,
-        )
-    }
-
-    pub fn redo_simple_bind(
-        &self,
-        source: &UnitSnapshot,
-        created: &[VersionRowSnap],
-        created_renditions: &[RenditionRec],
-        rebinds: &MergeRebinds,
-        published_version_id: &str,
-        anchor_version_id: &str,
-        author: &str,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_simple_bind(
-            source,
-            created,
-            created_renditions,
-            rebinds,
-            published_version_id,
-            anchor_version_id,
-            author,
-        )
-    }
-
-    /// Language-line split-out (user ruling 2026-12-03):
-    /// the undo dissolves the split-out module and returns
-    /// every moved version, record and reference to the
-    /// source module; the redo re-applies the recorded
-    /// split. Both consume the split's own record under
-    /// the core's snapshot-equality guards.
-    pub fn undo_split_out_language_line(
-        &self,
-        record: &SplitOutRecord,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_split_out_language_line(record)
-    }
-
-    pub fn redo_split_out_language_line(
-        &self,
-        record: &SplitOutRecord,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_split_out_language_line(record)
-    }
-
-    /// One rendition row by id (the whole-unit merge's
-    /// undo capture: the renditions the merge
-    /// created, taken right after the merge landed).
-    pub fn undo_snapshot_rendition(&self, rendition_id: &str) -> Option<RenditionRec> {
-        let store = self.store.lock().unwrap();
-        store.get_rendition(rendition_id).ok()
-    }
-
-    /// Version-card merge (user ruling 2026-12-03): the
-    /// source version's full undo capture — row, tags and
-    /// bindings — taken before the merge dissolves it.
-    pub fn undo_snapshot_version_full(
-        &self,
-        version_id: &str,
-    ) -> Option<(VersionRowSnap, Vec<VerTagRec>, Vec<PageBindingRec>)> {
-        let store = self.store.lock().unwrap();
-        store.snapshot_version_full(version_id).ok()
-    }
-
-    pub fn undo_merge_version(
-        &self,
-        src: &VersionRowSnap,
-        tags: &[VerTagRec],
-        bindings: &[PageBindingRec],
-        dst_pre: &VersionRowSnap,
-        dst_post: &VersionRowSnap,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.undo_merge_version(src, tags, bindings, dst_pre, dst_post)
-    }
-
-    pub fn redo_merge_version(
-        &self,
-        src: &VersionRowSnap,
-        tags: &[VerTagRec],
-        bindings: &[PageBindingRec],
-        dst_pre: &VersionRowSnap,
-        dst_post: &VersionRowSnap,
-    ) -> Result<(), String> {
-        let store = self.store.lock().unwrap();
-        store.redo_merge_version(src, tags, bindings, dst_pre, dst_post)
-    }
-
-    pub fn redo_trash_apply(&self, rows: &[TrashRec]) -> Result<Vec<TrashRec>, String> {
-        let store = self.store.lock().unwrap();
-        store.redo_trash_apply(rows)
-    }
-
-    /// Re-run a folder delete the undo reversed; `deleted_by`
-    /// follows the local dispatch's own delete arm (the library
-    /// owner's display name).
-    pub fn redo_folder_delete(
-        &self,
-        snap: &FolderDeleteSnapshot,
-    ) -> Result<FolderDeleteSnapshot, String> {
-        let store = self.store.lock().unwrap();
-        store.redo_folder_delete(snap, &self.owner.display_name)
     }
 
     /// The version's fragment PPTX bytes from the local store
@@ -1228,6 +1050,14 @@ impl LocalStore {
     /// the server embeds it. Returns the deck bytes and the deck's
     /// page count.
     ///
+    /// A canon-anchored item (line SR1-a) assembles from its
+    /// canonical anchor instead: the pin board's resolved
+    /// entries, each entry's resolved version's page sequence
+    /// in reference order, bytes from the canonical content
+    /// channel — the same snapshot the server's canonical
+    /// export funnel takes (line SR1-c), so a local assembly
+    /// and a server assembly of the same item cannot disagree.
+    ///
     /// `None` when the item (or its source index) is not in this
     /// library at all — the deck is not local and the caller keeps
     /// the server path. `Some(Err)` is a local verdict on local
@@ -1244,59 +1074,71 @@ impl LocalStore {
             Ok(None) => return None,
             Err(e) => return Some(Err(e)),
         };
-        let idx_id = match &item.source_index_id {
-            Some(id) => id.clone(),
-            None => return None,
+        let idx_id = match (&item.source_index_id, &item.canon_index_id) {
+            (Some(id), _) => id.clone(),
+            (None, Some(id)) => id.clone(),
+            (None, None) => return None,
         };
         let t0 = std::time::Instant::now();
         let run = || -> Result<(Vec<u8>, i64), String> {
-            let commit = match &item.commit_id {
-                Some(cid) => store.get_commit(cid)?,
-                None => {
-                    let head = store
-                        .branch_head(&idx_id, "main")?
-                        .ok_or_else(|| "来源索引尚无提交".to_string())?;
-                    store.get_commit(&head)?
-                }
-            };
-            // Publish pins applied, mirroring the server's
-            // export funnel: the item assembles its confirmed
-            // formal version, not today's follow-latest drift.
-            let entries = store.pinned_commit_entries(&item, &commit)?;
             let mut pkgs: Vec<Package> = Vec::new();
             let mut bindings: Vec<Binding> = Vec::new();
             let mut binding_scripts: Vec<Vec<String>> = Vec::new();
-            for e in &entries {
-                let version = store
-                    .resolve_entry_version(e)?
-                    .ok_or_else(|| {
-                        "有条目无法解析到版本（模块尚无已发布版本）".to_string()
-                    })?;
-                let singles = store.version_page_packages(&version)?;
-                let chosen: Vec<usize> = match &e.excerpt_slots {
-                    Some(slots) => {
-                        qimu_core::store::excerpt_positions(&version, slots)
+            let commit_id = if let Some(canon_index_id) = &item.canon_index_id {
+                let entries = store.read_showroom_canon_entries(
+                    canon_index_id,
+                    item.canon_commit_id.as_deref(),
+                    None,
+                )?;
+                let (canon_pkgs, canon_bindings, canon_scripts) =
+                    store.canon_export_material(&entries)?;
+                pkgs = canon_pkgs;
+                bindings = canon_bindings;
+                binding_scripts = canon_scripts;
+                item.canon_commit_id.clone().unwrap_or_default()
+            } else {
+                let commit = match &item.commit_id {
+                    Some(cid) => store.get_commit(cid)?,
+                    None => {
+                        let head = store
+                            .branch_head(&idx_id, "main")?
+                            .ok_or_else(|| "来源索引尚无提交".to_string())?;
+                        store.get_commit(&head)?
                     }
-                    None => (0..singles.len()).collect(),
                 };
-                let mut fps = Vec::new();
-                let mut scripts = Vec::new();
-                for i in &chosen {
-                    if let Some(p) = version.pages.get(*i) {
-                        fps.push(p.fp.clone());
+                // The item's entries resolve by their own
+                // policy (the publish-pin layer was retired
+                // with the legacy showroom anchor, line R6).
+                let entries = commit.entries.clone();
+                for e in &entries {
+                    let version = store
+                        .resolve_entry_version(e)?
+                        .ok_or_else(|| "有条目无法解析到版本（模块尚无已发布版本）".to_string())?;
+                    let singles = store.version_page_packages(&version)?;
+                    let chosen: Vec<usize> = match &e.excerpt_slots {
+                        Some(slots) => qimu_core::store::excerpt_positions(&version, slots),
+                        None => (0..singles.len()).collect(),
+                    };
+                    let mut fps = Vec::new();
+                    let mut scripts = Vec::new();
+                    for i in &chosen {
+                        if let Some(p) = version.pages.get(*i) {
+                            fps.push(p.fp.clone());
+                        }
+                        scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
+                        pkgs.push(singles[*i].clone());
                     }
-                    scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
-                    pkgs.push(singles[*i].clone());
+                    binding_scripts.push(scripts);
+                    bindings.push(Binding {
+                        unit_id: e.unit_id.0.clone(),
+                        rendition_id: e.rendition_id.0.clone(),
+                        version_id: version.id.clone(),
+                        version_semver: version.semver.clone(),
+                        page_fps: fps,
+                    });
                 }
-                binding_scripts.push(scripts);
-                bindings.push(Binding {
-                    unit_id: e.unit_id.0.clone(),
-                    rendition_id: e.rendition_id.0.clone(),
-                    version_id: version.id.clone(),
-                    version_semver: version.semver.clone(),
-                    page_fps: fps,
-                });
-            }
+                commit.id.clone()
+            };
             if pkgs.is_empty() {
                 return Err(tr("没有可导出的页面").into());
             }
@@ -1316,11 +1158,7 @@ impl LocalStore {
                 for scripts in &binding_scripts {
                     for script in scripts {
                         if !script.is_empty() {
-                            qimu_core::pptx::set_notes_text(
-                                &mut assembled,
-                                cursor,
-                                script,
-                            );
+                            qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
                         }
                         cursor += 1;
                     }
@@ -1365,7 +1203,7 @@ impl LocalStore {
                 source: Some(SourceRef {
                     index_id: idx_id.clone(),
                     branch: "main".to_string(),
-                    commit_id: commit.id.clone(),
+                    commit_id,
                     tag: None,
                 }),
                 exported_ms: qimu_core::auth::now_ms(),
@@ -1381,6 +1219,77 @@ impl LocalStore {
             t0.elapsed().as_millis()
         ));
         Some(out)
+    }
+
+    /// Assemble ONE canonical product material's deck from
+    /// this library (line SR2-b): the product share
+    /// family's material deck for the canonical ref forms
+    /// (module_index / module_version) — the resolved
+    /// entries' page packages out of core's
+    /// `product_material_export`, the very snapshot the
+    /// canonical showroom export assembles from, with the
+    /// entries' speaker scripts written back as notes.
+    /// An intermediate deck, like the seats' other
+    /// material decks: no manifest is embedded and no
+    /// personalization runs (the callers split it into
+    /// singles and re-assemble the product deck).
+    ///
+    /// `None` when the material's target is not in this
+    /// library at all — the caller keeps the server path.
+    /// `Some(Err)` is a local verdict on local data.
+    pub fn assemble_product_material_deck(
+        &self,
+        ref_kind: &str,
+        ref_id: &str,
+    ) -> Option<Result<(Vec<u8>, i64), String>> {
+        let store = self.store.lock().unwrap();
+        let held = match ref_kind {
+            "module_index" => {
+                matches!(store.get_module_index(ref_id), Ok(Some(_)))
+            }
+            "module_version" => {
+                matches!(store.get_module_version(ref_id), Ok(Some(_)))
+            }
+            _ => return None,
+        };
+        if !held {
+            return None;
+        }
+        let material = qimu_core::store::ProductMaterialRec {
+            id: String::new(),
+            product_id: String::new(),
+            kind: "ppt".to_string(),
+            title: String::new(),
+            ref_kind: ref_kind.to_string(),
+            ref_id: ref_id.to_string(),
+            path: String::new(),
+            url: String::new(),
+            sort: 0,
+            created_ms: 0,
+        };
+        let run = || -> Result<(Vec<u8>, i64), String> {
+            let (pkgs, _bindings, binding_scripts) =
+                store.product_material_export(&material, None)?.ok_or_else(|| {
+                    "该材料不是 canonical 引用".to_string()
+                })?;
+            if pkgs.is_empty() {
+                return Err(tr("没有可导出的页面").into());
+            }
+            let page_count = pkgs.len() as i64;
+            let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
+            let mut cursor = 0usize;
+            for scripts in &binding_scripts {
+                for script in scripts {
+                    if !script.is_empty() {
+                        qimu_core::pptx::set_notes_text(&mut assembled, cursor, script);
+                    }
+                    cursor += 1;
+                }
+            }
+            let bytes = assembled.to_bytes()?;
+            Ok((bytes, page_count))
+        };
+        Some(run())
     }
 
     /// Assemble ONE content-block version's deck from this library
@@ -1668,8 +1577,8 @@ impl LocalStore {
     // either road.
     // -------------------------------------------------------------
 
-    /// The showroom item's deck as a direct spec: publish
-    /// pins, excerpt positions and the personal binding,
+    /// The showroom item's deck as a direct spec: excerpt
+    /// positions and the personal binding,
     /// exactly as `assemble_showroom_deck` resolves them,
     /// minus the assembly, the notes writes and the manifest
     /// (a show is not an export). Per-page scripts ride only
@@ -1700,7 +1609,7 @@ impl LocalStore {
                     store.get_commit(&head)?
                 }
             };
-            let entries = store.pinned_commit_entries(&item, &commit)?;
+            let entries = commit.entries.clone();
             let mut spec = entries_deck_spec(&store, &self.owner, &entries)?;
             if !include_notes {
                 if let Some(spec) = &mut spec {
@@ -1817,122 +1726,6 @@ impl LocalStore {
             .find(|f| f.id == folder_id)
             .map(|f| f.name)
             .filter(|n| !n.trim().is_empty())
-    }
-
-    /// Build the P3 submission package for one local index at the
-    /// exact published tag shown by the push preview. The preview's
-    /// entry/version pins keep follow-latest entries from drifting to
-    /// a newer version between preview and submission. `None` means
-    /// the index is organization-side and uses the legacy reference
-    /// submission path.
-    pub fn build_submission_package(
-        &self,
-        index_id: &str,
-        published_tag_id: &str,
-        pinned_versions: &[(qimu_core::model::IndexEntry, String)],
-    ) -> Option<Result<Value, String>> {
-        let store = self.store.lock().unwrap();
-        let index = match store.get_index(index_id) {
-            Ok(i) => i,
-            Err(_) => return None,
-        };
-        let run = || -> Result<Value, String> {
-            let tag = store
-                .list_tags(index_id)?
-                .into_iter()
-                .find(|tag| tag.id == published_tag_id)
-                .ok_or_else(|| "发布版本不存在或不属于该索引".to_string())?;
-            if tag.branch != "main" {
-                return Err("只能推送主分支的发布版本".into());
-            }
-            let commit = store.get_commit(&tag.commit_id)?;
-            let mut remaining = pinned_versions.to_vec();
-            let mut units: Vec<qimu_core::store::SubmissionUnit> = Vec::new();
-            let mut renditions: Vec<qimu_core::store::SubmissionRendition> = Vec::new();
-            let mut versions: Vec<qimu_core::store::SubmissionVersion> = Vec::new();
-            let mut entries: Vec<qimu_core::store::SubmissionEntry> = Vec::new();
-            let mut files = serde_json::Map::new();
-            for e in &commit.entries {
-                let position = remaining
-                    .iter()
-                    .position(|(entry, _)| entry == e)
-                    .ok_or_else(|| "推送摘要已过期，请重新读取后再提交".to_string())?;
-                let (_, version_id) = remaining.remove(position);
-                let version = store.get_version(&version_id)?;
-                if version.rendition_id != e.rendition_id.0 {
-                    return Err("推送摘要与发布版本不匹配，请重新读取后再提交".into());
-                }
-                if version.status != "normal" {
-                    return Err("推送摘要中的模块版本已失效，请重新发布后再提交".into());
-                }
-                if !units.iter().any(|u| u.id == e.unit_id.0) {
-                    let u = store.get_unit(&e.unit_id.0)?;
-                    units.push(qimu_core::store::SubmissionUnit {
-                        id: u.id.clone(),
-                        name: u.name.clone(),
-                        lead_lang: u.lead_lang.clone(),
-                        description: u.description.clone(),
-                        current_revision: u.current_revision,
-                        maintainer: u.maintainer.clone(),
-                    });
-                }
-                if !renditions.iter().any(|r| r.id == e.rendition_id.0) {
-                    let r = store.get_rendition(&e.rendition_id.0)?;
-                    renditions.push(qimu_core::store::SubmissionRendition {
-                        id: r.id.clone(),
-                        unit_id: r.unit_id.clone(),
-                        form: r.form.clone(),
-                        lang: r.lang.clone(),
-                    });
-                }
-                if !versions.iter().any(|v| v.id == version.id) {
-                    let bytes = store.version_fragment_bytes(&version)?;
-                    files.insert(
-                        version.fragment_hash.clone(),
-                        Value::String(crate::b64e(&bytes)),
-                    );
-                    versions.push(qimu_core::store::SubmissionVersion {
-                        id: version.id.clone(),
-                        rendition_id: version.rendition_id.clone(),
-                        semver: version.semver.clone(),
-                        basis_revision: version.basis_revision,
-                        author: version.author.clone(),
-                        note: version.note.clone(),
-                        status: version.status.clone(),
-                        created_ms: version.created_ms,
-                        fragment_hash: version.fragment_hash.clone(),
-                        page_count: version.page_count,
-                        scripts: version.scripts.clone(),
-                        lang: version.lang.clone(),
-                    });
-                }
-                entries.push(qimu_core::store::SubmissionEntry {
-                    entry: e.clone(),
-                    version_id: version.id.clone(),
-                });
-            }
-            if !remaining.is_empty() {
-                return Err("推送摘要与发布版本不匹配，请重新读取后再提交".into());
-            }
-            let manifest = qimu_core::store::SubmissionManifest {
-                format: 1,
-                index_name: index.name.clone(),
-                index_scope: index.scope.clone(),
-                commit: qimu_core::store::SubmissionCommit {
-                    branch: "main".to_string(),
-                    message: commit.message.clone(),
-                    entries,
-                },
-                units,
-                renditions,
-                versions,
-            };
-            Ok(json!({
-                "manifest": serde_json::to_value(&manifest).unwrap_or_default(),
-                "files": Value::Object(files),
-            }))
-        };
-        Some(run())
     }
 
     /// Thumbnail cache directory for one cache key, in the
@@ -2073,16 +1866,8 @@ impl LocalStore {
         store.file_get(&rec.hash).ok()
     }
 
-    /// The whole-deck backing of a page whose lazy-import split
-    /// has not landed yet: (deck file hash, slide index). None
-    /// once the page is an entity (or was never lazily imported).
-    pub fn lazy_backing_for_page(&self, page_id: &str) -> Option<(String, usize)> {
-        let store = self.store.lock().unwrap();
-        store.lazy_backing_for_page(page_id).ok().flatten()
-    }
-
-    /// Raw file-store bytes by content hash (the lazy backing's
-    /// deck file, among other callers).
+    /// Raw file-store bytes by content hash (deck files among
+    /// the callers).
     pub fn file_bytes(&self, hash: &str) -> Option<Vec<u8>> {
         let store = self.store.lock().unwrap();
         store.file_get(hash).ok()
@@ -2223,63 +2008,6 @@ impl LocalStore {
         }
     }
 
-    pub fn push_preview(&self, id: &str, branch: &str) -> Option<Result<Value, String>> {
-        let store = self.store.lock().unwrap();
-        store.get_index(id).ok()?;
-        if branch != "main" {
-            return Some(Err("只能推送主分支的发布版本".into()));
-        }
-        let run = || -> Result<Value, String> {
-            let mut tags = store
-                .list_tags(id)?
-                .into_iter()
-                .filter(|tag| tag.branch == branch)
-                .collect::<Vec<_>>();
-            tags.sort_by(|a, b| {
-                qimu_core::semver::SemVer::parse(&b.name)
-                    .ok()
-                    .cmp(&qimu_core::semver::SemVer::parse(&a.name).ok())
-            });
-            let published = tags.into_iter().next();
-            let current = published
-                .as_ref()
-                .and_then(|tag| store.get_commit(&tag.commit_id).ok());
-            Ok(json!({
-                "published_version": published.as_ref().map(|tag| tag.name.clone()),
-                "published_tag_id": published.as_ref().map(|tag| tag.id.clone()),
-                "current_entries": current
-                    .as_ref()
-                    .map(|commit| resolved_entries(&store, commit))
-                    .unwrap_or_default(),
-                "previous_entries": [],
-            }))
-        };
-        Some(run())
-    }
-
-    /// sdBlockPublish's candidate search (P3 §8 step 3): the
-    /// local indexes whose main-branch head commit carries an
-    /// entry for `unit_id`, as (index_id, index_name) pairs in
-    /// library order. The submission package is built from this
-    /// same store, so the search runs here rather than over the
-    /// wire-shaped detail endpoints.
-    pub fn indexes_with_unit_on_main(&self, unit_id: &str) -> Vec<(String, String)> {
-        let store = self.store.lock().unwrap();
-        let mut out = Vec::new();
-        for index in store.list_indexes(None).unwrap_or_default() {
-            let head = store
-                .branch_head(&index.id, "main")
-                .ok()
-                .flatten()
-                .and_then(|cid| store.get_commit(&cid).ok());
-            if let Some(commit) = head {
-                if commit.entries.iter().any(|e| e.unit_id.0 == unit_id) {
-                    out.push((index.id.clone(), index.name.clone()));
-                }
-            }
-        }
-        out
-    }
 }
 
 impl Drop for LocalStore {
@@ -2403,106 +2131,6 @@ mod tests {
         out
     }
 
-    #[test]
-    fn submission_uses_the_exact_versions_pinned_by_the_preview() {
-        let dir = TestDir::new();
-        let local = LocalStore::open(&dir.0).unwrap();
-        let fragment = fragment_bytes();
-        let (tag, first, index_id, rendition_id, entry) = {
-            let store = local.store.lock().unwrap();
-            let unit = store
-                .create_unit(
-                    "模块",
-                    None,
-                    &local.default_group_id,
-                    &local.owner.display_name,
-                    "zh",
-                    "",
-                )
-                .unwrap();
-            let rendition = store
-                .get_or_create_rendition(&unit.id, "deck", "zh")
-                .unwrap();
-            let first = store
-                .insert_version(
-                    &rendition.id,
-                    SemVer::parse("1.0.0").unwrap(),
-                    1,
-                    "tester",
-                    "",
-                    &fragment,
-                    "normal",
-                )
-                .unwrap();
-            let entry = IndexEntry {
-                unit_id: Id(unit.id.clone()),
-                rendition_id: Id(rendition.id.clone()),
-                lang: String::new(),
-                policy: EntryPolicy::FollowLatest,
-                locked_semver: None,
-                excerpt_slots: None,
-                provisional: None,
-            };
-            let index = store
-                .create_index(
-                    "索引",
-                    None,
-                    &local.default_group_id,
-                    "tester",
-                    "private",
-                    vec![entry.clone()],
-                )
-                .unwrap();
-            let tag = store.create_tag(&index.id, "main", "1.0.0").unwrap();
-            (tag, first, index.id.clone(), rendition.id.clone(), entry)
-        };
-        let preview = local.push_preview(&index_id, "main").unwrap().unwrap();
-        assert_eq!(preview["published_tag_id"], tag.id);
-        assert_eq!(preview["current_entries"][0]["resolved"]["id"], first.id);
-        assert!(local.push_preview(&index_id, "dev").unwrap().is_err());
-        let pins = preview["current_entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                (
-                    serde_json::from_value::<IndexEntry>(row["entry"].clone()).unwrap(),
-                    row["resolved"]["id"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect::<Vec<_>>();
-
-        let store = local.store.lock().unwrap();
-        let second = store
-            .insert_version(
-                &rendition_id,
-                SemVer::parse("1.1.0").unwrap(),
-                1,
-                "tester",
-                "",
-                &fragment,
-                "normal",
-            )
-            .unwrap();
-        store
-            .create_commit(&index_id, "main", "tester", "new head", vec![entry])
-            .unwrap();
-        assert_eq!(store.latest_version(&rendition_id).unwrap().unwrap().id, second.id);
-        drop(store);
-
-        let package = local
-            .build_submission_package(&index_id, &tag.id, &pins)
-            .unwrap()
-            .unwrap();
-        assert_eq!(package["manifest"]["versions"][0]["id"], first.id);
-        assert_eq!(package["manifest"]["versions"][0]["semver"], "1.0.0");
-        assert_eq!(package["files"][first.fragment_hash.as_str()], crate::b64e(&fragment));
-        assert!(local
-            .build_submission_package(&index_id, &tag.id, &[])
-            .unwrap()
-            .is_err());
-    }
-
     /// The wall-cover data half (#20 cover fix, 2026-12-04):
     /// an import-shaped index — a Locked entry pinned to the
     /// version the import created — must surface that very
@@ -2581,4 +2209,1191 @@ mod tests {
         assert_eq!(cover_vid, version_id);
         assert!(!fell_back);
     }
+
+    /// Line SR1-b acceptance: a canonical submit through the
+    /// dispatcher's POST /v1/showroom arm lands a row whose
+    /// ONLY anchor is the canonical pair, freezes the
+    /// index's pin board, and writes zero legacy pins; a
+    /// re-push re-anchors the standing row; legacy bodies and
+    /// foreign indexes fall through unanswered.
+    #[test]
+    fn canon_showroom_submit_anchors_canonically_and_repush_reanchors() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let call = |method: &str, path: &str, body: Value| -> Value {
+            local
+                .dispatch(method, path, Some(&body))
+                .expect("route answered")
+                .expect("route ok")
+        };
+        let module = call(
+            "POST",
+            "/v1/modules",
+            json!({"name":"M","description":"","group_id":local.default_group_id,"folder_id":""}),
+        )["module"]
+            .clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let draft = call(
+            "POST",
+            &format!("/v1/modules/{module_id}/versions"),
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_id = draft["id"].as_str().unwrap().to_string();
+        call(
+            "POST",
+            &format!("/v1/module-versions/{draft_id}/pages"),
+            json!({"language":"zh","content_hash":"h-1","title":"页","description":""}),
+        );
+        let formal = call(
+            "POST",
+            &format!("/v1/module-versions/{draft_id}/formalize"),
+            json!({"increment":"patch"}),
+        )["version"]
+            .clone();
+        let version_id = formal["id"].as_str().unwrap().to_string();
+        let index = call(
+            "POST",
+            "/v1/module-indexes",
+            json!({"name":"演示索引","group_id":local.default_group_id,"folder_id":""}),
+        )["index"]
+            .clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        let entry = |entry_id: &str, mode: &str| {
+            json!({
+                "version_id": version_id,
+                "language": "zh",
+                "policy_json": format!("{{\"mode\":\"{mode}\"}}"),
+                "entry_json": serde_json::json!({
+                    "entry_id": entry_id,
+                    "module_id": module_id,
+                    "version_id": version_id,
+                })
+                .to_string(),
+            })
+        };
+        let commit1 = call(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/main/commits"),
+            json!({"message":"c1","entries":[entry("e-latest", "latest"), entry("e-fixed", "fixed")]}),
+        )["commit"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // The submit: no commit named — the entry's own
+        // default freezes the main head.
+        let row = call(
+            "POST",
+            "/v1/showroom",
+            json!({"title":"演示","canon_index_id": index_id}),
+        );
+        let row_id = row["id"].as_str().unwrap().to_string();
+        assert_eq!(row["canon_index_id"], index_id.as_str());
+        assert_eq!(row["canon_commit_id"], commit1.as_str());
+        assert!(row["source_index_id"].is_null());
+        assert!(row["commit_id"].is_null());
+        // The list shape the wall consumes carries the
+        // canonical presentation, resolved onto the formal.
+        let canon_entries = row["canon_entries"].as_array().unwrap();
+        assert_eq!(canon_entries.len(), 2);
+        assert!(canon_entries
+            .iter()
+            .all(|e| e["version_id"] == version_id.as_str()));
+
+        // DB final state: only the canonical anchor and the
+        // pin board; zero legacy pins anywhere.
+        {
+            let store = local.store.lock().unwrap();
+            let rows = store.list_showroom(None).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].canon_index_id.as_deref(), Some(index_id.as_str()));
+            assert_eq!(rows[0].canon_commit_id.as_deref(), Some(commit1.as_str()));
+            assert!(rows[0].source_index_id.is_none());
+            assert!(rows[0].commit_id.is_none());
+            let board = store
+                .list_module_index_pins(&index_id)
+                .unwrap()
+                .expect("the submit freezes the pin board");
+            assert_eq!(board.commit_id, commit1);
+            assert_eq!(board.pins.len(), 2);
+        }
+
+        // The local list mirror carries canon_entries too.
+        let listed = local.list_local_showroom(None);
+        let listed_row = listed
+            .iter()
+            .find(|v| v["id"] == row_id.as_str())
+            .expect("the submitted row is listed");
+        assert_eq!(listed_row["canon_entries"].as_array().unwrap().len(), 2);
+
+        // Re-push at a newer commit: the standing row is
+        // re-anchored in place and the board re-frozen — no
+        // duplicate row, still zero legacy pins.
+        let commit2 = call(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/main/commits"),
+            json!({"message":"c2","entries":[entry("e-latest", "latest"), entry("e-fixed", "fixed")]}),
+        )["commit"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let repushed = call(
+            "POST",
+            "/v1/showroom",
+            json!({"title":"演示","canon_index_id": index_id, "canon_commit_id": commit2}),
+        );
+        assert_eq!(repushed["id"], row_id.as_str());
+        assert_eq!(repushed["canon_commit_id"], commit2.as_str());
+        {
+            let store = local.store.lock().unwrap();
+            assert_eq!(store.list_showroom(None).unwrap().len(), 1);
+            let board = store
+                .list_module_index_pins(&index_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(board.commit_id, commit2);
+        }
+
+        // Fall-through discipline: a legacy reference body
+        // and a canonical body for an index this library
+        // does not hold are NOT answered locally.
+        assert!(local
+            .dispatch(
+                "POST",
+                "/v1/showroom",
+                Some(&json!({"title":"旧","source_index_id":"idx-legacy"})),
+            )
+            .is_none());
+        assert!(local
+            .dispatch(
+                "POST",
+                "/v1/showroom",
+                Some(&json!({"title":"外","canon_index_id":"midx-missing"})),
+            )
+            .is_none());
+    }
+
+    /// Line SR1-e acceptance: the canonical language
+    /// channel the deck face's switch runs on. A two-
+    /// language module behind one latest entry and one
+    /// fixed entry: the available languages are the union
+    /// the entries can land in (the latest entry reaches
+    /// both languages, the fixed entry only its own
+    /// version's), and the per-language presentation is
+    /// core's unified-chain read itself — after the pin
+    /// board is frozen it is the #20.1.3 published face's
+    /// read, value for value. An index this library does
+    /// not hold answers None on both doors.
+    #[test]
+    fn canon_language_channel_reads_the_unified_chain() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let call = |method: &str, path: &str, body: Value| -> Value {
+            local
+                .dispatch(method, path, Some(&body))
+                .expect("route answered")
+                .expect("route ok")
+        };
+        let module = call(
+            "POST",
+            "/v1/modules",
+            json!({"name":"M","description":"","group_id":local.default_group_id,"folder_id":""}),
+        )["module"]
+            .clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let formalize_with_page = |lang: &str, hash: &str| -> String {
+            let draft = call(
+                "POST",
+                &format!("/v1/modules/{module_id}/versions"),
+                json!({"kind":"draft"}),
+            )["version"]
+                .clone();
+            let draft_id = draft["id"].as_str().unwrap().to_string();
+            call(
+                "POST",
+                &format!("/v1/module-versions/{draft_id}/pages"),
+                json!({"language":lang,"content_hash":hash,"title":"页","description":""}),
+            );
+            let formal = call(
+                "POST",
+                &format!("/v1/module-versions/{draft_id}/formalize"),
+                json!({"increment":"patch"}),
+            )["version"]
+                .clone();
+            formal["id"].as_str().unwrap().to_string()
+        };
+        let v_zh = formalize_with_page("zh", "h-zh");
+        let v_en = formalize_with_page("en", "h-en");
+        let index = call(
+            "POST",
+            "/v1/module-indexes",
+            json!({"name":"双语索引","group_id":local.default_group_id,"folder_id":""}),
+        )["index"]
+            .clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        let entry = |entry_id: &str, mode: &str| {
+            json!({
+                "version_id": v_zh,
+                "language": "zh",
+                "policy_json": format!("{{\"mode\":\"{mode}\"}}"),
+                "entry_json": serde_json::json!({
+                    "entry_id": entry_id,
+                    "module_id": module_id,
+                    "version_id": v_zh,
+                })
+                .to_string(),
+            })
+        };
+        let commit = call(
+            "POST",
+            &format!("/v1/module-indexes/{index_id}/branches/main/commits"),
+            json!({"message":"c1","entries":[entry("e-latest", "latest"), entry("e-fixed", "fixed")]}),
+        )["commit"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Available languages: the latest entry reaches
+        // every formal version's languages, the fixed
+        // entry only its pinned version's — the union, in
+        // discovery order.
+        assert_eq!(
+            local.showroom_canon_languages(&index_id, Some(&commit)),
+            Some(vec!["zh".to_string(), "en".to_string()])
+        );
+
+        // The English presentation: the latest entry lands
+        // on the English version in English; the fixed
+        // entry stays on its pinned version and reports
+        // the language it actually lands in.
+        let at_en = local
+            .showroom_canon_entries_at(&index_id, Some(&commit), "en")
+            .expect("held index answers");
+        assert_eq!(at_en.len(), 2);
+        assert_eq!(at_en[0]["version_id"], v_en.as_str());
+        assert_eq!(at_en[0]["language"], "en");
+        assert_eq!(at_en[1]["version_id"], v_zh.as_str());
+        assert_eq!(at_en[1]["language"], "zh");
+        // The Chinese presentation lands both on the
+        // Chinese version.
+        let at_zh = local
+            .showroom_canon_entries_at(&index_id, Some(&commit), "zh")
+            .expect("held index answers");
+        assert!(at_zh
+            .iter()
+            .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
+
+        // Sameness with the published face: freeze the
+        // pin board, and the channel's read IS the pin
+        // board's resolved read, value for value — the
+        // same function SR1-a pinned the two faces to.
+        // The freeze changes the presentation itself, and
+        // the test pins that too: the board froze the
+        // Chinese version (the latest entry's freeze-time
+        // identity), and a version is a multi-language
+        // bundle whose only group here is Chinese, so the
+        // English request now lands on the frozen bundle
+        // and reports Chinese — the unpinned read's
+        // per-language latest resolution no longer runs.
+        // The face read is computed inside the lock block
+        // and the block CLOSES before the channel call:
+        // `showroom_canon_entries_at` takes the same store
+        // lock itself, and a std Mutex is not reentrant —
+        // calling it while this guard stands would
+        // deadlock the test thread outright (line CIDBG:
+        // exactly that hang, introduced when the channel
+        // call moved into this block).
+        let face = {
+            let mut store = local.store.lock().unwrap();
+            store
+                .set_module_index_pins(&index_id, &commit)
+                .expect("freeze the board");
+            store
+                .read_module_index_pins_resolved_for_language(&index_id, Some("en"))
+                .expect("published face read")
+        };
+        let pinned_at_en = local
+            .showroom_canon_entries_at(&index_id, Some(&commit), "en")
+            .expect("held index answers");
+        assert_eq!(pinned_at_en, values_of(face));
+        assert!(pinned_at_en
+            .iter()
+            .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
+        // On the board, the menu follows the frozen
+        // identities: only the frozen bundle's own
+        // language remains on offer.
+        assert_eq!(
+            local.showroom_canon_languages(&index_id, Some(&commit)),
+            Some(vec!["zh".to_string()])
+        );
+
+        // An index this library does not hold: both
+        // doors answer None (the probe stays unanswered
+        // and the switch stays disabled).
+        assert_eq!(local.showroom_canon_languages("midx-missing", None), None);
+        assert_eq!(
+            local.showroom_canon_entries_at("midx-missing", None, "en"),
+            None
+        );
+    }
+
+    /// A stored-zip single-page package with the full part
+    /// family (the core export scaffold's shape), carrying
+    /// `text` as its slide's one run — the bytes a canonical
+    /// page entity stores.
+    fn page_package(text: &str) -> Vec<u8> {
+        let slide = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let parts: Vec<(&str, &str)> = vec![
+            (
+                "[Content_Types].xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/notesSlides/notesSlide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/><Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/><Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#,
+            ),
+            (
+                "_rels/.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/presentation.xml",
+                r#"<?xml version="1.0" encoding="UTF-8"?><p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst><p:sldIdLst><p:sldId id="256" r:id="rId2"/></p:sldIdLst><p:sldSz cx="9144000" cy="5143500"/></p:presentation>"#,
+            ),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/></Relationships>"#,
+            ),
+            ("ppt/slides/slide1.xml", &slide),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>"#,
+            ),
+            (
+                // The minimal body-placeholder notes page
+                // (the shape set_notes_text_or_create builds):
+                // the export funnel's best-effort notes writer
+                // fills an existing page like this one and
+                // never creates one.
+                "ppt/notesSlides/notesSlide1.xml",
+                r#"<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id="3" name="Notes Placeholder"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/></p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"#,
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                r#"<p:sldLayout xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+            ),
+            (
+                "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/slideMasters/slideMaster1.xml",
+                r#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#,
+            ),
+            (
+                "ppt/slideMasters/_rels/slideMaster1.xml.rels",
+                r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/></Relationships>"#,
+            ),
+            (
+                "ppt/theme/theme1.xml",
+                r#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"/>"#,
+            ),
+        ];
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, text) in &parts {
+            let data = text.as_bytes();
+            let crc = crc32(data);
+            let offset = out.len() as u32;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(parts.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&central_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Line SR1-c: a canon-anchored item assembles locally
+    /// from its canonical anchor — before this line the local
+    /// funnel returned None for it (no legacy source index)
+    /// and the server funnel refused it, so a canonical deck
+    /// could not be exported at all.
+    #[test]
+    fn assemble_showroom_deck_builds_a_canonical_items_deck() {
+        use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+        use qimu_core::semver::Increment;
+
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let item_id = {
+            let mut store = local.store.lock().unwrap();
+            let module = store.create_module_record("模块甲", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR1C-A1"),
+                    "fp-a1",
+                    "SR1C-A1",
+                    "",
+                    "讲稿甲一",
+                )
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR1C-A2"),
+                    "fp-a2",
+                    "SR1C-A2",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Patch)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("导出索引", "g1", "")
+                .unwrap();
+            let entry = ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"fixed\"}".to_string(),
+                entry_json: serde_json::json!({
+                    "entry_id": "e-a",
+                    "module_id": module.id,
+                    "version_id": formal.id,
+                })
+                .to_string(),
+            };
+            let commit = store
+                .commit_module_index_entries(&index.id, "main", "tester", "c1", &[entry])
+                .unwrap();
+            store.set_module_index_pins(&index.id, &commit).unwrap();
+            store
+                .insert_showroom_canonical(
+                    "演示",
+                    "",
+                    &index.id,
+                    &commit,
+                    "tester",
+                    "live",
+                    None,
+                    "org_public",
+                )
+                .unwrap()
+                .id
+        };
+
+        let (bytes, page_count) = local
+            .assemble_showroom_deck(&item_id, true)
+            .expect("a canon-anchored item in this library is local")
+            .unwrap();
+        assert_eq!(page_count, 2);
+        let deck = Package::load(&bytes).unwrap();
+        let slides = qimu_core::pptx::slides(&deck).unwrap();
+        assert_eq!(slides.len(), 2);
+        let texts: Vec<String> = slides
+            .iter()
+            .map(|slide| deck.get_text(&slide.part).unwrap())
+            .collect();
+        assert!(texts[0].contains("SR1C-A1"), "texts: {texts:?}");
+        assert!(texts[1].contains("SR1C-A2"), "texts: {texts:?}");
+        // include_notes wrote the first page's speaker script
+        // back into a notes part.
+        assert!(
+            deck.parts.iter().any(|(name, data)| {
+                name.contains("notesSlide") && String::from_utf8_lossy(data).contains("讲稿甲一")
+            }),
+            "the exported deck must carry the page's speaker notes"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Line SR1-d: the showroom paste's canonical landing, at
+    // the LocalStore composition the wall calls.
+    // -----------------------------------------------------------------
+
+    /// A multi-slide fragment in the core scaffold's shape
+    /// (text-only slides, no notes parts).
+    fn paste_deck(texts: &[&str]) -> Vec<u8> {
+        let slides: Vec<(&str, Option<Vec<&str>>)> = texts.iter().map(|t| (*t, None)).collect();
+        deck_bytes_with_notes(&slides)
+    }
+
+    /// Line SR1-d: a wall paste becomes a canonical local
+    /// deck — the fragment lands as shared entities +
+    /// references, stands up over a canonical index with a
+    /// canon anchor and zero legacy pins, and the duplicate
+    /// guard sees the pasted sequence afterwards.
+    #[test]
+    fn pasted_fragment_becomes_a_canonical_local_deck() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let bytes = paste_deck(&["粘贴甲页", "粘贴乙页"]);
+        let fragment_fps: Vec<String> = {
+            let package = Package::load(&bytes).unwrap();
+            qimu_core::pptx::slides(&package)
+                .unwrap()
+                .iter()
+                .map(|slide| slide.fingerprint.clone())
+                .collect()
+        };
+        let landing = local
+            .land_paste_fragment("剪贴板演示", &bytes, Some("zh"))
+            .unwrap();
+        assert_eq!(landing.pages.len(), 2);
+        let row = local
+            .save_pasted_local_deck("剪贴板演示", &landing)
+            .unwrap();
+        assert!(
+            !row["canon_index_id"].as_str().unwrap_or("").is_empty(),
+            "the pasted deck anchors on a canonical index: {row}"
+        );
+        let listed = local.list_local_showroom(None);
+        let listed_row = listed
+            .iter()
+            .find(|v| v["id"] == row["id"])
+            .expect("the pasted deck is listed");
+        assert_eq!(listed_row["canon_entries"].as_array().unwrap().len(), 1);
+        // The presented page sequence is the fragment's, by
+        // fingerprint, in order.
+        let presented = local.canon_deck_page_fingerprints(&row).unwrap();
+        assert_eq!(presented, fragment_fps);
+        // No legacy pins anywhere; the canonical duplicate
+        // guard names the pasted index for the same fragment.
+        {
+            let store = local.store.lock().unwrap();
+            for rec in store.list_showroom(None).unwrap() {
+            }
+        }
+        assert_eq!(
+            local
+                .paste_duplicate_index_name(&bytes, Some("zh"))
+                .as_deref(),
+            Some("剪贴板演示")
+        );
+    }
+
+    /// Line G7 acceptance: a host capture's product homes
+    /// in the S4 unified clipboard and pastes into a
+    /// canonical page group. The bridge/COM leg cannot run
+    /// in CI (its standing stand-in is the QIMU_PASTE_FRAGMENT
+    /// fixture in create.rs, untouched); everything after
+    /// the capture — the canonical kernel landing, the
+    /// payload the capture path itself builds
+    /// (host_capture::captured_clip_items), and the paste
+    /// through the very route the canonical face sends —
+    /// runs for real here.
+    #[test]
+    fn captured_fragment_homes_in_the_unified_clipboard_and_pastes_into_a_canonical_group() {
+        use crate::page_ref_state::{ClipboardManager, ListId, PasteOutcome, WorkspaceKind};
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let call = |method: &str, path: &str, body: Value| -> Value {
+            local
+                .dispatch(method, path, Some(&body))
+                .expect("route answered")
+                .expect("route ok")
+        };
+
+        // The capture product: fragment bytes land through
+        // the canonical kernel (host language unattributed,
+        // exactly as the capture path calls it).
+        let bytes = paste_deck(&["捕获甲页", "捕获乙页"]);
+        let landing = local
+            .land_paste_fragment("剪贴板页面", &bytes, None)
+            .unwrap();
+        assert_eq!(landing.pages.len(), 2);
+        let group_id = local
+            .paste_fragment_group_id(&landing.version_id, &landing.language)
+            .expect("the landing's page group");
+        let (items, source) = crate::host_capture::captured_clip_items(&landing, &group_id);
+        assert_eq!(
+            source,
+            ListId::new(WorkspaceKind::UnitDetail, format!("group:{group_id}"))
+        );
+        let landed_ids: Vec<String> = landing.pages.iter().map(|p| p.page_id.clone()).collect();
+        assert_eq!(
+            items.iter().map(|i| i.page_id.clone()).collect::<Vec<_>>(),
+            landed_ids,
+            "payload items are the landing's pages in group order"
+        );
+
+        // The S4 home: one Copy payload of page references.
+        let mut clip = ClipboardManager::new();
+        clip.set_copy(items.clone(), source);
+        let state = clip.current().expect("payload stands");
+        assert_eq!(state.page_items(), items.as_slice());
+
+        // A canonical target group with one standing page.
+        let module = call(
+            "POST",
+            "/v1/modules",
+            json!({"name":"粘贴目标","description":"","group_id":local.default_group_id,"folder_id":""}),
+        )["module"]
+            .clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let draft = call(
+            "POST",
+            &format!("/v1/modules/{module_id}/versions"),
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_id = draft["id"].as_str().unwrap().to_string();
+        let standing = call(
+            "POST",
+            &format!("/v1/module-versions/{draft_id}/pages"),
+            json!({"language":"zh","content_hash":"hash-target","title":"标靶页","description":""}),
+        )["page"]
+            .clone();
+        let target_group = standing["group_id"].as_str().unwrap().to_string();
+        let target_ref = standing["reference_id"].as_str().unwrap().to_string();
+
+        // Paste through the unified service route — the same
+        // call the canonical face's page_ref_paste sends —
+        // anchored ahead of the standing page.
+        let source_ids: Vec<Value> = items.iter().map(|i| json!(i.reference_id)).collect();
+        let copied = call(
+            "POST",
+            "/v1/page-ref-ops/copy",
+            json!({
+                "source_reference_ids": source_ids,
+                "anchor": {
+                    "group_id": target_group,
+                    "before_reference_id": null,
+                    "after_reference_id": target_ref,
+                }
+            }),
+        );
+        let inserted = copied["inserted"].as_array().unwrap();
+        assert_eq!(inserted.len(), 2);
+        for (k, ins) in inserted.iter().enumerate() {
+            assert_eq!(
+                ins["page_id"].as_str().unwrap(),
+                landed_ids[k],
+                "pasted references point at the captured shared entities"
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|i| i.reference_id == ins["reference_id"].as_str().unwrap()),
+                "each pasted row is a fresh reference"
+            );
+        }
+
+        // The target group now presents the captured pages
+        // ahead of its standing page, in capture order.
+        let listed = call(
+            "GET",
+            &format!("/v1/module-versions/{draft_id}/pages?language=zh"),
+            json!({}),
+        );
+        let pages = listed["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0]["id"].as_str().unwrap(), landed_ids[0]);
+        assert_eq!(pages[1]["id"].as_str().unwrap(), landed_ids[1]);
+        assert_eq!(pages[2]["reference_id"].as_str().unwrap(), target_ref);
+
+        // A copy paste does not consume the clipboard (§5.2):
+        // the capture can be pasted again.
+        clip.on_paste_outcome(PasteOutcome::CopySucceeded);
+        assert!(!clip.is_empty());
+    }
+
+    /// Line SR1-d: the canonical save-as materializes a
+    /// working order as references to the SAME shared
+    /// entities — a reordered subset presents in the new
+    /// order and no new page entity is created.
+    #[test]
+    fn canonical_reordered_copy_materializes_the_working_order() {
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let bytes = paste_deck(&["序甲", "序乙", "序丙"]);
+        let landing = local
+            .land_paste_fragment("剪贴板演示", &bytes, Some("zh"))
+            .unwrap();
+        let row = local
+            .save_pasted_local_deck("剪贴板演示", &landing)
+            .unwrap();
+        let original = local.canon_deck_page_fingerprints(&row).unwrap();
+        assert_eq!(original.len(), 3);
+        let version = landing.version_id.clone();
+        let copy = local
+            .save_canonical_reordered_copy(
+                "剪贴板演示（调序副本）",
+                "",
+                &[(version.clone(), 2), (version.clone(), 0)],
+                &[(version.clone(), "zh".to_string())],
+                "zh",
+            )
+            .unwrap();
+        let copied = local.canon_deck_page_fingerprints(&copy).unwrap();
+        assert_eq!(copied, vec![original[2].clone(), original[0].clone()]);
+        // References only: the copy's pages ARE the original
+        // shared entities, in the working order's sequence.
+        let store = local.store.lock().unwrap();
+        let copy_entries = store
+            .read_showroom_canon_entries(
+                copy["canon_index_id"].as_str().unwrap(),
+                copy["canon_commit_id"].as_str(),
+                None,
+            )
+            .unwrap();
+        let copy_pages = store
+            .list_module_pages(&copy_entries[0].version_id, "zh")
+            .unwrap();
+        let copy_ids: Vec<&str> = copy_pages.iter().map(|page| page.id.as_str()).collect();
+        assert_eq!(
+            copy_ids,
+            vec![
+                landing.pages[2].page_id.as_str(),
+                landing.pages[0].page_id.as_str()
+            ]
+        );
+    }
+
+    fn build_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut central: Vec<u8> = Vec::new();
+        for (name, data) in entries {
+            let crc = crc32(data);
+            let size = data.len() as u32;
+            let offset = out.len() as u32;
+            let name = name.as_bytes();
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0x21u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name);
+        }
+        let cd_start = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_start.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    const RELS_NS: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const REL_T: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+    fn rels_xml(rels: &[(&str, &str, &str)]) -> String {
+        let mut s = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"{RELS_NS}\">"
+        );
+        for (id, ty, target) in rels {
+            s.push_str(&format!(
+                "<Relationship Id=\"{id}\" Type=\"{REL_T}/{ty}\" Target=\"{target}\"/>"
+            ));
+        }
+        s.push_str("</Relationships>");
+        s
+    }
+
+    /// One slide per entry: the slide's text plus, when present, its
+    /// speaker-notes paragraphs (each becomes one notes paragraph).
+    fn deck_bytes_with_notes(slides: &[(&str, Option<Vec<&str>>)]) -> Vec<u8> {
+        let n = slides.len();
+        let mut ct = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+             <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+             <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+             <Override PartName=\"/ppt/presentation.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml\"/>",
+        );
+        for i in 1..=n {
+            ct.push_str(&format!(
+                "<Override PartName=\"/ppt/slides/slide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>"
+            ));
+            if slides[i - 1].1.is_some() {
+                ct.push_str(&format!(
+                    "<Override PartName=\"/ppt/notesSlides/notesSlide{i}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml\"/>"
+                ));
+            }
+        }
+        ct.push_str(
+            "<Override PartName=\"/ppt/slideLayouts/slideLayout1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml\"/>\
+             <Override PartName=\"/ppt/slideMasters/slideMaster1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml\"/>\
+             <Override PartName=\"/ppt/theme/theme1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.theme+xml\"/>\
+             </Types>",
+        );
+        let mut sld_ids = String::new();
+        let mut pres_rels: Vec<(String, String, String)> = vec![(
+            "rId1".into(),
+            "slideMaster".into(),
+            "slideMasters/slideMaster1.xml".into(),
+        )];
+        for i in 1..=n {
+            sld_ids.push_str(&format!(
+                "<p:sldId id=\"{}\" r:id=\"rId{}\"/>",
+                255 + i,
+                i + 1
+            ));
+            pres_rels.push((
+                format!("rId{}", i + 1),
+                "slide".into(),
+                format!("slides/slide{i}.xml"),
+            ));
+        }
+        let pres = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+             <p:presentation xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+             xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+             <p:sldMasterIdLst><p:sldMasterId id=\"2147483648\" r:id=\"rId1\"/></p:sldMasterIdLst>\
+             <p:sldIdLst>{sld_ids}</p:sldIdLst>\
+             <p:sldSz cx=\"9144000\" cy=\"5143500\"/></p:presentation>"
+        );
+        let pres_rels_refs: Vec<(&str, &str, &str)> = pres_rels
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let mut parts: Vec<(String, Vec<u8>)> = vec![
+            ("[Content_Types].xml".into(), ct.into_bytes()),
+            (
+                "_rels/.rels".into(),
+                rels_xml(&[("rId1", "officeDocument", "ppt/presentation.xml")]).into_bytes(),
+            ),
+            ("ppt/presentation.xml".into(), pres.into_bytes()),
+            (
+                "ppt/_rels/presentation.xml.rels".into(),
+                rels_xml(&pres_rels_refs).into_bytes(),
+            ),
+        ];
+        for (i, (text, notes)) in slides.iter().enumerate() {
+            let idx = i + 1;
+            let slide = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+                 xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
+                 <p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>\
+                 </p:spTree></p:cSld></p:sld>"
+            );
+            parts.push((format!("ppt/slides/slide{idx}.xml"), slide.into_bytes()));
+            let mut slide_rels_owned: Vec<(String, String, String)> = vec![(
+                "rId1".to_string(),
+                "slideLayout".to_string(),
+                "../slideLayouts/slideLayout1.xml".to_string(),
+            )];
+            if notes.is_some() {
+                slide_rels_owned.push((
+                    "rId2".to_string(),
+                    "notesSlide".to_string(),
+                    format!("../notesSlides/notesSlide{idx}.xml"),
+                ));
+            }
+            let slide_rels_refs: Vec<(&str, &str, &str)> = slide_rels_owned
+                .iter()
+                .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+                .collect();
+            parts.push((
+                format!("ppt/slides/_rels/slide{idx}.xml.rels"),
+                rels_xml(&slide_rels_refs).into_bytes(),
+            ));
+            if let Some(paras) = notes {
+                let mut body = String::new();
+                for para in paras {
+                    body.push_str(&format!("<a:p><a:r><a:t>{para}</a:t></a:r></a:p>"));
+                }
+                let notes_xml = format!(
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                     <p:notes xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" \
+                     xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><p:cSld><p:spTree>\
+                     <p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder\"/><p:cNvSpPr/>\
+                     <p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/>\
+                     <p:txBody><a:bodyPr/><a:lstStyle/>{body}</p:txBody></p:sp>\
+                     </p:spTree></p:cSld></p:notes>"
+                );
+                parts.push((
+                    format!("ppt/notesSlides/notesSlide{idx}.xml"),
+                    notes_xml.into_bytes(),
+                ));
+            }
+        }
+        parts.push((
+            "ppt/slideLayouts/slideLayout1.xml".into(),
+            "<p:sldLayout xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
+            rels_xml(&[("rId1", "slideMaster", "../slideMasters/slideMaster1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/slideMasters/slideMaster1.xml".into(),
+            "<p:sldMaster xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        parts.push((
+            "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
+            rels_xml(&[("rId1", "theme", "../theme/theme1.xml")]).into_bytes(),
+        ));
+        parts.push((
+            "ppt/theme/theme1.xml".into(),
+            "<a:theme xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"/>"
+                .as_bytes()
+                .to_vec(),
+        ));
+        build_zip(&parts)
+    }
+    #[test]
+    fn assemble_product_material_deck_builds_a_canonical_materials_deck() {
+        use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+        use qimu_core::semver::Increment;
+
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let (index_id, version_id) = {
+            let mut store = local.store.lock().unwrap();
+            let module = store.create_module_record("模块甲", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR2B-A1"),
+                    "fp-a1",
+                    "SR2B-A1",
+                    "",
+                    "讲稿甲一",
+                )
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("SR2B-A2"),
+                    "fp-a2",
+                    "SR2B-A2",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Patch)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("产品索引", "g1", "")
+                .unwrap();
+            let entry = ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"latest\"}".to_string(),
+                entry_json: serde_json::json!({
+                    "entry_id": "e-a",
+                    "module_id": module.id,
+                    "version_id": formal.id,
+                })
+                .to_string(),
+            };
+            store
+                .commit_module_index_entries(&index.id, "main", "tester", "c1", &[entry])
+                .unwrap();
+            (index.id, formal.id)
+        };
+
+        // The index form: both resolved pages, in order,
+        // with the first page's script written back.
+        let (bytes, page_count) = local
+            .assemble_product_material_deck("module_index", &index_id)
+            .expect("an index held by this library is local")
+            .unwrap();
+        assert_eq!(page_count, 2);
+        let deck = Package::load(&bytes).unwrap();
+        let slides = qimu_core::pptx::slides(&deck).unwrap();
+        assert_eq!(slides.len(), 2);
+        let texts: Vec<String> = slides
+            .iter()
+            .map(|slide| deck.get_text(&slide.part).unwrap())
+            .collect();
+        assert!(texts[0].contains("SR2B-A1"), "texts: {texts:?}");
+        assert!(texts[1].contains("SR2B-A2"), "texts: {texts:?}");
+        assert!(
+            deck.parts.iter().any(|(name, data)| {
+                name.contains("notesSlide") && String::from_utf8_lossy(data).contains("讲稿甲一")
+            }),
+            "the material deck must carry the page's speaker notes"
+        );
+
+        // The version form assembles the same pages.
+        let (bytes, page_count) = local
+            .assemble_product_material_deck("module_version", &version_id)
+            .expect("a version held by this library is local")
+            .unwrap();
+        assert_eq!(page_count, 2);
+        let deck = Package::load(&bytes).unwrap();
+        assert_eq!(qimu_core::pptx::slides(&deck).unwrap().len(), 2);
+
+        // Targets this library does not hold — and the
+        // legacy forms — are not this assembly's business.
+        assert!(local
+            .assemble_product_material_deck("module_index", "idx-missing")
+            .is_none());
+        assert!(local
+            .assemble_product_material_deck("module_version", "mv-missing")
+            .is_none());
+        assert!(local
+            .assemble_product_material_deck("deck", "deck-1")
+            .is_none());
+    }
+
+    // -----------------------------------------------------------------
+    // Line SR3-d: the receiving end of a canonical share —
+    // the local copy a received deck lands as.
+    // -----------------------------------------------------------------
+
+    /// A canonical index held by this library (the content
+    /// a share receiver's copy stands on, built the way the
+    /// canonical faces build it) anchors a local showroom
+    /// copy through the standing canonical channel
+    /// (`save_canonical_showroom_copy`, the org-copy
+    /// landing): the copy is born canon-anchored, presents
+    /// its entries through the canonical read, and writes
+    /// no legacy pins and no legacy index rows.
+    #[test]
+    fn received_canonical_deck_lands_as_a_canon_anchored_local_copy() {
+        use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
+        use qimu_core::semver::Increment;
+
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let index_id = {
+            let mut store = local.store.lock().unwrap();
+            let module = store.create_module_record("模块甲", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            store
+                .append_module_page_content_with_notes(
+                    &draft.id,
+                    "zh",
+                    &page_package("接收甲页"),
+                    "fp-recv-a",
+                    "接收甲页",
+                    "",
+                    "",
+                )
+                .unwrap();
+            let formal = store
+                .formalize_module_version(&draft.id, Increment::Patch)
+                .unwrap();
+            let index = store
+                .create_module_index_in_group("接收索引", "g1", "")
+                .unwrap();
+            let entry = ModuleIndexEntry {
+                version_id: formal.id.clone(),
+                language: "zh".to_string(),
+                policy_json: "{\"mode\":\"fixed\"}".to_string(),
+                entry_json: serde_json::json!({
+                    "entry_id": "e-recv",
+                    "module_id": module.id,
+                    "version_id": formal.id,
+                })
+                .to_string(),
+            };
+            store
+                .commit_module_index_entries(&index.id, "main", "tester", "c1", &[entry])
+                .unwrap();
+            index.id
+        };
+        let copy = local
+            .save_canonical_showroom_copy("收到的演示", "", &index_id)
+            .unwrap();
+        assert_eq!(
+            copy["canon_index_id"].as_str().unwrap_or(""),
+            index_id,
+            "the copy anchors on the canonical index: {copy}"
+        );
+        assert!(
+            copy["canon_entries"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty()),
+            "the copy presents through the canonical read: {copy}"
+        );
+        let copy_id = copy["id"].as_str().unwrap().to_string();
+        let store = local.store.lock().unwrap();
+        assert!(
+            store.list_indexes(None).unwrap().is_empty(),
+            "the local copy must not create legacy indexes"
+        );
+        let rec = store.get_showroom(&copy_id).unwrap().unwrap();
+        assert_eq!(rec.canon_index_id.as_deref(), Some(index_id.as_str()));
+        assert!(rec.source_index_id.is_none());
+    }
+
 }

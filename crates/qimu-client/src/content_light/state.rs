@@ -1,4 +1,4 @@
-//! #105 状态与绑定数据：LightState 家族、打开入口与语言模块派生。
+//! #105 状态：LightState 家族、打开入口与语言模块派生。
 
 use super::*;
 
@@ -23,7 +23,7 @@ pub(crate) struct LightPage {
 }
 
 /// Where the light was opened from. Unit: the #101 detail's
-/// own frame (bindings / targets / editor door live). Plain:
+/// own frame (targets / editor door live). Plain:
 /// an index-side face (#7c cards, the sequence thumbnails
 /// view) — the version rides whole, no bind panel. Deck: a
 /// showroom deck's page sequence — the deck frame stays
@@ -63,7 +63,6 @@ pub(crate) struct LightState {
     pub pages: Vec<LightPage>,
     pub index: usize,
     pub ctx: LightCtx,
-    pub bindings: Vec<Value>,
     pub targets: Vec<UnitVersion>,
     pub target_index: usize,
     /// #406 note inline edit (user ruling 2026-11-30): the
@@ -124,16 +123,6 @@ pub(crate) struct LightState {
     /// language (set at open, never rewritten), which is
     /// what a swap back compares to.
     pub main_lang: Option<String>,
-    /// An in-progress press on a rail card — a
-    /// language-module page card or a cross-source bound
-    /// card (the shared drag machine's RailPress, user
-    /// ruling 2026-12-03): pending until the long-press
-    /// gate arms, a drag from then on. Lives here (not in
-    /// a frame) because the light itself is the drag's
-    /// whole world — source cards, stage, modules, cross
-    /// groups and the unbind zone all render inside
-    /// light_ui.
-    pub rail_press: Option<RailPress>,
     /// The language-module card selection (user ruling
     /// 2026-12-02: a module card's thumbnail takes the same
     /// click the card itself does): (anchor version, anchor
@@ -148,29 +137,6 @@ pub(crate) struct LightState {
     /// stage's current page, so paging retires it without a
     /// write path. View-local, never persisted.
     pub module_sel: Option<(String, i64, String, i64)>,
-    /// A cross-source binding row marked by the right-click
-    /// cut (binding maintenance, user ruling 2026-12-02),
-    /// waiting for its paste onto a group header: the row
-    /// stays in place, dimmed, until the paste lands the
-    /// re-bind or the cut is cancelled — the deferred-cut
-    /// discipline the page cuts use site-wide. The anchor
-    /// (from_version_id / from_slot) and the group it was
-    /// cut from ride along: the paste targets only render
-    /// while the light still shows that anchor page, and a
-    /// paste back onto the home group is a plain return.
-    pub bind_cut: Option<BindCut>,
-    /// A single click on a language module's merged "+"
-    /// button — or on an unbound language's panel row,
-    /// which carries the same gestures (user ruling
-    /// 2026-12-03) — waiting out the double-click window
-    /// before it commits to the #31 bind pick (user
-    /// ruling 2026-12-02: one "+" carries both picks —
-    /// single click #31, double click #30). Governed by
-    /// the light_ui epilogue: it fires only if nothing
-    /// else happened in the meantime; every other
-    /// gesture retires it silently. Lives here so it
-    /// dies with the light.
-    pub plus_pending: Option<PlusPending>,
     /// The add-language panel under the sidebar's 语言 header
     /// is expanded (language module phase 1). An inline
     /// expansion, not a floating popup: it lives inside the
@@ -191,48 +157,6 @@ pub(crate) struct LangModule {
     pub code: String,
     pub name: String,
     pub target: Option<UnitVersion>,
-}
-
-/// The deferred commit behind a language module's "+"
-/// button (user ruling 2026-12-02) and behind an unbound
-/// panel row (user ruling 2026-12-03 — the same gestures
-/// from the panel seat): the language it was clicked
-/// for, the frame time by which it must fire, and the
-/// page context it was clicked in — the epilogue refuses
-/// to fire it for any other page.
-#[derive(Clone)]
-pub(crate) struct PlusPending {
-    pub code: String,
-    pub name: String,
-    pub deadline: f64,
-    pub page_index: usize,
-    pub version_id: String,
-}
-
-/// A cross-source binding row held by the #105 cut
-/// (binding maintenance, user ruling 2026-12-02): which row,
-/// the anchor page it binds (the paste targets render only
-/// for that page), and the group it was cut from (a paste
-/// back onto it is a return, not a re-bind).
-#[derive(Clone)]
-pub(crate) struct BindCut {
-    pub binding_id: String,
-    pub from_version_id: String,
-    pub from_slot: i64,
-    pub group: String,
-}
-
-/// One rendered language-module card's hit geometry, kept for
-/// the frame's drag resolve pass (the bound source card's
-/// dim-out paints over its card rect). The cross-source bound
-/// cards register here too (user ruling 2026-12-02: that
-/// section takes the module cards' gestures whole), so the
-/// type is visible to the drawer's section code.
-pub(crate) struct BindCardHit {
-    pub(crate) to_version_id: String,
-    pub(crate) to_slot: i64,
-    pub(crate) card_rect: egui::Rect,
-    pub(crate) exact: bool,
 }
 
 impl LightState {
@@ -267,7 +191,6 @@ impl App {
         }
         let unit_id = st.unit_id.clone();
         let version_id = s(version, "id");
-        let bindings = st.bindings.clone();
         let targets = binding_targets(&st.detail, &version_id);
         // The stage version's OWN language (per-version
         // model, user ruling 2026-12-03); its row's birth
@@ -297,7 +220,6 @@ impl App {
             pages: light_pages_of(version),
             index: slot,
             ctx: LightCtx::Unit,
-            bindings,
             targets,
             target_index: 0,
             note_edit: None,
@@ -309,10 +231,7 @@ impl App {
             variants_for: None,
             cur_lang,
             main_lang: None,
-            rail_press: None,
             module_sel: None,
-            plus_pending: None,
-            bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
         };
@@ -336,7 +255,7 @@ impl App {
     /// targets and syncs the frame's page selection, exactly
     /// like open_light; from the wall or an index entry no
     /// unit frame stands underneath, so the bind data is read
-    /// directly for the unit (light_bind_data — it used to
+    /// directly for the unit (light_target_data — it used to
     /// ride empty, which made the sidebar falsely claim
     /// 暂无其他语言版本 there, PLAN §2.6) while the context
     /// stays Unit — a light never survives page
@@ -360,14 +279,12 @@ impl App {
         }
         let slot = from.min(page_count - 1);
         let version_id = s(version, "id");
-        let mut bindings: Vec<Value> = Vec::new();
         let mut targets: Vec<UnitVersion> = Vec::new();
         let mut cur_lang = String::new();
         let mut framed = false;
         if self.page == Page::Content {
             if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
                 if st.unit_id == unit_id {
-                    bindings = st.bindings.clone();
                     targets = binding_targets(&st.detail, &version_id);
                     // The stage version's OWN language
                     // (per-version model, user ruling
@@ -405,8 +322,7 @@ impl App {
             // sidebar claim 暂无其他语言版本 for blocks that
             // have other-language versions (PLAN §2.6, fixed
             // with the language modules).
-            let (b, t, lang) = self.light_bind_data(unit_id, &version_id);
-            bindings = b;
+            let (t, lang) = self.light_target_data(unit_id, &version_id);
             targets = t;
             cur_lang = lang;
         }
@@ -427,7 +343,6 @@ impl App {
             pages,
             index,
             ctx: LightCtx::Unit,
-            bindings,
             targets,
             target_index: 0,
             note_edit: None,
@@ -439,10 +354,7 @@ impl App {
             variants_for: None,
             cur_lang,
             main_lang: None,
-            rail_press: None,
             module_sel: None,
-            plus_pending: None,
-            bind_cut: None,
             lang_menu_open: false,
             lang_input: String::new(),
         };
@@ -460,22 +372,21 @@ impl App {
         self.overlays.push(Overlay::Light(light));
     }
 
-    /// Bind data for a light whose unit frame is not
+    /// Language targets for a light whose unit frame is not
     /// underneath (Plain lights; wall- / index-opened Unit
-    /// lights): the unit detail and its binding rows, read
-    /// directly — the fix for the sidebar's false
-    /// 暂无其他语言版本 on those faces (PLAN §2.6). Returns
-    /// (bindings, targets, the version's own language —
-    /// empty when the detail cannot be read).
-    pub(crate) fn light_bind_data(
+    /// lights): the unit detail read directly, its per-language
+    /// representative versions derived from it — the fix for
+    /// the sidebar's false 暂无其他语言版本 on those faces
+    /// (PLAN §2.6). Returns (targets, the version's own
+    /// language — empty when the detail cannot be read).
+    pub(crate) fn light_target_data(
         &mut self,
         unit_id: &str,
         version_id: &str,
-    ) -> (Vec<Value>, Vec<UnitVersion>, String) {
+    ) -> (Vec<UnitVersion>, String) {
         let Ok(detail) = self.call_work("GET", &format!("/v1/units/{unit_id}"), None) else {
-            return (Vec::new(), Vec::new(), String::new());
+            return (Vec::new(), String::new());
         };
-        let bindings = self.fetch_page_bindings(unit_id).unwrap_or_default();
         let targets = binding_targets(&detail, version_id);
         // The version's OWN language (per-version model,
         // user ruling 2026-12-03), read off the version
@@ -499,20 +410,17 @@ impl App {
                     })
             })
             .unwrap_or_default();
-        (bindings, targets, lang)
+        (targets, lang)
     }
 
-    /// Refresh a light's bindings / targets after a binding
-    /// write: from its own unit frame when that frame is the
-    /// stack top (the frame's reload already syncs open
-    /// lights, this just mirrors its state), otherwise by
-    /// direct read — a Plain light's writes must show on its
-    /// cards at once, never read as "not bound" (drag-bind
-    /// design §八).
-    pub(crate) fn refresh_light_bindings(&mut self, light: &mut LightState) {
+    /// Refresh a light's language targets after a write
+    /// that can move them: from its own unit frame when that
+    /// frame is the stack top (the frame's reload already
+    /// syncs open lights, this just mirrors its state),
+    /// otherwise by direct read.
+    pub(crate) fn refresh_light_targets(&mut self, light: &mut LightState) {
         if let ContentFrame::Unit(st) = self.content.stack.top() {
             if st.unit_id == light.unit_id {
-                light.bindings = st.bindings.clone();
                 light.targets = binding_targets(&st.detail, &s(&light.version, "id"));
                 return;
             }
@@ -520,9 +428,8 @@ impl App {
         if light.unit_id.is_empty() {
             return;
         }
-        let (bindings, targets, _) =
-            self.light_bind_data(&light.unit_id, &s(&light.version, "id"));
-        light.bindings = bindings;
+        let (targets, _) =
+            self.light_target_data(&light.unit_id, &s(&light.version, "id"));
         light.targets = targets;
     }
 
@@ -572,9 +479,8 @@ impl App {
         } else {
             Some(code.to_string())
         };
-        light.rail_press = None;
         light.sync_to(landing);
-        self.refresh_light_bindings(light);
+        self.refresh_light_targets(light);
     }
 
     /// The global content-language list as (code, name)
@@ -630,14 +536,28 @@ impl App {
     /// the payload may carry a `names` map (lang code ->
     /// name, present only for languages that have one);
     /// resolution walks the context language's slot first,
-    /// then the global preference's slot (the priority
-    /// list's head), and falls back to the scalar base
+    /// then the global preference's slot (the
+    /// content-language preference), and falls back to the scalar base
     /// field — the object's standing name — when neither
     /// slot carries a name. `lang` None means the surface
     /// has no switched context: the preference slot and
     /// the base field decide, in that order.
+    ///
+    /// The fallback slot follows the PREFERENCE, not the
+    /// base-language chain and not the content list's head
+    /// (line L2, closing line L1's leftover): a name is read
+    /// in the language the user asked to read -- the
+    /// preference is the system's one requested language --
+    /// while the base chain is the fallback order for
+    /// version page-group resolution (spec SS3), a mechanism
+    /// name maps do not participate in (and whose order the
+    /// client draw seats do not hold). Before line L1 the
+    /// list head WAS the preference, so the old call read
+    /// correctly by accident; with the preference its own
+    /// setting, the list head is just a list position and
+    /// must not steer names.
     pub(crate) fn obj_name(&self, item: &Value, base_field: &str, lang: Option<&str>) -> String {
-        obj_name_resolved(item, base_field, lang, &self.lang_priority_codes())
+        obj_name_resolved(item, base_field, lang, &[self.pref_lang()])
     }
 
     /// The #105 entry default (language priority, user
@@ -749,87 +669,84 @@ impl App {
         }
     }
 
-    /// Promote one language of the global content-language
-    /// list to its head (toolbar Swap preference, user
-    /// ruling 2026-12-04: one pick, two effects). The list's
-    /// first entry IS the global content-language
-    /// preference — the settings language manager's
-    /// 主要语言 — so this write is what a Swap menu pick
-    /// performs alongside the pick's own temporary view
-    /// switch: the pick switches what the user is looking
-    /// at now, the promotion sets what every page presents
-    /// by default from now on. The write travels the same
-    /// channel and read-modify-write shape as
-    /// add_content_language above (the organization
-    /// server's list while a session is attached, the local
-    /// library's own list otherwise — one list per store),
-    /// so the Swap menus, the settings manager and #105 all
-    /// edit the one list, and the settings page's next read
-    /// shows the new head. The stored names are matched by
-    /// derived code, the list's own key (the same caliber
-    /// as the append collision rule): the first name
-    /// claiming the code moves to the head. A code the list
-    /// does not carry (a bound language never added to the
-    /// list) promotes nothing and reports false; a code
-    /// already standing first is a no-op success. Nothing
-    /// but the list order is written — no content, binding
-    /// or version data moves.
-    // P4 sync-registered: read-modify-write of the
-    // language list, the same seat as add_content_language
-    // — the PUT body is computed from the GET verdict, so
-    // the chain cannot ride a plain TM chain;
-    // user-initiated and rare, and the GET legs ride the
-    // backoff gate.
-    pub(crate) fn promote_content_language(&mut self, code: &str) -> bool {
-        let server = self.token.is_some();
-        let cur = if server {
-            self.call("GET", "/v1/settings/languages", None)
-        } else {
-            self.call_work("GET", "/v1/settings/languages", None)
-        };
-        let Ok(v) = cur else {
-            self.msg = "读取语言清单失败".into();
+    /// Set the global content-language preference
+    /// (language spec 2026-12-06 §二.2/§四, line L1 —
+    /// superseding the 2026-12-04 "one pick, two effects"
+    /// promotion this seat used to perform). A toolbar
+    /// Swap pick writes THIS and nothing else: the
+    /// preference is a single-value setting of its own
+    /// (`content_language`), served by the settings
+    /// content-language route of whichever store serves
+    /// the client (the organization's while a session
+    /// stands, the local library's otherwise — the same
+    /// channel choice the language list's writes make).
+    /// The write NEVER reorders the content-language list
+    /// and NEVER touches the base-language table: the
+    /// promotion's whole-list rewrite is gone, so a pick
+    /// can no longer re-rank the old model's presentation
+    /// derivations as a side effect. A code the content
+    /// list does not carry sets nothing and reports false
+    /// (the standing refusal, kept from the promotion: a
+    /// bound language never added to the list is a
+    /// face-local switch target, not a global preference);
+    /// picking the standing preference again is a no-op
+    /// success. On success the in-memory mirror moves at
+    /// once, so `pref_lang` and every reader follow in the
+    /// same frame; the written value also rides back with
+    /// the next languages payload.
+    // P4 sync-registered: a single-value settings write —
+    // no read-modify-write (the value is the pick itself),
+    // user-initiated and rare, riding the same synchronous
+    // seat as add_content_language above.
+    pub(crate) fn set_content_language_preference(&mut self, code: &str) -> bool {
+        let code = lang_code_of(code);
+        if code.is_empty() || !self.lang_priority_codes().iter().any(|c| c == &code) {
             return false;
-        };
-        let mut names: Vec<String> = v
-            .get("languages")
-            .and_then(|x| x.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let Some(pos) = names.iter().position(|n| lang_code_of(n) == code) else {
-            return false;
-        };
-        if pos == 0 {
+        }
+        if self.content_lang_pref.as_deref() == Some(code.as_str()) {
             return true;
         }
-        let name = names.remove(pos);
-        names.insert(0, name);
+        // The effective preference before the write (the
+        // stored value, or the list head standing in for
+        // it): line L3's rebuild fires only when this
+        // actually moves — writing the standing effective
+        // language for the first time changes the stored
+        // setting but not one presented page, so it must
+        // not cost the user their selections.
+        let pref_before = self.pref_lang();
+        let server = self.token.is_some();
         let put = if server {
             self.call(
                 "PUT",
-                "/v1/settings/languages",
-                Some(json!({ "languages": names })),
+                "/v1/settings/content-language",
+                Some(json!({ "code": code.as_str() })),
             )
         } else {
             self.call_work(
                 "PUT",
-                "/v1/settings/languages",
-                Some(json!({ "languages": names })),
+                "/v1/settings/content-language",
+                Some(json!({ "code": code.as_str() })),
             )
         };
         match put {
             Ok(_) => {
-                let back = if server {
-                    self.call("GET", "/v1/settings/languages", None)
-                } else {
-                    self.call_work("GET", "/v1/settings/languages", None)
-                };
-                if let Ok(v) = back {
-                    self.apply_languages_payload(&v);
+                self.content_lang_pref = Some(code);
+                // A moved preference is a full display-
+                // context rebuild (language spec §五,
+                // line L3): selections, unsaved edits,
+                // drags and insertion seams of the old
+                // display set are dropped where they
+                // stand, and the canonical faces
+                // re-resolve under the new preference.
+                // This write is the one trigger — every
+                // seat that sets the preference (the
+                // toolbar's two picks, the settings
+                // card's 设为偏好, the old detail face's
+                // segctl) passes through here, so the
+                // rebuild fires exactly once per real
+                // change, whoever asked.
+                if self.pref_lang() != pref_before {
+                    self.rebuild_display_context_for_language_change();
                 }
                 true
             }

@@ -218,6 +218,63 @@ impl App {
                 );
             }
         });
+        // Import index-failure records (recorded by line
+        // P5-5, surfaced by line P5-8): an import whose
+        // modules landed but whose auto-index could not be
+        // built leaves a durable record. This card is the
+        // minimal surface — list, retry, dismiss — in the
+        // same shape as the cards above; it loads lazily on
+        // first render and reloads after every action.
+        if self.import_index_failures.is_none() {
+            let loaded = self
+                .call_work("GET", "/v1/module-imports/index-failures", None)
+                .ok()
+                .and_then(|v| v.get("failures").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            self.import_index_failures = Some(loaded);
+        }
+        let failures = self.import_index_failures.clone().unwrap_or_default();
+        if !failures.is_empty() {
+            settings_card(ui, |ui| {
+                section_title(
+                    ui,
+                    "导入后未建成的索引",
+                    "这些导入的模块已经落地，但配套索引没能建成；处理好原因后可重试，或忽略这条记录。",
+                );
+                let mut act: Option<(&'static str, String)> = None;
+                for f in &failures {
+                    let id = s(f, "id");
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("{}：{}", s(f, "filename"), s(f, "error")))
+                            .size(12.5)
+                            .color(palette_color(TEXT_MAIN)),
+                    );
+                    ui.horizontal(|ui| {
+                        if btn_default_enabled(ui, true, tr("重试建索引")).clicked() {
+                            act = Some(("retry", id.clone()));
+                        }
+                        if btn_default_enabled(ui, true, tr("忽略")).clicked() {
+                            act = Some(("dismiss", id));
+                        }
+                    });
+                }
+                if let Some((kind, id)) = act {
+                    let path = format!("/v1/module-imports/index-failures/{id}/{kind}");
+                    match self.call_work("POST", &path, Some(json!({}))) {
+                        Ok(v) => {
+                            if kind == "retry" {
+                                self.say(format!("已建成索引「{}」", s(&v, "index_name")));
+                            } else {
+                                self.say("已忽略这条记录");
+                            }
+                            self.import_index_failures = None;
+                        }
+                        Err(e) => self.say(format!("操作失败：{e}")),
+                    }
+                }
+            });
+        }
     }
 
     /// 缓存路径（本机设置）、本地库诊断、数据目录搬迁与旧库处置。

@@ -757,22 +757,6 @@ pub(super) fn item_pin_fingerprint(item: &Value) -> String {
 }
 
 
-/// Session undo depth (Ctrl+Z, user ruling 2026-11-25): how
-/// many operations the client's undo stack keeps, newest on
-/// top; older entries fall off the bottom as new ones land.
-/// Device-local like the other preferences in
-/// client-settings.json; absent or unparseable means the
-/// default 30, and 0 turns undo off (the stack stays empty and
-/// Ctrl+Z is inert — deliberately NOT "unlimited": an unbounded
-/// stack of full-row snapshots is a memory liability, and a
-/// user who wants more history raises the number instead).
-pub(super) fn load_undo_limit() -> i64 {
-    client_settings()["undo_limit"]
-        .as_i64()
-        .unwrap_or(30)
-        .clamp(0, 1000)
-}
-
 /// Plaza folder assignments (user ruling 2026-11-25, option (a)):
 /// a showroom item carries its OWN folder home in the plaza
 /// sidebar's "showroom"-scope folder tree — the wall filters by

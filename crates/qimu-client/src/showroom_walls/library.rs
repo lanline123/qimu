@@ -22,7 +22,6 @@ impl App {
         // (e.g. with an empty 收藏 group).
         let fav_nonempty = !self.library_refs.is_empty();
         let cache_nonempty = !self.cache_entries.is_empty();
-        let asm_nonempty = !self.my_assemblies.is_empty();
         // Local decks are the library tree's filing species
         // (move-to-folder, user ruling 2026-12-02). Under
         // the dual-state tree (user ruling 2026-12-04) the
@@ -90,7 +89,7 @@ impl App {
                                     .showroom_live
                                     .iter()
                                     .find(|it| s(it, "id") == item_id)
-                                    .map(|it| showroom_pages(it).len() as i64)
+                                    .and_then(|it| showroom_card_pages(it))
                                     .filter(|n| *n > 0);
                                 card_tag_row(ui, pages, |ui| {
                                     // Fallback
@@ -250,95 +249,7 @@ impl App {
                         }
                     },
                 );
-                if cache_nonempty && asm_nonempty {
-                    ui.add_space(18.0);
-                }
-                if asm_nonempty {
-                    group_header(ui, tr("我的组装"), None, 0, |_| {});
-                }
-                self.showroom_cards(
-                    ui,
-                    &self.my_assemblies.clone(),
-                    |app, ui, a, width| {
-                        let aid = s(&a, "id");
-                        let cover = s(&a, "cover");
-                        let variant = if app.user.is_some() {
-                            CardVariant::Mine
-                        } else {
-                            CardVariant::Normal
-                        };
-                        let cover_rect = app.showroom_card(
-                            ui,
-                            width,
-                            &s(a, "name"),
-                            &cover,
-                            false,
-                            variant,
-                            |app, ui| {
-                                card_tag_row(ui, None, |ui| {
-                                    chip(
-                                        ui,
-                                        &craft_i18n::fmt(tr("{n} 个条目"), &[("n", &i(&a, "entry_count").to_string())]),
-                                        palette_color(CHIP_GRAY_FG),
-                                        CHIP_GRAY_BG,
-                                    );
-                                    // Review mark on
-                                    // the cover
-                                    // version (user
-                                    // ruling
-                                    // 2026-12-04
-                                    // 22:38).
-                                    app.paint_review_chip_for(ui, &cover);
-                                    ui.label(
-                                        egui::RichText::new(fmt_time(i(
-                                            &a, "created_ms",
-                                        )))
-                                        .small()
-                                        .weak(),
-                                    );
-                                });
-                            },
-                        );
-                        // Prototype #3 card form: no visible
-                        // buttons — double click runs the
-                        // card's only action, caching the
-                        // assembly deck locally (it then
-                        // opens from the 本地缓存 group).
-                        let response = ui.interact(
-                            cover_rect,
-                            ui.scope_id().with(("library-assembly", &aid)),
-                            egui::Sense::click(),
-                        );
-                        if response.double_clicked() {
-                            let name = s(&a, "name");
-                            // P4 sync-registered: the
-                            // assembly card's double-click
-                            // caches the deck inline (a
-                            // single POST; the verdict lands
-                            // in app.msg on the same
-                            // gesture); registered in the
-                            // P4 report.
-                            match app.call(
-                                "POST",
-                                &format!("/v1/assemblies/{aid}/export"),
-                                Some(json!({ "kind": "personal" })),
-                            ) {
-                                Ok(v) => {
-                                    if let Some(data) =
-                                        v.get("data_base64").and_then(|x| x.as_str())
-                                    {
-                                        if let Ok(bytes) = b64d(data) {
-                                            let pages = i(&v, "page_count");
-                                            app.cache_deck(&aid, &name, &bytes, pages);
-                                        }
-                                    }
-                                }
-                                Err(e) => app.msg = format!("缓存失败：{e}"),
-                            }
-                        }
-                    },
-                );
-                if asm_nonempty && local_nonempty {
+                if cache_nonempty && local_nonempty {
                     ui.add_space(18.0);
                 }
                 if local_nonempty {
@@ -397,8 +308,8 @@ impl App {
             selected,
             self.card_mine(&s(e, "submitted_by")),
             |app, ui| {
-                let pages = showroom_pages(e).len() as i64;
-                card_tag_row(ui, (pages > 0).then_some(pages), |ui| {
+                let pages = showroom_card_pages(e);
+                card_tag_row(ui, pages.filter(|n| *n > 0), |ui| {
                     src_zone_chip(ui, e);
                     // Fallback presentation (the
                     // preference has no counterpart
@@ -590,11 +501,6 @@ impl App {
                 ) {
                     self.start_present_from_deck(ui);
                 }
-            }
-            let src = s(e, "source_index_id");
-            if !src.is_empty() && ui.button("申请公开").clicked() {
-                let title = s(e, "title");
-                self.open_push_dialog(&src, &title);
             }
             if ui.button(tr("删除")).clicked() {
                 self.trash_add("showroom", &s(e, "id"));

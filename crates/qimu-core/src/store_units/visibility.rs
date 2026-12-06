@@ -229,9 +229,14 @@ impl Store {
         let mut vis = DerivedModuleVis::default();
         let super_user = user.role == "super";
 
-        // (b) Live decks: their pinned resolution, at their
-        // scope. The submitter always reaches their own live
-        // item; everyone else is reached by its scope.
+        // (b) Live decks: their entries' own resolution, at
+        // their scope. The submitter always reaches their own
+        // live item; everyone else is reached by its scope.
+        // (The publish-pin layer that once froze each entry's
+        // version at push time was retired with the legacy
+        // showroom anchor, line R6 — entries resolve by their
+        // own policy here, as the tagged-index source below
+        // has always done.)
         for item in self.list_showroom(Some("live"))? {
             let reachable = super_user
                 || item.submitted_by == user.id
@@ -242,14 +247,7 @@ impl Store {
             let Some(commit) = self.guest_item_commit(&item)? else {
                 continue;
             };
-            // A pin set desynced from the item's commit
-            // publishes nothing through this item (the guest
-            // funnel's caution, kept): never guess a version
-            // set at a visibility boundary.
-            let Ok(entries) = self.pinned_commit_entries(&item, &commit) else {
-                continue;
-            };
-            for entry in &entries {
+            for entry in &commit.entries {
                 let Some(version) = self.resolve_entry_version(entry)? else {
                     continue;
                 };
@@ -582,14 +580,13 @@ mod tests {
     }
 
     /// A showroom item over a fresh source index holding
-    /// `entries`, with `pins` applied — the deck source fact.
+    /// `entries` — the deck source fact.
     fn mk_deck(
         o: &Org,
         submitter: &UserRec,
         scope: &str,
         state: &str,
         entries: Vec<crate::model::IndexEntry>,
-        pins: Vec<String>,
     ) -> ShowroomRec {
         let idx = o
             .store
@@ -609,7 +606,6 @@ mod tests {
                 scope,
             )
             .unwrap();
-        o.store.set_showroom_pins(&item.id, &head, &pins).unwrap();
         item
     }
 
@@ -660,7 +656,7 @@ mod tests {
     }
 
     /// V2 + V6: a dept-scoped live deck cascades exactly its
-    /// pinned version — the module's other versions (older and
+    /// locked version — the module's other versions (older and
     /// newer alike) never leak through the container.
     #[test]
     fn v2_deck_cascade_pinned_version_only() {
@@ -675,7 +671,6 @@ mod tests {
             "dept",
             "live",
             vec![locked_entry(&m, &v2, None)],
-            vec![v2.id.clone()],
         );
         assert!(sees(&o, &o.alice, &v2.id));
         assert!(!sees(&o, &o.alice, &v1.id));
@@ -685,7 +680,7 @@ mod tests {
         assert!(!sees_unit(&o, &o.bob, &m));
     }
 
-    /// V3: an org_public live deck's pinned version reaches
+    /// V3: an org_public live deck's locked version reaches
     /// every member of the organization.
     #[test]
     fn v3_deck_cascade_org_public() {
@@ -698,7 +693,6 @@ mod tests {
             "org_public",
             "live",
             vec![locked_entry(&m, &v1, None)],
-            vec![v1.id.clone()],
         );
         assert!(sees(&o, &o.bob, &v1.id));
         assert!(sees(&o, &o.a1m, &v1.id));
@@ -718,7 +712,6 @@ mod tests {
             "org_public",
             "pending",
             vec![locked_entry(&m, &v1, None)],
-            vec![v1.id.clone()],
         );
         assert!(!sees(&o, &o.bob, &v1.id));
         assert!(!sees(&o, &o.a1m, &v1.id));
@@ -739,7 +732,6 @@ mod tests {
             "org_public",
             "live",
             vec![locked_entry(&m, &v1, None)],
-            vec![v1.id.clone()],
         );
         assert!(sees(&o, &o.bob, &v1.id));
         o.store.set_showroom_state(&item.id, "rejected").unwrap();
@@ -757,7 +749,7 @@ mod tests {
     }
 
     /// V7: an excerpt entry cascades only the excerpted pages
-    /// of the pinned version — sibling pages of the same
+    /// of the locked version — sibling pages of the same
     /// version stay unreachable, and a whole-version request
     /// against an excerpt-only grant fails.
     #[test]
@@ -771,7 +763,6 @@ mod tests {
             "org_public",
             "live",
             vec![locked_entry(&m, &v1, Some(vec!["pg_b".to_string()]))],
-            vec![v1.id.clone()],
         );
         assert!(sees_page(&o, &o.bob, &v1.id, "pg_b"));
         assert!(!sees_page(&o, &o.bob, &v1.id, "pg_a"));
@@ -868,7 +859,6 @@ mod tests {
             "org_public",
             "live",
             vec![locked_entry(&m, &v1, None)],
-            vec![v1.id.clone()],
         );
         assert!(sees(&o, &o.alice, &v1.id));
         assert!(sees(&o, &o.a1m, &v1.id));

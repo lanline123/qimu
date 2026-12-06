@@ -135,9 +135,6 @@ impl App {
             .map(|p| p.version_id.clone())
             .collect();
         let mut map: HashMap<String, (String, Value)> = HashMap::new();
-        if let IndexFrame::Detail(d) = self.index.stack.top() {
-            Self::collect_ctx(&d.detail, &needed, &mut map);
-        }
         for item in self
             .showroom_pending
             .iter()
@@ -207,23 +204,7 @@ impl App {
         } else {
             branch.to_string()
         };
-        let detail = match self.index.stack.top() {
-            IndexFrame::Detail(d)
-                if d.index_id == index_id
-                    && (if d.branch.is_empty() {
-                        "main".to_string()
-                    } else {
-                        d.branch.clone()
-                    }) == branch =>
-            {
-                // A switched frame's views follow the
-                // switch (langviews line): the payload is
-                // the frame's view payload — its synthetic
-                // switched rows in place of the original
-                // resolution.
-                d.view_payload().0
-            }
-            _ => match self.call_work(
+        let detail = match self.call_work(
                 "GET",
                 &format!(
                     "/v1/indexes/{index_id}?branch={}",
@@ -236,8 +217,7 @@ impl App {
                     self.msg = format!("打开索引失败：{e}");
                     return None;
                 }
-            },
-        };
+            };
         let pages = showroom_pages(&detail);
         let ctx = self.held_ctx(&pages);
         let mut title = s(&detail["index"], "name");
@@ -393,20 +373,7 @@ impl App {
             return;
         };
         if let SeqSrc::Index { index_id, branch } = &st.src {
-            let frame_pages = match self.index.stack.top() {
-                IndexFrame::Detail(d)
-                    if d.index_id == *index_id
-                        && (if d.branch.is_empty() {
-                            "main".to_string()
-                        } else {
-                            d.branch.clone()
-                        }) == *branch =>
-                {
-                    let (rows, _) = d.view_rows();
-                    Some(showroom_pages_of_rows(rows))
-                }
-                _ => None,
-            };
+            let frame_pages: Option<Vec<ShowroomPage>> = None;
             if let Some(pages) = frame_pages {
                 if !same_page_identities(&pages, &st.pages) {
                     let add = self.held_ctx(&pages);
@@ -580,8 +547,8 @@ impl App {
             // used to ride empty and the sidebar then claimed
             // 暂无其他语言版本 for blocks that have versions).
             let pages = light_pages_of(&version);
-            let (bindings, targets, cur_lang) =
-                self.light_bind_data(&unit_id, &s(&version, "id"));
+            let (targets, cur_lang) =
+                self.light_target_data(&unit_id, &s(&version, "id"));
             self.overlays
                 .retain(|o| !matches!(o, Overlay::Light(_)));
             self.overlays.push(Overlay::Light(LightState {
@@ -591,7 +558,6 @@ impl App {
                 pages,
                 index: slot,
                 ctx: LightCtx::Plain,
-                bindings,
                 targets,
                 target_index: 0,
                 note_edit: None,
@@ -603,10 +569,7 @@ impl App {
                 variants_for: None,
                 main_lang: None,
                 cur_lang,
-                rail_press: None,
                 module_sel: None,
-                plus_pending: None,
-                bind_cut: None,
                 lang_menu_open: false,
                 lang_input: String::new(),
             }));

@@ -198,8 +198,7 @@ impl App {
                 );
             });
         self.workspace_control_windows(ui.ctx());
-        self.prototype_dialogs_ui(ui.ctx());
-        self.create_index_dialog_ui(ui.ctx());
+        self.share_dialogs_ui(ui.ctx());
         self.media_dialogs_ui(ui.ctx());
     }
 
@@ -220,7 +219,6 @@ impl App {
         // slot shows), and returning to its home page brings
         // it back. Only closing it, or opening a new view of
         // its kind, ends a slot.
-        self.index_maintenance_return = None;
         self.page = page;
         self.deep_source = None;
         self.review.jump_source = None;
@@ -243,11 +241,7 @@ impl App {
                 self.showroom.all_filter = 0;
                 self.showroom.all_search.clear();
             }
-            Page::Index => {
-                self.index.overview_folder = None;
-                self.index.overview_filter = None;
-                self.index.overview_scroll = None;
-            }
+            Page::Index => {}
             Page::Content => {
                 self.content.folder_filter = None;
                 self.content.folder_anchor = None;
@@ -306,14 +300,7 @@ impl App {
                     self.showroom.zone = "library".to_string();
                 }
             }
-            Page::Index => {
-                // The index home is the overview's 按目录
-                // face: the 派生关系 face is a view over the
-                // overview, not its root — the same field
-                // the 按目录 toolbar button sets.
-                self.index.overview_controls.relationships = false;
-                self.index.stack.pop_to(0);
-            }
+            Page::Index => {}
             Page::Content => {
                 // The wall under the 本地缓存 manager: the
                 // sidebar action's return performs the same
@@ -429,17 +416,9 @@ impl App {
                     id.name = format!("演示厅 · {} · {view}", st.title);
                     id.path.push(view.to_string());
                 }
-                Overlay::PickTemplate(_) => id.dialog("424", "从模板新建"),
                 Overlay::DeckInfo(_) => id.dialog("425", "演示稿信息"),
-                Overlay::InsertOrder(_) => id.dialog("426", "调整插入顺序"),
-                Overlay::DraftPublish(_) => id.dialog("401", "发布草稿"),
                 Overlay::Confirm(st) => id.dialog("427", &st.title),
             }
-        } else if self.push_dialog.is_some() {
-            // 申请公开 — the prototype's applyDlg (#411); its
-            // self-recommend variant (#410 submitDlg) has no
-            // separate client dialog and rides this number.
-            id.dialog("411", "申请公开");
         } else if self.pull_dialog.is_some() {
             // 收进我的 — the prototype's pullDlg (#408).
             id.dialog("408", "收进我的");
@@ -461,19 +440,12 @@ impl App {
             id.dialog("431", "清除消息");
         } else if self.folder_sync_open {
             id.dialog("432", "同步服务器目录");
-        } else if self.import_dup_prompt.is_some() {
-            id.dialog("433", "重复导入提示");
         } else if self.folder_delete_confirm.is_some() {
             id.dialog("434", "删除文件夹");
         } else if self.page_merge.is_some() {
             id.dialog("435", "合并页面");
         } else if self.suspected_prompt.is_some() {
             id.dialog("436", "疑似重复提示");
-        } else if matches!(
-            self.index.stack.top(),
-            IndexFrame::Detail(st) if self.page == Page::Index && st.merge_dialog.is_some()
-        ) {
-            id.dialog("405", "发起合并 · 条目级三方合并");
         }
         id
     }
@@ -756,73 +728,9 @@ impl App {
                     PageIdentity::new(Some("30"), "模块 · 目录".into(), vec!["模块".into()])
                 }
             }
-            Page::Index => match self.index.stack.top() {
-                IndexFrame::Detail(st) => {
-                    // The detail is one page kind, 20.1
-                    // (renumber 2026-12-01; user ruling
-                    // 2026-11-27 first split it off the
-                    // overview): its five faces register
-                    // dotted under it, 20.1.1–20.1.5 in the
-                    // tab array's order.
-                    // The snapshot wall drilled from
-                    // 历史版本 is its own page kind, 20.1.6
-                    // (user ruling 2026-12-04): while it
-                    // stands open it replaces the tabbed
-                    // faces wholesale, so the badge and the
-                    // path name it — drilled from 20.1.3 —
-                    // not the tab underneath. The compare
-                    // face has no number of its own: opened
-                    // from 历史版本 it rides 20.1.3, opened
-                    // from the snapshot wall (st.snapshot
-                    // still standing) it rides 20.1.6.
-                    let (no, view) = if st.snapshot.is_some() {
-                        ("20.1.6", "历史快照")
-                    } else {
-                        match st.view {
-                            IndexDetailView::Wall => ("20.1.1", "条目图墙"),
-                            IndexDetailView::Commits => ("20.1.2", "提交图"),
-                            IndexDetailView::Versions => ("20.1.3", "历史版本"),
-                            IndexDetailView::Exports => ("20.1.4", "导出记录"),
-                            IndexDetailView::Lineage => ("20.1.5", "派生关系"),
-                        }
-                    };
-                    let mut iname = self.obj_name(&st.detail["index"], "name", st.view_lang.as_deref());
-                    if iname.is_empty() {
-                        iname = self
-                            .indexes
-                            .iter()
-                            .find(|x| s(x, "id") == st.index_id)
-                            .map(|x| self.obj_name(x, "name", st.view_lang.as_deref()))
-                            .unwrap_or_else(|| st.index_id.clone());
-                    }
-                    let path = if st.snapshot.is_some() {
-                        vec![
-                            "索引总览".into(),
-                            iname.clone(),
-                            "历史版本".into(),
-                            view.into(),
-                        ]
-                    } else {
-                        vec!["索引总览".into(), iname.clone(), view.into()]
-                    };
-                    PageIdentity::new(
-                        Some(no),
-                        format!("索引页 · {iname} · {view}"),
-                        path,
-                    )
-                }
-                IndexFrame::Overview(_) => {
-                    if self.index.overview_controls.relationships {
-                        PageIdentity::new(
-                            Some("21"),
-                            "索引页 · 派生关系".into(),
-                            vec!["索引总览".into(), "派生关系".into()],
-                        )
-                    } else {
-                        PageIdentity::new(Some("20"), "索引页".into(), vec!["索引总览".into()])
-                    }
-                }
-            },
+            Page::Index => {
+                PageIdentity::new(Some("20"), "索引页".into(), vec!["索引总览".into()])
+            }
             Page::Products => match self.products.stack.top() {
                 // Product pages take the 40 segment
                 // (renumber 2026-12-01): the wall is 40 and

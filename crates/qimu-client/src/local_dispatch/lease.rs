@@ -1,14 +1,5 @@
 use super::*;
 
-/// How long a lazy-split lease may go without a claim or a
-/// heartbeat before another client instance may take the
-/// deck over (multi-open line 2/3). Conservative on purpose:
-/// a split step is one page (seconds at worst), and the
-/// holder heartbeats through every list read and every
-/// split step, so two minutes of silence means the holder
-/// is gone or wedged — never merely slow.
-pub(crate) const LAZY_LEASE_TTL_MS: i64 = 120_000;
-
 /// How long a page edit lock (phase 1, design
 /// ~/workspace/qimu-pagelock/DESIGN.md §5.3) may go without
 /// a claim or a heartbeat before another client instance
@@ -20,13 +11,14 @@ pub(crate) const LAZY_LEASE_TTL_MS: i64 = 120_000;
 /// path, without waiting the TTL out.
 pub(crate) const EDIT_LOCK_TTL_MS: i64 = 120_000;
 
-/// This client process's split-lease identity: its pid and
-/// a per-process boot token (the pid plus the process's
-/// start time in ms). The pid alone cannot name an instance
-/// across restarts (pids are recycled); the pair can — a
-/// restarted process always mints a fresh token, so a dead
-/// instance's lease is never mistaken for its successor's.
-/// Generated once per process; the worker, the dispatcher
+/// This client process's instance identity (named for the
+/// split lease it originally served; the edit locks use it
+/// now): its pid and a per-process boot token (the pid plus
+/// the process's start time in ms). The pid alone cannot
+/// name an instance across restarts (pids are recycled); the
+/// pair can — a restarted process always mints a fresh token,
+/// so a dead instance's lease is never mistaken for its
+/// successor's. Generated once per process; the dispatcher
 /// and the UI all read the same value.
 pub(crate) fn lazy_lease_id() -> (i64, String) {
     static ID: std::sync::OnceLock<(i64, String)> = std::sync::OnceLock::new();
@@ -122,61 +114,39 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
     let seg: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
     matches!(
         (method, seg.as_slice()),
-        ("POST", ["v1", "import", "propose"])
-            | ("POST", ["v1", "import", "open"])
-            | ("POST", ["v1", "import", "group"])
-            | ("POST", ["v1", "import", "lazy-open"])
-            | ("POST", ["v1", "import", "lazy-list"])
-            | ("POST", ["v1", "import", "lazy-split"])
-            | ("POST", ["v1", "import", "lazy-fail"])
-            | ("POST", ["v1", "import", "lazy-forget"])
-            | ("POST", ["v1", "import", "lazy-dup-decision"])
-            | ("POST", ["v1", "import", "lazy-claim"])
-            | ("POST", ["v1", "import"])
-            | ("POST", ["v1", "units"])
-            | ("POST", ["v1", "units", "move"])
+        ("POST", ["v1", "import", "open"])
+            | ("POST", ["v1", "modules"])
+            | ("PUT", ["v1", "modules", _])
+            | ("POST", ["v1", "modules", _, "versions"])
+            | ("POST", ["v1", "modules", _, "import-pptx"])
+            | ("POST", ["v1", "module-versions", _, "formalize"])
+            | ("DELETE", ["v1", "module-versions", _])
+            | ("POST", ["v1", "module-versions", _, "languages"])
+            | ("DELETE", ["v1", "module-versions", _, "languages", _])
+            | ("POST", ["v1", "module-versions", _, "pages"])
+            | ("POST", ["v1", "module-versions", _, "page-references"])
+            | ("POST", ["v1", "module-versions", _, "pages", "reorder"])
+            | ("POST", ["v1", "modules", _, "versions", "delete-batch"])
+            | ("POST", ["v1", "modules", _, "versions", "reorder"])
+            | ("POST", ["v1", "modules", _, "versions", "copy"])
+            | ("PUT", ["v1", "module-pages", _])
+            | ("DELETE", ["v1", "module-page-references", _])
+            | ("POST", ["v1", "module-versions", "merge"])
+            | ("POST", ["v1", "module-indexes"])
+            | ("PUT", ["v1", "module-indexes", _])
+            | ("POST", ["v1", "module-indexes", _, "branches"])
+            | ("POST", ["v1", "module-indexes", _, "branches", _, "commits"])
             | ("POST", ["v1", "units", "export-pages"])
             | ("POST", ["v1", "units", "export-entries"])
             | ("PATCH", ["v1", "units", _])
-            | ("POST", ["v1", "units", _, "merge-page"])
-            | ("POST", ["v1", "units", _, "merge-new-draft"])
-            | ("POST", ["v1", "units", _, "merge-into-target"])
-            | ("POST", ["v1", "units", _, "merge-simple-bind"])
             | ("POST", ["v1", "units", _, "split-out-line"])
             | ("POST", ["v1", "pages", "merge-preview"])
             | ("POST", ["v1", "pages", "merge"])
             | ("POST", ["v1", "pages", "unmerge"])
-            | ("POST", ["v1", "pages", "thumb-phash"])
             | ("POST", ["v1", "units", _, "publish"])
-            | ("POST", ["v1", "units", _, "page-bindings"])
-            | ("POST", ["v1", "units", _, "page-bindings", _, "delete"])
-            | ("POST", ["v1", "units", _, "page-bindings", _, "meta"])
-            | ("POST", ["v1", "units", _, "versions", _, "bind"])
-            | ("POST", ["v1", "units", _, "versions", _, "unbind"])
-            | ("POST", ["v1", "versions", _, "recall"])
-            | ("POST", ["v1", "versions", _, "publish-draft"])
-            | ("POST", ["v1", "versions", _, "publish-working"])
-            | ("POST", ["v1", "versions", _, "insert-at"])
-            | ("POST", ["v1", "versions", _, "renumber"])
-            | ("POST", ["v1", "versions", _, "reject"])
-            | ("POST", ["v1", "versions", _, "restore"])
-            | ("POST", ["v1", "versions", "move-pages"])
             | ("POST", ["v1", "versions", "review-mark-toggle"])
-            | ("POST", ["v1", "versions", "move-pages-split"])
             | ("POST", ["v1", "renditions", _, "seed-working"])
-            | ("POST", ["v1", "renditions", _, "insert-version-at"])
-            | ("POST", ["v1", "units", _, "use-sel"])
-            | ("POST", ["v1", "versions", _, "language"])
-            | ("POST", ["v1", "units", _, "move-pages-to-language"])
-            | ("POST", ["v1", "units", _, "lang-mount"])
-            | ("POST", ["v1", "units", _, "line-order"])
-            | ("POST", ["v1", "versions", _, "reorder-pages"])
-            | ("POST", ["v1", "versions", _, "reorder-member-pages"])
-            | ("POST", ["v1", "versions", _, "insert-pages"])
-            | ("POST", ["v1", "versions", _, "remove-pages"])
-            | ("POST", ["v1", "versions", _, "delete"])
             | ("PUT", ["v1", "versions", _, "scripts"])
-            | ("POST", ["v1", "versions", _, "edit-pages"])
             | ("POST", ["v1", "versions", _, "replace-content"])
             | ("POST", ["v1", "versions", _, "edit-lock"])
             | ("POST", ["v1", "versions", _, "edit-unlock"])
@@ -194,19 +164,6 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "trash", _, "purge"])
             | ("POST", ["v1", "indexes", _, "rename"])
             | ("POST", ["v1", "showroom", _, "rename"])
-            | ("POST", ["v1", "indexes", _, "note"])
-            | ("POST", ["v1", "indexes"])
-            | ("POST", ["v1", "indexes", _, "commits"])
-            | ("POST", ["v1", "indexes", _, "tags"])
-            | ("POST", ["v1", "indexes", _, "branches"])
-            | ("POST", ["v1", "indexes", _, "merge", "preview"])
-            | ("POST", ["v1", "indexes", _, "merge"])
-            | ("POST", ["v1", "indexes", _, "merge", "batch", "preview"])
-            | ("POST", ["v1", "indexes", _, "merge", "batch"])
-            | ("POST", ["v1", "indexes", _, "folder"])
-            | ("POST", ["v1", "indexes", "reorder"])
-            | ("POST", ["v1", "indexes", _, "lifecycle"])
-            | ("POST", ["v1", "lang-resolve"])
             | ("POST", ["v1", "attachments"])
             | ("POST", ["v1", "indexes", _, "export"])
             | ("POST", ["v1", "local-messages", "system"])
@@ -224,4 +181,59 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "product-folders"])
             | ("POST", ["v1", "product-folders", _, "delete"])
     )
+}
+
+
+#[cfg(test)]
+mod module_model_route_claim_tests {
+    use super::claimed_write;
+
+    #[test]
+    fn canonical_module_model_writes_are_claimed_locally() {
+        let routes = [
+            ("POST", "/v1/modules"),
+            ("PUT", "/v1/modules/module-1"),
+            ("POST", "/v1/modules/module-1/versions"),
+            ("POST", "/v1/modules/module-1/import-pptx"),
+            ("POST", "/v1/modules/module-1/versions/delete-batch"),
+            ("POST", "/v1/modules/module-1/versions/reorder"),
+            ("POST", "/v1/modules/module-1/versions/copy"),
+            ("POST", "/v1/module-versions/version-1/formalize"),
+            ("DELETE", "/v1/module-versions/version-1"),
+            ("POST", "/v1/module-versions/version-1/languages"),
+            ("DELETE", "/v1/module-versions/version-1/languages/en"),
+            ("POST", "/v1/module-versions/version-1/pages"),
+            ("POST", "/v1/module-versions/version-1/page-references"),
+            ("POST", "/v1/module-versions/version-1/pages/reorder"),
+            ("PUT", "/v1/module-pages/page-1"),
+            ("DELETE", "/v1/module-page-references/reference-1"),
+            ("POST", "/v1/module-versions/merge"),
+            ("POST", "/v1/module-indexes"),
+            ("PUT", "/v1/module-indexes/index-1"),
+            ("POST", "/v1/module-indexes/index-1/branches"),
+            ("POST", "/v1/module-indexes/index-1/branches/main/commits"),
+        ];
+
+        for (method, path) in routes {
+            assert!(
+                claimed_write(method, path),
+                "canonical local write was not claimed: {method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn module_model_route_claims_ignore_query_strings_but_not_other_methods() {
+        assert!(claimed_write(
+            "POST",
+            "/v1/module-versions/version-1/pages/reorder?language=zh"
+        ));
+        assert!(claimed_write(
+            "DELETE",
+            "/v1/module-page-references/reference-1?source=wall"
+        ));
+        assert!(!claimed_write("GET", "/v1/modules"));
+        assert!(!claimed_write("GET", "/v1/module-versions/version-1/pages"));
+        assert!(!claimed_write("POST", "/v1/settings/base-languages"));
+    }
 }

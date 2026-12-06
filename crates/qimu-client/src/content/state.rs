@@ -38,16 +38,23 @@ pub(crate) struct ContentState {
     /// Content page mode: the local-cache management view
     /// (prototype #6b) replaces the wall while this is set.
     pub(crate) cache_open: bool,
-    /// Deferred host-frame restore of the bind session
-    /// (user ruling 2026-12-03): the wall entry pops the
-    /// unit frame the #105 light was floating over, and the
-    /// settle records its unit here instead of reopening it
-    /// on the spot — settles fire mid-render, while the top
-    /// frame is out of the stack behind a placeholder, and
-    /// reopening then would strand the placeholder as the
-    /// wall root. ct_main_body's tail consumes it after the
-    /// rendered frame is back in place.
-    pub(crate) bind_host_restore: Option<String>,
+    /// Canonical module/version workspace state (PR11
+    /// foundation): since line Q the #30 wall IS the canonical
+    /// module list — the legacy content wall retired wholesale
+    /// in phase 6 (line R2, ruling D1), so no face flag remains.
+    pub(crate) module_selected_id: Option<String>,
+    pub(crate) module_new_name: String,
+    pub(crate) module_increment: String,
+    pub(crate) module_pending_formalize: Option<String>,
+    pub(crate) module_pending_move: Option<(String, String, Vec<String>)>,
+    pub(crate) module_merge_source: Option<String>,
+    /// Module-level merge source on the canonical wall (line Q):
+    /// the module whose versions will transfer into the target
+    /// module the user picks next (POST /v1/modules/merge, line
+    /// M). Separate from `module_merge_source`, which arms a
+    /// VERSION merge inside one module.
+    pub(crate) module_merge_module_source: Option<String>,
+    pub(crate) module_drag_payload: Option<(String, String)>,
     pub(crate) stack: NavStack<ContentFrame>,
 }
 
@@ -59,7 +66,14 @@ impl Default for ContentState {
             scroll_intent: None,
             import_group: String::new(),
             cache_open: false,
-            bind_host_restore: None,
+            module_selected_id: None,
+            module_new_name: String::new(),
+            module_increment: "patch".to_string(),
+            module_pending_formalize: None,
+            module_pending_move: None,
+            module_merge_source: None,
+            module_merge_module_source: None,
+            module_drag_payload: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }
     }
@@ -72,28 +86,14 @@ pub(crate) enum ContentFrame {
     Unit(UnitState),
 }
 
-/// Which field of a folder-flow block header is being edited in
-/// place (content page folder flow, user ruling 2026-11-24).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FlowField {
-    Name,
-    Note,
-}
-
-/// One in-place edit on a folder-flow block header: double-click
-/// the folder name or its note to open it; Enter or focus loss
-/// commits, Esc cancels.
-#[derive(Clone)]
-pub(crate) struct FlowEdit {
-    pub(crate) folder_id: String,
-    pub(crate) field: FlowField,
-    pub(crate) text: String,
-}
-
+/// The wall frame's interaction state. The legacy folder-flow
+/// wall retired in phase 6 (line R2, ruling D1); what remains
+/// is the selection the deck bar and the clipboard wall landing
+/// still read/write on this frame (their own retirement is
+/// lines R3/R4 business), plus the pinned paste seam the
+/// keyboard layer consults.
 #[derive(Default)]
 pub(crate) struct WallState {
-    pub(crate) search_text: String,
-    pub(crate) search_hits: Option<Value>,
     /// Single-click selection on the wall (the accent ring). The
     /// drill-down itself is the Unit frame, not this field. This
     /// field is also the range-selection anchor: every card click
@@ -110,29 +110,6 @@ pub(crate) struct WallState {
     /// background clears it together with the anchor (user
     /// ruling 2026-11-26).
     pub(crate) multi: Vec<String>,
-    /// Folder-flow header edit currently open on a folder block
-    /// (name or note), if any.
-    pub(crate) flow_edit: Option<FlowEdit>,
-    /// Focus request for the flow header editor's first frame.
-    pub(crate) flow_edit_focus: bool,
-    /// Card rename currently open on a wall card (the #30
-    /// context menu's 重命名): the unit id and the editor's
-    /// text buffer. The editor is an anchored overlay over
-    /// the card's title strip (see flow_unit_card).
-    pub(crate) card_rename: Option<(String, String)>,
-    /// Focus request for the card rename editor's first frame.
-    pub(crate) card_rename_focus: bool,
-    /// The card rename editor's last drawn rect: a card press
-    /// that starts inside it belongs to the editor (text
-    /// selection), never to the card's long-press drag.
-    pub(crate) card_rename_rect: Option<egui::Rect>,
-    /// Measured layout heights for the folder-flow
-    /// virtualization (see FlowMetrics).
-    pub(crate) flow_metrics: FlowMetrics,
-    /// The pixels-per-point `flow_metrics` was measured at; a
-    /// zoom change rescales every font metric and invalidates
-    /// the measurements.
-    pub(crate) flow_metrics_ppp: f32,
     /// Card rects of the current frame's folder flow, in
     /// display order: (unit id, home folder — None for the
     /// folder-less tail group, rect). Rebuilt by every
@@ -142,76 +119,13 @@ pub(crate) struct WallState {
     /// appear — a virtualized spacer row has no rect and cannot
     /// be a drop target.
     pub(crate) card_rects: Vec<(String, Option<String>, egui::Rect)>,
-    /// Folder-block regions of the current frame's flow: (home
-    /// folder, region from the block's header top to its grid's
-    /// end). A drop inside a block but not on a card appends to
-    /// that block's folder.
-    pub(crate) block_rects: Vec<(Option<String>, egui::Rect)>,
-    /// Empty-folder placeholder rects of the current frame: an
-    /// append drop onto an empty folder paints its feedback
-    /// frame on the placeholder itself.
-    pub(crate) empty_rects: Vec<(Option<String>, egui::Rect)>,
-    /// The empty folder whose placeholder carries the wall's
-    /// selection anchor (user ruling 2026-12-02): a click on a
-    /// placeholder (off its buttons) selects it the way a plain
-    /// card click selects a card — it replaces the card anchor
-    /// and the multi set, and any card selection replaces it in
-    /// turn, so the wall never holds two anchors. It is NOT a
-    /// unit selection: the deck bar's unit actions and count
-    /// read `selected` / `multi` and stay untouched; what the
-    /// anchor buys is the paste seat (wall_paste_seat lands a
-    /// pasted batch in this folder) and the placeholder's
-    /// accent frame. Retired by a blank click, by any card
-    /// selection, by a seam pin, and by the folder filling
-    /// up or vanishing (validated against each frame's
-    /// empty_rects in content_wall).
-    pub(crate) empty_selected: Option<String>,
-    /// Import-button rects of the current frame's placeholders:
-    /// a press on a placeholder's own button belongs to the
-    /// button, never to the placeholder-selection press below.
-    pub(crate) empty_btn_rects: Vec<egui::Rect>,
-    /// A primary press that landed on an empty folder's
-    /// placeholder (off its buttons), remembered until the
-    /// release (the blank_press pattern): a release within
-    /// BLANK_CLICK_TRAVEL, still on the same placeholder,
-    /// selects it; any other release consumes it silently.
-    pub(crate) empty_press: Option<(egui::Pos2, String)>,
-    /// Folder header-row rects of the current frame (name row +
-    /// rule, full flow width), real-built headers only — a
-    /// virtualized header spacer sits outside the visible band
-    /// and can never be pointed at. The blank-click hit test
-    /// reads them: a header row is content, never background.
-    pub(crate) header_rects: Vec<egui::Rect>,
-    /// A primary press that landed on the wall's blank
-    /// background (inside the viewport but on no card, header
-    /// row or placeholder), remembered until the release: a
-    /// release near the press point, still on background, is a
-    /// blank click and clears the selection (user ruling
-    /// 2026-11-26). Any other release consumes it silently.
-    pub(crate) blank_press: Option<egui::Pos2>,
-    /// The pinned insertion seam: a clean click in a card
-    /// gap pins the wall's one paste landing — (home folder,
-    /// seat-before unit id; a None id seats at the folder
-    /// group's end). The drag's seam and this pin are one
-    /// seat shape with two triggers — the same (folder,
-    /// before) `card_drag_move` consumes. One-shot: a paste
-    /// consumes it; Esc / a blank click / an arming drag / a
-    /// page switch clears it. The pin and the selection are
-    /// mutually exclusive (user ruling 2026-12-02,
-    /// superseding paste plan §2.2's coexistence): pinning
-    /// clears the card selection and the placeholder anchor,
-    /// and a card click or a placeholder click retires the
-    /// pin — the wall holds one activation at a time.
-    pub(crate) pinned_seam: Option<(Option<String>, Option<String>)>,
-    /// A primary press that landed in a seam band, remembered
-    /// until the release (the blank_press pattern): a release
-    /// within BLANK_CLICK_TRAVEL, still in the same band, pins
-    /// the seam; any other release consumes it silently.
-    pub(crate) seam_press:
-        Option<(egui::Pos2, Option<String>, Option<String>)>,
-    /// One-shot scroll target left by a button-route wall
-    /// paste: the first fresh block's unit id (see
-    /// focus_pasted_units). The wall render consumes it the
+    // (empty_selected — the empty-folder placeholder anchor —
+    // and pinned_seam — the wall's pinned paste seat — retired
+    // with the legacy clipboard domain, phase 6 line R4,
+    // ruling D3: both existed only to seat fragment pastes on
+    // this wall.)
+    /// One-shot scroll target: a unit id left by a jump
+    /// (e.g. a message locating its block). The wall render consumes it the
     /// first time the block's row is built — a real card
     /// scrolls its own rect into view (flow_unit_card), a
     /// virtualized spacer row scrolls the row's rect
@@ -221,5 +135,39 @@ pub(crate) struct WallState {
     /// paste is a gesture on this wall, so it may scroll;
     /// no scroll is ever derived from a selection change.
     pub(crate) scroll_to_unit: Option<String>,
+}
+
+impl WallState {
+    /// Drop the wall's interaction state for a
+    /// content-language preference rebuild (language spec
+    /// 2026-12-06 §五, line L3): the card selection (anchor
+    /// + multi set) clears. What stays is not interaction
+    /// state: the per-frame geometry cache (rebuilt by
+    /// every render) and the one-shot scroll intent.
+    pub(crate) fn clear_interaction_for_language_rebuild(&mut self) {
+        self.selected = None;
+        self.multi.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_rebuild_clears_wall_interaction_state() {
+        let mut w = WallState {
+            selected: Some("u1".to_string()),
+            multi: vec!["u1".to_string(), "u2".to_string()],
+            scroll_to_unit: Some("u1".to_string()),
+            ..Default::default()
+        };
+        w.clear_interaction_for_language_rebuild();
+        assert!(w.selected.is_none());
+        assert!(w.multi.is_empty());
+        // Not interaction state: the one-shot scroll intent
+        // survives.
+        assert_eq!(w.scroll_to_unit.as_deref(), Some("u1"));
+    }
 }
 

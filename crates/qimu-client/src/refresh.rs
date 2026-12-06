@@ -23,7 +23,6 @@ pub(super) enum Change {
     ShowroomPending,
     ReviewQueue,
     MySubmissions,
-    Assemblies,
     Inbox,
     GroupSpaces,
     MyTeams,
@@ -47,7 +46,6 @@ pub(super) const D_SHOWROOM_LIVE: u32 = 1 << 6;
 pub(super) const D_SHOWROOM_PENDING: u32 = 1 << 7;
 pub(super) const D_REVIEW_QUEUE: u32 = 1 << 8;
 pub(super) const D_MY_SUBMISSIONS: u32 = 1 << 9;
-pub(super) const D_ASSEMBLIES: u32 = 1 << 10;
 pub(super) const D_INBOX: u32 = 1 << 11;
 pub(super) const D_GROUP_SPACES: u32 = 1 << 12;
 pub(super) const D_MY_TEAMS: u32 = 1 << 13;
@@ -61,7 +59,6 @@ pub(super) const D_ORG_BITS: u32 = D_ORG_TREE
     | D_SHOWROOM_PENDING
     | D_REVIEW_QUEUE
     | D_MY_SUBMISSIONS
-    | D_ASSEMBLIES
     | D_INBOX
     | D_GROUP_SPACES
     | D_MY_TEAMS
@@ -97,7 +94,6 @@ impl DirtySet {
             Change::ShowroomPending => self.bits |= D_SHOWROOM_PENDING,
             Change::ReviewQueue => self.bits |= D_REVIEW_QUEUE,
             Change::MySubmissions => self.bits |= D_MY_SUBMISSIONS,
-            Change::Assemblies => self.bits |= D_ASSEMBLIES,
             Change::Inbox => self.bits |= D_INBOX,
             Change::GroupSpaces => self.bits |= D_GROUP_SPACES,
             Change::MyTeams => self.bits |= D_MY_TEAMS,
@@ -238,9 +234,6 @@ impl App {
                 self.groups = groups;
                 self.units = units;
                 self.units_gen += 1;
-                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                    overview.graphs = None;
-                }
                 self.indexes = indexes;
                 self.indexes_gen += 1;
                 self.open_refresh_pending = false;
@@ -286,12 +279,19 @@ impl App {
 
     /// The language wall covers answer to (wall
     /// language-follow line, user ruling 2026-12-04): the
-    /// first code of the global content-language priority
-    /// — the same first the toolbar Swap promotes to and
-    /// the detail faces present by. Empty when no priority
-    /// is known (covers then resolve on their own line and
+    /// global content-language preference — since line L1
+    /// (language spec 2026-12-06 §二.2) a single-value
+    /// setting of its own, mirrored in `content_lang_pref`;
+    /// before the first pick is written, the content list's
+    /// head stands in as its initial value. This is THE
+    /// read every preference consumer shares (line L2's
+    /// canonical faces read it too). Empty when nothing is
+    /// known (covers then resolve on their own line and
     /// never carry a fallback mark).
     pub(super) fn pref_lang(&self) -> String {
+        if let Some(code) = &self.content_lang_pref {
+            return code.clone();
+        }
         self.lang_priority_codes()
             .first()
             .cloned()
@@ -463,8 +463,12 @@ impl App {
     }
 
     /// The wall-presentation invalidation for a global
-    /// content-language promotion (the toolbar Swap's
-    /// global seat, index_controls.rs): every cover was
+    /// content-language preference change (the toolbar
+    /// Swap's global seat, index_controls.rs; line L1
+    /// renamed it from the promotion era's
+    /// on_content_language_promoted — the write it follows
+    /// is now a single-value preference write and no list
+    /// order moves): every cover was
     /// resolved under the old preference, so the whole
     /// cover map retires, and the wall lists re-read — the
     /// index list (whose per-index pass re-resolves covers
@@ -473,10 +477,11 @@ impl App {
     /// wall (whose landing re-runs cover resolution). The
     /// walls then present the new preference immediately —
     /// no page change, no logout (user ruling 2026-12-04).
-    /// The detail faces promote through their own seats
-    /// and never come here: their presentations re-derive
-    /// on their own rails, so nothing double-fires.
-    pub(super) fn on_content_language_promoted(&mut self) {
+    /// The detail faces set the preference through their
+    /// own seats and never come here: their presentations
+    /// re-derive on their own rails, so nothing
+    /// double-fires.
+    pub(super) fn on_content_language_preference_changed(&mut self) {
         self.index_covers.clear();
         // Product wall covers follow the same rule:
         // the per-language cache retires and the wall
@@ -494,6 +499,76 @@ impl App {
                 local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
         }
         self.refresh_showroom_live();
+    }
+
+    /// The display-context half of a content-language
+    /// preference change (language spec 2026-12-06 §五,
+    /// line L3): a preference change is a FULL rebuild of
+    /// the display context, not a re-render of the old one.
+    /// Fired from the one preference write
+    /// (`set_content_language_preference`) whenever the
+    /// effective preference actually moves — a same-value
+    /// re-pick never reaches here. The wall-presentation
+    /// half (covers retiring, wall lists re-reading) stays
+    /// with `on_content_language_preference_changed` and
+    /// its standing caller; this method owns the
+    /// interaction state the old display set leaves behind:
+    ///
+    /// - The shared activation target (page-reference spec
+    ///   §3.5): a seam belongs to the old display sequence
+    ///   and its neighbours may not exist in the new one,
+    ///   so seams AND card targets clear — no cross-language
+    ///   seam migration. The app clipboard is NOT cleared:
+    ///   it is application-level content, not display
+    ///   context (§十一 keeps the two states independent,
+    ///   and §五 does not list it).
+    /// - The #20.1.1 canonical face's picker sessions end
+    ///   (its head re-reads in the new preference every
+    ///   frame, so no data reload is owed there).
+    /// - The #30 wall drops its selection, its seam and
+    ///   press candidates, and its in-place editors.
+    /// - Every canonical #31 frame in the content stack —
+    ///   standing or suspended — has its session cleared
+    ///   in place (selections, the page editor with its
+    ///   unsaved buffers, the add-page drafts) and is then
+    ///   reloaded, so its pages re-resolve under the new
+    ///   preference and the reload's own preservation
+    ///   carries the CLEARED session over.
+    ///
+    /// Nothing here writes data: no entry, version,
+    /// reference or page-group order changes, and neither
+    /// the base-language order nor the language list is
+    /// touched (line L1's byte-identity stands).
+    ///
+    /// Async inventory (§八): the canonical faces read and
+    /// write synchronously through the local dispatch /
+    /// the sync REST funnel — no TaskManager submission,
+    /// no in-flight leg exists whose late landing could
+    /// overwrite the rebuilt context (the hub's kinds all
+    /// belong to the old faces, and its session generation
+    /// already voids stale landings there). No preference
+    /// generation counter is built for a channel that does
+    /// not exist.
+    pub(super) fn rebuild_display_context_for_language_change(&mut self) {
+        self.page_ref.target.clear();
+        self.index.clear_canonical_pick_session();
+        let mut unit_ids: Vec<String> = Vec::new();
+        for frame in self.content.stack.iter_mut() {
+            match frame {
+                ContentFrame::Wall(w) => {
+                    w.clear_interaction_for_language_rebuild();
+                }
+                ContentFrame::Unit(st) => {
+                    if let Some(cu) = &mut st.canonical {
+                        cu.clear_session_for_language_rebuild();
+                        unit_ids.push(st.unit_id.clone());
+                    }
+                }
+            }
+        }
+        for uid in unit_ids {
+            self.reload_canonical_frame_by_id(&uid);
+        }
     }
 
     /// Re-read a chosen subset of the working-data lists
@@ -521,9 +596,6 @@ impl App {
                 self.units_gen += 1;
             }
             if indexes {
-                if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                    overview.graphs = None;
-                }
                 self.indexes = local.list_indexes();
                 self.indexes_gen += 1;
                 // Merge-cover fix (2026-12-05): same
@@ -536,24 +608,15 @@ impl App {
                     if xid.is_empty() {
                         continue;
                     }
-                    // The pass runs for an index whose tags
-                    // are not remembered yet OR whose cover
-                    // is stale under the current preference
-                    // (wall language-follow: a promotion must
-                    // be able to re-resolve covers without
-                    // waiting for a fresh tag memo).
-                    let tags_known = self.index_search_tags.contains_key(&xid);
-                    if tags_known && self.cover_fresh(&xid) {
-                        continue;
-                    }
+                    // The pass runs for every index (wall
+                    // language-follow: a promotion must be able
+                    // to re-resolve covers without waiting for
+                    // a fresh sweep).
                     if let Some(d) = local.index_detail(&xid, "main") {
                         if !self.cover_fresh(&xid) {
                             if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
                                 self.put_cover(&xid, vid, fell_back);
                             }
-                        }
-                        if !tags_known {
-                            self.remember_index_tags(&xid, &d);
                         }
                     }
                 }
@@ -645,9 +708,6 @@ impl App {
         self.groups = local.list_groups();
         self.units = local.list_units();
         self.units_gen += 1;
-        if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-            overview.graphs = None;
-        }
         self.indexes = local.list_indexes();
         self.indexes_gen += 1;
         // The content-language list loads FIRST in this
@@ -677,11 +737,7 @@ impl App {
         // the detail faces read their priority from. An
         // installation with no language list configured
         // keeps the raw pinned rows.
-        let head = self
-            .lang_priority_codes()
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let head = self.pref_lang();
         self.local_showroom =
             local.list_local_showroom((!head.is_empty()).then_some(head.as_str()));
         // Message center: the local mirror list + real unread
@@ -720,10 +776,6 @@ impl App {
             if xid.is_empty() {
                 continue;
             }
-            let tags_known = self.index_search_tags.contains_key(&xid);
-            if tags_known && self.cover_fresh(&xid) {
-                continue;
-            }
             if let Some(ids) = only {
                 if !ids.contains(&xid) {
                     continue;
@@ -734,9 +786,6 @@ impl App {
                     if let Some((vid, fell_back)) = self.cover_from_detail(&d) {
                         self.put_cover(&xid, vid, fell_back);
                     }
-                }
-                if !tags_known {
-                    self.remember_index_tags(&xid, &d);
                 }
             }
         }
@@ -758,7 +807,7 @@ impl App {
 
     /// Organization surfaces over REST: the org-facing half of the
     /// legacy refresh (same calls, same order) — org tree, showroom,
-    /// assemblies, cache policy, inbox, group spaces, teams, library,
+    /// cache policy, inbox, group spaces, teams, library,
     /// profile/company/languages/AI status.
     ///
     /// Phase-1 (design §1.1/§2.3): the body is decomposed into
@@ -831,13 +880,12 @@ impl App {
         // without any user action; an answered call (even a
         // business error) clears the latch and the sweep runs
         // whole again.
-        let rest_slices: [fn(&mut App); 13] = [
+        let rest_slices: [fn(&mut App); 12] = [
             App::reread_org_tree,
             App::reread_showroom_live,
             App::reread_showroom_pending,
             App::reread_review_queue,
             App::reread_my_submissions,
-            App::reread_assemblies,
             App::reread_cache_policy,
             App::reread_enterprise_status,
             App::reread_inbox,
@@ -934,11 +982,7 @@ impl App {
     /// exactly as before. A server that predates the
     /// parameters ignores them and answers raw rows.
     fn showroom_list_url(&self, state: &str) -> String {
-        let head = self
-            .lang_priority_codes()
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let head = self.pref_lang();
         if head.is_empty() {
             format!("/v1/showroom?state={state}")
         } else {
@@ -978,16 +1022,6 @@ impl App {
                 0,
             );
         }
-    }
-
-    /// The O6 slice: my assemblies.
-    pub(super) fn reread_assemblies(&mut self) {
-        self.submit_sweep_get(
-            RemoteKind::SweepAssemblies,
-            "sweep:assemblies",
-            "/v1/assemblies".to_string(),
-            0,
-        );
     }
 
     /// O11 part 1: the cache policy.
@@ -1121,6 +1155,7 @@ impl App {
         // compared against the outcome below for the cover
         // self-healing invalidation.
         let prev_priority = self.lang_priority_codes();
+        let prev_pref = self.pref_lang();
         if let Some(l) = v.get("languages").and_then(|p| p.as_array()) {
             let names: Vec<String> = l
                 .iter()
@@ -1143,21 +1178,35 @@ impl App {
                     .collect();
             }
         }
+        // The preference mirror rides the same payload
+        // (line L1): every serving face reports the stored
+        // `content_language` beside the list, so the mirror
+        // follows whichever store the client is reading —
+        // and a payload from a face that predates the field
+        // leaves the mirror standing.
+        if let Some(raw) = v.get("content_language") {
+            self.content_lang_pref = raw
+                .as_str()
+                .map(str::to_string)
+                .filter(|code| !code.is_empty());
+        }
         // Cover self-healing (#20 cover fix, 2026-12-04):
         // wall covers are keyed by (index, preference head),
         // so a payload that actually MOVES the priority
-        // retires every cover resolved under the old head —
+        // or the preference retires every cover resolved
+        // under the old head —
         // clear the map and re-mark the meta slice; the
         // frame-point pass re-resolves under the new head.
-        // This is the invalidation on_content_language_promoted
-        // performs for the Swap seat, extended to the one
+        // This is the invalidation
+        // on_content_language_preference_changed performs
+        // for the Swap seat, extended to the one
         // funnel every list load applies through (the local
         // load, a server list landing, the settings save,
         // #105's add/remove): a list that lands after a cover
         // pass already ran can no longer strand the old
         // head's covers for the rest of the session. A
         // payload that changes nothing costs nothing.
-        if self.lang_priority_codes() != prev_priority {
+        if self.lang_priority_codes() != prev_priority || self.pref_lang() != prev_pref {
             self.index_covers.clear();
             self.mark(Change::IndexMeta);
         }
@@ -1254,7 +1303,6 @@ impl App {
         self.reread_showroom_pending();
         self.reread_review_queue();
         self.reread_my_submissions();
-        self.reread_assemblies();
         self.reread_cache_policy();
         self.reread_inbox();
         self.reread_group_spaces();
@@ -1285,9 +1333,6 @@ impl App {
         for x in self.indexes.clone() {
             let xid = s(&x, "id");
             if xid.is_empty() {
-                continue;
-            }
-            if self.index_search_tags.contains_key(&xid) && self.cover_fresh(&xid) {
                 continue;
             }
             self.submit_sweep_get(
@@ -1497,9 +1542,6 @@ impl App {
             }
             RemoteKind::SweepIndexes => {
                 if let Ok(v) = outcome {
-                    if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                        overview.graphs = None;
-                    }
                     self.indexes = v
                         .get("indexes")
                         .and_then(|f| f.as_array())
@@ -1556,15 +1598,6 @@ impl App {
                 if let Ok(v) = outcome {
                     self.my_submissions = v
                         .get("items")
-                        .and_then(|f| f.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                }
-            }
-            RemoteKind::SweepAssemblies => {
-                if let Ok(v) = outcome {
-                    self.my_assemblies = v
-                        .get("assemblies")
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
@@ -1684,7 +1717,6 @@ impl App {
                                 self.put_cover(&xid, vid, fell_back);
                             }
                         }
-                        self.remember_index_tags(&xid, &d);
                     }
                 }
             }
@@ -1721,15 +1753,6 @@ impl App {
     pub(super) fn changed(&mut self, c: Change) {
         if refresh_v2_enabled() {
             self.dirty.mark(c);
-        } else {
-            self.refresh_all();
-        }
-    }
-
-    /// Mark one index's L5 slice dirty (the fine-grained form).
-    pub(super) fn changed_index_meta(&mut self, id: &str) {
-        if refresh_v2_enabled() {
-            self.dirty.mark_index(id);
         } else {
             self.refresh_all();
         }
@@ -1812,18 +1835,13 @@ impl App {
             }
         } else {
             if local_bits != 0 {
-                // Lazy-split throttle (design §3.1 point 1):
-                // while a split is running, grouped beats arrive
-                // every frame; without this the local group would
-                // be re-read per frame instead of at most once
-                // per 500ms. Forced consumption (completion
-                // beats, read-after-write points) never throttles.
-                let throttled = !forced
-                    && !self.lazy_pendings.is_empty()
-                    && self
-                        .last_local_reread
-                        .map(|t| t.elapsed() < std::time::Duration::from_millis(500))
-                        .unwrap_or(false);
+                // The lazy-split throttle (design §3.1 point 1)
+                // that used to space grouped-beat re-reads while
+                // a split was running retired with the legacy
+                // lazy import chain (phase 6 batch 1): nothing
+                // produces per-frame grouped beats any more, so
+                // consumption is never throttled.
+                let throttled = false;
                 if !throttled {
                     let t = std::time::Instant::now();
                     let touched_wall = local_bits & (D_UNITS | D_INDEXES) != 0;
@@ -1923,13 +1941,12 @@ impl App {
         // GET keeps the old value and still clears the bit — the
         // legacy sweep's semantics; the next related event
         // re-reads.
-        let org_order: [(u32, &str, fn(&mut App)); 12] = [
+        let org_order: [(u32, &str, fn(&mut App)); 11] = [
             (D_SHOWROOM_LIVE, "O2", App::reread_showroom_live),
             (D_ORG_TREE, "O1", App::reread_org_tree),
             (D_SHOWROOM_PENDING, "O3", App::reread_showroom_pending),
             (D_REVIEW_QUEUE, "O4", App::reread_review_queue),
             (D_MY_SUBMISSIONS, "O5", App::reread_my_submissions),
-            (D_ASSEMBLIES, "O6", App::reread_assemblies),
             (D_INBOX, "O7", App::reread_inbox),
             (D_GROUP_SPACES, "O8", App::reread_group_spaces),
             (D_MY_TEAMS, "O9", App::reread_my_teams),
@@ -2053,9 +2070,6 @@ impl App {
 
     pub(super) fn reread_indexes(&mut self) {
         if let Some(local) = self.local.clone() {
-            if let IndexFrame::Overview(overview) = self.index.stack.root_mut() {
-                overview.graphs = None;
-            }
             self.indexes = local.list_indexes();
             self.indexes_gen += 1;
         }

@@ -7,8 +7,9 @@
 //! in place; content that came from a server is NEVER written
 //! back to the server original — the first modification
 //! materializes a local copy (the deck's content registered
-//! into this library through the import channel, then a local
-//! showroom item built over the registered versions, living
+//! into this library through the canonical import channel,
+//! then a local showroom item anchored on the import's
+//! canonical index, living
 //! in 演示厅「我的」·本地演示）, and that modification and
 //! every later one land on the copy. A modification must
 //! never fail because a server is unreachable; it may only
@@ -382,14 +383,13 @@ impl App {
     }
 
     /// Build the local copy of a server deck: register its
-    /// content into this library through the import channel
-    /// (the offline cache bundle's assembled deck bytes —
-    /// the very bytes the user is looking at — with the
-    /// block plan taken from the bundle's pinned index
-    /// detail; the server's own export as the online
-    /// fallback), then build the copy item over the
-    /// registered versions through the reorder-copy
-    /// generator at identity order. Records the item and
+    /// content into this library through the canonical
+    /// import channel (the offline cache bundle's assembled
+    /// deck bytes — the very bytes the user is looking at —
+    /// with the block plan taken from the bundle's pinned
+    /// index detail; the server's own export as the online
+    /// fallback), then anchor the copy item on the import's
+    /// auto-index (line SR3-a). Records the item and
     /// version maps before returning the copy's id.
     fn org_materialize(&mut self, item_id: &str) -> Result<String, String> {
         let Some(local) = self.local.clone() else {
@@ -459,24 +459,27 @@ impl App {
         if specs.is_empty() {
             return Err(tr("这份演示没有可复制的页面").to_string());
         }
-        // Register the deck in this library. The staged
-        // import is the materialization channel: open lands
-        // the pages as entities, group folds them into the
-        // planned blocks — one created unit per spec, in
-        // spec order.
+        // Register the deck in this library. The canonical
+        // import is the materialization channel (line SR3-a):
+        // open parses the deck without writing, commit lands
+        // the planned blocks — one created module with one
+        // fresh draft per spec, in spec order, pages shared
+        // by fingerprint — and builds the auto-index over
+        // them, which becomes the copy's index.
         let opened = self.call_work(
             "POST",
-            "/v1/import/open",
+            "/v1/module-imports/open",
             Some(json!({
                 "filename": format!("{title}.pptx"),
                 "data_base64": b64e(&deck_bytes),
-                "blocks": specs.clone(),
             })),
         )?;
         let opened_total = opened
-            .get("slide_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
+            .get("opened")
+            .and_then(|o| o.get("pages"))
+            .and_then(|p| p.as_array())
+            .map(|p| p.len())
+            .unwrap_or(0);
         if opened_total != offset {
             // The materials disagree with the pinned rows
             // (a bundle captured from another formal version):
@@ -488,18 +491,18 @@ impl App {
         }
         let outcome = self.call_work(
             "POST",
-            "/v1/import/group",
-            Some(json!({ "opened": opened, "blocks": specs })),
+            "/v1/module-imports/commit",
+            Some(json!({
+                "filename": format!("{title}.pptx"),
+                "data_base64": b64e(&deck_bytes),
+                "opened": opened.get("opened").cloned().unwrap_or(Value::Null),
+                "plan": mat_plan_json(&specs),
+            })),
         )?;
-        let units = outcome
-            .get("units")
-            .and_then(|u| u.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let units = mat_commit_units(&outcome);
         if units.len() != server_vids.len() {
             return Err(tr("本地副本建立失败：模块数量不一致").to_string());
         }
-        let mut pages: Vec<(String, usize)> = Vec::new();
         let mut versions = serde_json::Map::new();
         for (unit, svid) in units.iter().zip(server_vids.iter()) {
             let lvid = s(unit, "version_id");
@@ -510,11 +513,18 @@ impl App {
                 );
             }
             versions.insert(svid.clone(), Value::String(lvid.clone()));
-            for slot in 0..n {
-                pages.push((lvid.clone(), slot));
-            }
         }
-        let copy = local.save_reordered_showroom_copy(&title, &intro, &pages)?;
+        // The copy item is born canonical (line SR3-a): a
+        // local showroom item anchored on the import's
+        // auto-index with its pin board frozen — no legacy
+        // index or showroom copy is built for it. (The local
+        // wall's presentation of canon-anchored items is line
+        // SR1-b's surface.)
+        let index_id = s(&outcome, "index_id");
+        if index_id.is_empty() {
+            return Err(tr("本地副本建立失败：副本索引缺失").to_string());
+        }
+        let copy = local.save_canonical_showroom_copy(&title, &intro, &index_id)?;
         let copy_id = s(&copy, "id");
         if copy_id.is_empty() {
             return Err(tr("本地副本建立失败：副本条目缺失").to_string());
@@ -715,10 +725,6 @@ pub(super) enum MatCont {
         name: String,
         lang: Option<String>,
     },
-    /// showroom.rs 另存为我的演示 (reorder copy): on success the
-    /// deck frame's finish runs (it re-maps through
-    /// `org_local_version`, which the landed copy now feeds).
-    ReorderCopy { item_id: String },
     /// A resolve drive (localize / header save / notes
     /// version stage) that parked on this deck.
     Resolve(Box<ResolveJob>),
@@ -756,18 +762,12 @@ pub(super) enum ResolveMode {
 /// the waiting entrance's tail with the drive's verdict,
 /// surfaced through that entrance's own failure wording.
 pub(super) enum ResolveThen {
-    /// content_detail.rs `run_detail_act`: Ok carries the
-    /// strict/lenient map into `localize_finish` + dispatch;
-    /// Err lands bare in `self.msg` (the sync seat).
-    DetailAct {
-        unit_id: String,
-        bindings: Vec<Value>,
-        act: DetailAct,
-    },
-    /// content.rs `commit_meta_edit`: Ok carries the resolved
-    /// unit id into the PATCH; both failure shapes surface as
-    /// 保存失败：{e}.
-    UnitHeader { uid: String, body: Value },
+    /// Stand-in used only as a `mem::replace` placeholder
+    /// while a job is parked inside a materialization
+    /// submission (line R3): the real continuation moves
+    /// into the parked job and is restored before any
+    /// completion can run, so this variant never completes.
+    Parked,
     /// The notes driver's version stage: Ok proceeds to the
     /// merged save's body; Err surfaces as the save's failure.
     Notes(Box<NotesCont>),
@@ -1055,9 +1055,9 @@ impl App {
 
     /// The sync finish of `org_materialize` (its tail,
     /// verbatim): validate the registered units against the
-    /// plan, build the copy item at identity order, record
-    /// the maps, refresh the local faces. Ok carries the copy
-    /// id the sync door returns.
+    /// plan, anchor the copy item on the import's auto-index,
+    /// record the maps, refresh the local faces. Ok carries
+    /// the copy id the sync door returns.
     fn org_mat_finish(
         &mut self,
         ctx: &MatCtx,
@@ -1085,7 +1085,6 @@ impl App {
         if units.len() != server_vids.len() {
             return Err(tr("本地副本建立失败：模块数量不一致").to_string());
         }
-        let mut pages: Vec<(String, usize)> = Vec::new();
         let mut versions = serde_json::Map::new();
         for (unit, svid) in units.iter().zip(server_vids.iter()) {
             let lvid = s(unit, "version_id");
@@ -1094,11 +1093,17 @@ impl App {
                 return Err(tr("本地副本建立失败：模块版本缺失").to_string());
             }
             versions.insert(svid.clone(), Value::String(lvid.clone()));
-            for slot in 0..n {
-                pages.push((lvid.clone(), slot));
-            }
         }
-        let copy = local.save_reordered_showroom_copy(&ctx.title, &ctx.intro, &pages)?;
+        // The copy item is born canonical (line SR3-a): a
+        // local showroom item anchored on the import's
+        // auto-index with its pin board frozen — no legacy
+        // index or showroom copy is built for it.
+        let index_id = s(report, "index_id");
+        if index_id.is_empty() {
+            return Err(tr("本地副本建立失败：副本索引缺失").to_string());
+        }
+        let copy =
+            local.save_canonical_showroom_copy(&ctx.title, &ctx.intro, &index_id)?;
         let copy_id = s(&copy, "id");
         if copy_id.is_empty() {
             return Err(tr("本地副本建立失败：副本条目缺失").to_string());
@@ -1122,10 +1127,6 @@ impl App {
             MatCont::DeckRename { item_id, name, lang } => {
                 self.finish_deck_rename(&item_id, &name, lang, result);
             }
-            MatCont::ReorderCopy { item_id } => match result {
-                Ok(_) => self.finish_reordered_copy_for(&item_id),
-                Err(e) => self.msg = format!("另存失败：{e}"),
-            },
             MatCont::Resolve(job) => {
                 self.drive_resolve(*job, Some(result.map(|_| ())));
             }
@@ -1291,13 +1292,8 @@ impl App {
                     self.resolve_complete(then, r.map(ResolveOut::Map));
                 }
                 ResolveDrive::NeedsMat(item) => {
-                    let then = std::mem::replace(
-                        &mut job.then,
-                        ResolveThen::UnitHeader {
-                            uid: String::new(),
-                            body: Value::Null,
-                        },
-                    );
+                    let then =
+                        std::mem::replace(&mut job.then, ResolveThen::Parked);
                     let parked = ResolveJob { then, ..job };
                     match self.org_mat_submit(
                         &item,
@@ -1322,10 +1318,7 @@ impl App {
                     CopyDrive::NeedsMat(item) => {
                         let then = std::mem::replace(
                             &mut job.then,
-                            ResolveThen::UnitHeader {
-                                uid: String::new(),
-                                body: Value::Null,
-                            },
+                            ResolveThen::Parked,
                         );
                         let parked = ResolveJob { then, ..job };
                         match self.org_mat_submit(
@@ -1362,10 +1355,7 @@ impl App {
                         ResolveDrive::NeedsMat(item) => {
                             let then = std::mem::replace(
                                 &mut job.then,
-                                ResolveThen::UnitHeader {
-                                    uid: String::new(),
-                                    body: Value::Null,
-                                },
+                                ResolveThen::Parked,
                             );
                             let parked = ResolveJob {
                                 unit_id: job.unit_id.clone(),
@@ -1443,39 +1433,7 @@ impl App {
         out: Result<ResolveOut, String>,
     ) {
         match then {
-            ResolveThen::DetailAct {
-                unit_id,
-                bindings,
-                act,
-            } => match out {
-                Ok(ResolveOut::Map(map)) => {
-                    match self.localize_finish(&unit_id, act, &map) {
-                        Ok((uid2, act2)) => {
-                            self.dispatch_detail_act(&uid2, &bindings, act2)
-                        }
-                        Err(e) => self.msg = e,
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => self.msg = e,
-            },
-            ResolveThen::UnitHeader { body, .. } => match out {
-                Ok(ResolveOut::Unit(uid2)) => {
-                    match self.call_work(
-                        "PATCH",
-                        &format!("/v1/units/{uid2}"),
-                        Some(body),
-                    ) {
-                        Ok(_) => {
-                            self.reload_unit_detail(&uid2);
-                            self.changed(Change::Units);
-                        }
-                        Err(e) => self.msg = format!("保存失败：{e}"),
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => self.msg = format!("保存失败：{e}"),
-            },
+            ResolveThen::Parked => {}
             ResolveThen::Notes(cont) => match out {
                 Ok(_) => {
                     let mut cont = *cont;
@@ -1699,6 +1657,49 @@ fn mat_failure_text(f: CallFail) -> String {
 /// Render one staged pipeline failure as the worker's report
 /// error (an envelope inside CallFail::Http — see
 /// `mat_failure_text` for the decoding side).
+/// The materialization plan in the canonical import's plan
+/// shape (line SR3-a): the specs the plan block computes
+/// ({name, pages}) with the plan's two legacy fields spelled
+/// out as nulls — `form` is ignored by the canonical commit,
+/// and a null `lang` keeps each page's opened landing
+/// language.
+fn mat_plan_json(specs: &[Value]) -> Value {
+    Value::Array(
+        specs
+            .iter()
+            .map(|sp| {
+                json!({
+                    "name": sp.get("name").cloned().unwrap_or(Value::Null),
+                    "pages": sp.get("pages").cloned().unwrap_or_else(|| json!([])),
+                    "form": Value::Null,
+                    "lang": Value::Null,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The canonical commit's per-block outcome in the shape the
+/// materialization finishes consume ({version_id, pages} per
+/// block, in block order): the block's fresh draft id and its
+/// landed page count.
+fn mat_commit_units(outcome: &Value) -> Vec<Value> {
+    outcome
+        .get("modules")
+        .and_then(|m| m.as_array())
+        .map(|mods| {
+            mods.iter()
+                .map(|m| {
+                    json!({
+                        "version_id": s(&m["version"], "id"),
+                        "pages": i(m, "page_count"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn mat_stage_err(stage: &str, kind: &str, text: String) -> CallFail {
     CallFail::Http(
         json!({ "stage": stage, "kind": kind, "text": text }).to_string(),
@@ -1833,17 +1834,21 @@ pub(super) async fn exec_mat_pipeline(
             }
         }
     };
-    // The two Work legs (the sync seats, verbatim bodies).
+    // The two Work legs (the sync seats, verbatim bodies):
+    // the canonical import's open + planned commit (line
+    // SR3-a) — open parses without writing, commit lands one
+    // module + fresh draft per plan block with fingerprint
+    // page sharing and builds the auto-index the copy anchors
+    // on.
     let open_body = json!({
         "filename": format!("{}.pptx", job.title),
         "data_base64": b64e(&plan.deck_bytes),
-        "blocks": plan.specs.clone(),
     });
     let (k, opened) = exec_work_once(
         &client,
         &snap,
         "POST",
-        "/v1/import/open",
+        "/v1/module-imports/open",
         Some(&open_body),
     )
     .await;
@@ -1858,9 +1863,11 @@ pub(super) async fn exec_mat_pipeline(
         }
     };
     let opened_total = opened
-        .get("slide_count")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as usize;
+        .get("opened")
+        .and_then(|o| o.get("pages"))
+        .and_then(|p| p.as_array())
+        .map(|p| p.len())
+        .unwrap_or(0);
     if opened_total != plan.total {
         return (
             knocked,
@@ -1872,12 +1879,17 @@ pub(super) async fn exec_mat_pipeline(
             )),
         );
     }
-    let group_body = json!({ "opened": opened, "blocks": plan.specs });
+    let group_body = json!({
+        "filename": format!("{}.pptx", job.title),
+        "data_base64": b64e(&plan.deck_bytes),
+        "opened": opened.get("opened").cloned().unwrap_or(Value::Null),
+        "plan": mat_plan_json(&plan.specs),
+    });
     let (k, outcome) = exec_work_once(
         &client,
         &snap,
         "POST",
-        "/v1/import/group",
+        "/v1/module-imports/commit",
         Some(&group_body),
     )
     .await;
@@ -1891,11 +1903,7 @@ pub(super) async fn exec_mat_pipeline(
             );
         }
     };
-    let units = outcome
-        .get("units")
-        .and_then(|u| u.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let units = mat_commit_units(&outcome);
     if units.len() != plan.server_vids.len() {
         return (
             knocked,
@@ -1906,9 +1914,14 @@ pub(super) async fn exec_mat_pipeline(
             )),
         );
     }
+    let index_id = s(&outcome, "index_id");
     (
         knocked,
-        Ok(json!({ "units": units, "server_vids": plan.server_vids })),
+        Ok(json!({
+            "units": units,
+            "server_vids": plan.server_vids,
+            "index_id": index_id,
+        })),
     )
 }
 

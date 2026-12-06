@@ -636,6 +636,10 @@ pub(crate) async fn languages(State(st): State<St>, headers: HeaderMap) -> Api<V
         "languages": langs,
         "codes": load_language_codes(&store),
         "used_codes": used_codes,
+        // The stored content-language preference rides
+        // along (line L1), as on the local dispatcher's
+        // own languages read.
+        "content_language": store.content_language_preference(),
     })))
 }
 
@@ -688,10 +692,12 @@ pub(crate) async fn put_languages(
 pub(crate) async fn base_languages(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let _ = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
-    // Read-through sync, the local dispatcher's own
-    // rule: appends from any door stand in the table
-    // this read returns.
-    let _appended = store.sync_base_languages().map_err(bad)?;
+    // Side-effect-free read (G-15, line L1), the local
+    // dispatcher's own rule mirrored: this read persists
+    // NOTHING — the completion it presents is computed in
+    // memory by base_lang_order, and the stored table is
+    // written at the write points (Store::open's baseline
+    // build, put_languages above), never by a read.
     let raw = store.get_setting("languages").map_err(bad)?;
     let names: Vec<String> = raw
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -707,7 +713,32 @@ pub(crate) async fn base_languages(State(st): State<St>, headers: HeaderMap) -> 
                 .unwrap_or_else(|| c.clone())
         })
         .collect();
-    Ok(Json(json!({ "codes": codes, "names": disp })))
+    // Canonical-only languages (line P): the local
+    // dispatcher's own addition, mirrored so the settings
+    // card behaves the same against the server's copy —
+    // languages born in module page groups ride along as
+    // not-yet-ranked, never auto-persisted by this read.
+    let unsorted: Vec<String> = store
+        .module_content_languages()
+        .into_iter()
+        .filter(|c| !codes.contains(c))
+        .collect();
+    let unsorted_disp: Vec<String> = unsorted
+        .iter()
+        .map(|c| {
+            names
+                .iter()
+                .find(|n| lang_code_of(n) == *c)
+                .cloned()
+                .unwrap_or_else(|| c.clone())
+        })
+        .collect();
+    Ok(Json(json!({
+        "codes": codes,
+        "names": disp,
+        "unsorted_codes": unsorted,
+        "unsorted_names": unsorted_disp,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -730,3 +761,37 @@ pub(crate) async fn put_base_languages(
     Ok(Json(json!({ "ok": true, "codes": codes })))
 }
 
+/// The content-language preference (language spec
+/// 2026-12-06 §二.2, line L1): a single-value setting of
+/// its own — the toolbar Swap pick's only write, here on
+/// the organization's copy while a session stands (the
+/// local dispatcher serves the local library's own copy
+/// otherwise; one preference per store, exactly like the
+/// language list). The read reports the stored pick
+/// (null before the first pick) beside the effective
+/// value (the stored pick, or the content list's head
+/// before the first pick — the pick's initial value).
+pub(crate) async fn content_language(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
+    let _ = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    Ok(Json(json!({
+        "content_language": store.content_language_preference(),
+        "effective": store.content_language(),
+    })))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ContentLanguageReq {
+    code: String,
+}
+
+pub(crate) async fn put_content_language(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Json(req): Json<ContentLanguageReq>,
+) -> Api<Value> {
+    let _ = auth(&st, &headers)?;
+    let store = st.store.lock().unwrap();
+    let stored = store.set_content_language(&req.code).map_err(bad)?;
+    Ok(Json(json!({ "ok": true, "content_language": stored })))
+}

@@ -1102,9 +1102,3 @@
 	绑定失败：目标版本尚未取得正式版本号（源版本保留）	Binding failed: the target version has no official version number yet (source version kept)
 	入集失败：{error}（源版本及页面保留）	Failed to join the version set: {error} (source version and its pages kept)
 	已将{lang}版本整版加入版本集（同号 {num}），源版本及全部页面保留	The {lang} version has joined the version set as a whole (same number {num}); the source version and all its pages are kept
-	已按普通合并处理，未简单绑定：{reason}	Merged as an ordinary merge; not simple-bound: {reason}
-	简单绑定资格检查失败，已按普通合并处理，未简单绑定	The simple-bind eligibility check failed; merged as an ordinary merge instead (not simple-bound)
-	已按普通合并处理，未简单绑定：简单绑定条件不满足（源模块需有唯一正式版本，目标模块需只有一个正式版本号，目标版本集不能已有源语言成员）	Merged as an ordinary merge; not simple-bound: the simple-bind conditions are not met (the source module must have exactly one published version, the target module exactly one published version number, and the target version set must not already contain the source language)
-	源模块正式版本不唯一	The source module does not have exactly one published version
-	目标模块正式版本号不唯一	The target module does not have exactly one published version number
-	目标版本集已有源语言成员	The target version set already has a member in the source language

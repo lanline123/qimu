@@ -78,56 +78,14 @@ pub(super) fn deck_drag_target(rects: &[(usize, egui::Rect)], pos: egui::Pos2) -
 #[derive(Clone)]
 pub(super) struct FolderDrag(pub(super) String);
 
-/// Drag-and-drop payload for the content wall's card drag: the
-/// unit ids being dragged, in display order (see
-/// `App::content_wall`). A separate payload type from
-/// FolderDrag, so the two drags can never read each other.
+/// Drag payload for moving a module version onto another version
+/// as the explicit merge subject/source gesture in the canonical #31 UI.
 #[derive(Clone)]
-pub(super) struct CardDrag {
-    pub(super) ids: Vec<String>,
-}
-
-/// Drag-and-drop payload for a #31 page wall card dragged out
-/// to the sidebar folder tree (user ruling 2026-12-02): the
-/// block and shown version the press started in, and the page
-/// entity being carried. Set when the wall's long-press drag
-/// arms (the PagePress in `App::unit_thumbs_ui`) and consumed
-/// by the folder tree, exactly the CardDrag division of labour
-/// — a separate payload type from CardDrag, whose ids name
-/// whole blocks, so a page drag and a block drag can never
-/// read each other. `slot` is the display slot the press
-/// started on; it addresses the shown version's sequence at
-/// press time and is only used for the source frame's
-/// selection fix-up after the move (the move itself names
-/// the page by entity id).
-#[derive(Clone)]
-pub(super) struct PageFolderDrag {
-    pub(super) unit_id: String,
+pub(super) struct ModuleVersionDrag {
+    pub(super) module_id: String,
     pub(super) version_id: String,
-    pub(super) page_id: String,
-    pub(super) slot: usize,
 }
 
-/// One in-progress press on a content-wall card, tracked by
-/// `App::content_wall` — the folder tree's FolderPress pattern
-/// applied to cards (user ruling 2026-11-25): the press must
-/// rest for LONG_PRESS_SECS within
-/// FOLDER_PRESS_MOVE_TOLERANCE before the drag arms, so plain
-/// clicks and scroll starts never become drags. `ids` is the
-/// dragged set in display order — the deck bar's effective
-/// selection (multi when non-empty, else the single selection)
-/// when the pressed card belongs to it, the pressed card alone
-/// otherwise. `grab` is the pointer's offset from the pressed
-/// card's top-left corner, so the ghost keeps the same grip;
-/// `size` is the pressed card's size, which the ghost wears.
-#[derive(Clone)]
-pub(super) struct CardPress {
-    pub(super) ids: Vec<String>,
-    pub(super) title: String,
-    pub(super) gate: LongPressGate,
-    pub(super) grab: egui::Vec2,
-    pub(super) size: egui::Vec2,
-}
 
 /// One in-progress press on an index overview card, tracked
 /// by `App::index_overview` — the CardPress pattern on the
@@ -269,91 +227,6 @@ pub(super) struct VhPress {
     /// line's drag resolve may arm or click it.
     pub(super) rid: String,
     pub(super) gate: LongPressGate,
-}
-
-/// Drag-and-drop payload for a #105 rail card drag: the
-/// RailDrag the press carries, in the one-payload-type-per-
-/// drag discipline of CardDrag / PageFolderDrag. Nothing
-/// outside the light consumes it today — the stage, the
-/// language modules, the cross groups and the unbind zone
-/// all render inside light_ui, so the resolve there reads
-/// the press state itself; the payload exists so the rail
-/// drag lives in the same DragAndDrop discipline as every
-/// wall drag (set at the arm, kept warm every frame, its
-/// presence the armed drag's public fact).
-#[derive(Clone)]
-pub(super) struct RailCardDrag {
-    pub(super) drag: RailDrag,
-}
-
-/// What a #105 rail drag carries (user ruling 2026-12-03:
-/// the rail's cards run the standard drag program — one
-/// press type, the shared gate, the shared ghost — and the
-/// bespoke pair of rail-only press types is retired). The two
-/// kinds are the rail's two card families; every drop
-/// semantic they name is the one the retired presses
-/// settled, unchanged.
-#[derive(Clone)]
-pub(super) enum RailDrag {
-    /// A language-module page card (or a cross-source card
-    /// pressed on its body): the drag-bind payload — the
-    /// anchor (from) page and this card's page, snapshotted
-    /// at press time, because paging is impossible while the
-    /// pointer is held and the drop must land on the anchor
-    /// the drag started from even if the light state is
-    /// refreshed mid-gesture. `bound` marks a press on an
-    /// already-bound card — that drag's only live target is
-    /// the unbind zone at the rail's foot; an unbound card's
-    /// drag targets the stage and its own language's module.
-    /// `occupied` rides along so the drop can promise a
-    /// re-bind （改绑） instead of a fresh bind.
-    Bind {
-        from_version_id: String,
-        from_slot: i64,
-        to_version_id: String,
-        to_slot: i64,
-        lang: String,
-        bound: bool,
-        occupied: bool,
-    },
-    /// A cross-source bound card pressed on its cover: the
-    /// drag carries ONE binding row between the cross-source
-    /// language groups of the rail — a release over another
-    /// group (or that language's module) re-binds the row to
-    /// that group （换绑： the row's language attribution is
-    /// rewritten), a release inside its own group re-orders
-    /// it among the group's rows. The anchor cannot change
-    /// mid-gesture, so the row id and its group at press time
-    /// are the whole payload; the drop is resolved against
-    /// the group geometry the frame collected. `group` is
-    /// the row's effective group at press time (its
-    /// attribution, falling back to the bound page's own
-    /// language).
-    Cross {
-        binding_id: String,
-        group: String,
-        to_version_id: String,
-        to_slot: i64,
-    },
-}
-
-/// One in-progress press on a #105 rail card, tracked by
-/// light_ui — the CardPress pattern on the shared
-/// LongPressGate: the press must rest for LONG_PRESS_SECS
-/// within FOLDER_PRESS_MOVE_TOLERANCE before the drag arms,
-/// so plain clicks and scroll starts never become drags; an
-/// unarmed release is the card's ordinary click. `title` /
-/// `grab` / `size` record the pressed card's real title,
-/// grip and size at press time, so the drag's ghost wears
-/// the shared paint_drag_ghost form at the card's own size,
-/// exactly as on the walls.
-#[derive(Clone)]
-pub(super) struct RailPress {
-    pub(super) drag: RailDrag,
-    pub(super) title: String,
-    pub(super) gate: LongPressGate,
-    pub(super) grab: egui::Vec2,
-    pub(super) size: egui::Vec2,
 }
 
 /// Drag-and-drop payload for an inbox （分享） wall card dragged

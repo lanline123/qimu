@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 /// Is this review-chain state word a waiting state? The
 /// two-gate chain (relay-model DESIGN §2.3) waits at
 /// `pending_dept` or `pending_admin`; the bare `pending`
@@ -10,6 +9,22 @@ use super::*;
 /// recognized so a new client keeps working against one.
 pub(super) fn review_state_is_pending(state: &str) -> bool {
     matches!(state, "pending" | "pending_dept" | "pending_admin")
+}
+
+/// Does an entry's pin policy keep it following the latest
+/// formal version? Read leniently, like the core's own
+/// policy reads: only a well-formed "latest" policy is
+/// latest — anything else (a fixed pin, an empty or damaged
+/// payload) is a lock. The review face cannot see the
+/// canonical face's own copy of this read (it is index-local),
+/// so the same lenient rule stands here beside the review
+/// helpers it feeds.
+pub(super) fn canon_policy_is_latest(policy_json: &str) -> bool {
+    serde_json::from_str::<Value>(policy_json)
+        .ok()
+        .and_then(|v| v.get("mode").and_then(Value::as_str).map(str::to_string))
+        .as_deref()
+        == Some("latest")
 }
 
 /// Approval-queue frames (prototype settings 审批 section). The
@@ -52,6 +67,12 @@ pub(super) struct ReviewDetailState {
     pub(super) reject_text: String,
     pub(super) deck: Option<Value>, // source index detail, for the page preview
     pub(super) deck_loaded: bool,
+    /// Canonical presentation rows for a canon-anchored item
+    /// (line SR3-c): built once per detail frame from the
+    /// item's `canon_entries`, the legacy deck's canonical
+    /// counterpart. None for legacy items (their deck read
+    /// stands) and for canon items not yet loaded.
+    pub(super) canon_rows: Option<Vec<Value>>,
 }
 
 pub(super) struct ReviewState {
@@ -86,31 +107,6 @@ impl ReviewState {
     }
 }
 
-pub(crate) enum DraftPublishKind {
-    Working {
-        working_id: Option<String>,
-        rendition_id: String,
-        head_id: String,
-        head_is_draft: bool,
-        added: usize,
-    },
-    // A parked draft (unnumbered since the 2026-12-03
-    // ruling — the variant's old "Numbered" name described
-    // the preallocated-number model that no longer exists).
-    Draft {
-        version_id: String,
-        added: usize,
-    },
-}
-
-pub(crate) struct DraftPublishState {
-    pub(super) unit_id: String,
-    pub(super) kind: DraftPublishKind,
-    pub(super) base_semver: String,
-    pub(super) bump: usize,
-    pub(super) note: String,
-    pub(super) focus: bool,
-}
 /// What a review write's success settles beyond its
 /// verdict line (async P2-C): the synchronous acts returned
 /// a bool and each caller settled its own surface — the
@@ -160,6 +156,76 @@ pub(super) struct ReviewWriteCtx {
 }
 
 impl App {
+    /// The review detail's canonical presentation rows
+    /// (line SR3-c): one row per entry of a canon-anchored
+    /// item's `canon_entries` — the set the list read
+    /// resolved through the unified chain, the #20.1.3
+    /// published face's own read — enriched with the
+    /// version's own facts (its module's name, its number)
+    /// and its landed language's page titles, read through
+    /// the same per-version doors the canonical faces read
+    /// (`/v1/module-versions/{id}` and its pages list). An
+    /// approval publishes exactly the set these rows show.
+    /// A version door that does not answer leaves the row
+    /// standing on the entry's own facts (policy, language)
+    /// with an empty number and no pages — the entry set
+    /// itself never depends on the enrichment.
+    pub(super) fn review_canon_rows(&self, item: &Value) -> Vec<Value> {
+        let entries = item["canon_entries"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let version_id = s(entry, "version_id");
+            let language = s(entry, "language");
+            let detail = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-versions/{version_id}"),
+                    None,
+                )
+                .ok();
+            let module_name = detail
+                .as_ref()
+                .and_then(|d| d.get("module"))
+                .map(|m| s(m, "name"))
+                .unwrap_or_default();
+            let number = detail
+                .as_ref()
+                .and_then(|d| d.get("version"))
+                .map(|v| s(v, "number"))
+                .unwrap_or_default();
+            let pages = self
+                .call_work(
+                    "GET",
+                    &format!(
+                        "/v1/module-versions/{version_id}/pages?language={language}"
+                    ),
+                    None,
+                )
+                .ok();
+            let page_list = pages
+                .as_ref()
+                .and_then(|p| p.get("pages").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            rows.push(json!({
+                "module_name": module_name,
+                "version_id": version_id,
+                "number": number,
+                "language": language,
+                "is_latest": canon_policy_is_latest(&s(entry, "policy_json")),
+                "page_count": page_list.len(),
+                "page_titles": page_list
+                    .iter()
+                    .take(3)
+                    .map(|pg| s(pg, "title"))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        rows
+    }
+
     /// Whether a review-family write for this target is in
     /// flight (or queued on its lane): while one is, a
     /// second decision for the same target is refused at
@@ -888,7 +954,21 @@ impl App {
             }
             for item in &pending {
                 let iid = s(item, "id");
-                let cover_vid = self.cover_vid(&s(item, "source_index_id"));
+                // The cover anchor mirrors the wall's own
+                // derivation (line SR3-c): a canon item covers
+                // from its first resolved entry's version —
+                // its source index id is empty by construction,
+                // so the legacy derivation would leave every
+                // canon card coverless.
+                let cover_vid = if !s(item, "canon_index_id").is_empty() {
+                    item["canon_entries"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .map(|e| s(e, "version_id"))
+                        .unwrap_or_default()
+                } else {
+                    self.cover_vid(&s(item, "source_index_id"))
+                };
                 let tex = if cover_vid.is_empty() {
                     None
                 } else {
@@ -1070,6 +1150,7 @@ impl App {
                     reject_text: String::new(),
                     deck: None,
                     deck_loaded: false,
+                    canon_rows: None,
                 }));
         }
     }
@@ -1082,34 +1163,55 @@ impl App {
         if self.find_showroom_item(&item_id).is_none() && !self.review.records_loaded {
             self.review_records_load();
         }
-        // Load the source deck once per detail frame.
+        // Load the source presentation once per detail frame.
         let need_deck = match self.review.stack.top() {
             ReviewFrame::Detail(d) => !d.deck_loaded,
             _ => false,
         };
         if need_deck {
-            let src = self
-                .find_showroom_item(&item_id)
-                .map(|it| s(&it, "source_index_id"))
-                .unwrap_or_default();
-            // P4 sync-registered: detail-frame supplementary
-            // read (once per frame, failure tolerated via
-            // `.ok()`); the frame renders from the item payload
-            // either way.
-            let deck = if src.is_empty() {
+            let item0 = self.find_showroom_item(&item_id);
+            // Canon-anchored items (line SR1-a) carry no legacy
+            // source index: their presentation is the item's
+            // own `canon_entries` — the pin board read through
+            // the unified resolution chain, literally the
+            // #20.1.3 published face's read — enriched per
+            // entry with the version's own facts (line SR3-c).
+            // The legacy source read could only ever answer
+            // "not available" for them and leave the reviewer
+            // blind on exactly the content they must judge.
+            let canon_rows = match &item0 {
+                Some(it) if !s(it, "canon_index_id").is_empty() => {
+                    Some(self.review_canon_rows(it))
+                }
+                _ => None,
+            };
+            let deck = if canon_rows.is_some() {
                 None
             } else {
-                self.call("GET", &format!("/v1/indexes/{src}"), None).ok()
+                let src = item0
+                    .as_ref()
+                    .map(|it| s(&it, "source_index_id"))
+                    .unwrap_or_default();
+                // P4 sync-registered: detail-frame supplementary
+                // read (once per frame, failure tolerated via
+                // `.ok()`); the frame renders from the item payload
+                // either way.
+                if src.is_empty() {
+                    None
+                } else {
+                    self.call("GET", &format!("/v1/indexes/{src}"), None).ok()
+                }
             };
             if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
                 d.deck = deck;
+                d.canon_rows = canon_rows;
                 d.deck_loaded = true;
             }
         }
         let item = self.find_showroom_item(&item_id);
-        let (deck, reject_open) = match self.review.stack.top() {
-            ReviewFrame::Detail(d) => (d.deck.clone(), d.reject_open),
-            _ => (None, false),
+        let (deck, canon_rows, reject_open) = match self.review.stack.top() {
+            ReviewFrame::Detail(d) => (d.deck.clone(), d.canon_rows.clone(), d.reject_open),
+            _ => (None, None, false),
         };
         let mut go_back = false;
         let mut approve = false;
@@ -1219,8 +1321,68 @@ impl App {
                 }
             });
             ui.add_space(12.0);
-            // Source pages, resolved exactly like the deck view.
-            if let Some(deck) = &deck {
+            // Source content, in the item's own model: a
+            // canon-anchored item presents its resolved
+            // entries (line SR3-c) — module, version, policy,
+            // landed language and page titles per entry, the
+            // #20.1.3 published face's own card facts — while
+            // a legacy item presents its source deck's pages,
+            // resolved exactly like the deck view.
+            if let Some(rows) = &canon_rows {
+                if rows.is_empty() {
+                    ui.label(
+                        egui::RichText::new(tr("该演示的条目暂不可用，无法预览内容。"))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                }
+                for (n, row) in rows.iter().enumerate() {
+                    let policy = if row["is_latest"].as_bool().unwrap_or(false) {
+                        tr("保持最新")
+                    } else {
+                        tr("版本锁定")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}. {} · v{} · {}",
+                                n + 1,
+                                s(row, "module_name"),
+                                s(row, "number"),
+                                policy,
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(palette_color(TEXT_MAIN)),
+                        );
+                        // The one 缺译 mark (ruling 2026-12-06
+                        // 00:19): the entry landed in a language
+                        // other than the reviewer's preference.
+                        let landed = s(row, "language");
+                        let pref = self.pref_lang();
+                        if !pref.is_empty()
+                            && !landed.is_empty()
+                            && lang_code_of(&landed) != pref
+                        {
+                            badge(ui, tr("缺译"), BadgeTone::Bad);
+                        }
+                    });
+                    let titles: Vec<&str> = row["page_titles"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
+                        .unwrap_or_default();
+                    let mut meta = format!("{} {}", i(row, "page_count"), tr("页"));
+                    if !titles.is_empty() {
+                        meta.push_str(&format!("：{}", titles.join("、")));
+                    }
+                    ui.label(
+                        egui::RichText::new(meta)
+                            .size(11.5)
+                            .color(palette_color(TEXT_WEAK)),
+                    );
+                    ui.add_space(4.0);
+                }
+            } else if let Some(deck) = &deck {
                 let resolved = deck
                     .get("resolved_entries")
                     .and_then(|r| r.as_array())
@@ -1503,13 +1665,15 @@ impl App {
                             .color(palette_color(TEXT_WEAK)),
                     );
                 }
+                // Format 2 carries no index scope (line
+                // SR3-a): the scope is chosen at publish time
+                // and rides the submission row itself — the
+                // landing line below is its one presentation.
                 ui.label(
                     egui::RichText::new(format!(
-                        "{}：{} · {} {}",
+                        "{}：{}",
                         tr("落地索引"),
-                        s(manifest, "index_name"),
-                        tr("索引公开范围"),
-                        s(manifest, "index_scope")
+                        s(manifest, "index_name")
                     ))
                     .size(11.5)
                     .color(palette_color(TEXT_WEAK)),
@@ -1571,96 +1735,120 @@ impl App {
             }
             ui.add_space(12.0);
             // The package's entries, in commit order, each with
-            // its resolved version's pages and speaker scripts —
-            // the exact set an approval lands.
-            let find_in = |arr: &Value, id: &str| -> Value {
-                arr.as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|x| s(x, "id") == id)
-                    .cloned()
-                    .unwrap_or(Value::Null)
-            };
-            let entries = manifest["commit"]["entries"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            for (n, e) in entries.iter().enumerate() {
-                let entry = &e["entry"];
-                let unit = find_in(&manifest["units"], &s(entry, "unit_id"));
-                let rend = find_in(&manifest["renditions"], &s(entry, "rendition_id"));
-                let ver = find_in(&manifest["versions"], &s(e, "version_id"));
-                let policy = if entry["policy"].is_object() {
-                    tr("版本锁定")
-                } else {
-                    tr("跟随最新（落地钉为审核版本）")
-                };
+            // its version's pages and speaker notes in the
+            // entry's landed language — the exact set an
+            // approval lands. The manifest is format 2
+            // (canonical, line SR3-a): entries stand in the
+            // ModuleIndexEntry shape, versions are
+            // multi-language bundles, and every page's render
+            // bytes travel under its own content hash (a
+            // single-page package, rendered at page 0 through
+            // the same staged-file door as before). A format-1
+            // package still sitting in staging is refused by
+            // name — never read compatibly, never rendered:
+            // the notice below is the same refusal the submit,
+            // review and landing doors answer with.
+            let format = i(manifest, "format");
+            if format == 1 {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{}. {} · {}/{} · v{} · {}",
-                        n + 1,
-                        s(&unit, "name"),
-                        s(&rend, "form"),
-                        s(&rend, "lang"),
-                        s(&ver, "semver"),
-                        policy
+                    egui::RichText::new(tr(
+                        "提交包为旧格式（format 1），当前版本已不受理，请提交人用当前客户端重新提交",
                     ))
-                    .size(13.0)
+                    .size(12.5)
                     .strong()
                     .color(palette_color(TEXT_MAIN)),
                 );
-                let total = i(&ver, "page_count");
-                let slots = entry["excerpt_slots"]
+            } else if format != 2 {
+                ui.label(
+                    egui::RichText::new(tr("提交包格式版本不受支持"))
+                        .size(12.5)
+                        .color(palette_color(TEXT_WEAK)),
+                );
+            } else {
+                let find_in = |arr: &Value, id: &str| -> Value {
+                    arr.as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|x| s(x, "id") == id)
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                };
+                let entries = manifest["commit"]["entries"]
                     .as_array()
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                if slots > 0 {
+                    .cloned()
+                    .unwrap_or_default();
+                for (n, e) in entries.iter().enumerate() {
+                    let ver = find_in(&manifest["versions"], &s(e, "version_id"));
+                    let module = find_in(&manifest["modules"], &s(&ver, "module_id"));
+                    let policy = if canon_policy_is_latest(&s(e, "policy_json")) {
+                        tr("保持最新（落地钉为审核版本）")
+                    } else {
+                        tr("版本锁定")
+                    };
                     ui.label(
                         egui::RichText::new(format!(
-                            "{}：{} {}，{} {}；{}",
-                            tr("摘页条目"),
-                            tr("版本共"),
-                            total,
-                            tr("本条目选用"),
-                            slots,
-                            tr("下方为版本全部页面，落地按摘页选用")
+                            "{}. {} · v{} · {}",
+                            n + 1,
+                            s(&module, "name"),
+                            s(&ver, "number"),
+                            policy
+                        ))
+                        .size(13.0)
+                        .strong()
+                        .color(palette_color(TEXT_MAIN)),
+                    );
+                    let language = s(e, "language");
+                    let groups = ver["groups"].as_array().cloned().unwrap_or_default();
+                    let pages = groups
+                        .iter()
+                        .find(|g| s(g, "language") == language)
+                        .and_then(|g| g["pages"].as_array().cloned())
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {} · {} {}",
+                            tr("条目语言"),
+                            language,
+                            pages.len(),
+                            tr("页")
                         ))
                         .size(11.5)
                         .color(palette_color(TEXT_WEAK)),
                     );
-                }
-                let hash = s(&ver, "fragment_hash");
-                let scripts = ver["scripts"].as_array().cloned().unwrap_or_default();
-                ui.horizontal_wrapped(|ui| {
-                    for p in 0..total.max(0) as usize {
-                        ui.vertical(|ui| {
-                            ui.set_max_width(216.0);
-                            self.sub_thumb_ui(ui, &sub_id, &hash, p, 216.0);
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} {} {}",
-                                    tr("第"),
-                                    p + 1,
-                                    tr("页")
-                                ))
-                                .size(11.0)
-                                .color(palette_color(TEXT_FAINT)),
-                            );
-                            let script = scripts
-                                .get(p)
-                                .and_then(|x| x.as_str())
-                                .unwrap_or_default();
-                            if !script.is_empty() {
-                                ui.label(
-                                    egui::RichText::new(script)
-                                        .size(11.0)
-                                        .color(palette_color(TEXT_WEAK)),
+                    ui.horizontal_wrapped(|ui| {
+                        for (p, page) in pages.iter().enumerate() {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(216.0);
+                                self.sub_thumb_ui(
+                                    ui,
+                                    &sub_id,
+                                    &s(page, "content_hash"),
+                                    0,
+                                    216.0,
                                 );
-                            }
-                        });
-                    }
-                });
-                ui.add_space(12.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} {} {}",
+                                        tr("第"),
+                                        p + 1,
+                                        tr("页")
+                                    ))
+                                    .size(11.0)
+                                    .color(palette_color(TEXT_FAINT)),
+                                );
+                                let notes = s(page, "notes_text");
+                                if !notes.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(notes)
+                                            .size(11.0)
+                                            .color(palette_color(TEXT_WEAK)),
+                                    );
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(12.0);
+                }
             }
             if review_state_is_pending(&state) {
                 ui.horizontal(|ui| {
@@ -1736,153 +1924,6 @@ impl App {
         if go_back {
             self.review.stack.pop();
         }
-    }
-
-    pub(super) fn draft_publish_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        mut state: DraftPublishState,
-    ) -> Option<Overlay> {
-        let mut open = true;
-        let mut confirmed = false;
-        let mut close = false;
-        // Async P2-A: while a TM content write for this
-        // dialog's unit is in flight, the confirm stands
-        // locked (the tri-state's disabled face) — the
-        // in-flight write's landing speaks for the gesture.
-        let write_pending = self.content_write_pending(&state.unit_id);
-        let preview = qimu_core::SemVer::parse(&state.base_semver)
-            .ok()
-            .map(|base| {
-                let inc = match state.bump {
-                    0 => qimu_core::Increment::Major,
-                    1 => qimu_core::Increment::Minor,
-                    _ => qimu_core::Increment::Patch,
-                };
-                base.bumped(inc).to_string()
-            })
-            .unwrap_or_else(|| "发布时自动分配".to_string());
-        egui::Window::new("发布草稿")
-            .open(&mut open)
-            .title_bar(false)
-            .frame(dlg_frame())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                ui.set_width(400.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("发布草稿")
-                            .strong()
-                            .size(19.0)
-                            .color(palette_color(TEXT_MAIN)),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                        if dlg_close_x(ui) {
-                            close = true;
-                        }
-                    });
-                });
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("选择发布类型")
-                        .size(13.5)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(6.0);
-                if let Some(selected) = segmented(
-                    ui,
-                    &["大版本", "中版本", "小版本"],
-                    state.bump,
-                    SegStyle::Soft,
-                ) {
-                    state.bump = selected;
-                }
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(format!("发布后版本：v{preview}"))
-                        .strong()
-                        .size(13.5)
-                        .color(palette_color(ACCENT_DEEP)),
-                );
-                ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new("修订说明")
-                        .size(13.5)
-                        .color(palette_color(TEXT_MAIN)),
-                );
-                ui.add_space(6.0);
-                let response = ui.add(
-                    egui::TextEdit::multiline(&mut state.note)
-                        .hint_text("填写本次修订内容（可留空）")
-                        .desired_rows(3)
-                        .desired_width(400.0),
-                );
-                if state.focus {
-                    response.request_focus();
-                    state.focus = false;
-                }
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add_enabled_ui(!write_pending, |ui| btn_primary(ui, "确认发布"))
-                            .inner
-                            .clicked()
-                        {
-                            confirmed = true;
-                        }
-                        if btn_weak(ui, "取消").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-        if confirmed {
-            let bump = match state.bump {
-                0 => "major",
-                1 => "minor",
-                _ => "patch",
-            };
-            let bindings = match self.content.stack.top() {
-                ContentFrame::Unit(st) if st.unit_id == state.unit_id => st.bindings.clone(),
-                _ => Vec::new(),
-            };
-            let note = state.note.trim().to_string();
-            let act = match state.kind {
-                DraftPublishKind::Working {
-                    working_id,
-                    rendition_id,
-                    head_id,
-                    head_is_draft,
-                    added,
-                } => DetailAct::PublishWorking {
-                    working_id,
-                    rendition_id,
-                    head_id,
-                    head_is_draft,
-                    note,
-                    added,
-                    bump: bump.to_string(),
-                },
-                DraftPublishKind::Draft { version_id, added } => DetailAct::PublishDraft {
-                    version_id,
-                    note,
-                    added,
-                    semver: state.base_semver,
-                    bump: bump.to_string(),
-                },
-            };
-            self.run_detail_act(&state.unit_id, &bindings, act);
-            return None;
-        }
-        if !open || close {
-            return None;
-        }
-        Some(Overlay::DraftPublish(state))
     }
 
 }

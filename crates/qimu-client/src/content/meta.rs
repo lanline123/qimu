@@ -1,4 +1,5 @@
 use super::*;
+use crate::content_detail::canonical_detail_payload;
 
 // 元数据编辑与条目策略视图：MetaField / EntryPolicyView + 详情宿主。
 
@@ -116,63 +117,47 @@ impl App {
             return;
         };
         let text = text.trim().to_string();
-        let unit = st.detail.get("unit").cloned().unwrap_or(json!({}));
-        // The shown language (names-by-language): the name
-        // this frame displays — and the slot a rename here
-        // writes — is the shown version's own language's.
-        let shown_lang = crate::content_detail::unit_shown_lang(st, &self.lang_priority_codes());
-        let current = match field {
-            MetaField::Name => self.obj_name(&unit, "name", Some(&shown_lang)),
-            MetaField::Description => s(&unit, "description"),
-        };
-        if text.is_empty() || text == current {
+        // Canonical modules (phase-4 line D): the header edit
+        // writes through the canonical module route. (The
+        // old-model org-copy gate below it retired with the
+        // #31 old body, line R3 — every live frame is
+        // canonical, so this branch is the only one.)
+        if st.canonical.is_some() {
+            let (cur_name, cur_desc) = match &st.canonical {
+                Some(cu) => (s(&cu.module, "name"), s(&cu.module, "description")),
+                None => (String::new(), String::new()),
+            };
+            let unchanged = match field {
+                MetaField::Name => text.is_empty() || text == cur_name,
+                MetaField::Description => text.is_empty() || text == cur_desc,
+            };
+            if unchanged {
+                return;
+            }
+            let (name, description) = match field {
+                MetaField::Name => (text, cur_desc),
+                MetaField::Description => (cur_name, text),
+            };
+            let uid = st.unit_id.clone();
+            match self.call_work(
+                "PUT",
+                &format!("/v1/modules/{uid}"),
+                Some(json!({ "name": name, "description": description })),
+            ) {
+                Ok(resp) => {
+                    if let Some(cu) = &mut st.canonical {
+                        if let Some(m) = resp.get("module") {
+                            cu.module = m.clone();
+                        }
+                        st.detail = canonical_detail_payload(cu);
+                    }
+                }
+                Err(e) => {
+                    self.say(format!("{}：{e}", tr("保存失败")));
+                }
+            }
             return;
         }
-        let body = match field {
-            MetaField::Name => {
-                let mut b = json!({ "name": text });
-                if !shown_lang.is_empty() {
-                    b["lang"] = json!(shown_lang);
-                }
-                b
-            }
-            MetaField::Description => json!({ "description": text }),
-        };
-        let uid = st.unit_id.clone();
-        // The org-copy gate (the #31 funnels' locality rule,
-        // 2026-12-03): a server-owned block's header edit
-        // lands on its materialized copy, never the server
-        // original. The copy is established through any of
-        // the versions the open detail carries; when none
-        // resolves, the edit fails with the honest reason
-        // and nothing is written anywhere.
-        let mut candidates: Vec<String> = Vec::new();
-        for row in rendition_rows(&st.detail) {
-            for v in &row.versions {
-                candidates.push(s(v, "id"));
-            }
-            if let Some(w) = &row.working {
-                candidates.push(s(w, "id"));
-            }
-            if let Some(l) = &row.latest {
-                candidates.push(s(l, "id"));
-            }
-        }
-        candidates.retain(|x| !x.is_empty());
-        // Async P3: the resolution drives through the TM
-        // pipeline; the PATCH tail runs in
-        // `resolve_complete` (the UnitHeader completion)
-        // with this same failure wording, inline whenever
-        // no build is needed.
-        let job = ResolveJob {
-            unit_id: uid.clone(),
-            mode: ResolveMode::Unit,
-            pending: candidates,
-            map: std::collections::HashMap::new(),
-            last_err: None,
-            then: ResolveThen::UnitHeader { uid, body },
-        };
-        self.drive_resolve(job, None);
     }
 
     pub(crate) fn unit_detail(&mut self, ui: &mut egui::Ui, st: &mut UnitState) {
@@ -187,37 +172,7 @@ impl App {
                 // stack-side close helper must not run here.)
                 self.commit_unit_notes(st);
                 st.deck_view = UnitDeckView::Detail;
-            } else if let Some(PickState::Bind {
-                restore_len,
-                entry_pushed,
-                ..
-            }) = &self.pick
-            {
-                // The bind session's Esc on a detail frame
-                // (user ruling 2026-12-03): a frame dived
-                // deeper than the entry frame steps back one
-                // level, session intact; the entry frame
-                // itself (the stack at the session's restore
-                // depth, plus its own frame when the entry
-                // pushed it) cancels the session back to the
-                // stashed #105 light.
-                let entry_depth = *restore_len + usize::from(*entry_pushed);
-                if self.content.stack.depth() > entry_depth {
-                    st.closed = true;
-                } else {
-                    self.cancel_bind_pick();
-                }
             }
-        }
-        if st.deck_view != UnitDeckView::Detail {
-            // The version seam lives on the detail face
-            // (user ruling 2026-12-02): leaving the face
-            // destroys the pin and its presses, so a stale
-            // pin can never meet a paste aimed at another
-            // face.
-            st.vh_pinned_seam = None;
-            st.vh_seam_press = None;
-            st.vh_blank_press = None;
         }
         let detail = st.detail.clone();
         let unit = detail.get("unit").cloned().unwrap_or(json!({}));
@@ -244,71 +199,7 @@ impl App {
                 // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                // pick-pages mode: the entry's currently resolved version,
-                // page by page with checkboxes (initial state = the entry's
-                // existing excerpt, all pages when there is none)
-                let pick_vid = match &self.pick {
-                    Some(PickState::Pages {
-                        unit_id,
-                        version_id,
-                        ..
-                    }) if *unit_id == s(&unit, "id") => Some(version_id.clone()),
-                    _ => None,
-                };
-                let pick_none = pick_vid.is_none();
-                if let Some(vid) = pick_vid {
-                    let total = detail
-                        .get("renditions")
-                        .and_then(|r| r.as_array())
-                        .and_then(|arr| {
-                            arr.iter().find_map(|r| {
-                                r.get("versions").and_then(|v| v.as_array()).and_then(|vs| {
-                                    vs.iter()
-                                        .find(|v| s(v, "id") == vid)
-                                        .map(|v| i(v, "page_count") as usize)
-                                })
-                            })
-                        })
-                        .unwrap_or(0);
-                    ui.label(
-                        egui::RichText::new("当前解析版本 · 逐页勾选")
-                            .strong()
-                            .size(16.0),
-                    );
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for p in 0..total {
-                            ui.vertical(|ui| {
-                                self.thumb_ui(ui, &vid, p, 200.0);
-                                if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                                    if p < sel.len() {
-                                        ui.checkbox(&mut sel[p], format!("第 {} 页", p + 1));
-                                    }
-                                }
-                            });
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.small_button("全选").clicked() {
-                            if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                                for b in sel.iter_mut() {
-                                    *b = true;
-                                }
-                            }
-                        }
-                        if ui.small_button("清空").clicked() {
-                            if let Some(PickState::Pages { sel, .. }) = &mut self.pick {
-                                for b in sel.iter_mut() {
-                                    *b = false;
-                                }
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                }
-                if pick_none && st.deck_view != UnitDeckView::Detail {
+                if st.deck_view != UnitDeckView::Detail {
                     // A native deck view (缩略 #211 / 备注
                     // #212) replaces the detail face inside
                     // this same scroll area, under the unit
@@ -319,7 +210,27 @@ impl App {
                     // so the pick face keeps the detail body.
                     self.unit_deck_view_body(ui, st);
                 } else {
-                    self.unit_101_body(ui, st);
+                    // The canonical body (phase-4 line D):
+                    // every live Unit frame holds a canonical
+                    // snapshot, and this dispatch — formerly
+                    // the head of the deleted unit_101_body —
+                    // is its only body. (The old-model body
+                    // below that head retired with the #31
+                    // old face, line R3.)
+                    let mut acts = Vec::new();
+                    let mut ref_acts = Vec::new();
+                    self.unit_canonical_body(ui, st, &mut acts, &mut ref_acts);
+                    let unit_id = st.unit_id.clone();
+                    for act in acts {
+                        self.run_canonical_act(&unit_id, st, act);
+                    }
+                    // Page-reference wiring actions (line W)
+                    // run in their own runner: they never
+                    // close the face's dialogs the way the
+                    // act runner does.
+                    for act in ref_acts {
+                        self.run_canonical_ref_act(&unit_id, st, act);
+                    }
                 }
             });
         });
