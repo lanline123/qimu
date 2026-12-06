@@ -1483,7 +1483,7 @@ impl App {
                         pos,
                         drag.grab,
                         drag.size,
-                        ui.ctx().screen_rect(),
+                        ui.ctx().content_rect(),
                     );
                     paint_drag_ghost_on(
                         &ui.ctx().layer_painter(egui::LayerId::new(

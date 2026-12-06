@@ -867,7 +867,7 @@ fn card_menu_nodes(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut O
             CardMenuNode::Label(text) => {
                 ui.label(*text);
             }
-            CardMenuNode::Separator => ui.separator(),
+            CardMenuNode::Separator => { ui.separator(); }
         }
     }
 }

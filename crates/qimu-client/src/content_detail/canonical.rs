@@ -2001,7 +2001,7 @@ impl App {
         if groups.is_empty() {
             return Err("目标版本还没有页面组".to_string());
         }
-        let pref = crate::app::pref_lang();
+        let pref = self.pref_lang();
         let language = if groups.iter().any(|g| g == &pref) {
             pref
         } else {
@@ -2894,8 +2894,7 @@ impl App {
                         .map(|(_, r)| pos.y <= r.bottom() + CARD_GRID_GAP)
                         .unwrap_or(false);
                     if in_band {
-                        if let Some(target) =
-                            deck_drag_target(&page_rects, pos)
+                        let target = deck_drag_target(&page_rects, pos);
                         {
                             // The seam marks where the
                             // dragged card lands: in front
@@ -2907,6 +2906,7 @@ impl App {
                                 paint_seam_line_before(
                                     ui.painter(),
                                     page_rects[target].1,
+                                    ui.clip_rect(),
                                 );
                             } else if let Some((_, last)) =
                                 page_rects.last()
@@ -2914,6 +2914,7 @@ impl App {
                                 paint_seam_line_after(
                                     ui.painter(),
                                     *last,
+                                    ui.clip_rect(),
                                 );
                             }
                             if released {
@@ -2948,7 +2949,7 @@ impl App {
                         pos,
                         drag.grab,
                         drag.size,
-                        ui.ctx().screen_rect(),
+                        ui.ctx().content_rect(),
                     );
                     paint_drag_ghost_on(
                         &ui.ctx().layer_painter(egui::LayerId::new(
@@ -3570,7 +3571,7 @@ impl App {
                     pos,
                     drag.grab,
                     drag.size,
-                    ui.ctx().screen_rect(),
+                    ui.ctx().content_rect(),
                 );
                 paint_drag_ghost_on(
                     &ui.ctx().layer_painter(egui::LayerId::new(

@@ -532,7 +532,7 @@ impl App {
                     self.start_present_from_deck(ui);
                 }
             }
-            Some(2) => self.trash_add("showroom", &s(e, "id")),
+            Some(2) => { self.trash_add("showroom", &s(e, "id")); }
             _ => {}
         }
         if deck_armed {
