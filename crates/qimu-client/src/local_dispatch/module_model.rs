@@ -45,6 +45,21 @@ pub(super) fn dispatch(
                         .iter()
                         .filter(|v| v.kind == VersionKind::Draft)
                         .count();
+                    // The card-cover fallback mirrors #31's
+                    // canonical_default_version: greatest formal
+                    // version by semver, otherwise first in wall order.
+                    let preview_version_id = versions
+                        .iter()
+                        .filter(|v| v.kind == VersionKind::Formal)
+                        .filter_map(|v| {
+                            v.number.as_deref()
+                                .and_then(|n| qimu_core::semver::SemVer::parse(n).ok())
+                                .map(|number| (v, number))
+                        })
+                        .max_by(|a, b| a.1.cmp(&b.1))
+                        .map(|(v, _)| v.id.clone())
+                        .or_else(|| versions.first().map(|v| v.id.clone()))
+                        .unwrap_or_default();
                     let resolution = match store
                         .latest_active_formal_module_version_for_language(&module.id, &requested)?
                     {
@@ -65,6 +80,7 @@ pub(super) fn dispatch(
                     value["formal_count"] = json!(formal_count);
                     value["draft_count"] = json!(draft_count);
                     value["latest_resolution"] = resolution;
+                    value["preview_version_id"] = json!(preview_version_id);
                     enriched.push(value);
                 }
                 Ok(json!({ "modules": enriched }))
