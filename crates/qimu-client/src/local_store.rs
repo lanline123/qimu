@@ -474,18 +474,23 @@ impl LocalStore {
     /// The languages a canon-anchored showroom item's
     /// presentation can actually land in (line SR1-e): the
     /// canonical counterpart of the legacy probe's
-    /// `available_langs` harvest. A follow-latest entry can
-    /// land in any language some active formal version of
-    /// its module carries; a fixed entry only in the
-    /// languages its pinned version itself carries (the
-    /// unified chain resolves a fixed entry within its
-    /// version's own groups). The union over the anchored
-    /// entry set — the pin board when one stands, else the
-    /// anchored commit's stored entries, mirroring the
-    /// presentation read's own preference — in discovery
-    /// order. `None` when this library does not hold the
-    /// index (the probe stays unanswered, as the legacy
-    /// probe's did for organization decks).
+    /// `available_langs` harvest. The union runs over the
+    /// anchored entry set — the pin board when one stands,
+    /// else the anchored commit's stored entries,
+    /// mirroring the presentation read's own preference —
+    /// in discovery order. What one entry contributes
+    /// follows the read that will present it: on the
+    /// unpinned commit read a follow-latest entry
+    /// re-resolves per language across its module's
+    /// active formal versions, so it offers every language
+    /// they carry; a fixed entry, and EVERY entry on the
+    /// pin board (the board's read resolves within the
+    /// frozen version's own groups — a version is a
+    /// multi-language bundle, and the freeze froze the
+    /// identity), offers only its resolved version's own
+    /// group languages. `None` when this library does not
+    /// hold the index (the probe stays unanswered, as the
+    /// legacy probe's did for organization decks).
     pub fn showroom_canon_languages(
         &self,
         index_id: &str,
@@ -496,11 +501,15 @@ impl LocalStore {
             return None;
         }
         // (stored version id, follow-latest?) per anchored
-        // entry position.
+        // entry position. A pin-board entry never scans
+        // its module: the board froze the version identity
+        // and its read presents that version's own groups,
+        // so a frozen follow-latest entry contributes like
+        // a fixed one.
         let mut slots: Vec<(String, bool)> = Vec::new();
         if let Ok(Some(board)) = store.list_module_index_pins(index_id) {
             for pin in &board.pins {
-                slots.push((pin.version_id.clone(), canon_policy_is_latest(&pin.policy_json)));
+                slots.push((pin.version_id.clone(), false));
             }
         } else if let Some(cid) = commit_id {
             if let Ok(entries) = store.read_module_index_entries(cid) {
@@ -3095,6 +3104,14 @@ mod tests {
         // pin board, and the channel's read IS the pin
         // board's resolved read, value for value — the
         // same function SR1-a pinned the two faces to.
+        // The freeze changes the presentation itself, and
+        // the test pins that too: the board froze the
+        // Chinese version (the latest entry's freeze-time
+        // identity), and a version is a multi-language
+        // bundle whose only group here is Chinese, so the
+        // English request now lands on the frozen bundle
+        // and reports Chinese — the unpinned read's
+        // per-language latest resolution no longer runs.
         {
             let mut store = local.store.lock().unwrap();
             store
@@ -3103,12 +3120,20 @@ mod tests {
             let face = store
                 .read_module_index_pins_resolved_for_language(&index_id, Some("en"))
                 .expect("published face read");
-            assert_eq!(at_en, values_of(face));
+            let pinned_at_en = local
+                .showroom_canon_entries_at(&index_id, Some(&commit), "en")
+                .expect("held index answers");
+            assert_eq!(pinned_at_en, values_of(face));
+            assert!(pinned_at_en
+                .iter()
+                .all(|e| e["version_id"] == v_zh.as_str() && e["language"] == "zh"));
         }
-        // The pin-board path reports the same languages.
+        // On the board, the menu follows the frozen
+        // identities: only the frozen bundle's own
+        // language remains on offer.
         assert_eq!(
             local.showroom_canon_languages(&index_id, Some(&commit)),
-            Some(vec!["zh".to_string(), "en".to_string()])
+            Some(vec!["zh".to_string()])
         );
 
         // An index this library does not hold: both
