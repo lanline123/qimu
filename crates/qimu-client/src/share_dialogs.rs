@@ -1957,8 +1957,11 @@ Err(error) => {
     /// export of the same snapshot — one byte source
     /// (canon_export_material via product_material_export)
     /// whichever seat assembles it. The twin seat
-    /// (produce.rs) carries the same leg.
-    fn share_module_index_bytes(&mut self, index_id: &str) -> Result<Vec<u8>, String> {
+    /// (produce.rs) carries the same leg. Crate-visible
+    /// since line WC: the bottom bar's export seat on the
+    /// index face spends this same acquisition — one byte
+    /// source for share and export alike.
+    pub(crate) fn share_module_index_bytes(&mut self, index_id: &str) -> Result<Vec<u8>, String> {
         if let Some(local) = &self.local {
             match local.assemble_product_material_deck("module_index", index_id) {
                 Some(Ok((bytes, _))) => return Ok(bytes),

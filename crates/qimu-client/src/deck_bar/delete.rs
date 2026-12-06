@@ -46,8 +46,16 @@ impl App {
     ///   Unsplit lazy wrappers never appear (their cards take
     ///   no selection; filtered again here so a stale selection
     ///   can never name one).
-    /// - Index: the open detail's index, else the overview's
-    ///   selected card.
+    /// - Content, canonical detail (line WC): the ACTIVE
+    ///   version — its landing is the canonical bin (the
+    ///   in-face version delete's route), never the legacy
+    ///   trash batch.
+    /// - Index: the open index, else the wall's selected
+    ///   card — the landing is the face's own delete
+    ///   confirm, armed at execution (line WC).
+    /// - Products, detail open: the open product — execution
+    ///   arms the face's own two-step delete confirm (line
+    ///   WC). The product wall has no bar landing.
     /// - Showroom: the open deck's entry, else the plaza wall's
     ///   selected card.
     /// Everywhere else (home, trash, settings, messages):
@@ -56,6 +64,33 @@ impl App {
         match self.page {
             Page::Content => match self.content.stack.top() {
                 ContentFrame::Unit(st) => {
+                    // Canonical frame (line WC): the target is
+                    // the ACTIVE version, kind "module_version"
+                    // — execution moves it to the canonical
+                    // bin through the in-face delete's route.
+                    // The legacy resolution below must never
+                    // see a canonical frame: its unit id is a
+                    // module id the legacy trash route does
+                    // not know. (A page-ref selection never
+                    // reaches this list: both callers route it
+                    // to the page-ref delete first.)
+                    if let Some(cu) = &st.canonical {
+                        if !cu.found {
+                            return Vec::new();
+                        }
+                        return match cu.selected() {
+                            Some(version) => vec![DelTarget {
+                                kind: "module_version",
+                                id: version.id.clone(),
+                                label: format!(
+                                    "{} · {}",
+                                    s(&cu.module, "name"),
+                                    version.label()
+                                ),
+                            }],
+                            None => Vec::new(),
+                        };
+                    }
                     let unit = st.detail.get("unit").cloned().unwrap_or(json!({}));
                     let uid = s(&unit, "id");
                     if uid.is_empty() {
@@ -104,7 +139,37 @@ impl App {
                         .collect()
                 }
             },
-            Page::Index => Vec::new(),
+            Page::Index => {
+                // The canonical face's index (line WC): the
+                // open index, else the wall's selected card.
+                // Kind "module_index" routes at execution to
+                // the face's own delete landing (the standard
+                // confirm armed on the manage state), never
+                // to the trash batch. The label comes from
+                // the same list read the share seat spends on
+                // this face.
+                let id = self
+                    .index
+                    .canonical_selected_id
+                    .clone()
+                    .or_else(|| self.index.canonical_wall_selected_id.clone());
+                let Some(id) = id else {
+                    return Vec::new();
+                };
+                let indexes = self
+                    .call_work("GET", "/v1/module-indexes", None)
+                    .ok()
+                    .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+                    .unwrap_or_default();
+                match indexes.iter().find(|ix| s(ix, "id") == id) {
+                    Some(record) => vec![DelTarget {
+                        kind: "module_index",
+                        id,
+                        label: s(record, "name"),
+                    }],
+                    None => Vec::new(),
+                }
+            }
             Page::Showroom => match self.showroom.stack.top() {
                 SrFrame::Deck(st) => {
                     // 整份语言切换 (lang-switch line C): the
@@ -274,6 +339,31 @@ impl App {
                     out
                 }
             },
+            Page::Products => match self.products.stack.top() {
+                // The open product (line WC): kind "product"
+                // arms the detail face's own two-step delete
+                // confirm at execution — the bar spends the
+                // in-face landing, it does not delete
+                // directly. The wall posture resolves nothing:
+                // the product face offers no wall delete.
+                ProductsFrame::Detail(st) => {
+                    if st.product_id.is_empty() {
+                        Vec::new()
+                    } else {
+                        let name = st
+                            .detail
+                            .get("product")
+                            .map(|p| s(p, "name"))
+                            .unwrap_or_default();
+                        vec![DelTarget {
+                            kind: "product",
+                            id: st.product_id.clone(),
+                            label: name,
+                        }]
+                    }
+                }
+                _ => Vec::new(),
+            },
             _ => Vec::new(),
         }
     }
@@ -338,6 +428,69 @@ impl App {
         }
         if !library_succeeded.is_empty() {
             self.reread_library();
+        }
+        // Canonical index targets (line WC) split off here:
+        // the bar arms the index face's own delete confirm
+        // (the manage state the face's panel renders as the
+        // standard modal) and nothing is deleted yet — the
+        // dialog speaks, so this family contributes only an
+        // arming failure line.
+        let (index_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "module_index");
+        let mut index_failures: Vec<(DelTarget, String)> = Vec::new();
+        for t in &index_targets {
+            if !self.canonical_arm_delete_index(&t.id) {
+                index_failures.push((t.clone(), "索引已不存在".to_string()));
+            }
+        }
+        // Canonical version targets (line WC): the in-face
+        // version delete's route, verbatim — the version
+        // moves to the canonical bin and the bin's memo
+        // drops so the trash page re-reads. The frame whose
+        // version went away reloads its snapshot.
+        let (version_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "module_version");
+        let mut version_succeeded: Vec<DelTarget> = Vec::new();
+        let mut version_failures: Vec<(DelTarget, String)> = Vec::new();
+        for t in &version_targets {
+            match self.call_work(
+                "DELETE",
+                &format!("/v1/module-versions/{}", t.id),
+                None,
+            ) {
+                Ok(_) => {
+                    self.trash.loaded = false;
+                    version_succeeded.push(t.clone());
+                }
+                Err(e) => version_failures.push((t.clone(), e.to_string())),
+            }
+        }
+        if !version_succeeded.is_empty() {
+            if let ContentFrame::Unit(st) = self.content.stack.top() {
+                let uid = st.unit_id.clone();
+                let hit = st.canonical.as_ref().is_some_and(|cu| {
+                    cu.versions
+                        .iter()
+                        .any(|v| version_succeeded.iter().any(|t| t.id == v.id))
+                });
+                if hit {
+                    self.reload_canonical_frame(&uid);
+                }
+            }
+        }
+        // Product targets (line WC): arm the detail face's
+        // own two-step delete confirm — the face renders
+        // the armed 确认删除产品 step in its danger zone,
+        // and its confirm runs the delete. Nothing is
+        // deleted from the bar itself.
+        let (product_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "product");
+        for t in &product_targets {
+            if let ProductsFrame::Detail(st) = self.products.stack.top_mut() {
+                if st.product_id == t.id {
+                    st.confirm_delete_product = true;
+                }
+            }
         }
         let (failures, removed_org, published_down) =
             self.trash_add_many(&targets);
@@ -531,6 +684,34 @@ impl App {
             } else {
                 lines.push(format!("未能删除：{list}"));
             }
+        }
+        // The canonical version family (line WC): its bin
+        // is the canonical recycle bin the trash page
+        // lists, so the wording names the version and the
+        // bin plainly; its failures name their reasons.
+        match version_succeeded.len() {
+            0 => {}
+            1 => lines.push(format!(
+                "「{}」已移入回收站",
+                version_succeeded[0].label
+            )),
+            n => lines.push(format!("已移入回收站 {n} 个版本")),
+        }
+        if !version_failures.is_empty() {
+            let list = version_failures
+                .iter()
+                .map(|(t, e)| format!("「{}」：{e}", t.label))
+                .collect::<Vec<_>>()
+                .join("；");
+            lines.push(format!("未能删除：{list}"));
+        }
+        if !index_failures.is_empty() {
+            let list = index_failures
+                .iter()
+                .map(|(t, e)| format!("「{}」：{e}", t.label))
+                .collect::<Vec<_>>()
+                .join("；");
+            lines.push(format!("删除失败：{list}"));
         }
         match (library_succeeded.len(), library_failures.len()) {
             (0, 0) => {}

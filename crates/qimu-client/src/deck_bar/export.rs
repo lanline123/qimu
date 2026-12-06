@@ -670,4 +670,107 @@ impl App {
             self.finish_batch_step(label, Err(f.into_string()));
         }
     }
+
+    /// One canonical version's deck bytes through the
+    /// local material channel (line WC): the same
+    /// assembly the canonical show seat feeds the hosted
+    /// views — the export seats on #31, the #30 wall and
+    /// the #105 canonical light spend it for the whole
+    /// version they present.
+    pub(crate) fn canon_version_deck_bytes(
+        &self,
+        version_id: &str,
+    ) -> Result<Vec<u8>, String> {
+        match self.local.as_ref().and_then(|l| {
+            l.assemble_product_material_deck("module_version", version_id)
+        }) {
+            Some(Ok((bytes, _))) => Ok(bytes),
+            Some(Err(e)) => Err(e),
+            None => Err(tr("本地库未打开").to_string()),
+        }
+    }
+
+    /// Several canonical versions concatenated into one
+    /// deck (line WC): the #30 wall's multi-module export
+    /// keeps the wall export's one-file caliber (the
+    /// legacy wall30 path concatenated its units the same
+    /// way) — each version's material deck is split to
+    /// single-page packages and the sequence reassembled,
+    /// the craft the share seat's page picking spends.
+    pub(crate) fn canon_versions_deck_bytes(
+        &self,
+        version_ids: &[String],
+    ) -> Result<Vec<u8>, String> {
+        let mut singles: Vec<qimu_core::pptx::Package> = Vec::new();
+        for version_id in version_ids {
+            let bytes = self.canon_version_deck_bytes(version_id)?;
+            let package = qimu_core::pptx::Package::load(&bytes)
+                .map_err(|e| format!("读取演示失败：{e}"))?;
+            let count = qimu_core::pptx::slides(&package)
+                .map_err(|e| format!("读取演示失败：{e}"))?
+                .len();
+            for slot in 0..count {
+                singles.push(
+                    qimu_core::pptx::split_one(&package, slot)
+                        .map_err(|e| format!("拆分页面失败：{e}"))?,
+                );
+            }
+        }
+        if singles.is_empty() {
+            return Err(tr("没有可导出的页面").to_string());
+        }
+        let assembled = qimu_core::assemble::assemble(&singles)
+            .map_err(|e| format!("组装演示失败：{e}"))?;
+        assembled.to_bytes().map_err(|e| format!("{e}"))
+    }
+
+    /// Write already-acquired deck bytes out as a PPTX
+    /// (line WC): the save dialog and write the in-process
+    /// landing of the bar's PDF seat performs after its
+    /// render (produce.rs) — the canonical export seats
+    /// hold their bytes synchronously, so the dialog and
+    /// the write are the whole flight.
+    pub(crate) fn export_canon_bytes_pptx(&mut self, bytes: &[u8], stem: &str) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&format!("{stem}.pptx"))
+            .add_filter("PowerPoint", &["pptx"])
+            .save_file()
+        else {
+            return;
+        };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                self.msg = format!("{} {}", tr("已保存"), path.display());
+            }
+            Err(e) => {
+                self.msg = format!("{}：{e}", tr("保存文件失败"));
+            }
+        }
+    }
+
+    /// Render already-acquired deck bytes out as a PDF
+    /// (line WC): the showroom PDF seat's flight verbatim
+    /// — the local render job whose landing runs the save
+    /// dialog and the text-layer honesty (a text-loss
+    /// report raises the raster-fallback confirm there).
+    pub(crate) fn export_canon_bytes_pdf(&mut self, bytes: Vec<u8>, stem: &str) {
+        if let Err(f) = self.submit_produce(
+            RemoteKind::ProduceShowroomPdf,
+            &format!("canon-pdf:{stem}"),
+            ProduceJob::ShowroomPdfRender {
+                deck: bytes,
+                form: "slides".to_string(),
+                page: None,
+                text_layer: true,
+            },
+            ProduceCtx::ShowroomPdfRender {
+                stem: stem.to_string(),
+                text_layer: true,
+                form: "slides".to_string(),
+                page: None,
+            },
+        ) {
+            self.msg = format!("{}：{}", tr("导出 PDF 失败"), f.into_string());
+        }
+    }
 }

@@ -722,6 +722,52 @@ pub(crate) fn canonical_detail_payload(cu: &CanonicalUnit) -> Value {
 /// assembles from local material; the notes slot reads
 /// the canonical pages) — this target is what lights
 /// them.
+/// The notes view's construction parts over one snapshot
+/// (line WC, factored out of the top frame's seat): the
+/// view title, the shown group's pages as view pages, the
+/// page titles, and the note references keyed back to the
+/// canonical pages — an edit in the notes view writes the
+/// canonical page's notes. `None` when the snapshot has no
+/// selected version or the shown group is empty.
+pub(crate) fn canonical_notes_parts(
+    cu: &CanonicalUnit,
+) -> Option<(
+    String,
+    Vec<ShowroomPage>,
+    Vec<String>,
+    HashMap<(String, usize), CanonNoteRef>,
+)> {
+    let version = cu.selected()?;
+    if cu.pages.is_empty() {
+        return None;
+    }
+    let view_title = format!("{} · {}", s(&cu.module, "name"), version.label());
+    let view_pages: Vec<ShowroomPage> = cu
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(slot, p)| ShowroomPage {
+            version_id: version.id.clone(),
+            slot,
+            note: p.notes_text.clone(),
+        })
+        .collect();
+    let titles: Vec<String> = cu.pages.iter().map(|p| p.title.clone()).collect();
+    let mut canon_notes: HashMap<(String, usize), CanonNoteRef> = HashMap::new();
+    for (slot, p) in cu.pages.iter().enumerate() {
+        canon_notes.insert(
+            (version.id.clone(), slot),
+            CanonNoteRef {
+                page_id: p.id.clone(),
+                content_hash: p.content_hash.clone(),
+                title: p.title.clone(),
+                description: p.description.clone(),
+            },
+        );
+    }
+    Some((view_title, view_pages, titles, canon_notes))
+}
+
 pub(crate) fn canonical_pages_bar_target(
     cu: &CanonicalUnit,
 ) -> Option<crate::BarViewTarget> {
@@ -827,6 +873,31 @@ impl App {
         }
         self.fill_canonical_pages(&mut cu);
         Ok(cu)
+    }
+
+    /// A snapshot pinned to one seat version (line WC):
+    /// the #30 wall's view and export seats present the
+    /// version the wall card resolves (the latest
+    /// resolution, or the draft cover), which is not
+    /// always the snapshot's default selection — load,
+    /// then re-point the selection at the seat version
+    /// and refill its pages through the same read the
+    /// default selection spends. A seat version the
+    /// module no longer holds leaves the default
+    /// selection standing.
+    pub(crate) fn canonical_snapshot_for_seat(
+        &mut self,
+        module_id: &str,
+        version_id: &str,
+    ) -> Option<CanonicalUnit> {
+        let mut cu = self.load_canonical_snapshot(module_id, None).ok()?;
+        if cu.selected_version.as_deref() != Some(version_id)
+            && cu.versions.iter().any(|v| v.id == version_id)
+        {
+            cu.selected_version = Some(version_id.to_string());
+            self.fill_canonical_pages(&mut cu);
+        }
+        Some(cu)
     }
 
     /// (Re)read the shown version's pages: counts for every
@@ -3376,47 +3447,32 @@ impl App {
         let Some(cu) = st.canonical.as_ref() else {
             return;
         };
-        let Some(version) = cu.selected() else {
+        let Some((view_title, view_pages, titles, canon_notes)) =
+            canonical_notes_parts(cu)
+        else {
             return;
         };
-        if cu.pages.is_empty() {
-            return;
-        }
-        // The retired in-page row's construction (line
-        // UD), verbatim: the note references key back to
-        // the canonical pages, so an edit writes the
-        // canonical page's notes (the PUT the notes view's
-        // own save path lands on).
-        let view_title = format!(
-            "{} · {}",
-            s(&cu.module, "name"),
-            version.label()
+        let st = self.build_canonical_pages_notes(
+            &view_title,
+            &view_pages,
+            titles,
+            canon_notes,
         );
-        let view_pages: Vec<ShowroomPage> = cu
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(slot, p)| ShowroomPage {
-                version_id: version.id.clone(),
-                slot,
-                note: p.notes_text.clone(),
-            })
-            .collect();
-        let titles: Vec<String> =
-            cu.pages.iter().map(|p| p.title.clone()).collect();
-        let mut canon_notes: HashMap<(String, usize), CanonNoteRef> =
-            HashMap::new();
-        for (slot, p) in cu.pages.iter().enumerate() {
-            canon_notes.insert(
-                (version.id.clone(), slot),
-                CanonNoteRef {
-                    page_id: p.id.clone(),
-                    content_hash: p.content_hash.clone(),
-                    title: p.title.clone(),
-                    description: p.description.clone(),
-                },
-            );
-        }
+        self.install_notes_slot(st);
+    }
+
+    /// The notes seat over a snapshot resolved off-frame
+    /// (line WC): the bottom bar's 备注 on the #30 wall
+    /// loads the selected module's snapshot without a
+    /// detail frame standing, so the construction takes
+    /// the snapshot it is handed — the same parts builder
+    /// the top frame's seat spends.
+    pub(crate) fn open_canonical_notes_for_snapshot(&mut self, cu: &CanonicalUnit) {
+        let Some((view_title, view_pages, titles, canon_notes)) =
+            canonical_notes_parts(cu)
+        else {
+            return;
+        };
         let st = self.build_canonical_pages_notes(
             &view_title,
             &view_pages,
@@ -3450,11 +3506,46 @@ impl App {
             version.label()
         );
         let version_id = version.id.clone();
+        self.open_canonical_version_show(&view_title, &version_id, mode);
+    }
+
+    /// The show seat over a snapshot resolved off-frame
+    /// (line WC): the bottom bar's 播放 / 演示者 on the
+    /// #30 wall loads the selected module's snapshot
+    /// without a detail frame standing; its selected
+    /// version is the seat version the wall card presents.
+    pub(crate) fn open_canonical_show_for_snapshot(
+        &mut self,
+        cu: &CanonicalUnit,
+        mode: DcMode,
+    ) {
+        let Some(version) = cu.selected() else {
+            return;
+        };
+        let view_title = format!(
+            "{} · {}",
+            s(&cu.module, "name"),
+            version.label()
+        );
+        let version_id = version.id.clone();
+        self.open_canonical_version_show(&view_title, &version_id, mode);
+    }
+
+    /// The one show construction both canonical seats
+    /// spend: the version's pages assembled into deck
+    /// bytes through the local material channel and fed
+    /// to the hosted show.
+    pub(crate) fn open_canonical_version_show(
+        &mut self,
+        view_title: &str,
+        version_id: &str,
+        mode: DcMode,
+    ) {
         match self.local.as_ref().and_then(|l| {
-            l.assemble_product_material_deck("module_version", &version_id)
+            l.assemble_product_material_deck("module_version", version_id)
         }) {
             Some(Ok((bytes, count))) => {
-                self.open_deck_views(&view_title, &bytes, count, mode, 0);
+                self.open_deck_views(view_title, &bytes, count, mode, 0);
             }
             Some(Err(e)) => {
                 self.say(format!("{}：{e}", tr("演示失败")));

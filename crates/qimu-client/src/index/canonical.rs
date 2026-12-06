@@ -3017,6 +3017,163 @@ impl App {
         )
     }
 
+    /// The bottom bar's view target over one index (line
+    /// WC): the index's whole presented page sequence —
+    /// every head entry's resolved version contributing
+    /// its presented-language group in entry order, the
+    /// views-unification construction (rulings 2026-11-30:
+    /// an index views as the deck its entries resolve to).
+    /// Mirrors the work face's own per-entry read: the
+    /// presentation language is the global preference, the
+    /// landed group is whatever the chain resolves. Also
+    /// returns the notes construction's parts (page titles
+    /// and the note references keyed by (version, slot),
+    /// collision-free across entries). `None` when the
+    /// index presents no page at all.
+    pub(crate) fn canonical_index_view_parts(
+        &self,
+        index_id: &str,
+    ) -> Option<(
+        String,
+        Vec<crate::ShowroomPage>,
+        Vec<String>,
+        std::collections::HashMap<(String, usize), crate::CanonNoteRef>,
+    )> {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let name = indexes
+            .iter()
+            .find(|ix| s(ix, "id") == index_id)
+            .map(|ix| s(ix, "name"))
+            .unwrap_or_default();
+        if name.is_empty() {
+            return None;
+        }
+        let pref = self.pref_lang();
+        let (stored, resolved) = self.canonical_head_entries(index_id);
+        let mut pages: Vec<crate::ShowroomPage> = Vec::new();
+        let mut titles: Vec<String> = Vec::new();
+        let mut canon_notes: std::collections::HashMap<
+            (String, usize),
+            crate::CanonNoteRef,
+        > = std::collections::HashMap::new();
+        for (_, resolved_entry) in canonical_pair_entries(&stored, &resolved) {
+            let version_id = s(&resolved_entry, "version_id");
+            if version_id.is_empty() {
+                continue;
+            }
+            let presentation = if pref.is_empty() {
+                s(&resolved_entry, "language")
+            } else {
+                pref.clone()
+            };
+            let Ok(resp) = self.call_work(
+                "GET",
+                &format!(
+                    "/v1/module-versions/{version_id}/pages?language={presentation}"
+                ),
+                None,
+            ) else {
+                continue;
+            };
+            let (_, _, entry_pages) =
+                crate::content_detail::canonical_pages_from(&resp);
+            for (slot, p) in entry_pages.into_iter().enumerate() {
+                pages.push(crate::ShowroomPage {
+                    version_id: version_id.clone(),
+                    slot,
+                    note: p.notes_text.clone(),
+                });
+                titles.push(p.title.clone());
+                canon_notes.insert(
+                    (version_id.clone(), slot),
+                    crate::CanonNoteRef {
+                        page_id: p.id.clone(),
+                        content_hash: p.content_hash.clone(),
+                        title: p.title.clone(),
+                        description: p.description.clone(),
+                    },
+                );
+            }
+        }
+        if pages.is_empty() {
+            return None;
+        }
+        Some((name, pages, titles, canon_notes))
+    }
+
+    /// Whether the index presents at least one page (line
+    /// WC): the bottom bar's view and export seats light
+    /// on this — the head read's resolved half naming a
+    /// version is the cheap form; the click constructions
+    /// re-verify against the real page reads.
+    pub(crate) fn canonical_index_has_pages(&self, index_id: &str) -> bool {
+        let (_, resolved) = self.canonical_head_entries(index_id);
+        resolved.iter().any(|e| !s(e, "version_id").is_empty())
+    }
+
+    /// The bottom bar's 播放 / 演示者 over one index
+    /// (line WC): the index's pages assembled into deck
+    /// bytes through the local material channel (the
+    /// module_index assembly the share seat's byte source
+    /// also spends) and fed to the hosted show — the
+    /// views-unification construction, an index plays as
+    /// the deck its entries resolve to.
+    pub(crate) fn open_canonical_index_show(&mut self, index_id: &str, mode: DcMode) {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let name = indexes
+            .iter()
+            .find(|ix| s(ix, "id") == index_id)
+            .map(|ix| s(ix, "name"))
+            .unwrap_or_default();
+        match self.local.as_ref().and_then(|l| {
+            l.assemble_product_material_deck("module_index", index_id)
+        }) {
+            Some(Ok((bytes, count))) => {
+                self.open_deck_views(&name, &bytes, count, mode, 0);
+            }
+            Some(Err(e)) => {
+                self.say(format!("{}：{e}", tr("演示失败")));
+            }
+            None => {
+                self.say(tr("本地库未打开，无法演示"));
+            }
+        }
+    }
+
+    /// Arm the face's own index-management dialog on its
+    /// Delete kind for one index (line WC): the bottom
+    /// bar's delete seat on this face spends the in-face
+    /// 删除索引 landing — the standard confirm the manage
+    /// panel renders, whose confirm runs the delete route
+    /// with its full cleanup. The record read is the same
+    /// list read the face's own arming spends.
+    pub(crate) fn canonical_arm_delete_index(&mut self, index_id: &str) -> bool {
+        let indexes = self
+            .call_work("GET", "/v1/module-indexes", None)
+            .ok()
+            .and_then(|v| v.get("indexes").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let Some(record) = indexes.iter().find(|ix| s(ix, "id") == index_id) else {
+            return false;
+        };
+        self.index.canonical_index_manage = Some(CanonicalIndexManage {
+            index_id: index_id.to_string(),
+            kind: CanonicalIndexManageKind::Delete,
+            name: s(record, "name"),
+            folder_id: s(record, "folder_id"),
+            note: s(record, "note"),
+        });
+        true
+    }
+
     /// The toolbar seats' targets on this face (line UB,
     /// gap G-U1): the (module id, resolved version id,
     /// module name) triples the 翻译 / 人工复核 seats act

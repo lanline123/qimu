@@ -180,6 +180,85 @@ impl App {
         } else {
             None
         };
+        // The #30 wall's canonical view / export seats
+        // (line WC): every selected module whose card-face
+        // resolution presents a version with pages (the
+        // wall seat read — one list read for the whole
+        // selection) seats the five views and the export
+        // pair on the canonical channels in the click
+        // branches below. bar_view_target's wall arm reads
+        // the legacy wall state, which the canonical wall
+        // never writes — without these seats the group
+        // stood dark on this face.
+        let wall_seats: Vec<(String, String, String)> = if !wall_sel.is_empty() {
+            self.canonical_wall_seat_targets(&wall_sel)
+        } else {
+            Vec::new()
+        };
+        let wall_seat_single: Option<(String, String)> =
+            if wall_seats.len() == 1 {
+                Some((wall_seats[0].0.clone(), wall_seats[0].1.clone()))
+            } else {
+                None
+            };
+        // The index face's canonical seats (line WC): the
+        // open index, else the wall's selected card. The
+        // five views and the export pair act on the index's
+        // whole presented page sequence (the
+        // views-unification construction). The light probe
+        // is the head read's resolved half naming a
+        // version; the click constructions re-verify
+        // against the real page reads.
+        let index_seat: Option<String> = if self.page == Page::Index {
+            self.index
+                .canonical_selected_id
+                .clone()
+                .or_else(|| self.index.canonical_wall_selected_id.clone())
+        } else {
+            None
+        };
+        let index_seat_live = index_seat
+            .as_deref()
+            .is_some_and(|id| self.canonical_index_has_pages(id));
+        // The canonical light's seats (line WC): a Canon
+        // light on top (the #105 canonical channel, line
+        // VM) exports its whole version and edits through
+        // the canonical fullscreen editor — the legacy
+        // unit channels beside them read the Unit context
+        // only, so both stood dead over this light. The
+        // pair is (version id, module name) off the
+        // light's synthesized version row.
+        let canon_light: Option<(String, String)> = match self.overlays.last() {
+            Some(Overlay::Light(l)) if matches!(l.ctx, LightCtx::Canon) => {
+                let vid = s(&l.version, "id");
+                if vid.is_empty() {
+                    None
+                } else {
+                    Some((vid, s(&l.version, "module_name")))
+                }
+            }
+            _ => None,
+        };
+        // The canonical #31 frame's export seat (line WC):
+        // the ACTIVE version whole, while no page refs are
+        // picked — picked refs would export a page
+        // sequence, for which the canonical model has no
+        // page-spec export path (named in the WC report).
+        let canon_unit_export: Option<(String, String)> = if canon_unit_top {
+            match self.content.stack.top() {
+                ContentFrame::Unit(st) => st.canonical.as_ref().and_then(|cu| {
+                    if cu.found && cu.selected_refs.is_empty() {
+                        cu.selected()
+                            .map(|v| (v.id.clone(), s(&cu.module, "name")))
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
         // Index-detail entry selection (user ruling
         // 2026-11-27): while the index detail is the open
         // frame, its entry wall's effective selection is a
@@ -565,7 +644,19 @@ impl App {
         {
             self.deckbar_back();
         }
-        if self.page == Page::Content && self.content_light_open() {
+        if canon_light.is_some() {
+            // 编辑这一页 over a canonical light (line WC):
+            // the canonical fullscreen editor is the door —
+            // the Unit door below pairs the light's version
+            // with the unit frame underneath, which a Canon
+            // light's synthesized version must never reach.
+            if ChromeIcons
+                .tool(ui, ChromeIcon::Doc, "编辑这一页", true, false, true)
+                .clicked()
+            {
+                self.open_canon_light_editor();
+            }
+        } else if self.page == Page::Content && self.content_light_open() {
             if ChromeIcons
                 .tool(ui, ChromeIcon::Doc, "编辑这一页", true, false, true)
                 .clicked()
@@ -574,6 +665,23 @@ impl App {
             }
         }
         tool_vsep(ui);
+        // The five views' canonical seats (line WC): the
+        // #30 wall and the index face light the group on
+        // their own targets beside the page-scoped target.
+        // Play / Presenter / Notes act on ONE version's
+        // channel — a single seated wall module, or the
+        // index's assembled deck — while 缩略 / 普通 take
+        // concatenated page targets and so also seat a
+        // multi-module wall selection.
+        let play_seat = page_view_target.is_some()
+            || wall_seat_single.is_some()
+            || index_seat_live;
+        let thumb_seat = page_view_target.is_some()
+            || !wall_seats.is_empty()
+            || index_seat_live;
+        let notes_seat = page_view_target.is_some()
+            || wall_seat_single.is_some()
+            || index_seat_live;
         // sdPresent — the show slot's entry (view slots
         // phase 3): Play and Presenter share the one show
         // slot, opened via open_show_view on the page-scoped
@@ -598,7 +706,7 @@ impl App {
                 ui,
                 ChromeIcon::Play,
                 "开始演示",
-                page_view_target.is_some(),
+                play_seat,
                 presenting_play,
                 true,
             )
@@ -611,6 +719,19 @@ impl App {
                 // target's own opener resolves legacy page
                 // payloads, which canonical pages are not.
                 self.open_canonical_show_for_top_frame(DcMode::Play);
+            } else if let Some((module_id, version_id)) = &wall_seat_single {
+                // #30 wall, one module (line WC): the show
+                // over the seat version's snapshot — the
+                // version the wall card presents.
+                if let Some(cu) =
+                    self.canonical_snapshot_for_seat(module_id, version_id)
+                {
+                    self.open_canonical_show_for_snapshot(&cu, DcMode::Play);
+                }
+            } else if let Some(index_id) = &index_seat {
+                // The index face (line WC): the index plays
+                // as the deck its entries resolve to.
+                self.open_canonical_index_show(index_id, DcMode::Play);
             } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Play);
             }
@@ -620,7 +741,7 @@ impl App {
                 ui,
                 ChromeIcon::Presenter,
                 "演示者视图",
-                page_view_target.is_some(),
+                play_seat,
                 presenting_presenter,
                 true,
             )
@@ -630,6 +751,18 @@ impl App {
                 // Canonical module (line VB): same channel
                 // as Play above, presenter mode.
                 self.open_canonical_show_for_top_frame(DcMode::Presenter);
+            } else if let Some((module_id, version_id)) = &wall_seat_single {
+                // #30 wall, one module (line WC): same
+                // channel as Play above, presenter mode.
+                if let Some(cu) =
+                    self.canonical_snapshot_for_seat(module_id, version_id)
+                {
+                    self.open_canonical_show_for_snapshot(&cu, DcMode::Presenter);
+                }
+            } else if let Some(index_id) = &index_seat {
+                // The index face (line WC): same channel as
+                // Play above, presenter mode.
+                self.open_canonical_index_show(index_id, DcMode::Presenter);
             } else if let Some(target) = &page_view_target {
                 self.open_show_view(ui, target, DcMode::Presenter);
             }
@@ -639,7 +772,7 @@ impl App {
                 ui,
                 ChromeIcon::Notes,
                 "备注视图",
-                page_view_target.is_some(),
+                notes_seat,
                 lit == Some(ViewKind::Notes),
                 true,
             )
@@ -655,6 +788,33 @@ impl App {
                 // below.
                 self.close_light();
                 self.open_canonical_notes_for_top_frame();
+            } else if let Some((module_id, version_id)) = &wall_seat_single {
+                // #30 wall, one module (line WC): the notes
+                // slot over the seat version's snapshot —
+                // the same construction as the #31 seat.
+                self.close_light();
+                if let Some(cu) =
+                    self.canonical_snapshot_for_seat(module_id, version_id)
+                {
+                    self.open_canonical_notes_for_snapshot(&cu);
+                }
+            } else if let Some(index_id) = &index_seat {
+                // The index face (line WC): the notes slot
+                // over the index's whole presented sequence,
+                // its note references keyed per entry
+                // version.
+                self.close_light();
+                if let Some((name, pages, titles, canon_notes)) =
+                    self.canonical_index_view_parts(index_id)
+                {
+                    let st = self.build_canonical_pages_notes(
+                        &name,
+                        &pages,
+                        titles,
+                        canon_notes,
+                    );
+                    self.install_notes_slot(st);
+                }
             } else if unit_frame_top {
                 // A content block's notes view is native to
                 // the #101 detail body (the hosted show
@@ -710,7 +870,7 @@ impl App {
                 ui,
                 ChromeIcon::Thumbs,
                 "缩略视图",
-                page_view_target.is_some(),
+                thumb_seat,
                 lit == Some(ViewKind::Thumbnails),
                 true,
             )
@@ -727,6 +887,23 @@ impl App {
                 self.close_light();
                 if let Some(target) = &page_view_target {
                     self.open_view(ui, ViewKind::Thumbnails, target);
+                }
+            } else if !wall_seats.is_empty() {
+                // #30 wall (line WC): the thumbnails slot
+                // over the seated modules' concatenated
+                // page target — one module or several, the
+                // wall caliber.
+                self.close_light();
+                if let Some(target) = self.wall_view_target(&wall_seats) {
+                    self.open_view(ui, ViewKind::Thumbnails, &target);
+                }
+            } else if let Some(index_id) = &index_seat {
+                // The index face (line WC): the thumbnails
+                // slot over the index's whole presented
+                // sequence.
+                self.close_light();
+                if let Some(target) = self.index_view_target(index_id) {
+                    self.open_view(ui, ViewKind::Thumbnails, &target);
                 }
             } else if unit_frame_top {
                 // A content block's thumbnails view is
@@ -762,13 +939,35 @@ impl App {
                 ui,
                 ChromeIcon::Reading,
                 "普通视图",
-                page_view_target.is_some() || self.normal_here(),
+                page_view_target.is_some()
+                    || self.normal_here()
+                    || !wall_seats.is_empty()
+                    || index_seat_live,
                 lit == Some(ViewKind::Normal),
                 true,
             )
             .clicked()
         {
-            if let Some(target) = &page_view_target {
+            if !wall_seats.is_empty() || index_seat.is_some() {
+                // The canonical seats (line WC): the normal
+                // slot over the concatenated page target —
+                // the #30 wall's seated modules, or the
+                // index's whole presented sequence. A seat
+                // whose pages no longer resolve falls
+                // through to the standing target below.
+                let seat_target = if !wall_seats.is_empty() {
+                    self.wall_view_target(&wall_seats)
+                } else {
+                    self.index_view_target(index_seat.as_deref().unwrap_or_default())
+                };
+                if let Some(target) = seat_target {
+                    self.close_light();
+                    self.open_view(ui, ViewKind::Normal, &target);
+                } else if let Some(target) = &page_view_target {
+                    self.close_light();
+                    self.open_view(ui, ViewKind::Normal, target);
+                }
+            } else if let Some(target) = &page_view_target {
                 // The normal view and the content block's
                 // view are view slots now (phase 4): the
                 // unified opener, fed with the page-scoped
@@ -878,6 +1077,15 @@ impl App {
         // longer queue a second full production (and a
         // second save dialog) behind the first.
         let (single_pdf, single_pptx) = self.single_export_in_flight();
+        // The canonical seats (line WC) gate on the same
+        // flight discipline as every other export context.
+        let canon_export_live = self.export_batch.is_none()
+            && !single_pdf
+            && !single_pptx
+            && (canon_light.is_some()
+                || canon_unit_export.is_some()
+                || !wall_seats.is_empty()
+                || index_seat_live);
         let export_enabled = self.export_batch.is_none()
             && !single_pdf
             && !single_pptx
@@ -885,7 +1093,8 @@ impl App {
                 || !wall_items.is_empty()
                 || detail_index.is_some()
                 || index_wall_has_targets
-                || unit_ctx.is_some());
+                || unit_ctx.is_some())
+            || canon_export_live;
         let pdf_label = if single_pdf
             || matches!(&self.export_batch, Some(b) if b.kind == "pdf")
         {
@@ -904,7 +1113,19 @@ impl App {
             .tool(ui, ChromeIcon::Pdf, pdf_label, export_enabled, false, true)
             .clicked()
         {
-            if unit_ctx.is_some() {
+            if self.export_canon_seat(
+                "pdf",
+                &canon_light,
+                &canon_unit_export,
+                &wall_seats,
+                &index_seat,
+            ) {
+                // A canonical posture claimed the export
+                // (line WC): the Canon light's version, the
+                // canonical #31 frame's active version, the
+                // #30 wall's seated modules, or the index
+                // face's seated index.
+            } else if unit_ctx.is_some() {
                 if let Some((specs, stem)) = self.resolve_unit_export() {
                     self.export_unit_pages_pdf(&specs, &stem);
                 }
@@ -943,7 +1164,16 @@ impl App {
             .tool(ui, ChromeIcon::Export, pptx_label, export_enabled, false, true)
             .clicked()
         {
-            if unit_ctx.is_some() {
+            if self.export_canon_seat(
+                "pptx",
+                &canon_light,
+                &canon_unit_export,
+                &wall_seats,
+                &index_seat,
+            ) {
+                // A canonical posture claimed the export
+                // (line WC) — see the PDF seat above.
+            } else if unit_ctx.is_some() {
                 if let Some((specs, stem)) = self.resolve_unit_export() {
                     self.export_unit_pages_pptx(&specs, &stem);
                 }
@@ -1178,7 +1408,18 @@ impl App {
         // same way (they leave the shown working version; the
         // block stays in the library), ahead of the frame's
         // block-level target (user ruling 2026-12-01).
-        let (del_tip, del_enabled) = if !entry_targets.is_empty() {
+        // The canonical #31 page-ref selection (line WC):
+        // with refs picked on a canonical frame the button
+        // deletes the REFERENCES — the Delete key's own
+        // precedence, mirrored here so key and button never
+        // disagree (before this line the button fell
+        // through to the frame target and the refs stayed).
+        let canon_refs_count = self
+            .canonical_delete_ctx()
+            .map(|(_, _, ids)| ids.len());
+        let (del_tip, del_enabled) = if let Some(n) = canon_refs_count {
+            (format!("删除选中的 {n} 条页面引用"), true)
+        } else if !entry_targets.is_empty() {
             (
                 format!("删除选中的 {} 个条目", entry_targets.len()),
                 true,
@@ -1203,7 +1444,13 @@ impl App {
             .tool(ui, ChromeIcon::Trash, &del_tip, del_enabled, false, true)
             .clicked()
         {
-            self.deckbar_delete_selection(del_targets);
+            // The canonical page-ref selection claims the
+            // click first (line WC) — the same helper the
+            // Delete key spends; only a miss falls through
+            // to the target batch.
+            if !self.deckbar_delete_canonical_refs() {
+                self.deckbar_delete_selection(del_targets);
+            }
         }
         // 清空选择 — directly in front of 删除 (added after it
         // in this right-to-left layout): drops the wall's
@@ -1221,7 +1468,10 @@ impl App {
                 !wall_multi.is_empty()
                     || !entry_targets.is_empty()
                     || !ov_multi.is_empty()
-                    || !sr_multi.is_empty(),
+                    || !sr_multi.is_empty()
+                    || (self.page == Page::Index
+                        && self.index.canonical_wall_selected_id.is_some())
+                    || (self.page == Page::Trash && !self.trash.selected.is_empty()),
                 false,
                 true,
             )
@@ -1237,6 +1487,20 @@ impl App {
             if matches!(self.showroom.stack.top(), SrFrame::Wall) {
                 self.showroom.selected_card = None;
                 self.showroom.multi.clear();
+            }
+            // The canonical index wall's anchor (line WC):
+            // the wall selection is the face's own field —
+            // clearing it leaves an open index standing
+            // (closing is the back button's rung, not this
+            // slot's).
+            if self.page == Page::Index {
+                self.index.canonical_wall_selected_id = None;
+            }
+            // The recycle bin's batch selection (line WC):
+            // the bin's own batch bar spends the same set;
+            // the bar's clear drops it whole.
+            if self.page == Page::Trash {
+                self.trash.selected.clear();
             }
         }
         // 已选计数 — the selection count no longer renders
@@ -1396,6 +1660,144 @@ impl App {
                 self.ext_open_in_powerpoint(subject);
             }
         }
+    }
+
+    /// The #30 wall's combined view target (line WC):
+    /// each seated module's snapshot pinned to its seat
+    /// version, the shown groups concatenated in selection
+    /// order — the wall caliber the legacy multi-selection
+    /// views spent. One module keeps its own target title;
+    /// several read 所选 N 个模块. Runs inside click
+    /// branches only (a snapshot load per module is not a
+    /// per-frame cost).
+    fn wall_view_target(
+        &mut self,
+        seats: &[(String, String, String)],
+    ) -> Option<BarViewTarget> {
+        let mut pages: Vec<ShowroomPage> = Vec::new();
+        let mut single_title = String::new();
+        for (module_id, version_id, _) in seats {
+            let Some(cu) = self.canonical_snapshot_for_seat(module_id, version_id)
+            else {
+                continue;
+            };
+            if let Some(BarViewTarget::Pages {
+                title,
+                pages: ps,
+            }) = crate::content_detail::canonical_pages_bar_target(&cu)
+            {
+                if seats.len() == 1 {
+                    single_title = title;
+                }
+                pages.extend(ps);
+            }
+        }
+        if pages.is_empty() {
+            return None;
+        }
+        let title = if seats.len() == 1 {
+            single_title
+        } else {
+            format!("所选 {} 个模块", seats.len())
+        };
+        Some(BarViewTarget::Pages { title, pages })
+    }
+
+    /// The index face's view target (line WC): the
+    /// index's whole presented page sequence as one Pages
+    /// target, titled with the index's name.
+    fn index_view_target(&mut self, index_id: &str) -> Option<BarViewTarget> {
+        let (name, pages, _, _) = self.canonical_index_view_parts(index_id)?;
+        Some(BarViewTarget::Pages {
+            title: name,
+            pages,
+        })
+    }
+
+    /// The canonical export seats' claim (line WC): in
+    /// page-scoped priority — the Canon light's version,
+    /// the canonical #31 frame's active version, the #30
+    /// wall's seated modules (one version whole, several
+    /// concatenated into one file, the wall caliber), the
+    /// index face's seated index. Acquires the bytes
+    /// through the canonical material channels and hands
+    /// them to the kind's landing (PPTX: the save dialog
+    /// write; PDF: the local render flight). Returns true
+    /// when a canonical posture stood — success or honest
+    /// failure alike — so the standing contexts below
+    /// never also fire on the same click.
+    fn export_canon_seat(
+        &mut self,
+        kind: &str,
+        light: &Option<(String, String)>,
+        unit: &Option<(String, String)>,
+        wall: &[(String, String, String)],
+        index: &Option<String>,
+    ) -> bool {
+        let job: Option<Result<(Vec<u8>, String), String>> =
+            if let Some((version_id, stem)) = light {
+                Some(
+                    self.canon_version_deck_bytes(version_id)
+                        .map(|bytes| (bytes, stem.clone())),
+                )
+            } else if let Some((version_id, stem)) = unit {
+                Some(
+                    self.canon_version_deck_bytes(version_id)
+                        .map(|bytes| (bytes, stem.clone())),
+                )
+            } else if wall.len() == 1 {
+                let (_, version_id, name) = &wall[0];
+                Some(
+                    self.canon_version_deck_bytes(version_id)
+                        .map(|bytes| (bytes, name.clone())),
+                )
+            } else if wall.len() > 1 {
+                let ids: Vec<String> =
+                    wall.iter().map(|(_, vid, _)| vid.clone()).collect();
+                Some(self.canon_versions_deck_bytes(&ids).map(|bytes| {
+                    (bytes, format!("所选 {} 个模块", wall.len()))
+                }))
+            } else if let Some(index_id) = index {
+                let indexes = self
+                    .call_work("GET", "/v1/module-indexes", None)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("indexes").and_then(Value::as_array).cloned()
+                    })
+                    .unwrap_or_default();
+                let name = indexes
+                    .iter()
+                    .find(|ix| s(ix, "id") == index_id)
+                    .map(|ix| s(ix, "name"))
+                    .unwrap_or_default();
+                let stem = if name.is_empty() {
+                    tr("索引").to_string()
+                } else {
+                    name
+                };
+                Some(
+                    self.share_module_index_bytes(index_id)
+                        .map(|bytes| (bytes, stem)),
+                )
+            } else {
+                None
+            };
+        let Some(job) = job else {
+            return false;
+        };
+        match job {
+            Ok((bytes, stem)) => {
+                if kind == "pdf" {
+                    self.export_canon_bytes_pdf(bytes, &stem);
+                } else {
+                    self.export_canon_bytes_pptx(&bytes, &stem);
+                }
+            }
+            Err(e) => {
+                self.msg = format!("{}：{e}", tr("导出失败"));
+            }
+        }
+        true
     }
 
     /// Placeholder slot — a bottom-bar slot whose feature is

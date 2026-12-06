@@ -441,6 +441,28 @@ impl App {
         }
     }
 
+    /// Delete the canonical #31 face's selected page
+    /// references (line WC, factored out of the Delete
+    /// key's arm): the unified service removes them and
+    /// the deletion is recorded for undo (§9); the frame
+    /// reloads. Returns false when no canonical page-ref
+    /// selection stands, so the caller falls through to
+    /// the target batch. The bar's delete button spends
+    /// this verbatim — key and button, one semantics.
+    pub(crate) fn deckbar_delete_canonical_refs(&mut self) -> bool {
+        let Some((unit_id, pages, ids)) = self.canonical_delete_ctx() else {
+            return false;
+        };
+        match self.page_ref_delete(&pages, &ids) {
+            Ok(count) => {
+                self.say(format!("已删除 {count} 条页面引用"));
+                self.reload_canonical_frame(&unit_id);
+            }
+            Err(e) => self.say(format!("操作失败：{e}")),
+        }
+        true
+    }
+
     /// Keyboard Delete (user report 2026-11-25: with cards
     /// selected the key did nothing — it was never wired
     /// anywhere in the client). Runs the deckbar sdDel path
@@ -506,17 +528,11 @@ impl App {
         // for undo (§9). Checked before the old #31 page
         // arm below, which a canonical frame must never
         // reach (its selection belongs to the old model).
-        if let Some((unit_id, pages, ids)) = self.canonical_delete_ctx() {
+        if self.canonical_delete_ctx().is_some() {
             ctx.input_mut(|i| {
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
             });
-            match self.page_ref_delete(&pages, &ids) {
-                Ok(count) => {
-                    self.say(format!("已删除 {count} 条页面引用"));
-                    self.reload_canonical_frame(&unit_id);
-                }
-                Err(e) => self.say(format!("操作失败：{e}")),
-            }
+            self.deckbar_delete_canonical_refs();
             return;
         }
         // (The legacy #31 page arm below the canonical one —

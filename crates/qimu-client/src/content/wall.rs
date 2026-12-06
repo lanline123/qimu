@@ -174,6 +174,61 @@ impl App {
             .map(|vid| (vid, name))
     }
 
+    /// The bottom bar's seat targets over this workspace's
+    /// selection (line WC): for each selected module, in
+    /// selection order, the version its card face presents
+    /// — the follow-latest resolution in the presentation
+    /// language, else the draft cover — kept only when
+    /// that version presents at least one page. One list
+    /// read serves the whole selection, the same read the
+    /// single-module seat target spends. Returns
+    /// (module_id, version_id, display name) triples.
+    pub(crate) fn canonical_wall_seat_targets(
+        &self,
+        ids: &[String],
+    ) -> Vec<(String, String, String)> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let pref = self.pref_lang();
+        let requested_language = if pref.is_empty() {
+            "zh".to_string()
+        } else {
+            pref
+        };
+        let modules = self
+            .call_work(
+                "GET",
+                &format!("/v1/modules?language={requested_language}"),
+                None,
+            )
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for id in ids {
+            let Some(row) = modules.iter().find(|m| s(m, "id") == id) else {
+                continue;
+            };
+            let cover = row
+                .get("latest_resolution")
+                .filter(|r| !s(r, "version_id").is_empty())
+                .or_else(|| {
+                    row.get("draft_cover")
+                        .filter(|d| !s(d, "version_id").is_empty())
+                });
+            let Some(cover) = cover else { continue };
+            let pages = cover
+                .get("page_count")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if pages >= 1 {
+                out.push((id.clone(), s(cover, "version_id"), s(row, "name")));
+            }
+        }
+        out
+    }
+
     /// Run the module-level merge (line M route) from the
     /// wall: the source module's versions all transfer into
     /// the target as drafts and the source dissolves. No
