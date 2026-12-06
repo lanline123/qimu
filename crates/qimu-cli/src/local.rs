@@ -1243,7 +1243,7 @@ fn modules_cmd(ctx: &mut LibCtx, out: &Out, cmd: ModulesCmd) -> Result<i32, Stri
             );
         }
         ModulesCmd::Merge { source, target } => {
-            let outcome = store.merge_module(ModuleMergeRequest {
+            let outcome = store.merge_module(&ModuleMergeRequest {
                 source_module_id: source,
                 target_module_id: target,
             })?;
@@ -1379,7 +1379,7 @@ fn versions_cmd(ctx: &mut LibCtx, out: &Out, cmd: VersionsCmd) -> Result<i32, St
             out.ok(&format!("已彻底删除 {} 个版本", ids.len()));
         }
         VersionsCmd::Merge { subject, consumed } => {
-            let outcome = store.merge_module_versions(VersionMergeRequest {
+            let outcome = store.merge_module_versions(&VersionMergeRequest {
                 subject_version_id: subject,
                 consumed_version_ids: consumed,
             })?;
