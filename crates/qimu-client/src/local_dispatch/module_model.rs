@@ -31,10 +31,10 @@ pub(super) fn dispatch(
                 // presentation language: it resolves each
                 // module hit's cover the way the #30 wall
                 // resolves it and never filters hits.
-                let query = query_param(query, "q").unwrap_or_default();
+                let query_text = query_param(query, "q").unwrap_or_default();
                 let language = query_param(query, "language").unwrap_or_default();
                 let store = local.store.lock().unwrap();
-                let hits = store.search_module_model(&query, &language)?;
+                let hits = store.search_module_model(&query_text, &language)?;
                 Ok(json!({ "hits": hits }))
             }
             ("GET", ["v1", "modules"]) => {

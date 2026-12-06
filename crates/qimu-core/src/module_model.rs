@@ -6762,9 +6762,11 @@ mod tests {
         assert_eq!(languages[0].language, "en");
         let pages = list_pages(&conn, "v", "en").unwrap();
         assert_eq!(pages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["p1", "p2"]);
-        let mut stmt = conn.prepare("SELECT provenance FROM module_page_references ORDER BY position").unwrap();
-        let provenances = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap()
-            .collect::<Result<Vec<_>, _>>().unwrap();
+        let provenances = {
+            let mut stmt = conn.prepare("SELECT provenance FROM module_page_references ORDER BY position").unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0)).unwrap()
+                .collect::<Result<Vec<_>, _>>().unwrap()
+        };
         assert_eq!(provenances, vec!["manual", "manual"]);
 
         // A second version in the module closes the gate.

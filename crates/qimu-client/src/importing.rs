@@ -2280,7 +2280,7 @@ mod lan_save_import_tests {
             &["封面甲", "内容乙", "数据丙"],
             &[("第一章", vec![0, 1]), ("第二章", vec![2])],
         );
-        let message = module_import_bytes_thread(
+        let (message, _) = module_import_bytes_thread(
             &local_opt,
             "",
             None,
@@ -2344,7 +2344,7 @@ mod lan_save_import_tests {
         // stored twice. The open's whole-deck duplicate
         // verdict is advisory on this road and does not
         // block the save.
-        let message2 = module_import_bytes_thread(
+        let (message2, _) = module_import_bytes_thread(
             &local_opt,
             "",
             None,
