@@ -609,12 +609,12 @@ impl App {
                     // #30 form, as the #20 list paints it): a
                     // bordered frame under the group header with
                     // the two create entries for THIS folder.
-                    // Only the standing grouped list shows it:
-                    // never under a filter anchor, never for
-                    // the pseudo sections (note None marks them).
-                    if wall_anchor.is_none()
-                        && sec.note.is_some() && sec.rows.is_empty()
-                    {
+                    // Shown on the standing grouped list and
+                    // under a filter anchor alike (absorbed
+                    // from PR #14, user ruling 2026-12-06
+                    // 18:32); only the pseudo sections never
+                    // show it (note None marks them).
+                    if sec.note.is_some() && sec.rows.is_empty() {
                         // Match the shared StdCard geometry (#20 / #30):
                         // one card column width and the same 16:9 cover +
                         // standard body height, rather than a full-width
