@@ -136,40 +136,6 @@ pub(crate) fn decrypt_bytes(key: &[u8; 32], data: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
-/// The client's half of the paste diagnostics log
-/// (`qimu_home()/paste-debug.log`; the bridge appends its
-/// COM steps to the same file — see `qimu_bridge::paste_log`,
-/// whose path this hands over on first use). One line per
-/// key dispatch in the paste chain: step name, verdict, the
-/// error's own text, never page content. Rotation matches
-/// the bridge's: past ~1 MB the file becomes
-/// `paste-debug.log.1`, success and failure alike.
-pub(crate) fn paste_log(step: &str, msg: &str) {
-    static BRIDGE_PATH_SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    let path = qimu_home().join("paste-debug.log");
-    let _ = BRIDGE_PATH_SET.get_or_init(|| {
-        qimu_bridge::set_paste_log_path(path.clone());
-    });
-    let dir = qimu_home();
-    let _ = std::fs::create_dir_all(&dir);
-    if std::fs::metadata(&path)
-        .map(|m| m.len() > 1_000_000)
-        .unwrap_or(false)
-    {
-        let _ = std::fs::rename(&path, dir.join("paste-debug.log.1"));
-    }
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let line = format!("[{millis}] client {step}: {msg}\n");
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-}
-
 impl App {
     /// The bottom bar's PPT clipboard chip text; None = chip hidden.
     pub(crate) fn clip_badge(&self) -> Option<String> {
@@ -314,5 +280,61 @@ impl App {
         // the fragment it was paired with.
         self.clip_arb_seq = None;
         self.msg = "已清空 PPT 剪贴板".into();
+    }
+}
+
+impl App {
+    /// The internal channel's take (dual-channel separation,
+    /// technical review adopted 2026-12-02). It lives here,
+    /// with the fragment store it serves (line G7): the
+    /// external capture machinery proper is homed in
+    /// crate::host_capture, while this take is legacy-domain
+    /// business — the in-app fragment is the ONLY source it
+    /// knows — no system-clipboard sequence probe, no format
+    /// probe, no bridge capture, no host attach. Zero bridge calls on
+    /// this path: an in-app paste lands, or honestly reports
+    /// the empty in-app clipboard, no matter what PowerPoint
+    /// / WPS — or any other application — has done to the
+    /// system clipboard since the copy. WHICH channel serves
+    /// a gesture is decided one layer up, by the unified
+    /// arbitration (paste_route below — user ruling
+    /// 2026-12-02 14:42): this take is what the internal
+    /// route runs, and it stays exactly this pure; the
+    /// sequence counter and the format probe live in the
+    /// arbitration, never in here.
+    pub(crate) fn clip_take(&mut self) -> ClipTake {
+        paste_log(
+            "clip_take",
+            &format!("entry (internal) ppt_clip={}", self.ppt_clip.is_some()),
+        );
+        if self.ppt_clip.is_some() {
+            return self
+                .clip_take_in_app()
+                .unwrap_or(ClipTake::Empty(ClipMiss::InAppEmpty));
+        }
+        ClipTake::Empty(ClipMiss::InAppEmpty)
+    }
+
+    /// Read the persisted in-app clipboard as a fallback only.
+    /// None means there is no in-app clipboard; Some(Failed)
+    /// means its badge exists but its fragment file is unreadable.
+    fn clip_take_in_app(&mut self) -> Option<ClipTake> {
+        if self.ppt_clip.is_none() {
+            return None;
+        }
+        match std::fs::read(clip_fragment_path()) {
+            Ok(bytes) => {
+                paste_log(
+                    "clip_take",
+                    &format!("in-app fallback hit, {} bytes", bytes.len()),
+                );
+                Some(ClipTake::Bytes(bytes))
+            }
+            Err(e) => {
+                paste_log("clip_take", &format!("in-app fallback read err: {e}"));
+                self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
+                Some(ClipTake::Failed)
+            }
+        }
     }
 }

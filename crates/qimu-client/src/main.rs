@@ -25,6 +25,7 @@ mod ext_open;
 mod folders;
 mod fonts;
 mod home;
+mod host_capture;
 mod http;
 mod i18n;
 mod importing;
@@ -957,7 +958,7 @@ struct App {
     /// it, exactly like the pending cut above.
     clip_copy_source: Option<crate::clipboard::ClipCopySource>,
     // Bridge capture off the UI thread (paste hardening
-    // 2026-12-02, clipboard.rs): a capture runs on a worker
+    // 2026-12-02, host_capture.rs): a capture runs on a worker
     // thread because a host COM call can block indefinitely,
     // and a blocked UI thread cannot even draw the toast that
     // would explain the freeze. `clip_cap_rx` is the running
@@ -981,9 +982,9 @@ struct App {
         )>,
     >,
     clip_cap_started: Option<std::time::Instant>,
-    clip_cap_resume: Option<crate::clipboard::ClipResume>,
+    clip_cap_resume: Option<crate::host_capture::ClipResume>,
     clip_cap_outcome: Option<Result<qimu_bridge::CaptureOutcome, String>>,
-    clip_cap_armed: Option<crate::clipboard::ClipResume>,
+    clip_cap_armed: Option<crate::host_capture::ClipResume>,
     /// Clipboard generation observed when the current COM capture started.
     clip_cap_sequence: Option<u32>,
     /// Clipboard generation sampled by the capture worker the moment

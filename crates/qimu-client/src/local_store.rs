@@ -786,6 +786,15 @@ impl LocalStore {
         store.land_paste_fragment(&self.default_group_id, name, bytes, language)
     }
 
+    /// The page group one landed version language lives in
+    /// (line G7): a fragment landing's unified-clipboard
+    /// source list is keyed by this group, the same identity
+    /// the canonical faces use for the group.
+    pub fn paste_fragment_group_id(&self, version_id: &str, language: &str) -> Option<String> {
+        let store = self.store.lock().unwrap();
+        store.page_ref_group_id(version_id, language).ok().flatten()
+    }
+
     /// The one-entry canonical index a paste product stands
     /// on (line SR1-d): a follow-latest entry anchored on the
     /// paste draft — the import auto-index's entry shape, so
@@ -3693,6 +3702,132 @@ mod tests {
                 .as_deref(),
             Some("剪贴板演示")
         );
+    }
+
+    /// Line G7 acceptance: a host capture's product homes
+    /// in the S4 unified clipboard and pastes into a
+    /// canonical page group. The bridge/COM leg cannot run
+    /// in CI (its standing stand-in is the QIMU_PASTE_FRAGMENT
+    /// fixture in create.rs, untouched); everything after
+    /// the capture — the canonical kernel landing, the
+    /// payload the capture path itself builds
+    /// (host_capture::captured_clip_items), and the paste
+    /// through the very route the canonical face sends —
+    /// runs for real here.
+    #[test]
+    fn captured_fragment_homes_in_the_unified_clipboard_and_pastes_into_a_canonical_group() {
+        use crate::page_ref_state::{ClipboardManager, ListId, PasteOutcome, WorkspaceKind};
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let call = |method: &str, path: &str, body: Value| -> Value {
+            local
+                .dispatch(method, path, Some(&body))
+                .expect("route answered")
+                .expect("route ok")
+        };
+
+        // The capture product: fragment bytes land through
+        // the canonical kernel (host language unattributed,
+        // exactly as the capture path calls it).
+        let bytes = paste_deck(&["捕获甲页", "捕获乙页"]);
+        let landing = local
+            .land_paste_fragment("剪贴板页面", &bytes, None)
+            .unwrap();
+        assert_eq!(landing.pages.len(), 2);
+        let group_id = local
+            .paste_fragment_group_id(&landing.version_id, &landing.language)
+            .expect("the landing's page group");
+        let (items, source) = crate::host_capture::captured_clip_items(&landing, &group_id);
+        assert_eq!(
+            source,
+            ListId::new(WorkspaceKind::UnitDetail, format!("group:{group_id}"))
+        );
+        let landed_ids: Vec<String> = landing.pages.iter().map(|p| p.page_id.clone()).collect();
+        assert_eq!(
+            items.iter().map(|i| i.page_id.clone()).collect::<Vec<_>>(),
+            landed_ids,
+            "payload items are the landing's pages in group order"
+        );
+
+        // The S4 home: one Copy payload of page references.
+        let mut clip = ClipboardManager::new();
+        clip.set_copy(items.clone(), source);
+        let state = clip.current().expect("payload stands");
+        assert_eq!(state.page_items(), items.as_slice());
+
+        // A canonical target group with one standing page.
+        let module = call(
+            "POST",
+            "/v1/modules",
+            json!({"name":"粘贴目标","description":"","group_id":local.default_group_id,"folder_id":""}),
+        )["module"]
+            .clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let draft = call(
+            "POST",
+            &format!("/v1/modules/{module_id}/versions"),
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let draft_id = draft["id"].as_str().unwrap().to_string();
+        let standing = call(
+            "POST",
+            &format!("/v1/module-versions/{draft_id}/pages"),
+            json!({"language":"zh","content_hash":"hash-target","title":"标靶页","description":""}),
+        )["page"]
+            .clone();
+        let target_group = standing["group_id"].as_str().unwrap().to_string();
+        let target_ref = standing["reference_id"].as_str().unwrap().to_string();
+
+        // Paste through the unified service route — the same
+        // call the canonical face's page_ref_paste sends —
+        // anchored ahead of the standing page.
+        let source_ids: Vec<Value> = items.iter().map(|i| json!(i.reference_id)).collect();
+        let copied = call(
+            "POST",
+            "/v1/page-ref-ops/copy",
+            json!({
+                "source_reference_ids": source_ids,
+                "anchor": {
+                    "group_id": target_group,
+                    "before_reference_id": null,
+                    "after_reference_id": target_ref,
+                }
+            }),
+        );
+        let inserted = copied["inserted"].as_array().unwrap();
+        assert_eq!(inserted.len(), 2);
+        for (k, ins) in inserted.iter().enumerate() {
+            assert_eq!(
+                ins["page_id"].as_str().unwrap(),
+                landed_ids[k],
+                "pasted references point at the captured shared entities"
+            );
+            assert!(
+                !items
+                    .iter()
+                    .any(|i| i.reference_id == ins["reference_id"].as_str().unwrap()),
+                "each pasted row is a fresh reference"
+            );
+        }
+
+        // The target group now presents the captured pages
+        // ahead of its standing page, in capture order.
+        let listed = call(
+            "GET",
+            &format!("/v1/module-versions/{draft_id}/pages?language=zh"),
+            json!({}),
+        );
+        let pages = listed["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0]["id"].as_str().unwrap(), landed_ids[0]);
+        assert_eq!(pages[1]["id"].as_str().unwrap(), landed_ids[1]);
+        assert_eq!(pages[2]["reference_id"].as_str().unwrap(), target_ref);
+
+        // A copy paste does not consume the clipboard (§5.2):
+        // the capture can be pasted again.
+        clip.on_paste_outcome(PasteOutcome::CopySucceeded);
+        assert!(!clip.is_empty());
     }
 
     /// Line SR1-d: the canonical save-as materializes a

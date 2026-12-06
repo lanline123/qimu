@@ -1,6 +1,23 @@
-//! 外部捕获探针：宿主剪贴板捕获的门控、轮询与恢复，take 仲裁的外部一侧。
+//! 外部捕获：宿主剪贴板捕获的门控、轮询与恢复，take 仲裁的外部一侧。
+//!
+//! 本模块是入口能力而非旧模型本体（六阶段盘点 §5.1／DF2-G7）：
+//! 它原住旧剪贴板域，批次 3 删域前由线 G7
+//! 迁到此处安家——触发点与用户可见行为不变，但不再依赖旧域的
+//! 任何类型与状态：
+//! - 捕获到的页片段经 canonical 片段内核（LocalStore::
+//!   land_paste_fragment）落成本地共享实体＋引用，再以 PageRefs
+//!   载荷进 S4 统一剪贴板（page_ref_state 的 Clipboard Manager，
+//!   规范 §四的唯一货币）——不再写旧片段存档；
+//! - 外部通道的诚实失败臂以统一剪贴板是否站立为准，不再读旧
+//!   片段文件；内部通道的 take（clip_take）随其所读的片段存档
+//!   留在旧域 store.rs，随域退役。
+//! 系统剪贴板的文件通道（CF_HDROP 整份文件）不在本模块：它经
+//! plan.rs 的 paste_files_landing 落 importing 的 P5 导入漏斗
+//! （P5-8 已切换），与本模块的片段通道并行。
 
 use super::*;
+
+use crate::page_ref_state::{ClipItem, ListId, WorkspaceKind};
 
 /// The three outcomes of taking paste content from the
 /// fragment sources, kept distinct for the Ctrl+V dispatch
@@ -28,6 +45,40 @@ pub(crate) enum ClipTake {
     Pending,
 }
 
+/// The client's half of the paste diagnostics log
+/// (`qimu_home()/paste-debug.log`; the bridge appends its
+/// COM steps to the same file — see `qimu_bridge::paste_log`,
+/// whose path this hands over on first use). One line per
+/// key dispatch in the paste chain: step name, verdict, the
+/// error's own text, never page content. Rotation matches
+/// the bridge's: past ~1 MB the file becomes
+/// `paste-debug.log.1`, success and failure alike.
+pub(crate) fn paste_log(step: &str, msg: &str) {
+    static BRIDGE_PATH_SET: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    let path = qimu_home().join("paste-debug.log");
+    let _ = BRIDGE_PATH_SET.get_or_init(|| {
+        qimu_bridge::set_paste_log_path(path.clone());
+    });
+    let dir = qimu_home();
+    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 1_000_000)
+        .unwrap_or(false)
+    {
+        let _ = std::fs::rename(&path, dir.join("paste-debug.log.1"));
+    }
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!("[{millis}] client {step}: {msg}\n");
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+}
+
 /// A paste gesture a landed bridge capture resumes (paste
 /// hardening 2026-12-02): the capture runs on a worker
 /// thread, so the gesture that needed it returns at once
@@ -40,7 +91,7 @@ pub(crate) enum ClipTake {
 /// capture and never arm a resume.
 pub(crate) enum ClipResume {
     /// The 文件 menu's 从 PowerPoint / WPS 粘贴
-    /// (clipboard.rs::paste_dispatch_external).
+    /// (plan.rs::paste_dispatch_external).
     DispatchExternal,
     /// 「粘贴 PPT 页新建」 (content.rs::create_unit_from_paste).
     PasteNew,
@@ -130,34 +181,6 @@ pub(crate) fn probe_has_host_slides(probe: &qimu_bridge::ClipboardProbe) -> bool
 }
 
 impl App {
-    /// The internal channel's take (dual-channel separation,
-    /// technical review adopted 2026-12-02): the in-app
-    /// fragment is the ONLY source this take knows — no
-    /// system-clipboard sequence probe, no format probe, no
-    /// bridge capture, no host attach. Zero bridge calls on
-    /// this path: an in-app paste lands, or honestly reports
-    /// the empty in-app clipboard, no matter what PowerPoint
-    /// / WPS — or any other application — has done to the
-    /// system clipboard since the copy. WHICH channel serves
-    /// a gesture is decided one layer up, by the unified
-    /// arbitration (paste_route below — user ruling
-    /// 2026-12-02 14:42): this take is what the internal
-    /// route runs, and it stays exactly this pure; the
-    /// sequence counter and the format probe live in the
-    /// arbitration, never in here.
-    pub(crate) fn clip_take(&mut self) -> ClipTake {
-        paste_log(
-            "clip_take",
-            &format!("entry (internal) ppt_clip={}", self.ppt_clip.is_some()),
-        );
-        if self.ppt_clip.is_some() {
-            return self
-                .clip_take_in_app()
-                .unwrap_or(ClipTake::Empty(ClipMiss::InAppEmpty));
-        }
-        ClipTake::Empty(ClipMiss::InAppEmpty)
-    }
-
     /// The external channel's take: run the bridge capture
     /// and serve what IT yields. Entered only from the
     /// explicit external entry (paste_dispatch_external);
@@ -175,8 +198,8 @@ impl App {
         paste_log(
             "clip_take",
             &format!(
-                "entry (external) ppt_clip={} armed_resume={}",
-                self.ppt_clip.is_some(),
+                "entry (external) unified_clip={} armed_resume={}",
+                !self.page_ref.clipboard.is_empty(),
                 armed.is_some()
             ),
         );
@@ -243,7 +266,14 @@ impl App {
                 match read {
                     Ok(bytes) => {
                         paste_log("clip_take", &format!("captured fragment read, {} bytes", bytes.len()));
-                        self.clip_store(&bytes, qimu_bridge::host_display_name(&host), false, "host");
+                        // Line G7: the captured pages' standing
+                        // home is the unified clipboard now — the
+                        // fragment lands through the canonical
+                        // kernel and stands as a PageRefs payload
+                        // (see land_captured_fragment below). The
+                        // in-flight gesture still receives the
+                        // bytes themselves, exactly as before.
+                        self.land_captured_fragment(&bytes);
                         ClipTake::Bytes(bytes)
                     }
                     Err(e) => {
@@ -272,12 +302,7 @@ impl App {
                 // Under the user's ruling (pasterule 2026-12-02)
                 // a paste after a verdict of "changed" may only
                 // ever serve pages captured from PowerPoint/WPS —
-                // never the stale fragment — so with a readable
-                // fragment on hand this fails honestly with the
-                // same host-not-running line the Empty miss
-                // produces at the caller; an unreadable fragment
-                // keeps its own failure line; with no fragment at
-                // all the Empty miss is preserved verbatim. The
+                // never the stale in-app payload. The
                 // sequence is NOT adopted either (freshfix
                 // 2026-12-02): adopting would flatten the baseline
                 // onto content that was never captured, and if a
@@ -286,87 +311,58 @@ impl App {
                 // fragment without ever probing again. With the
                 // baseline left stale, the next paste re-probes
                 // and retries the capture.
-                match self.clip_take_in_app() {
-                    Some(ClipTake::Failed) => ClipTake::Failed,
-                    Some(ClipTake::Bytes(_))
-                    | Some(ClipTake::Empty(_))
-                    | Some(ClipTake::Pending) => {
-                        self.say_clip_miss(&ClipMiss::NoHost);
-                        ClipTake::Failed
-                    }
-                    None => ClipTake::Empty(ClipMiss::NoHost),
+                // Line G7: "a standing in-app payload" is
+                // read off the unified clipboard now, not the
+                // legacy fragment store — the verdicts are the
+                // same: a payload stands -> the host line is
+                // said here and the take fails honestly; none
+                // stands -> the Empty miss is preserved
+                // verbatim for the caller to speak.
+                if self.page_ref.clipboard.is_empty() {
+                    ClipTake::Empty(ClipMiss::NoHost)
+                } else {
+                    self.say_clip_miss(&ClipMiss::NoHost);
+                    ClipTake::Failed
                 }
             }
             Ok(qimu_bridge::CaptureOutcome::NoSlides(host)) => {
                 paste_log("clip_take", &format!("capture outcome NoSlides host={host}; NOT serving in-app fragment, sequence not adopted"));
                 // A host ran but yielded no slides for content
                 // the user demonstrably copied (the sequence
-                // moved). Serving the in-app fragment here would
+                // moved). Serving the in-app payload here would
                 // silently paste stale pages (freshfix
-                // 2026-12-02), so with a readable fragment on
-                // hand this fails honestly with the same
-                // no-slides line the Empty miss produces at the
-                // caller; an unreadable fragment keeps its own
-                // failure line; with no fragment at all the
-                // Empty miss is preserved verbatim. The sequence
-                // is not adopted, so the next paste retries the
-                // capture.
-                match self.clip_take_in_app() {
-                    Some(ClipTake::Failed) => ClipTake::Failed,
-                    Some(ClipTake::Bytes(_))
-                    | Some(ClipTake::Empty(_))
-                    | Some(ClipTake::Pending) => {
-                        self.say(craft_i18n::fmt(
-                            tr("没有从 {host} 取到页面（请确认已在 {host} 中复制页面）"),
-                            &[("host", qimu_bridge::host_display_name(&host))],
-                        ));
-                        ClipTake::Failed
-                    }
-                    None => ClipTake::Empty(ClipMiss::NoSlides(host)),
+                // 2026-12-02). The sequence is not adopted, so
+                // the next paste retries the capture.
+                // Line G7: same standing check as the NoHost
+                // arm — the unified clipboard, not the legacy
+                // fragment store.
+                if self.page_ref.clipboard.is_empty() {
+                    ClipTake::Empty(ClipMiss::NoSlides(host))
+                } else {
+                    self.say(craft_i18n::fmt(
+                        tr("没有从 {host} 取到页面（请确认已在 {host} 中复制页面）"),
+                        &[("host", qimu_bridge::host_display_name(&host))],
+                    ));
+                    ClipTake::Failed
                 }
             }
             Err(e) => {
                 paste_log("clip_take", &format!("capture outcome Err: {e}; keeping sequence baseline, NOT serving in-app fragment"));
                 // Do not adopt the changed sequence on a COM error: the next
                 // paste retries host capture instead of masking a copied page.
-                // And do not serve the in-app fragment either (freshfix
+                // And do not serve the in-app payload either (freshfix
                 // 2026-12-02): the user copied new pages and the capture
-                // failed — silently pasting the old fragment made that
-                // failure invisible. Fail with the capture error itself;
-                // an unreadable fragment keeps its own failure line.
-                match self.clip_take_in_app() {
-                    Some(ClipTake::Failed) => ClipTake::Failed,
-                    _ => {
-                        self.say(craft_i18n::fmt(
-                            tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
-                            &[("e", &e)],
-                        ));
-                        ClipTake::Failed
-                    }
-                }
-            }
-        }
-    }
-
-    /// Read the persisted in-app clipboard as a fallback only.
-    /// None means there is no in-app clipboard; Some(Failed)
-    /// means its badge exists but its fragment file is unreadable.
-    fn clip_take_in_app(&mut self) -> Option<ClipTake> {
-        if self.ppt_clip.is_none() {
-            return None;
-        }
-        match std::fs::read(clip_fragment_path()) {
-            Ok(bytes) => {
-                paste_log(
-                    "clip_take",
-                    &format!("in-app fallback hit, {} bytes", bytes.len()),
-                );
-                Some(ClipTake::Bytes(bytes))
-            }
-            Err(e) => {
-                paste_log("clip_take", &format!("in-app fallback read err: {e}"));
-                self.say(format!("PPT 剪贴板内容读取失败（{e}），请重新复制"));
-                Some(ClipTake::Failed)
+                // failed — silently pasting the old payload made that
+                // failure invisible. Fail with the capture error itself.
+                // Line G7: the capture error speaks for
+                // itself here (the legacy fragment's own read
+                // failure no longer pre-empts it — that store
+                // is not this channel's state any more).
+                self.say(craft_i18n::fmt(
+                    tr("读取 PowerPoint / WPS 剪贴板失败：{e}"),
+                    &[("e", &e)],
+                ));
+                ClipTake::Failed
             }
         }
     }
@@ -573,5 +569,127 @@ impl App {
         let hit = probe_has_host_slides(&probe);
         self.clip_probe_cache = Some((std::time::Instant::now(), hit));
         hit
+    }
+}
+
+/// The S4 payload a landed capture stands as (line G7): the
+/// landing's pages as (reference, entity) items in group
+/// order, sourced at the landing's own page group — the same
+/// list identity the canonical faces key a page group by
+/// (`group:{group_id}`, content_detail/canonical.rs). Pure:
+/// the App-side home below and the acceptance test both build
+/// through here, so the tested shape IS the shipped shape.
+pub(crate) fn captured_clip_items(
+    landing: &qimu_core::import::PasteFragmentLanding,
+    group_id: &str,
+) -> (Vec<ClipItem>, ListId) {
+    let mut pages: Vec<&qimu_core::import::PastedPage> = landing.pages.iter().collect();
+    pages.sort_by_key(|p| p.position);
+    let items = pages
+        .iter()
+        .map(|p| ClipItem {
+            reference_id: p.reference_id.clone(),
+            page_id: p.page_id.clone(),
+        })
+        .collect();
+    (
+        items,
+        ListId::new(WorkspaceKind::UnitDetail, format!("group:{group_id}")),
+    )
+}
+
+impl App {
+    /// Home a captured fragment in the unified clipboard
+    /// (line G7): the bytes land through the canonical paste
+    /// kernel — shared entities by fingerprint, references in
+    /// a fresh draft's page group, one transaction (line
+    /// SR1-d's `land_paste_fragment`) — and the landing then
+    /// stands in the S4 Clipboard Manager as a Copy payload of
+    /// page references, the one currency the canonical faces
+    /// paste (spec §四). This replaces the legacy re-store
+    /// into the legacy fragment archive: the capture's
+    /// product no longer touches the legacy clipboard domain
+    /// at all.
+    ///
+    /// Failure is log-only, deliberately: the in-flight
+    /// gesture still holds the captured bytes and its own
+    /// landing speaks for itself; a missing local library
+    /// (a server-only session) simply leaves the unified
+    /// clipboard without the capture payload — the same
+    /// reach the legacy fragment had on canonical faces,
+    /// which was none.
+    fn land_captured_fragment(&mut self, bytes: &[u8]) {
+        let Some(local) = self.local.clone() else {
+            paste_log("clip_take", "capture home skipped: no local library");
+            return;
+        };
+        match local.land_paste_fragment("剪贴板页面", bytes, None) {
+            Ok(landing) => {
+                let Some(group_id) =
+                    local.paste_fragment_group_id(&landing.version_id, &landing.language)
+                else {
+                    paste_log("clip_take", "capture home failed: landing group not found");
+                    return;
+                };
+                let (items, source) = captured_clip_items(&landing, &group_id);
+                let n = items.len();
+                self.page_ref.clipboard.set_copy(items, source);
+                paste_log(
+                    "clip_take",
+                    &format!("capture homed in unified clipboard: {n} page refs"),
+                );
+            }
+            Err(e) => {
+                paste_log("clip_take", &format!("capture home failed: {e}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The capture payload is built in group (position)
+    /// order even if the landing hands its pages over
+    /// unordered, and its source list is the landing group's
+    /// own identity.
+    #[test]
+    fn captured_items_follow_group_order_and_name_the_group() {
+        let landing = qimu_core::import::PasteFragmentLanding {
+            module_id: "m".into(),
+            version_id: "v".into(),
+            language: "zh".into(),
+            pages: vec![
+                qimu_core::import::PastedPage {
+                    page_id: "p2".into(),
+                    reference_id: "r2".into(),
+                    position: 7,
+                },
+                qimu_core::import::PastedPage {
+                    page_id: "p1".into(),
+                    reference_id: "r1".into(),
+                    position: 3,
+                },
+            ],
+        };
+        let (items, source) = captured_clip_items(&landing, "g1");
+        assert_eq!(
+            items,
+            vec![
+                ClipItem {
+                    reference_id: "r1".into(),
+                    page_id: "p1".into(),
+                },
+                ClipItem {
+                    reference_id: "r2".into(),
+                    page_id: "p2".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            source,
+            ListId::new(WorkspaceKind::UnitDetail, "group:g1".to_string())
+        );
     }
 }
