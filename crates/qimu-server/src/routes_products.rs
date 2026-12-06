@@ -262,7 +262,7 @@ pub(crate) struct ProductMaterialReq {
     #[serde(default)]
     title: String,
     #[serde(default)]
-    ref_kind: String, // ppt: deck | index | module_index | module_version
+    ref_kind: String, // ppt (new): module_index | module_version; stock rows may still carry deck | index
     #[serde(default)]
     ref_id: String,
     #[serde(default)]
@@ -271,22 +271,28 @@ pub(crate) struct ProductMaterialReq {
     url: String,
 }
 
-/// One material's shape rules, shared by the personal face
-/// and the phase-2 admin face.
-pub(crate) fn validate_product_material(req: &ProductMaterialReq) -> Result<(), (StatusCode, Json<Value>)> {
+/// One NEW material's shape rules, shared by the personal
+/// face and the phase-2 admin face. This is the creation
+/// gate only: it runs on the two add handlers and nowhere
+/// else. Stock rows are read through paths that never pass
+/// this gate, so existing materials keep loading in every
+/// form they were stored in.
+///
+/// Line R7a (D5): for ppt materials the legacy targets
+/// deck / index can no longer be created — only the
+/// canonical targets module_index / module_version (line
+/// SR2-a) pass. The materials table's open (ref_kind,
+/// ref_id) shape is unchanged; the legacy stock rows are
+/// discarded with their read arms by line R7b.
+pub(crate) fn validate_new_product_material(req: &ProductMaterialReq) -> Result<(), (StatusCode, Json<Value>)> {
     match req.kind.as_str() {
         "ppt" => {
-            // deck / index are the legacy targets; module_index /
-            // module_version are the canonical targets (line
-            // SR2-a) — the materials table's open (ref_kind,
-            // ref_id) shape carries all four with no schema
-            // change, and stock rows keep their legacy forms.
             if !matches!(
                 req.ref_kind.as_str(),
-                "deck" | "index" | "module_index" | "module_version"
+                "module_index" | "module_version"
             ) || req.ref_id.trim().is_empty()
             {
-                return Err(bad("PPT 材料必须指向一个演示或索引"));
+                return Err(bad("PPT 材料必须指向一个索引或模块版本"));
             }
         }
         "pdf" => {
@@ -311,7 +317,7 @@ pub(crate) async fn add_product_material_h(
     Json(req): Json<ProductMaterialReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    validate_product_material(&req)?;
+    validate_new_product_material(&req)?;
     let store = st.store.lock().unwrap();
     own_product(&store, &user, &id)?;
     let m = store
@@ -561,7 +567,7 @@ pub(crate) async fn add_admin_product_material_h(
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
     require_super(&user)?;
-    validate_product_material(&req)?;
+    validate_new_product_material(&req)?;
     let store = st.store.lock().unwrap();
     admin_product(&store, &id)?;
     let m = store

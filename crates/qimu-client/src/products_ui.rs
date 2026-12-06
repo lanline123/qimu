@@ -2503,97 +2503,12 @@ impl App {
     }
 
     fn pd_add_ppt(&mut self, ui: &mut egui::Ui, st: &mut ProductDetailState) {
-        ui.label(
-            egui::RichText::new(tr("演示（点一行添加）"))
-                .size(12.0)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
-        );
-        ui.add_space(4.0);
-        let decks: Vec<Value> = self
-            .showroom_live
-            .iter()
-            .chain(self.local_showroom.iter())
-            .cloned()
-            .collect();
-        if decks.is_empty() {
-            ui.label(
-                egui::RichText::new(tr("暂无可选演示"))
-                    .size(11.5)
-                    .color(palette_color(TEXT_WEAK)),
-            );
-        }
-        for it in &decks {
-            let title = s(it, "title");
-            if ui
-                .add(egui::Button::new(
-                    egui::RichText::new(format!("＋ {title}")).size(12.0),
-                ))
-                .clicked()
-            {
-                self.pd_add_material(
-                    st,
-                    json!({
-                        "kind": "ppt",
-                        "ref_kind": "deck",
-                        "ref_id": s(it, "id"),
-                        "title": title,
-                    }),
-                );
-                // First deck material seeds the cover when the
-                // product has none (its first page's version).
-                if s(&st.detail["product"], "cover_ref").is_empty() {
-                    if let Some(v) = self.pd_deck_cover_version(&s(it, "id")) {
-                        let pid = st.product_id.clone();
-                        if self
-                            .call_work(
-                                "PATCH",
-                                &format!("/v1/products/{pid}"),
-                                Some(json!({ "cover_ref": v })),
-                            )
-                            .is_ok()
-                        {
-                            self.pd_reload_detail(st);
-                        }
-                    }
-                }
-            }
-        }
-        ui.add_space(10.0);
-        ui.label(
-            egui::RichText::new(tr("索引（点一行添加）"))
-                .size(12.0)
-                .strong()
-                .color(palette_color(TEXT_MAIN)),
-        );
-        ui.add_space(4.0);
-        if self.indexes.is_empty() {
-            ui.label(
-                egui::RichText::new(tr("暂无可选索引"))
-                    .size(11.5)
-                    .color(palette_color(TEXT_WEAK)),
-            );
-        }
-        for ix in self.indexes.clone() {
-            let name = s(&ix, "name");
-            if ui
-                .add(egui::Button::new(
-                    egui::RichText::new(format!("＋ {name}")).size(12.0),
-                ))
-                .clicked()
-            {
-                self.pd_add_material(
-                    st,
-                    json!({
-                        "kind": "ppt",
-                        "ref_kind": "index",
-                        "ref_id": s(&ix, "id"),
-                        "title": name,
-                    }),
-                );
-            }
-        }
-        ui.add_space(10.0);
+        // Line R7a (D5): the legacy deck / index creation
+        // segments are retired — a new ppt material can only
+        // be created in the canonical module_index /
+        // module_version forms below. Stock legacy rows keep
+        // reading through the standing read paths until line
+        // R7b removes those arms.
         ui.label(
             egui::RichText::new(tr("新索引（点一行添加）"))
                 .size(12.0)

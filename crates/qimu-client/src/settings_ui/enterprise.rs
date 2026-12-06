@@ -498,7 +498,7 @@ impl App {
                     } else if ui.button(tr("材料")).clicked() {
                         self.settings.pd_admin_mat_for = pid.clone();
                         self.settings.pd_admin_mat_kind = "link".to_string();
-                        self.settings.pd_admin_mat_ref_kind = "deck".to_string();
+                        self.settings.pd_admin_mat_ref_kind = "module_index".to_string();
                         self.settings.pd_admin_mat_title.clear();
                         self.settings.pd_admin_mat_ref.clear();
                     }
@@ -647,16 +647,20 @@ impl App {
                             "链接",
                         );
                         if self.settings.pd_admin_mat_kind == "ppt" {
+                            // Line R7a (D5): only the canonical
+                            // targets remain — the legacy deck /
+                            // index targets can no longer be
+                            // created from this face either.
                             ui.label(tr("指向"));
                             ui.selectable_value(
                                 &mut self.settings.pd_admin_mat_ref_kind,
-                                "deck".to_string(),
-                                "演示",
+                                "module_index".to_string(),
+                                "新索引",
                             );
                             ui.selectable_value(
                                 &mut self.settings.pd_admin_mat_ref_kind,
-                                "index".to_string(),
-                                "索引",
+                                "module_version".to_string(),
+                                "模块版本",
                             );
                         }
                     });
@@ -666,7 +670,7 @@ impl App {
                             &mut self.settings.pd_admin_mat_title,
                         ));
                         ui.label(match self.settings.pd_admin_mat_kind.as_str() {
-                            "ppt" => tr("演示/索引 ID"),
+                            "ppt" => tr("索引/版本 ID"),
                             "pdf" => tr("文件路径"),
                             _ => tr("URL"),
                         });
