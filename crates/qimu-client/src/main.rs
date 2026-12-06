@@ -456,6 +456,15 @@ enum ConfirmAction {
         version: Value,
         page: usize,
     },
+    /// Canonical page edit lock (line VN): the canonical
+    /// contention dialog's answers — the affirmative retries
+    /// the claim through the spec, the alt answer opens it
+    /// read-only. Carries the open's own spec, so the retry
+    /// re-runs open_canonical_page_editor verbatim.
+    RetryCanonEditOpen {
+        spec: CanonEditorSpec,
+        page: usize,
+    },
 }
 
 /// One wall cover, resolved for one presentation language
@@ -2784,7 +2793,7 @@ impl App {
                             if let Some(key) = &pe.lock_key {
                                 let vid = pe.version_id.clone();
                                 let key = key.clone();
-                                self.release_edit_lock(&vid, &key);
+                                self.release_edit_lock(pe.canon.is_some(), &vid, &key);
                             }
                             // #106 Context isolation: give the host
                             // its captured fonts + style + zoom back
@@ -2904,7 +2913,10 @@ impl App {
         } else {
             modal_kit::ConfirmSpec::new(&c.title, &c.body, &c.confirm_label)
         };
-        if matches!(c.action, ConfirmAction::RetryEditOpen { .. }) {
+        if matches!(
+            c.action,
+            ConfirmAction::RetryEditOpen { .. } | ConfirmAction::RetryCanonEditOpen { .. }
+        ) {
             spec = spec.alt(tr("只读打开"));
         }
         let mut confirmed = false;
@@ -2924,6 +2936,9 @@ impl App {
             {
                 self.open_page_editor_readonly(&unit, &version, page);
             }
+            if let ConfirmAction::RetryCanonEditOpen { spec, page } = c.action {
+                self.open_canonical_page_editor_readonly(spec, page);
+            }
             return None;
         }
         if confirmed {
@@ -2938,6 +2953,9 @@ impl App {
                     page,
                 } => {
                     self.open_page_editor(&unit, &version, page);
+                }
+                ConfirmAction::RetryCanonEditOpen { spec, page } => {
+                    self.open_canonical_page_editor(spec, page);
                 }
                 ConfirmAction::ShutdownServer(i) => {
                     self.do_shutdown_server(i);
@@ -3008,7 +3026,7 @@ impl App {
                             if let Some(key) = &pe.lock_key {
                                 let vid = pe.version_id.clone();
                                 let key = key.clone();
-                                self.release_edit_lock(&vid, &key);
+                                self.release_edit_lock(pe.canon.is_some(), &vid, &key);
                             }
                         }
                         if let Some(ctx) = &self.egui_ctx {

@@ -56,6 +56,11 @@ pub(super) struct PageEditState {
     /// version payload carried it (empty reads as normal).
     pub(super) status: String,
     pub(super) rendition_id: String,
+    /// Canonical session state (line VN): Some when this
+    /// session edits a canonical module version — the
+    /// trio's load/save/lock all branch on it. None for
+    /// every legacy session, exactly as before.
+    pub(super) canon: Option<CanonEditSession>,
     /// The hosted full editor (session + save queue).
     pub(super) core: hosted_show::EmbeddedFullEditor,
     /// Save-as strip: bump segment (0 major / 1 minor /
@@ -177,6 +182,83 @@ impl PageEditState {
     }
 }
 
+/// One canonical #106 open's identity (line VN — the
+/// canonical editor trio): the module version the editor
+/// opens on, its kind and the language group it edits. The
+/// spec travels with the open job, the contention dialog's
+/// retry and the landed session alike — it is everything
+/// about the open that is NOT a legacy unit/version payload.
+#[derive(Clone)]
+pub(super) struct CanonEditorSpec {
+    pub(super) module_id: String,
+    pub(super) module_name: String,
+    pub(super) version_id: String,
+    /// "draft" | "formal" (VersionKind's wire form).
+    pub(super) kind: String,
+    /// Formal versions only; drafts carry none.
+    pub(super) number: Option<String>,
+    /// The REQUESTED language of the edited group; the load
+    /// resolves it through the unified fallback chain and
+    /// the session records the landing.
+    pub(super) language: String,
+}
+
+/// A landed canonical session's own state on PageEditState
+/// (line VN): Some exactly when the session edits a
+/// canonical module version. `unit_id` on the state carries
+/// the module id and `version_id` the module version id in
+/// that case; the legacy fields the canonical model has no
+/// counterpart for (rendition, semver status flow) stay
+/// inert — every landing branches on this field first.
+#[derive(Clone)]
+pub(super) struct CanonEditSession {
+    pub(super) module_id: String,
+    /// The resolved language group this session edits.
+    pub(super) language: String,
+    pub(super) is_draft: bool,
+    /// The opening stamp the save's core gate checks: the
+    /// group's (reference_id, page_id, content_hash)
+    /// sequence as loaded, re-based from every landed save's
+    /// returned group.
+    pub(super) base: Vec<(String, String, String)>,
+}
+
+/// The synthesized unit/version payloads a canonical open's
+/// job record carries (line VN): the open machinery's shared
+/// shapes (the finisher's state construction, the perf
+/// lines) read unit id/name and version id/status/semver —
+/// the module stands in as the unit, the version kind as the
+/// status (draft → "draft", formal → "normal", the legacy
+/// published word), the formal number as the semver. The
+/// CanonEditorSpec remains the authority for everything
+/// canonical; these payloads are never read by a legacy
+/// route or store call.
+fn canon_open_payloads(spec: &CanonEditorSpec) -> (Value, Value) {
+    let unit = json!({ "id": spec.module_id, "name": spec.module_name });
+    let version = json!({
+        "id": spec.version_id,
+        "status": if spec.kind == "draft" { "draft" } else { "normal" },
+        "semver": spec.number.clone().unwrap_or_default(),
+        "pages": [],
+    });
+    (unit, version)
+}
+
+/// The re-base stamp of a landed canonical save (line VN):
+/// the save outcome's page sequence as (reference_id,
+/// page_id, content_hash) triples — the shape the next
+/// save's core stamp gate checks against.
+fn canon_base_from_outcome(resp: &Value) -> Vec<(String, String, String)> {
+    resp.get("pages")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|p| (s(p, "reference_id"), s(p, "id"), s(p, "content_hash")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The base a 106 session opened on, remembered for the
 /// overwrite landing's stamp gate (design §5.6): the
 /// version row's fragment hash, speaker scripts and
@@ -259,12 +341,27 @@ fn find_version_row(detail: &Value, version_id: &str) -> Option<Value> {
 /// start time and span, and the same-page tail — but not
 /// the title's own clause again. Every fragment goes
 /// through tr() (lockfix 2026-12-02).
+/// The version face the contention dialog names (legacy
+/// wording): an unnumbered draft, a published version whose
+/// writes land on a working draft, or a numbered version.
+fn edit_lock_face(semver: &str, status: &str) -> String {
+    if status == "working" || (status == "draft" && semver.is_empty()) {
+        tr("未定号草稿").to_string()
+    } else if status == "normal" || status.is_empty() {
+        craft_i18n::fmt(
+            tr("已发布版本 v{semver}（写入时落工作草稿）"),
+            &[("semver", semver)],
+        )
+    } else {
+        craft_i18n::fmt(tr("版本 v{semver}"), &[("semver", semver)])
+    }
+}
+
 fn edit_lock_contention_detail(
     holder: &Value,
     my_page_id: &str,
     my_slot: i64,
-    semver: &str,
-    status: &str,
+    face: &str,
 ) -> String {
     let started = holder
         .get("started_ms")
@@ -279,20 +376,7 @@ fn edit_lock_contention_detail(
     let span = if mins < 1 {
         tr("不足 1 分钟").to_string()
     } else {
-        craft_i18n::fmt(
-            tr("约 {mins} 分钟"),
-            &[("mins", &mins.to_string())],
-        )
-    };
-    let face = if status == "working" || (status == "draft" && semver.is_empty()) {
-        tr("未定号草稿").to_string()
-    } else if status == "normal" || status.is_empty() {
-        craft_i18n::fmt(
-            tr("已发布版本 v{semver}（写入时落工作草稿）"),
-            &[("semver", semver)],
-        )
-    } else {
-        craft_i18n::fmt(tr("版本 v{semver}"), &[("semver", semver)])
+        craft_i18n::fmt(tr("约 {mins} 分钟"), &[("mins", &mins.to_string())])
     };
     let holder_page = holder
         .get("entry_page_id")
@@ -345,6 +429,11 @@ pub(super) struct EditorClaim {
     rendition_id: String,
     entry_slot: i64,
     entry_page_id: String,
+    /// Canonical open (line VN): the claim posts to the
+    /// module-version arm and the lock key is the version's
+    /// `mver:` key. False for every legacy claim, whose arm
+    /// and keys are unchanged.
+    canon: bool,
 }
 
 /// What an editor-open job reports (editor async phase 1):
@@ -375,6 +464,11 @@ pub(super) enum EditorOpenOutcome {
         session: deckcraft_engine::Session,
         opened: Value,
         held: Option<String>,
+        /// Canonical opens only (line VN): the resolved
+        /// language and the opening stamp the landed
+        /// session's save gate checks, as the load leg read
+        /// them. None for legacy opens.
+        canon_base: Option<(String, Vec<(String, String, String)>)>,
     },
     /// Another window holds the version's edit lock: the
     /// job stopped before loading or encoding anything
@@ -384,10 +478,7 @@ pub(super) enum EditorOpenOutcome {
     /// the lock key the job claimed before failing — the
     /// poll releases it; None when the claim itself failed
     /// or never ran.
-    Failed {
-        msg: String,
-        held: Option<String>,
-    },
+    Failed { msg: String, held: Option<String> },
 }
 
 /// An in-flight 106 open (106 freeze fix, 2026-12-02): the
@@ -426,6 +517,15 @@ pub(super) struct EditorOpening {
     /// marked readonly and holds no lock (lock_key stays
     /// None), so every failure arm's release is a no-op.
     readonly: bool,
+    /// Canonical open (line VN): the spec the job runs on —
+    /// the finisher builds the landed session's canonical
+    /// state from it plus the outcome's stamp, and the
+    /// contention arm retries through it. The unit/version
+    /// payloads above are synthesized stand-ins for a
+    /// canonical open (module as unit, kind/number as
+    /// status/semver); this spec is the authority. None for
+    /// legacy opens.
+    canon_spec: Option<CanonEditorSpec>,
 }
 
 /// How often the open editor restamps its edit lock. The
@@ -619,18 +719,28 @@ fn run_editor_open_job(
     server: &str,
     token: Option<&str>,
     claim: Option<EditorClaim>,
+    canon: Option<CanonEditorSpec>,
     tx: &std::sync::mpsc::Sender<EditorOpenOutcome>,
 ) {
     let mut held: Option<String> = None;
     if let Some(c) = &claim {
         if local.is_some() {
             let t_claim = std::time::Instant::now();
+            // Canonical claims post to the module-version arm
+            // (line VN); its answers are the legacy arm's own
+            // (claimed / absent / holder), so the outcome
+            // handling below is shared verbatim.
+            let claim_route = if c.canon {
+                format!("/v1/module-versions/{}/edit-lock", c.version_id)
+            } else {
+                format!("/v1/versions/{}/edit-lock", c.version_id)
+            };
             let resp = work_call_thread(
                 local,
                 server,
                 token,
                 "POST",
-                &format!("/v1/versions/{}/edit-lock", c.version_id),
+                &claim_route,
                 Some(json!({
                     "lock_key": c.lock_key,
                     "unit_id": c.unit_id,
@@ -640,9 +750,7 @@ fn run_editor_open_job(
                 })),
             );
             match resp {
-                Ok(resp)
-                    if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) =>
-                {
+                Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {
                     crate::perf_log(&format!(
                         "editor.claim version={} outcome=claimed claim_ms={}",
                         c.version_id,
@@ -650,9 +758,7 @@ fn run_editor_open_job(
                     ));
                     held = Some(c.lock_key.clone());
                 }
-                Ok(resp)
-                    if resp.get("absent").and_then(|x| x.as_bool()) == Some(true) =>
-                {
+                Ok(resp) if resp.get("absent").and_then(|x| x.as_bool()) == Some(true) => {
                     // Server-resident version: outside the
                     // lock's phase-1 scope, proceed unlocked
                     // — the synchronous claim's exact answer.
@@ -679,21 +785,52 @@ fn run_editor_open_job(
                         t_claim.elapsed().as_millis(),
                         e
                     ));
-                    let _ = tx.send(EditorOpenOutcome::Failed {
-                        msg: e,
-                        held: None,
-                    });
+                    let _ = tx.send(EditorOpenOutcome::Failed { msg: e, held: None });
                     return;
                 }
             }
         }
     }
-    let (bytes, _) = match load_editor_deck(local, version, server, token) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tx.send(EditorOpenOutcome::Failed { msg: e, held });
-            return;
+    // The load: canonical opens assemble from the local
+    // library's canonical channel only (line VN — canonical
+    // content is local by model; there is no REST leg to fall
+    // back to, and a version the library does not hold fails
+    // the open honestly). Legacy opens keep load_editor_deck
+    // exactly as it was.
+    let (bytes, canon_base) = match &canon {
+        Some(spec) => {
+            match local.as_ref().and_then(|l| {
+                l.assemble_module_version_editor_deck(&spec.version_id, &spec.language)
+            }) {
+                Some(Ok((bytes, _count, resolved, base))) => {
+                    crate::perf_log(&format!(
+                        "editor.load version={} canonical outcome=hit bytes={} language={}",
+                        spec.version_id,
+                        bytes.len(),
+                        resolved
+                    ));
+                    (bytes, Some((resolved, base)))
+                }
+                Some(Err(e)) => {
+                    let _ = tx.send(EditorOpenOutcome::Failed { msg: e, held });
+                    return;
+                }
+                None => {
+                    let _ = tx.send(EditorOpenOutcome::Failed {
+                        msg: "本地库中没有这个模块版本".to_string(),
+                        held,
+                    });
+                    return;
+                }
+            }
         }
+        None => match load_editor_deck(local, version, server, token) {
+            Ok((bytes, _)) => (bytes, None),
+            Err(e) => {
+                let _ = tx.send(EditorOpenOutcome::Failed { msg: e, held });
+                return;
+            }
+        },
     };
     // The parse (editor async phase 2, design §3/§5): the
     // fork's background-open entry. Its failure is the
@@ -783,6 +920,7 @@ fn run_editor_open_job(
         session,
         opened,
         held,
+        canon_base,
     });
 }
 
@@ -795,9 +933,7 @@ fn full_rendition_row(detail: &Value, rendition_id: &str) -> Option<Value> {
         .get("renditions")
         .and_then(|r| r.as_array())?
         .iter()
-        .find(|row| {
-            row.get("rendition").map(|r| s(r, "id")).unwrap_or_default() == rendition_id
-        })
+        .find(|row| row.get("rendition").map(|r| s(r, "id")).unwrap_or_default() == rendition_id)
         .cloned()
 }
 
@@ -813,6 +949,7 @@ impl App {
     /// phase-1 scope, the caller proceeds unlocked).
     fn claim_edit_lock(
         &mut self,
+        canon: bool,
         version_id: &str,
         lock_key: &str,
         unit_id: &str,
@@ -820,9 +957,17 @@ impl App {
         entry_slot: i64,
         entry_page_id: &str,
     ) -> Result<Value, String> {
+        // Canonical sessions claim through the module-version
+        // arm (line VN) — the same core claim behind it; only
+        // the route differs.
+        let route = if canon {
+            format!("/v1/module-versions/{version_id}/edit-lock")
+        } else {
+            format!("/v1/versions/{version_id}/edit-lock")
+        };
         self.call_work(
             "POST",
-            &format!("/v1/versions/{version_id}/edit-lock"),
+            &route,
             Some(json!({
                 "lock_key": lock_key,
                 "unit_id": unit_id,
@@ -840,12 +985,13 @@ impl App {
     /// route; the arm deletes by key + holder identity.)
     /// pub(super): main.rs's editor close paths release
     /// through here too — one release mouth for every exit.
-    pub(super) fn release_edit_lock(&mut self, version_id: &str, lock_key: &str) {
-        if let Err(e) = self.call_work(
-            "POST",
-            &format!("/v1/versions/{version_id}/edit-unlock"),
-            Some(json!({ "lock_key": lock_key })),
-        ) {
+    pub(super) fn release_edit_lock(&mut self, canon: bool, version_id: &str, lock_key: &str) {
+        let route = if canon {
+            format!("/v1/module-versions/{version_id}/edit-unlock")
+        } else {
+            format!("/v1/versions/{version_id}/edit-unlock")
+        };
+        if let Err(e) = self.call_work("POST", &route, Some(json!({ "lock_key": lock_key }))) {
             crate::perf_log(&format!("editor lock release failed key={lock_key}: {e}"));
         }
     }
@@ -868,27 +1014,31 @@ impl App {
     /// latch). Editor close paths and the save migration
     /// keep the synchronous mouth — this one serves only
     /// the open chain's abandonment arms.
-    fn release_edit_lock_bg(&self, version_id: &str, lock_key: &str) {
+    fn release_edit_lock_bg(&self, canon: bool, version_id: &str, lock_key: &str) {
         let ctx = (
             self.local.clone(),
             self.server.clone(),
             self.token.clone(),
             version_id.to_string(),
             lock_key.to_string(),
+            canon,
         );
         std::thread::spawn(move || {
-            let (local, server, cred, vid, key) = ctx;
+            let (local, server, cred, vid, key, canon) = ctx;
+            let route = if canon {
+                format!("/v1/module-versions/{vid}/edit-unlock")
+            } else {
+                format!("/v1/versions/{vid}/edit-unlock")
+            };
             if let Err(e) = work_call_thread(
                 &local,
                 &server,
                 cred.as_deref(),
                 "POST",
-                &format!("/v1/versions/{vid}/edit-unlock"),
+                &route,
                 Some(json!({ "lock_key": key })),
             ) {
-                crate::perf_log(&format!(
-                    "editor lock release (bg) failed key={key}: {e}"
-                ));
+                crate::perf_log(&format!("editor lock release (bg) failed key={key}: {e}"));
             }
         });
     }
@@ -913,6 +1063,7 @@ impl App {
     /// release and the TTL.
     fn beat_edit_lock_bg(
         &self,
+        canon: bool,
         version_id: &str,
         lock_key: &str,
         unit_id: &str,
@@ -931,15 +1082,21 @@ impl App {
             rendition_id.to_string(),
             entry_slot,
             entry_page_id.to_string(),
+            canon,
         );
         std::thread::spawn(move || {
-            let (local, server, cred, vid, key, uid, rid, slot, page_id) = ctx;
+            let (local, server, cred, vid, key, uid, rid, slot, page_id, canon) = ctx;
+            let route = if canon {
+                format!("/v1/module-versions/{vid}/edit-lock")
+            } else {
+                format!("/v1/versions/{vid}/edit-lock")
+            };
             let resp = work_call_thread(
                 &local,
                 &server,
                 cred.as_deref(),
                 "POST",
-                &format!("/v1/versions/{vid}/edit-lock"),
+                &route,
                 Some(json!({
                     "lock_key": key,
                     "unit_id": uid,
@@ -967,12 +1124,22 @@ impl App {
         let Some(old_key) = pe.lock_key.clone() else {
             return true;
         };
-        let new_key = edit_lock_key(&pe.version_id, &pe.status, &pe.rendition_id);
+        // A canonical session's key names the version it
+        // currently stands on (line VN): an overwrite keeps
+        // the version, so the key stands; a save-as re-bases
+        // onto the new draft and the occupation follows it.
+        let canon = pe.canon.is_some();
+        let new_key = if canon {
+            format!("mver:{}", pe.version_id)
+        } else {
+            edit_lock_key(&pe.version_id, &pe.status, &pe.rendition_id)
+        };
         if new_key == old_key {
             return true;
         }
-        self.release_edit_lock(&pe.version_id, &old_key);
+        self.release_edit_lock(canon, &pe.version_id, &old_key);
         match self.claim_edit_lock(
+            canon,
             &pe.version_id,
             &new_key,
             &pe.unit_id,
@@ -1011,6 +1178,7 @@ impl App {
         page: usize,
         claim: Option<EditorClaim>,
         readonly: bool,
+        canon_spec: Option<CanonEditorSpec>,
     ) {
         let release_key = match (&claim, &self.local) {
             (Some(c), Some(_)) => Some(c.lock_key.clone()),
@@ -1032,9 +1200,10 @@ impl App {
             self.server.clone(),
             self.token.clone(),
             claim,
+            canon_spec.clone(),
         );
         std::thread::spawn(move || {
-            let (local, version, unit_name, server, cred, claim) = job_ctx;
+            let (local, version, unit_name, server, cred, claim, canon) = job_ctx;
             run_editor_open_job(
                 &local,
                 &version,
@@ -1042,6 +1211,7 @@ impl App {
                 &server,
                 cred.as_deref(),
                 claim,
+                canon,
                 &tx,
             );
         });
@@ -1053,6 +1223,7 @@ impl App {
             started: std::time::Instant::now(),
             lock_key: release_key,
             readonly,
+            canon_spec,
         });
     }
 
@@ -1071,13 +1242,7 @@ impl App {
     /// phase 1), so the poll pushes it when the job reports
     /// contention — same dialog, same buttons, same retry
     /// semantics, one «正在打开» beat later.
-    fn push_edit_lock_contention(
-        &mut self,
-        unit: &Value,
-        v: &Value,
-        page: usize,
-        holder: &Value,
-    ) {
+    fn push_edit_lock_contention(&mut self, unit: &Value, v: &Value, page: usize, holder: &Value) {
         let version_id = s(v, "id");
         let status_raw = s(v, "status");
         let status = if status_raw.is_empty() {
@@ -1091,17 +1256,14 @@ impl App {
             .and_then(|arr| arr.get(page))
             .map(|p| s(p, "id"))
             .unwrap_or_default();
-        crate::perf_log(&format!(
-            "editor lock contention: version={version_id}"
-        ));
+        crate::perf_log(&format!("editor lock contention: version={version_id}"));
         self.overlays.push(Overlay::Confirm(ConfirmState {
             title: tr("这一页正被另一个启幕窗口编辑").to_string(),
             body: edit_lock_contention_detail(
                 holder,
                 &entry_page_id,
                 page as i64,
-                &s(v, "semver"),
-                &status,
+                &edit_lock_face(&s(v, "semver"), &status),
             ),
             confirm_label: tr("再试一次").to_string(),
             danger: false,
@@ -1139,9 +1301,9 @@ impl App {
         // this process already edits is brought forward, not
         // stacked into a second session on the same base.
         let version_id = s(v, "id");
-        if let Some(pos) = self.overlays.iter().rposition(|o| {
-            matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id && !pe.readonly)
-        }) {
+        if let Some(pos) = self.overlays.iter().rposition(
+            |o| matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id && !pe.readonly),
+        ) {
             let ov = self.overlays.remove(pos);
             self.overlays.push(ov);
             return;
@@ -1181,8 +1343,9 @@ impl App {
             rendition_id: s(v, "rendition_id"),
             entry_slot: page as i64,
             entry_page_id,
+            canon: false,
         };
-        self.begin_editor_open(unit, v, page, Some(claim), false);
+        self.begin_editor_open(unit, v, page, Some(claim), false, None);
         crate::perf_log(&format!(
             "editor.open begin version={} page={}",
             s(v, "id"),
@@ -1207,9 +1370,11 @@ impl App {
             return;
         }
         let version_id = s(v, "id");
-        if let Some(pos) = self.overlays.iter().rposition(|o| {
-            matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id)
-        }) {
+        if let Some(pos) = self
+            .overlays
+            .iter()
+            .rposition(|o| matches!(o, Overlay::PageEdit(pe) if pe.version_id == version_id))
+        {
             let ov = self.overlays.remove(pos);
             self.overlays.push(ov);
             return;
@@ -1218,12 +1383,128 @@ impl App {
         // claim (editor async phase 1): claim=None, so the
         // worker only loads and parses, and the registered
         // opening carries no abandonment key.
-        self.begin_editor_open(unit, v, page, None, true);
+        self.begin_editor_open(unit, v, page, None, true, None);
         crate::perf_log(&format!(
             "editor.open readonly begin version={} page={}",
             s(v, "id"),
             page
         ));
+    }
+
+    /// Open 106 on a canonical module version (line VN — the
+    /// #31 face's 全屏编辑 door): the same async open job as
+    /// the legacy open, on the canonical trio — the claim
+    /// posts to the module-version arm under the version's
+    /// `mver:` key, the load assembles the version's language
+    /// group from the local canonical channel, and the landed
+    /// session carries the CanonEditSession its save landings
+    /// branch on. The unit/version payloads the job record
+    /// carries are synthesized stand-ins (module as unit,
+    /// kind/number as status/semver); the spec is the
+    /// authority, and no legacy read ever consumes them —
+    /// canonical and legacy version ids live in disjoint
+    /// spaces, so the bring-forward check below can never
+    /// meet a legacy session.
+    pub(super) fn open_canonical_page_editor(&mut self, spec: CanonEditorSpec, page: usize) {
+        if self.editor_opening.is_some() {
+            self.say("编辑器正在打开，请稍候");
+            return;
+        }
+        if let Some(pos) = self.overlays.iter().rposition(|o| {
+            matches!(o, Overlay::PageEdit(pe) if pe.version_id == spec.version_id && !pe.readonly)
+        }) {
+            let ov = self.overlays.remove(pos);
+            self.overlays.push(ov);
+            return;
+        }
+        let claim = EditorClaim {
+            version_id: spec.version_id.clone(),
+            lock_key: format!("mver:{}", spec.version_id),
+            unit_id: spec.module_id.clone(),
+            rendition_id: String::new(),
+            entry_slot: page as i64,
+            entry_page_id: String::new(),
+            canon: true,
+        };
+        let (unit, version) = canon_open_payloads(&spec);
+        self.begin_editor_open(
+            &unit,
+            &version,
+            page,
+            Some(claim),
+            false,
+            Some(spec.clone()),
+        );
+        crate::perf_log(&format!(
+            "editor.open canonical begin version={} page={}",
+            spec.version_id, page
+        ));
+    }
+
+    /// Read-only canonical open (line VN): the canonical
+    /// contention dialog's third answer — the same job minus
+    /// the claim, the landed session marked readonly, exactly
+    /// the legacy read-only open's posture.
+    pub(super) fn open_canonical_page_editor_readonly(
+        &mut self,
+        spec: CanonEditorSpec,
+        page: usize,
+    ) {
+        if self.editor_opening.is_some() {
+            self.say("编辑器正在打开，请稍候");
+            return;
+        }
+        if let Some(pos) = self
+            .overlays
+            .iter()
+            .rposition(|o| matches!(o, Overlay::PageEdit(pe) if pe.version_id == spec.version_id))
+        {
+            let ov = self.overlays.remove(pos);
+            self.overlays.push(ov);
+            return;
+        }
+        let (unit, version) = canon_open_payloads(&spec);
+        self.begin_editor_open(&unit, &version, page, None, true, Some(spec.clone()));
+        crate::perf_log(&format!(
+            "editor.open canonical readonly begin version={} page={}",
+            spec.version_id, page
+        ));
+    }
+
+    /// The contention dialog for a refused canonical open
+    /// (line VN): the legacy dialog's own shape and answers —
+    /// retry re-claims through the spec, the alt answer opens
+    /// read-only — with the canonical version face (a draft
+    /// is unnumbered; a formal version's overwrite refusal is
+    /// the model's own, so the face names no working draft).
+    fn push_canon_edit_lock_contention(
+        &mut self,
+        spec: &CanonEditorSpec,
+        page: usize,
+        holder: &Value,
+    ) {
+        let face = if spec.kind == "draft" {
+            tr("未定号草稿").to_string()
+        } else {
+            match &spec.number {
+                Some(n) => craft_i18n::fmt(tr("正式版本 v{semver}"), &[("semver", n.as_str())]),
+                None => tr("正式版本").to_string(),
+            }
+        };
+        crate::perf_log(&format!(
+            "editor lock contention (canonical): version={}",
+            spec.version_id
+        ));
+        self.overlays.push(Overlay::Confirm(ConfirmState {
+            title: tr("这一页正被另一个启幕窗口编辑").to_string(),
+            body: edit_lock_contention_detail(holder, "", page as i64, &face),
+            confirm_label: tr("再试一次").to_string(),
+            danger: false,
+            action: ConfirmAction::RetryCanonEditOpen {
+                spec: spec.clone(),
+                page,
+            },
+        }));
     }
 
     /// Collect a finished editor-open job (frame loop, beside
@@ -1255,6 +1536,7 @@ impl App {
                 session,
                 opened,
                 held,
+                canon_base,
             }) => {
                 let waited = job.started.elapsed();
                 let job = self.editor_opening.take().unwrap();
@@ -1263,6 +1545,18 @@ impl App {
                     waited.as_millis(),
                     session.active().map_or(0, |doc| doc.doc.slides.len())
                 ));
+                // A canonical open lands its session state
+                // from the spec plus the load's stamp (line
+                // VN); a legacy open lands None, as before.
+                let canon_session = match (&job.canon_spec, &canon_base) {
+                    (Some(spec), Some((language, base))) => Some(CanonEditSession {
+                        module_id: spec.module_id.clone(),
+                        language: language.clone(),
+                        is_draft: spec.kind == "draft",
+                        base: base.clone(),
+                    }),
+                    _ => None,
+                };
                 self.start_page_editor(
                     &job.unit,
                     &job.version,
@@ -1271,22 +1565,29 @@ impl App {
                     opened,
                     held,
                     job.readonly,
+                    canon_session,
                 );
             }
             Ok(EditorOpenOutcome::Contention { holder }) => {
                 let job = self.editor_opening.take().unwrap();
-                self.push_edit_lock_contention(&job.unit, &job.version, job.page, &holder);
+                match &job.canon_spec {
+                    Some(spec) => self.push_canon_edit_lock_contention(spec, job.page, &holder),
+                    None => {
+                        self.push_edit_lock_contention(&job.unit, &job.version, job.page, &holder)
+                    }
+                }
             }
             Ok(EditorOpenOutcome::Failed { msg, held }) => {
                 let waited = job.started.elapsed();
                 let vid = s(&job.version, "id");
+                let canon = job.canon_spec.is_some();
                 self.editor_opening = None;
                 // An open that never lands gives its edit
                 // lock back at once (page edit lock, phase
                 // 1) — on a background thread now, like every
                 // never-landed arm below.
                 if let Some(key) = &held {
-                    self.release_edit_lock_bg(&vid, key);
+                    self.release_edit_lock_bg(canon, &vid, key);
                 }
                 crate::perf_log(&format!(
                     "editor.open failed after {}ms: {}",
@@ -1323,9 +1624,10 @@ impl App {
                     let waited = job.started.elapsed();
                     let lock_key = job.lock_key.clone();
                     let vid = s(&job.version, "id");
+                    let canon = job.canon_spec.is_some();
                     self.editor_opening = None;
                     if let Some(key) = &lock_key {
-                        self.release_edit_lock_bg(&vid, key);
+                        self.release_edit_lock_bg(canon, &vid, key);
                     }
                     crate::perf_log(&format!(
                         "editor.open TIMEOUT after {}ms (limit {}s); worker abandoned",
@@ -1339,9 +1641,10 @@ impl App {
                 let waited = job.started.elapsed();
                 let lock_key = job.lock_key.clone();
                 let vid = s(&job.version, "id");
+                let canon = job.canon_spec.is_some();
                 self.editor_opening = None;
                 if let Some(key) = &lock_key {
-                    self.release_edit_lock_bg(&vid, key);
+                    self.release_edit_lock_bg(canon, &vid, key);
                 }
                 crate::perf_log(&format!(
                     "editor.open worker disconnected after {}ms",
@@ -1378,15 +1681,12 @@ impl App {
         opened: Value,
         lock_key: Option<String>,
         readonly: bool,
+        canon_session: Option<CanonEditSession>,
     ) {
         let unit_id = s(unit, "id");
         let unit_name = s(unit, "name");
         let t_start = std::time::Instant::now();
-        let core = match hosted_show::EmbeddedFullEditor::start_adopted(
-            session,
-            opened,
-            page,
-        ) {
+        let core = match hosted_show::EmbeddedFullEditor::start_adopted(session, opened, page) {
             Ok(core) => core,
             Err(e) => {
                 crate::perf_log(&format!(
@@ -1402,7 +1702,7 @@ impl App {
                 // proved it has better things to do than
                 // wait on the store.
                 if let Some(key) = &lock_key {
-                    self.release_edit_lock_bg(&s(v, "id"), key);
+                    self.release_edit_lock_bg(canon_session.is_some(), &s(v, "id"), key);
                 }
                 self.say(format!("打开编辑器失败：{e}"));
                 return;
@@ -1432,6 +1732,7 @@ impl App {
                 status
             },
             rendition_id: s(v, "rendition_id"),
+            canon: canon_session,
             core,
             bump: 1,
             note: String::new(),
@@ -1560,6 +1861,31 @@ impl App {
                                 .inner_margin(egui::Margin::same(12))
                                 .show(ui, |ui| {
                                     ui.set_width(strip_w - 24.0);
+                                    if pe.canon.is_some() {
+                                        // Canonical save-as
+                                        // (line VN): the edited
+                                        // deck lands as a NEW
+                                        // DRAFT of the same
+                                        // module — drafts are
+                                        // unnumbered, so the
+                                        // §8 bump segment and
+                                        // the publish note have
+                                        // no canonical meaning
+                                        // and are not shown;
+                                        // formalizing the
+                                        // draft is the #31
+                                        // face's own act.
+                                        ui.horizontal(|ui| {
+                                            ui.label(tr("另存为新草稿（转正在内容页进行）："));
+                                            if ui.button(tr("保存为新草稿")).clicked() {
+                                                save_as_save = true;
+                                            }
+                                            if ui.button(tr("取消")).clicked() {
+                                                save_as_cancel = true;
+                                            }
+                                        });
+                                        return;
+                                    }
                                     ui.horizontal(|ui| {
                                         ui.label("升版：");
                                         for (idx, label) in
@@ -1720,24 +2046,23 @@ impl App {
                 // identity, so it can only ever remove our
                 // own row; anything left is the TTL's
                 // (design §6's accepted race class).
-                self.release_edit_lock_bg(&pe.version_id, &beat_key);
+                self.release_edit_lock_bg(pe.canon.is_some(), &pe.version_id, &beat_key);
             } else if !pe.lock_lost {
                 match result {
                     Some(Ok(resp))
-                        if resp.get("claimed").and_then(|x| x.as_bool())
-                            == Some(true) => {}
+                        if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
                     Some(Ok(_)) => {
                         pe.lock_lost = true;
-                        self.msg = tr("编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本")
-                            .into();
+                        self.msg = tr(
+                            "编辑占用已失效（可能被另一窗口接管）：覆盖保存已禁用，可另存为新版本",
+                        )
+                        .into();
                     }
                     Some(Err(e)) => {
                         crate::perf_log(&format!("editor lock heartbeat failed: {e}"));
                     }
                     None => {
-                        crate::perf_log(
-                            "editor lock heartbeat thread ended without a result",
-                        );
+                        crate::perf_log("editor lock heartbeat thread ended without a result");
                     }
                 }
             }
@@ -1750,6 +2075,7 @@ impl App {
             pe.last_beat = std::time::Instant::now();
             let key = pe.lock_key.clone().unwrap_or_default();
             let rx = self.beat_edit_lock_bg(
+                pe.canon.is_some(),
                 &pe.version_id,
                 &key,
                 &pe.unit_id,
@@ -1847,6 +2173,7 @@ impl App {
         }
         if let Some(key) = pe.lock_key.clone() {
             match self.claim_edit_lock(
+                pe.canon.is_some(),
                 &pe.version_id,
                 &key,
                 &pe.unit_id,
@@ -1857,8 +2184,9 @@ impl App {
                 Ok(resp) if resp.get("claimed").and_then(|x| x.as_bool()) == Some(true) => {}
                 Ok(_) => {
                     pe.lock_lost = true;
-                    self.msg = tr("这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本")
-                        .into();
+                    self.msg =
+                        tr("这一版本的编辑占用已被另一窗口接管，覆盖保存已拒绝；请另存为新版本")
+                            .into();
                     return None;
                 }
                 Err(e) => {
@@ -1870,17 +2198,75 @@ impl App {
                 }
             }
         }
+        // Canonical landing (line VN): the whole deck lands
+        // on the edited language group through core's save
+        // op — its stamp gate re-checks the opening stamp
+        // inside the landing transaction, so the refusal
+        // wording below is the core's own. A DRAFT version is
+        // replaced in place; a FORMAL version refuses here
+        // (never a silent rewrite of a numbered version —
+        // the canonical model's save-as is a new draft, and
+        // formalizing it is the content page's own act).
+        if let Some(canon) = pe.canon.clone() {
+            if !canon.is_draft {
+                self.msg = tr("正式版本不能覆盖保存；请另存为新草稿，再在内容页转正").into();
+                return None;
+            }
+            let base: Vec<Value> = canon
+                .base
+                .iter()
+                .map(|(reference_id, page_id, content_hash)| {
+                    json!({
+                        "reference_id": reference_id,
+                        "page_id": page_id,
+                        "content_hash": content_hash,
+                    })
+                })
+                .collect();
+            return match self.call_work(
+                "POST",
+                &format!("/v1/module-versions/{}/replace-deck", pe.version_id),
+                Some(json!({
+                    "language": canon.language,
+                    "data_base64": b64e(&bytes),
+                    "base": base,
+                })),
+            ) {
+                Ok(resp) => {
+                    // Re-base the session's stamp on the
+                    // landed group (the outcome's own page
+                    // sequence), so a second save is never
+                    // refused by its own landing; the lock
+                    // key names the same version and stands.
+                    if let Some(c) = &mut pe.canon {
+                        c.base = canon_base_from_outcome(&resp);
+                    }
+                    let still_holding = self.migrate_edit_lock(pe);
+                    if self.page_edit_after_save(pe, &bytes) {
+                        self.msg = tr("已覆盖保存到草稿").into();
+                    }
+                    if !still_holding {
+                        self.msg = format!(
+                            "{}{}",
+                            self.msg,
+                            tr("（编辑占用迁移失败，本会话已降级为仅戳记保护）")
+                        );
+                    }
+                    Some(pe.version_id.clone())
+                }
+                Err(e) => {
+                    self.msg = craft_i18n::fmt(tr("覆盖保存失败：{e}"), &[("e", &e.to_string())]);
+                    None
+                }
+            };
+        }
         let target = if pe.status == "draft" || pe.status == "working" {
             pe.version_id.clone()
         } else if pe.status == "normal" || pe.status.is_empty() {
-            let detail = match self.call_work("GET", &format!("/v1/units/{}", pe.unit_id), None)
-            {
+            let detail = match self.call_work("GET", &format!("/v1/units/{}", pe.unit_id), None) {
                 Ok(d) => d,
                 Err(e) => {
-                    self.msg = craft_i18n::fmt(
-                        tr("覆盖保存失败：{e}"),
-                        &[("e", &e.to_string())],
-                    );
+                    self.msg = craft_i18n::fmt(tr("覆盖保存失败：{e}"), &[("e", &e.to_string())]);
                     return None;
                 }
             };
@@ -1908,10 +2294,7 @@ impl App {
                     id
                 }
                 Err(e) => {
-                    self.msg = craft_i18n::fmt(
-                        tr("覆盖保存失败：{e}"),
-                        &[("e", &e.to_string())],
-                    );
+                    self.msg = craft_i18n::fmt(tr("覆盖保存失败：{e}"), &[("e", &e.to_string())]);
                     return None;
                 }
             }
@@ -1934,14 +2317,10 @@ impl App {
         // and an already-existing working draft refused
         // above — nothing of anyone's can be buried there.
         if !landed_on_draft {
-            let detail = match self.call_work("GET", &format!("/v1/units/{}", pe.unit_id), None)
-            {
+            let detail = match self.call_work("GET", &format!("/v1/units/{}", pe.unit_id), None) {
                 Ok(d) => d,
                 Err(e) => {
-                    self.msg = craft_i18n::fmt(
-                        tr("覆盖保存失败：{e}"),
-                        &[("e", &e.to_string())],
-                    );
+                    self.msg = craft_i18n::fmt(tr("覆盖保存失败：{e}"), &[("e", &e.to_string())]);
                     return None;
                 }
             };
@@ -1952,8 +2331,9 @@ impl App {
                     && st.page_ids == pe.base_stamp.page_ids
             });
             if !stamp_ok {
-                self.msg = tr("这一版本在你编辑期间已被其他窗口修改，覆盖保存已拒绝；请另存为新版本")
-                    .into();
+                self.msg =
+                    tr("这一版本在你编辑期间已被其他窗口修改，覆盖保存已拒绝；请另存为新版本")
+                        .into();
                 return None;
             }
         }
@@ -1994,10 +2374,7 @@ impl App {
                 Some(target)
             }
             Err(e) => {
-                self.msg = craft_i18n::fmt(
-                        tr("覆盖保存失败：{e}"),
-                        &[("e", &e.to_string())],
-                    );
+                self.msg = craft_i18n::fmt(tr("覆盖保存失败：{e}"), &[("e", &e.to_string())]);
                 None
             }
         }
@@ -2014,6 +2391,85 @@ impl App {
         pe: &mut PageEditState,
         bytes: Vec<u8>,
     ) -> Option<String> {
+        // Canonical landing (line VN): save-as is a NEW
+        // DRAFT of the same module carrying the edited deck
+        // — the canonical model has no editor-side publish:
+        // the draft is born through the standing create arm,
+        // the deck lands on its (empty) group through the
+        // same save op the overwrite uses, and the session
+        // re-bases onto the draft. Formalizing it is the
+        // content page's own three-tier act, never the
+        // editor's.
+        if let Some(canon) = pe.canon.clone() {
+            let created = match self.call_work(
+                "POST",
+                &format!("/v1/modules/{}/versions", canon.module_id),
+                Some(json!({ "kind": "draft" })),
+            ) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    self.msg = format!("另存失败：{e}");
+                    return None;
+                }
+            };
+            let new_id = created
+                .get("version")
+                .map(|v| s(v, "id"))
+                .unwrap_or_default();
+            if new_id.is_empty() {
+                self.msg = "另存失败：服务器未返回新草稿".into();
+                return None;
+            }
+            return match self.call_work(
+                "POST",
+                &format!("/v1/module-versions/{new_id}/replace-deck"),
+                Some(json!({
+                    "language": canon.language,
+                    "data_base64": b64e(&bytes),
+                    "base": [],
+                })),
+            ) {
+                Ok(resp) => {
+                    pe.version_id = new_id.clone();
+                    pe.status = "draft".into();
+                    pe.semver = String::new();
+                    pe.canon = Some(CanonEditSession {
+                        module_id: canon.module_id.clone(),
+                        language: canon.language.clone(),
+                        is_draft: true,
+                        base: canon_base_from_outcome(&resp),
+                    });
+                    // The occupation follows the session
+                    // onto the new draft's key (migrate reads
+                    // the re-based version id).
+                    let still_holding = self.migrate_edit_lock(pe);
+                    if self.page_edit_after_save(pe, &bytes) {
+                        self.msg = tr("已保存为新草稿").into();
+                    }
+                    if !still_holding {
+                        self.msg = format!(
+                            "{}{}",
+                            self.msg,
+                            tr("（编辑占用迁移失败，本会话已降级为仅戳记保护）")
+                        );
+                    }
+                    Some(new_id)
+                }
+                Err(e) => {
+                    // The deck never landed: the just-born
+                    // draft is empty and was this save's own
+                    // creation — trash it (the recycle-bin
+                    // delete) rather than leaving an empty
+                    // draft standing in the module. Best
+                    // effort; the failure itself is the
+                    // message that matters.
+                    let _ =
+                        self.call_work("DELETE", &format!("/v1/module-versions/{new_id}"), None);
+                    self.msg = format!("另存失败：{e}");
+                    None
+                }
+            };
+        }
         let (mut form, mut lang) = ("标准".to_string(), "zh".to_string());
         if let Ok(detail) = self.call_work("GET", &format!("/v1/units/{}", pe.unit_id), None) {
             if let Some(row) = full_rendition_row(&detail, &pe.rendition_id) {

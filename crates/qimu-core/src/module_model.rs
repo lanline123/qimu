@@ -136,6 +136,33 @@ pub struct VersionRestoreOutcome {
     pub original_number: Option<String>,
 }
 
+/// The landed result of one canonical whole-deck editor save
+/// (#106 canonical trio, line VN): how the edited deck's slides
+/// were reconciled against the group the editor opened on.
+/// `pages` is the group as it stands after the save, in
+/// reference order — the client's re-base stamp source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorDeckSaveOutcome {
+    pub version_id: String,
+    pub language: String,
+    pub page_count: usize,
+    /// Slides whose fingerprint matched a base page exactly:
+    /// the entity and its reference stand untouched.
+    pub kept: usize,
+    /// Slides paired with the base page at the same position
+    /// whose content changed: the entity's content was replaced
+    /// in place (the §6.3 shared-entity edit semantics, the
+    /// same channel as a single-page content replace).
+    pub modified: usize,
+    /// Slides with no base counterpart: new page entities.
+    pub added: usize,
+    /// Base references the edited deck no longer holds: only
+    /// the references are removed (§2.6 — the entities' own
+    /// lifecycle belongs to the storage layer).
+    pub removed: usize,
+    pub pages: Vec<Page>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleMergeRequest {
     /// The module that is dissolved; every one of its versions moves.
@@ -9339,6 +9366,291 @@ impl crate::store::Store {
         // wins over this projection.
         set_page_notes_text(&self.conn, page_id, &notes).map_err(|e| e.to_string())?;
         Ok(hash)
+    }
+
+    /// Canonical whole-deck editor save (#106 canonical trio,
+    /// line VN): land one full editor deck back onto ONE
+    /// language group of a DRAFT module version, in one
+    /// transaction. This is the whole-deck counterpart of
+    /// `update_module_page_content` — the editor's changes are
+    /// deck-shaped (slides added, deleted, reordered, edited
+    /// anywhere), so the landing reconciles the edited deck
+    /// against the group the session opened on:
+    ///
+    /// - `base` is that opening stamp: the group's
+    ///   (reference_id, page_id, content_hash) sequence as the
+    ///   editor loaded it. The group's current sequence must
+    ///   still equal it, or the save refuses — the stamp gate,
+    ///   the same protection the legacy editor's overwrite
+    ///   landing runs, here enforced in core so no caller can
+    ///   skip it.
+    /// - A slide whose exact fingerprint matches a base page
+    ///   (in order, duplicates included) keeps that page
+    ///   entity untouched — content AND notes are unchanged
+    ///   by construction, the fingerprint hashing the
+    ///   notesSlide with the slide (design V2 §1.4).
+    /// - A changed slide pairs with the still-unmatched base
+    ///   page AT THE SAME POSITION and replaces that entity's
+    ///   content in place (handover §6.3: the entity keeps its
+    ///   identity, every referencing version observes the new
+    ///   content — the single-page content replace's own
+    ///   semantics). Pairing never crosses positions: a slide
+    ///   whose position shifted is NOT guessed onto a
+    ///   different entity; it lands as a new entity and the
+    ///   shifted base references are removed, so a shared
+    ///   entity elsewhere can never silently receive another
+    ///   slide's content.
+    /// - Remaining edited slides are born as new page
+    ///   entities (the import landing's title/description
+    ///   extraction); remaining base references are deleted —
+    ///   references only, never the entities (§2.6).
+    ///
+    /// Every content write recomputes all three fingerprints
+    /// from the very bytes being stored and re-projects the
+    /// recorded notes from the stored package, through the
+    /// same primitives `update_module_page_content` uses —
+    /// the fingerprint freshness rule (design V2 §1.3) holds
+    /// for deck saves exactly as for single-page edits.
+    /// Formal versions refuse: editing one is save-as-new-
+    /// draft at the client, never an in-place rewrite.
+    pub fn save_module_version_editor_deck(
+        &mut self,
+        version_id: &str,
+        language: &str,
+        deck_bytes: &[u8],
+        base: &[(String, String, String)],
+    ) -> Result<EditorDeckSaveOutcome, String> {
+        let version = self
+            .get_module_version(version_id)?
+            .ok_or_else(|| "版本不存在".to_string())?;
+        if version.kind != VersionKind::Draft {
+            return Err("正式版本不能整稿覆盖保存".to_string());
+        }
+        let language = language.trim().to_ascii_lowercase();
+        if language.is_empty() {
+            return Err("language 参数不能为空".to_string());
+        }
+        // The edited deck, split into the single-page packages
+        // the canonical content channel stores.
+        let deck = crate::pptx::Package::load(deck_bytes).map_err(|e| e.to_string())?;
+        let deck_slides = crate::pptx::slides(&deck).map_err(|e| e.to_string())?;
+        if deck_slides.is_empty() {
+            return Err("编辑器交回了空稿，拒绝保存".to_string());
+        }
+        let singles = crate::pptx::split(&deck).map_err(|e| e.to_string())?;
+        if singles.len() != deck_slides.len() {
+            return Err("编辑器交回的稿件拆页数不一致，拒绝保存".to_string());
+        }
+        // Per-slide write payloads, computed from the singles
+        // themselves (the fingerprint is the single's own, as
+        // `update_module_page_content` computes it).
+        struct SlideWrite {
+            bytes: Vec<u8>,
+            fingerprint: String,
+            text_fp: String,
+            loose_fp: String,
+            notes: String,
+            title: String,
+            description: String,
+        }
+        let mut writes: Vec<SlideWrite> = Vec::with_capacity(singles.len());
+        for single in &singles {
+            let bytes = single.to_bytes().map_err(|e| e.to_string())?;
+            let slides = crate::pptx::slides(single).map_err(|e| e.to_string())?;
+            let slide = slides
+                .first()
+                .ok_or_else(|| "拆页结果缺页，拒绝保存".to_string())?;
+            let xml = single.get_text(&slide.part).map_err(|e| e.to_string())?;
+            writes.push(SlideWrite {
+                text_fp: crate::store::page_text_fp(&bytes),
+                loose_fp: crate::store::page_loose_fp(&bytes),
+                notes: crate::text::notes_text(single, &slide.part),
+                title: crate::text::slide_title(&xml),
+                description: crate::text::slide_desc(&xml),
+                fingerprint: slide.fingerprint.clone(),
+                bytes,
+            });
+        }
+        // The stamp gate: the group as it stands must still be
+        // the group the editor opened on.
+        let current = self.list_module_pages(version_id, &language)?;
+        let stamp_ok = current.len() == base.len()
+            && current.iter().zip(base.iter()).all(|(page, stamp)| {
+                page.reference_id == stamp.0
+                    && page.id == stamp.1
+                    && page.content_hash == stamp.2
+            });
+        if !stamp_ok {
+            return Err(
+                "这一版本在你编辑期间已被其他窗口修改，覆盖保存已拒绝；请另存为新草稿"
+                    .to_string(),
+            );
+        }
+        // Reconciliation plan (pure): fingerprint pass first,
+        // then same-position pairing of what is left.
+        let mut base_used = vec![false; current.len()];
+        let mut assignment: Vec<Option<usize>> = vec![None; writes.len()];
+        let mut kept = 0usize;
+        {
+            let mut by_fp: std::collections::HashMap<
+                &str,
+                std::collections::VecDeque<usize>,
+            > = std::collections::HashMap::new();
+            for (j, page) in current.iter().enumerate() {
+                if !page.fingerprint.is_empty() {
+                    by_fp.entry(page.fingerprint.as_str()).or_default().push_back(j);
+                }
+            }
+            for (i, w) in writes.iter().enumerate() {
+                if w.fingerprint.is_empty() {
+                    continue;
+                }
+                if let Some(queue) = by_fp.get_mut(w.fingerprint.as_str()) {
+                    if let Some(j) = queue.pop_front() {
+                        assignment[i] = Some(j);
+                        base_used[j] = true;
+                        kept += 1;
+                    }
+                }
+            }
+        }
+        // Same-position pairing for what the fingerprint pass
+        // left: a slide pairs with the base page at its own
+        // index ONLY when their fingerprints differ (a changed
+        // slide). An equal-fingerprint slide the pass did not
+        // claim is a surplus copy (the user duplicated a
+        // slide): it must land as a new entity, never as a
+        // rewrite of the page that happens to stand at its
+        // index. An empty fingerprint on either side (the
+        // pending-recompute stock) counts as differing — the
+        // pairing heals it, the write recomputing all three
+        // fingerprints from the stored bytes.
+        let mut modified = 0usize;
+        for i in 0..writes.len() {
+            if assignment[i].is_none()
+                && i < current.len()
+                && !base_used[i]
+                && writes[i].fingerprint != current[i].fingerprint
+            {
+                assignment[i] = Some(i);
+                base_used[i] = true;
+                modified += 1;
+            }
+        }
+        let added = assignment.iter().filter(|a| a.is_none()).count();
+        let removed = base_used.iter().filter(|u| !**u).count();
+        // Which slides the fingerprint pass claimed (their
+        // content stands; nothing is written for them).
+        let kept_slide: Vec<bool> = writes
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                assignment[i].is_some_and(|j| {
+                    !w.fingerprint.is_empty() && current[j].fingerprint == w.fingerprint
+                })
+            })
+            .collect();
+        // Content-addressed writes land before the transaction
+        // opens (the import landing's order): a failed save
+        // leaves at worst orphaned blobs for the storage GC,
+        // never a half-written group.
+        let mut hashes: Vec<String> = Vec::with_capacity(writes.len());
+        for (i, w) in writes.iter().enumerate() {
+            if kept_slide[i] {
+                hashes.push(String::new());
+            } else {
+                hashes.push(self.file_put(&w.bytes)?);
+            }
+        }
+        let tx = self.conn.transaction().map_err(|e| e.to_string())?;
+        let (_, group) = ensure_language_group(&tx, version_id, &language)
+            .map_err(|e| e.to_string())?;
+        let mut final_refs: Vec<String> = Vec::with_capacity(writes.len());
+        for (i, w) in writes.iter().enumerate() {
+            match assignment[i] {
+                Some(j) if kept_slide[i] => {
+                    // Kept: entity and reference stand untouched.
+                    final_refs.push(current[j].reference_id.clone());
+                }
+                Some(j) => {
+                    // Modified in place: the entity keeps its
+                    // identity and its recorded titles (the
+                    // editor edits content, not the entity's
+                    // metadata); content, fingerprints and the
+                    // notes projection move together, exactly
+                    // as `update_module_page_content` moves
+                    // them.
+                    let page = &current[j];
+                    update_page(&tx, &page.id, &hashes[i], &page.title, &page.description)
+                        .map_err(|e| e.to_string())?;
+                    set_page_content_full(
+                        &tx,
+                        &page.id,
+                        &hashes[i],
+                        &w.fingerprint,
+                        &w.text_fp,
+                        &w.loose_fp,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    set_page_notes_text(&tx, &page.id, &w.notes)
+                        .map_err(|e| e.to_string())?;
+                    final_refs.push(page.reference_id.clone());
+                }
+                None => {
+                    let page = append_page_with_content_tx(
+                        &tx,
+                        version_id,
+                        &language,
+                        &hashes[i],
+                        &w.fingerprint,
+                        &w.text_fp,
+                        &w.loose_fp,
+                        &w.title,
+                        &w.description,
+                        &w.notes,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    final_refs.push(page.reference_id);
+                }
+            }
+        }
+        for (j, page) in current.iter().enumerate() {
+            if !base_used[j] {
+                tx.execute(
+                    "DELETE FROM module_page_references WHERE id=?1",
+                    rusqlite::params![page.reference_id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        // Final order = the edited deck's order (the same
+        // two-phase offset rewrite `reorder_pages` performs,
+        // on this transaction).
+        let offset = final_refs.len() as i64 + 1;
+        tx.execute(
+            "UPDATE module_page_references SET position=position+?2 WHERE group_id=?1",
+            rusqlite::params![group.id, offset],
+        )
+        .map_err(|e| e.to_string())?;
+        for (position, reference_id) in final_refs.iter().enumerate() {
+            tx.execute(
+                "UPDATE module_page_references SET position=?2 WHERE id=?1 AND group_id=?3",
+                rusqlite::params![reference_id, position as i64, group.id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        let pages = self.list_module_pages(version_id, &language)?;
+        Ok(EditorDeckSaveOutcome {
+            version_id: version_id.to_string(),
+            language,
+            page_count: pages.len(),
+            kept,
+            modified,
+            added,
+            removed,
+            pages,
+        })
     }
 
     /// Canonical page content, read entry: bytes come from the

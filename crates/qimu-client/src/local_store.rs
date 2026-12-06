@@ -1982,6 +1982,101 @@ impl LocalStore {
         store.get_module_page_content(page_id).ok().flatten()
     }
 
+    /// Assemble one canonical module version's language group
+    /// into an editable whole deck for the #106 full editor
+    /// (line VN, the canonical trio's load leg): the group's
+    /// page packages in reference order, assembled by the
+    /// standing assembler — deliberately NOT an export (no
+    /// manifest, no personalization, no media derivatives, no
+    /// layout pruning; the editor opens the working data as
+    /// it stands, the `assemble_version_deck` posture).
+    ///
+    /// The recorded speaker notes are the display truth, so a
+    /// slide whose package notes disagree with the recorded
+    /// notes (the pending-recompute stock a notes edit could
+    /// not rebuild) has the recorded notes written into the
+    /// assembled deck — in either direction, cleared notes
+    /// included — before the bytes cross to the editor.
+    ///
+    /// Returns the deck bytes, the page count, the RESOLVED
+    /// language (the requested one walked through the unified
+    /// fallback chain, exactly as the pages route resolves)
+    /// and the opening stamp the save gate checks: the
+    /// group's (reference_id, page_id, content_hash) sequence.
+    /// `None` when the id is not an active canonical module
+    /// version in this library — never an answer borrowed
+    /// from the legacy version tables.
+    pub fn assemble_module_version_editor_deck(
+        &self,
+        version_id: &str,
+        language: &str,
+    ) -> Option<
+        Result<
+            (
+                Vec<u8>,
+                i64,
+                String,
+                Vec<(String, String, String)>,
+            ),
+            String,
+        >,
+    > {
+        let store = self.store.lock().unwrap();
+        store.get_module_version(version_id).ok()??;
+        let requested = if language.trim().is_empty() {
+            store.content_language()
+        } else {
+            language.trim().to_string()
+        };
+        let run = || -> Result<(Vec<u8>, i64, String, Vec<(String, String, String)>), String> {
+            let resolved = store
+                .resolve_module_language_with_fallback(version_id, &requested, None)?
+                .ok_or_else(|| "当前版本没有可编辑的语言组".to_string())?;
+            let pages = store.list_module_pages(version_id, &resolved.language)?;
+            if pages.is_empty() {
+                return Err("这个版本在该语言下没有页面，无法打开全屏编辑器".to_string());
+            }
+            let mut pkgs: Vec<Package> = Vec::with_capacity(pages.len());
+            for page in &pages {
+                let bytes = store
+                    .get_module_page_content(&page.id)?
+                    .ok_or_else(|| format!("页面内容不存在：{}", page.id))?;
+                pkgs.push(Package::load(&bytes)?);
+            }
+            let mut assembled = qimu_core::assemble::assemble(&pkgs)?;
+            // Notes alignment (see above): the recorded
+            // notes win over a stale package in both
+            // directions.
+            let slide_refs = qimu_core::pptx::slides(&assembled).map_err(|e| e.to_string())?;
+            for (idx, page) in pages.iter().enumerate() {
+                let current = slide_refs
+                    .get(idx)
+                    .map(|r| qimu_core::text::notes_text(&assembled, &r.part))
+                    .unwrap_or_default();
+                if current != page.notes_text {
+                    qimu_core::pptx::set_notes_text_or_create(
+                        &mut assembled,
+                        idx,
+                        &page.notes_text,
+                    );
+                }
+            }
+            let base: Vec<(String, String, String)> = pages
+                .iter()
+                .map(|p| {
+                    (
+                        p.reference_id.clone(),
+                        p.id.clone(),
+                        p.content_hash.clone(),
+                    )
+                })
+                .collect();
+            let bytes = assembled.to_bytes()?;
+            Ok((bytes, pages.len() as i64, resolved.language, base))
+        };
+        Some(run())
+    }
+
     /// Raw file-store bytes by content hash (deck files among
     /// the callers).
     pub fn file_bytes(&self, hash: &str) -> Option<Vec<u8>> {

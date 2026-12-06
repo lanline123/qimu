@@ -911,6 +911,152 @@ pub(super) fn dispatch(
                 store.reorder_module_pages(version_id, language, &ids)?;
                 Ok(json!({ "ok": true }))
             }
+            // ---- #106 canonical editor trio (line VN) ----
+            ("POST", ["v1", "module-versions", version_id, "edit-lock"]) => {
+                // Canonical page edit lock claim / heartbeat:
+                // the legacy arm's twin (dispatch.rs's
+                // /v1/versions/{id}/edit-lock), over the same
+                // core claim — one conditional upsert on the
+                // shared edit_locks table, keyed `mver:{id}` by
+                // the caller, the version column carrying the
+                // module version id (the #31 version cards'
+                // 「编辑中」 badge reads the same rows). This
+                // arm NEVER falls through to REST: a module
+                // version this library does not hold is answered
+                // `absent` here and the caller proceeds
+                // unlocked — the lock guards local-library
+                // versions only.
+                let lock_key = super::payload::str_field(body, "lock_key").unwrap_or_default();
+                if lock_key.is_empty() {
+                    return Err("编辑锁认领缺少锁键".to_string());
+                }
+                let store = local.store.lock().unwrap();
+                if !matches!(store.get_module_version(version_id), Ok(Some(_))) {
+                    return Ok(json!({ "claimed": false, "absent": true }));
+                }
+                let (pid, boot) = super::lease::lazy_lease_id();
+                let now = qimu_core::auth::now_ms();
+                let entry_slot =
+                    body.get("entry_slot").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let claim = |stale_before: i64| {
+                    store.claim_edit_lock(
+                        &lock_key,
+                        version_id,
+                        &super::payload::str_field(body, "unit_id").unwrap_or_default(),
+                        "",
+                        entry_slot,
+                        &super::payload::str_field(body, "entry_page_id").unwrap_or_default(),
+                        pid,
+                        &boot,
+                        now,
+                        stale_before,
+                    )
+                };
+                let mut outcome = claim(now - super::lease::EDIT_LOCK_TTL_MS)?;
+                // Dead-holder fast path (the legacy arm's
+                // §5.3 rule, verbatim in shape): a holder
+                // process demonstrably gone on this machine
+                // holds nothing, whatever its last beat says.
+                if !outcome.0 {
+                    let holder_dead = outcome.1.as_ref().is_some_and(|h| {
+                        h.holder_pid > 0
+                            && h.holder_pid != pid
+                            && u32::try_from(h.holder_pid)
+                                .is_ok_and(|p| !crate::local_store::pid_alive(p))
+                    });
+                    if holder_dead {
+                        outcome = claim(now)?;
+                    }
+                }
+                let (claimed, holder) = outcome;
+                Ok(json!({
+                    "claimed": claimed,
+                    "holder": serde_json::to_value(&holder).unwrap_or(Value::Null),
+                }))
+            }
+            ("POST", ["v1", "module-versions", version_id, "edit-unlock"]) => {
+                // Canonical edit lock release: the core delete
+                // is identity-checked, so a release can only
+                // ever drop the caller's own row. Idempotent —
+                // the TTL and the dead-holder fast path backstop
+                // every close path that never reaches here. The
+                // version id only shapes the route.
+                let _ = version_id;
+                let lock_key = super::payload::str_field(body, "lock_key").unwrap_or_default();
+                if !lock_key.is_empty() {
+                    let store = local.store.lock().unwrap();
+                    let (pid, boot) = super::lease::lazy_lease_id();
+                    store.release_edit_lock(&lock_key, pid, &boot)?;
+                }
+                Ok(json!({ "ok": true }))
+            }
+            ("POST", ["v1", "module-versions", version_id, "replace-deck"]) => {
+                // Canonical whole-deck editor save (#106, line
+                // VN): the edited deck lands on one language
+                // group of a draft module version through
+                // core's save op (stamp gate + reconciliation +
+                // one transaction live there). Two gates stand
+                // in front of it here: the version must be in
+                // this library (anything else is not a local
+                // working-data write at all), and another
+                // window's live edit lock on this version
+                // refuses the write (the phase-2 write gate's
+                // rule, on the canonical `mver:` key — a lock
+                // this very process holds never gates its own
+                // session's landing).
+                let mut store = local.store.lock().unwrap();
+                if !matches!(store.get_module_version(version_id), Ok(Some(_))) {
+                    return Err(format!("版本不存在：{version_id}"));
+                }
+                let (pid, boot) = super::lease::lazy_lease_id();
+                let now = qimu_core::auth::now_ms();
+                if let Ok(Some(holder)) =
+                    store.edit_lock_holder(&format!("mver:{version_id}"))
+                {
+                    let mine = holder.holder_pid == pid && holder.holder_boot == boot;
+                    if !mine && super::lease::edit_lock_row_live(&holder, now) {
+                        return Err(
+                            "该版本正被另一个启幕窗口编辑，暂时不能整稿保存".to_string(),
+                        );
+                    }
+                }
+                let language = body
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let bytes = b64_field(body, "data_base64")?;
+                let base: Vec<(String, String, String)> = body
+                    .get("base")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|row| {
+                                (
+                                    row.get("reference_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    row.get("page_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    row.get("content_hash")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let outcome = store.save_module_version_editor_deck(
+                    version_id,
+                    language,
+                    &bytes,
+                    &base,
+                )?;
+                Ok(serde_json::to_value(&outcome).map_err(|e| e.to_string())?)
+            }
             // Unified page-reference operations (page-reference spec
             // 2026-12-06, line S2): every entry point that copies,
             // moves, deletes or reorders page references goes through
@@ -1415,6 +1561,148 @@ mod tests {
             crate::local_dispatch::DispatchOutcome::Answered(r) => r,
             _ => panic!("{method} {path} was not answered by the local library"),
         }
+    }
+
+    /// Line VN: the canonical #106 trio end to end through the
+    /// dispatch face — the version edit lock claims and
+    /// releases, a whole-deck save lands on a draft (empty base
+    /// = every slide a new entity), an in-place slide edit
+    /// keeps both page entities, a dropped slide loses only
+    /// its reference, a stale base refuses wholesale, and a
+    /// formal version refuses the deck save in core.
+    #[test]
+    fn local_editor_trio_claims_locks_and_replaces_a_draft_deck() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Editor module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap();
+        let version = call(
+            &local,
+            "POST",
+            &["v1", "modules", module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        let version_id = version["id"].as_str().unwrap().to_string();
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "languages"],
+            "",
+            json!({"language":"en"}),
+        );
+        let base_of = |saved: &Value| -> Vec<Value> {
+            saved["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| {
+                    json!({
+                        "reference_id": p["reference_id"],
+                        "page_id": p["id"],
+                        "content_hash": p["content_hash"],
+                    })
+                })
+                .collect()
+        };
+        let replace = |local: &LocalStore, deck: &[u8], base: Vec<Value>| {
+            dispatch(
+                local,
+                "POST",
+                &["v1", "module-versions", &version_id, "replace-deck"],
+                "",
+                &json!({
+                    "language": "en",
+                    "data_base64": b64_encode(deck),
+                    "base": base,
+                }),
+            )
+            .expect("replace-deck route is claimed")
+        };
+
+        // Empty base: both slides land as new page entities.
+        let deck = deck_bytes_multi(&["Alpha", "Beta"]);
+        let saved = replace(&local, &deck, Vec::new()).expect("first deck save lands");
+        assert_eq!(saved["page_count"], 2);
+        assert_eq!(saved["added"], 2);
+        assert_eq!(saved["kept"], 0);
+
+        // The editor lock claims under the version's key; the
+        // row the claim echoes is this process's own lease.
+        let claim = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "edit-lock"],
+            "",
+            json!({"lock_key": format!("mver:{version_id}")}),
+        );
+        assert_eq!(claim["claimed"], true);
+        assert_eq!(claim["holder"]["lock_key"], format!("mver:{version_id}"));
+
+        // A base that does not match the live group refuses
+        // the whole save — nothing is written.
+        let stale = replace(
+            &local,
+            &deck_bytes_multi(&["Alpha"]),
+            vec![json!({"reference_id":"x","page_id":"y","content_hash":"z"})],
+        )
+        .expect_err("a stale base must refuse the save");
+        assert!(stale.contains("已被其他窗口修改"), "{stale}");
+
+        // Editing one slide's text modifies that page entity in
+        // place; the untouched slide is kept byte for byte.
+        let edited = deck_bytes_multi(&["Alpha", "Beta II"]);
+        let saved2 = replace(&local, &edited, base_of(&saved)).expect("edit save lands");
+        assert_eq!(saved2["kept"], 1);
+        assert_eq!(saved2["modified"], 1);
+        assert_eq!(saved2["pages"][0]["id"], saved["pages"][0]["id"]);
+        assert_eq!(saved2["pages"][1]["id"], saved["pages"][1]["id"]);
+
+        // Dropping a slide removes only its reference.
+        let saved3 = replace(
+            &local,
+            &deck_bytes_multi(&["Alpha"]),
+            base_of(&saved2),
+        )
+        .expect("shrinking save lands");
+        assert_eq!(saved3["page_count"], 1);
+        assert_eq!(saved3["removed"], 1);
+        assert_eq!(saved3["pages"][0]["id"], saved["pages"][0]["id"]);
+
+        // Unlock by key identity, then the key claims fresh.
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "edit-unlock"],
+            "",
+            json!({"lock_key": format!("mver:{version_id}")}),
+        );
+        let reclaim = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "edit-lock"],
+            "",
+            json!({"lock_key": format!("mver:{version_id}")}),
+        );
+        assert_eq!(reclaim["claimed"], true);
+
+        // Once formal, the version refuses whole-deck saves.
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", &version_id, "formalize"],
+            "",
+            json!({"increment":"patch"}),
+        );
+        let refused = replace(&local, &deck, base_of(&saved3))
+            .expect_err("a formal version must refuse the deck save");
+        assert!(refused.contains("正式版本不能"), "{refused}");
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

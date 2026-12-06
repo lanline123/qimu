@@ -230,6 +230,15 @@ pub(crate) enum CanonicalAct {
     OpenPageEditor {
         page_id: String,
     },
+    /// Open the #106 full editor on one version's presented
+    /// language group (line VN — the canonical editor trio):
+    /// the runner builds the CanonEditorSpec from the face's
+    /// snapshot and hands it to the editor's canonical open;
+    /// the editor session, not this face, owns everything
+    /// from there.
+    OpenFullEditor {
+        version_id: String,
+    },
     SavePageMeta {
         page_id: String,
         content_hash: String,
@@ -1001,7 +1010,10 @@ impl App {
         // every other successful act closes the face's panel
         // before the reload (whose session carry-over would
         // otherwise resurrect it).
-        let opens_editor = matches!(act, CanonicalAct::OpenPageEditor { .. });
+        let opens_editor = matches!(
+            act,
+            CanonicalAct::OpenPageEditor { .. } | CanonicalAct::OpenFullEditor { .. }
+        );
         let result: Result<Option<String>, String> = (|| {
             match act {
                 CanonicalAct::SelectVersion(version_id) => {
@@ -1333,6 +1345,50 @@ impl App {
                             cu.dialog = Some(CanonicalDialog::EditPage { page_id });
                         }
                     }
+                    Ok(None)
+                }
+                CanonicalAct::OpenFullEditor { version_id } => {
+                    // The spec comes from this face's own
+                    // snapshot: the module record names the
+                    // module, the version row its kind and
+                    // number; the edited group is the global
+                    // content-language preference's landing
+                    // (the editor's load resolves it through
+                    // the unified fallback chain). The entry
+                    // page is the face's selected reference
+                    // when the opened version is the shown
+                    // one, else the group's first page.
+                    let cu = st
+                        .canonical
+                        .as_ref()
+                        .ok_or_else(|| "内容未加载".to_string())?;
+                    let version = cu
+                        .versions
+                        .iter()
+                        .find(|v| v.id == version_id)
+                        .ok_or_else(|| "版本不存在".to_string())?;
+                    let page = if cu.selected_version.as_deref() == Some(version_id.as_str())
+                    {
+                        cu.selected_refs
+                            .first()
+                            .and_then(|reference_id| {
+                                cu.pages
+                                    .iter()
+                                    .position(|p| &p.reference_id == reference_id)
+                            })
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let spec = crate::full_editor::CanonEditorSpec {
+                        module_id: unit_id.to_string(),
+                        module_name: s(&cu.module, "name"),
+                        version_id: version_id.clone(),
+                        kind: version.kind.clone(),
+                        number: version.number.clone(),
+                        language: self.pref_lang(),
+                    };
+                    self.open_canonical_page_editor(spec, page);
                     Ok(None)
                 }
                 CanonicalAct::SavePageMeta {
@@ -2983,6 +3039,19 @@ impl App {
                             if canonical_card_btn(ui, tr("复制")).clicked() {
                                 acts.push(CanonicalAct::CopyVersion {
                                     source_id: vid.clone(),
+                                });
+                            }
+                            if canonical_card_btn(ui, tr("全屏编辑")).clicked() {
+                                // #106 on this version (line
+                                // VN): the editor opens on the
+                                // version's presented language
+                                // group; drafts save back in
+                                // place, formal versions save
+                                // as new drafts — the editor
+                                // session owns the governance
+                                // from here.
+                                acts.push(CanonicalAct::OpenFullEditor {
+                                    version_id: vid.clone(),
                                 });
                             }
                             if canonical_card_btn(ui, tr("删除")).clicked() {

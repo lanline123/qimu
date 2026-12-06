@@ -126,6 +126,9 @@ pub(crate) fn claimed_write(method: &str, path: &str) -> bool {
             | ("POST", ["v1", "module-versions", _, "pages"])
             | ("POST", ["v1", "module-versions", _, "page-references"])
             | ("POST", ["v1", "module-versions", _, "pages", "reorder"])
+            | ("POST", ["v1", "module-versions", _, "edit-lock"])
+            | ("POST", ["v1", "module-versions", _, "edit-unlock"])
+            | ("POST", ["v1", "module-versions", _, "replace-deck"])
             | ("POST", ["v1", "modules", _, "versions", "delete-batch"])
             | ("POST", ["v1", "modules", _, "versions", "reorder"])
             | ("POST", ["v1", "modules", _, "versions", "copy"])
@@ -206,6 +209,9 @@ mod module_model_route_claim_tests {
             ("POST", "/v1/module-versions/version-1/pages"),
             ("POST", "/v1/module-versions/version-1/page-references"),
             ("POST", "/v1/module-versions/version-1/pages/reorder"),
+            ("POST", "/v1/module-versions/version-1/edit-lock"),
+            ("POST", "/v1/module-versions/version-1/edit-unlock"),
+            ("POST", "/v1/module-versions/version-1/replace-deck"),
             ("PUT", "/v1/module-pages/page-1"),
             ("DELETE", "/v1/module-page-references/reference-1"),
             ("POST", "/v1/module-versions/merge"),
