@@ -65,13 +65,15 @@ pub(super) struct ReviewDetailState {
     pub(super) item_id: String,
     pub(super) reject_open: bool,
     pub(super) reject_text: String,
-    pub(super) deck: Option<Value>, // source index detail, for the page preview
-    pub(super) deck_loaded: bool,
-    /// Canonical presentation rows for a canon-anchored item
-    /// (line SR3-c): built once per detail frame from the
-    /// item's `canon_entries`, the legacy deck's canonical
-    /// counterpart. None for legacy items (their deck read
-    /// stands) and for canon items not yet loaded.
+    /// Whether this frame's one content load has run.
+    pub(super) content_loaded: bool,
+    /// Canonical presentation rows (line SR3-c): built once
+    /// per detail frame from the item's `canon_entries`.
+    /// A legacy-anchored item carries no canonical entries
+    /// and loads as an empty row set (line VK): the approval
+    /// face reads canonical content only — its old index
+    /// source read is retired with the old-format stock.
+    /// None only before the frame's load has run.
     pub(super) canon_rows: Option<Vec<Value>>,
 }
 
@@ -954,7 +956,11 @@ impl App {
                 // from its first resolved entry's version —
                 // its source index id is empty by construction,
                 // so the legacy derivation would leave every
-                // canon card coverless.
+                // canon card coverless. A legacy-anchored item
+                // has no canonical cover: the approval face
+                // does not read the old index cover chain
+                // (line VK), so its card stands coverless and
+                // the placeholder renders its title.
                 let cover_vid = if !s(item, "canon_index_id").is_empty() {
                     item["canon_entries"]
                         .as_array()
@@ -962,7 +968,7 @@ impl App {
                         .map(|e| s(e, "version_id"))
                         .unwrap_or_default()
                 } else {
-                    self.cover_vid(&s(item, "source_index_id"))
+                    String::new()
                 };
                 let tex = if cover_vid.is_empty() {
                     None
@@ -1143,8 +1149,7 @@ impl App {
                     item_id: iid,
                     reject_open: reject,
                     reject_text: String::new(),
-                    deck: None,
-                    deck_loaded: false,
+                    content_loaded: false,
                     canon_rows: None,
                 }));
         }
@@ -1159,11 +1164,11 @@ impl App {
             self.review_records_load();
         }
         // Load the source presentation once per detail frame.
-        let need_deck = match self.review.stack.top() {
-            ReviewFrame::Detail(d) => !d.deck_loaded,
+        let need_content = match self.review.stack.top() {
+            ReviewFrame::Detail(d) => !d.content_loaded,
             _ => false,
         };
-        if need_deck {
+        if need_content {
             let item0 = self.find_showroom_item(&item_id);
             // Canon-anchored items (line SR1-a) carry no legacy
             // source index: their presentation is the item's
@@ -1171,42 +1176,27 @@ impl App {
             // the unified resolution chain, literally the
             // #20.1.3 published face's read — enriched per
             // entry with the version's own facts (line SR3-c).
-            // The legacy source read could only ever answer
-            // "not available" for them and leave the reviewer
-            // blind on exactly the content they must judge.
+            // A legacy-anchored item has no canonical entries
+            // to present: its row set is empty, the same empty
+            // presentation the server list gives it (line R6).
+            // The approval face no longer reads the item's old
+            // index source (line VK) — that read was the last
+            // approval-side consumer of the old index chain.
             let canon_rows = match &item0 {
                 Some(it) if !s(it, "canon_index_id").is_empty() => {
-                    Some(self.review_canon_rows(it))
+                    self.review_canon_rows(it)
                 }
-                _ => None,
-            };
-            let deck = if canon_rows.is_some() {
-                None
-            } else {
-                let src = item0
-                    .as_ref()
-                    .map(|it| s(&it, "source_index_id"))
-                    .unwrap_or_default();
-                // P4 sync-registered: detail-frame supplementary
-                // read (once per frame, failure tolerated via
-                // `.ok()`); the frame renders from the item payload
-                // either way.
-                if src.is_empty() {
-                    None
-                } else {
-                    self.call("GET", &format!("/v1/indexes/{src}"), None).ok()
-                }
+                _ => Vec::new(),
             };
             if let ReviewFrame::Detail(d) = self.review.stack.top_mut() {
-                d.deck = deck;
-                d.canon_rows = canon_rows;
-                d.deck_loaded = true;
+                d.canon_rows = Some(canon_rows);
+                d.content_loaded = true;
             }
         }
         let item = self.find_showroom_item(&item_id);
-        let (deck, canon_rows, reject_open) = match self.review.stack.top() {
-            ReviewFrame::Detail(d) => (d.deck.clone(), d.canon_rows.clone(), d.reject_open),
-            _ => (None, None, false),
+        let (canon_rows, reject_open) = match self.review.stack.top() {
+            ReviewFrame::Detail(d) => (d.canon_rows.clone(), d.reject_open),
+            _ => (None, false),
         };
         let mut approve = false;
         let mut open_reject = false;
@@ -1311,13 +1301,13 @@ impl App {
                 }
             });
             ui.add_space(12.0);
-            // Source content, in the item's own model: a
-            // canon-anchored item presents its resolved
+            // Source content: the item's resolved canonical
             // entries (line SR3-c) — module, version, policy,
             // landed language and page titles per entry, the
-            // #20.1.3 published face's own card facts — while
-            // a legacy item presents its source deck's pages,
-            // resolved exactly like the deck view.
+            // #20.1.3 published face's own card facts. A
+            // legacy-anchored item's row set is empty (its
+            // load above reads no old index source, line VK),
+            // so it lands on the same no-entries notice.
             if let Some(rows) = &canon_rows {
                 if rows.is_empty() {
                     ui.label(
@@ -1372,39 +1362,9 @@ impl App {
                     );
                     ui.add_space(4.0);
                 }
-            } else if let Some(deck) = &deck {
-                let resolved = deck
-                    .get("resolved_entries")
-                    .and_then(|r| r.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let mut pages: Vec<(String, usize, usize)> = Vec::new();
-                for re in &resolved {
-                    let ver = re.get("resolved").cloned().unwrap_or(Value::Null);
-                    if !ver.is_object() {
-                        continue;
-                    }
-                    let vid = s(&ver, "id");
-                    let total = i(&ver, "page_count");
-                    for p in 0..total {
-                        pages.push((vid.clone(), p as usize, pages.len() + 1));
-                    }
-                }
-                ui.horizontal_wrapped(|ui| {
-                    for (vid, p, n) in &pages {
-                        ui.vertical(|ui| {
-                            self.thumb_ui(ui, vid, *p, 216.0);
-                            ui.label(
-                                egui::RichText::new(format!("{} {n} {}", tr("第"), tr("页")))
-                                    .size(11.0)
-                                    .color(palette_color(TEXT_FAINT)),
-                            );
-                        });
-                    }
-                });
             } else {
                 ui.label(
-                    egui::RichText::new(tr("来源索引暂不可用，无法预览页面。"))
+                    egui::RichText::new(tr("该演示的条目暂不可用，无法预览内容。"))
                         .size(12.0)
                         .color(palette_color(TEXT_WEAK)),
                 );

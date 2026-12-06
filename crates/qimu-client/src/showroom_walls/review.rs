@@ -134,8 +134,7 @@ impl App {
                                         item_id: s(&item, "id"),
                                         reject_open: true,
                                         reject_text: String::new(),
-                                        deck: None,
-                                        deck_loaded: false,
+                                        content_loaded: false,
                                         canon_rows: None,
                                     }));
                             }
