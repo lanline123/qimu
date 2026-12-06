@@ -239,9 +239,31 @@ pub(crate) async fn list_modules_v2(State(st): State<St>, headers: HeaderMap) ->
         let store = st.store.lock().unwrap();
         let mut visible = Vec::new();
         for module in store.list_module_records().map_err(bad)? {
-            if !module.group_id.is_empty() && store.can_see_group(&user, &module.group_id).map_err(bad)? {
-                visible.push(module);
+            if module.group_id.is_empty() || !store.can_see_group(&user, &module.group_id).map_err(bad)? {
+                continue;
             }
+            let versions = store.list_module_versions(&module.id).map_err(bad)?;
+            let formal_count = versions.iter().filter(|v| v.kind == VersionKind::Formal).count();
+            let draft_count = versions.iter().filter(|v| v.kind == VersionKind::Draft).count();
+            // Keep the wall's preview choice aligned with #31:
+            // greatest formal semver, or the first version in wall order.
+            let preview_version_id = versions.iter()
+                .filter(|v| v.kind == VersionKind::Formal)
+                .filter_map(|v| {
+                    v.number.as_deref()
+                        .and_then(|n| qimu_core::semver::SemVer::parse(n).ok())
+                        .map(|number| (v, number))
+                })
+                .max_by(|a, b| a.1.cmp(&b.1))
+                .map(|(v, _)| v.id.clone())
+                .or_else(|| versions.first().map(|v| v.id.clone()))
+                .unwrap_or_default();
+            let mut value = serde_json::to_value(module).map_err(bad)?;
+            value["formal_count"] = json!(formal_count);
+            value["draft_count"] = json!(draft_count);
+            value["preview_version_id"] = json!(preview_version_id);
+            value["latest_resolution"] = Value::Null;
+            visible.push(value);
         }
         visible
     };
