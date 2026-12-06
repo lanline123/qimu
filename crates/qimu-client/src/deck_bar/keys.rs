@@ -1053,7 +1053,6 @@ impl App {
             || self.folder_delete_confirm.is_some()
             || self.share_dialog.is_some()
             || self.pull_dialog.is_some()
-            || self.push_dialog.is_some()
             || self.workspace_controls.menu_open()
         {
             return true;

@@ -963,29 +963,6 @@ impl App {
         }
         tool_vsep(ui);
         if editing {
-            // sdBlockPublish — the editor's save plus the
-            // publish half (deckbar_publish_block): when the
-            // saved block feeds exactly one local index whose
-            // published entries resolve it to the version the
-            // save just produced, that index is submitted
-            // through the P3 chain. Lit by the same dirty flag
-            // as sdBlockSave (the editor snapshot above): the
-            // button is the save+publish combo, and
-            // re-publishing an already-saved version stays with
-            // the index detail's push dialog.
-            if ChromeIcons
-                .tool(
-                    ui,
-                    ChromeIcon::BlockPublish,
-                    "保存并申请公开",
-                    edit_dirty,
-                    false,
-                    true,
-                )
-                .clicked()
-            {
-                self.deckbar_publish_block();
-            }
             // sdBlockSave — 覆盖保存 (106 full editor): the
             // overwrite landing (App::land_overwrite) driven
             // from the bar; the guest editor's own Save arrives

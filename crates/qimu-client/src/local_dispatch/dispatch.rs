@@ -2305,13 +2305,6 @@ impl LocalStore {
                     store.set_index_note(id, &str_field(&body, "note").unwrap_or_default())?;
                     Ok(json!({ "ok": true }))
                 }
-                ("GET", ["v1", "indexes", id, "push-preview"]) => {
-                    let branch = query_param(q, "branch").unwrap_or_else(|| "main".to_string());
-                    match self.push_preview(id, &branch) {
-                        Some(preview) => preview,
-                        None => Err(NOT_FOUND.to_string()),
-                    }
-                }
                 ("GET", ["v1", "indexes", id, "commits"]) => {
                     let branch = query_param(q, "branch").unwrap_or_else(|| "main".to_string());
                     let store = self.store.lock().unwrap();

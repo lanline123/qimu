@@ -94,7 +94,7 @@ mod org_write;
 mod modal_kit;
 use present::*;
 use share_dialogs::{
-    sanitize_file_stem, PullDialogState, PushDialogState, ShareCodeState, ShareDialogState,
+    sanitize_file_stem, PullDialogState, ShareCodeState, ShareDialogState,
     ShareSentState,
 };
 
@@ -125,7 +125,7 @@ use deck_bar::*;
 use drag::*;
 use ext_open::*;
 use fonts::*;
-use index_controls::{swap_lang_row, IndexSubmitCtx};
+use index_controls::swap_lang_row;
 use org_floor::*;
 use org_copy::{
     MatCont, MatCtx, MatGate, MatJob, NotesCont, NotesSurface, ResolveJob, ResolveMode,
@@ -705,14 +705,6 @@ struct App {
     /// any entry names it; the entry retires when its event
     /// lands (or is voided at the drain's door).
     content_write_ctx: std::collections::HashMap<u64, ContentWriteCtx>,
-    /// In-flight TM index submissions (async P2-B): TM
-    /// token → fill-in context for `push_index_to_showroom`'s
-    /// remote landings. An entry naming an index IS that
-    /// index's submission Pending state — the push dialog's
-    /// confirm locks while any entry names it; the entry
-    /// retires when its event lands (or is voided at the
-    /// drain's door).
-    index_submit_ctx: std::collections::HashMap<u64, IndexSubmitCtx>,
     /// In-flight TM org/showroom writes (async P2-C): TM
     /// token → fill-in context for the organization, settings
     /// and showroom surfaces' remote landings (see
@@ -1332,7 +1324,6 @@ struct App {
     local_open_error: Option<String>,
     share_dialog: Option<ShareDialogState>,
     pull_dialog: Option<PullDialogState>,
-    push_dialog: Option<PushDialogState>,
     share_code_dialog: Option<ShareCodeState>,
     share_sent_dialog: Option<ShareSentState>,
 }
@@ -1466,7 +1457,6 @@ impl App {
             msg_pull_state: CallState::Idle,
             sweep_flights: SweepFlights::default(),
             content_write_ctx: std::collections::HashMap::new(),
-            index_submit_ctx: std::collections::HashMap::new(),
             org_write_ctx: std::collections::HashMap::new(),
             review_write_ctx: std::collections::HashMap::new(),
             undo_ctx: std::collections::HashMap::new(),
@@ -1667,7 +1657,6 @@ impl App {
             local_open_error,
             share_dialog: None,
             pull_dialog: None,
-            push_dialog: None,
             share_code_dialog: None,
             share_sent_dialog: None,
         };
@@ -1908,11 +1897,6 @@ impl App {
                     "pull" => {
                         if let Some(item) = app.showroom_live.first().cloned() {
                             app.open_pull_dialog(&item, None);
-                        }
-                    }
-                    "push" => {
-                        if let Some(index) = app.indexes.first() {
-                            app.open_push_dialog(&s(index, "id"), &s(index, "name"));
                         }
                     }
                     _ => {}
