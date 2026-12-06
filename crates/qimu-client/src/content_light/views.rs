@@ -185,7 +185,7 @@ impl App {
     }
 
     /// Close the open light, whichever context it carries
-    /// (Unit / Plain / Deck) — the bottom-bar view
+    /// (Unit / Deck / Canon) — the bottom-bar view
     /// switches' close-first. #105 is an overlay that every
     /// view body renders in its own place (the substitution
     /// in the content / index / showroom bodies and in

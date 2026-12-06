@@ -23,16 +23,13 @@ pub(crate) struct LightPage {
 }
 
 /// Where the light was opened from. Unit: the #101 detail's
-/// own frame (targets / editor door live). Plain:
-/// an index-side face (#7c cards, the sequence thumbnails
-/// view) — the version rides whole, no bind panel. Deck: a
+/// own frame (targets / editor door live). Deck: a
 /// showroom deck's page sequence — the deck frame stays
 /// beneath, paging writes its selected page back live, and
 /// the stage's present door speaks for the whole deck.
 #[derive(Clone)]
 pub(crate) enum LightCtx {
     Unit,
-    Plain,
     Deck {
         item: Value,
     },
@@ -284,11 +281,8 @@ impl App {
     /// ride empty, which made the sidebar falsely claim
     /// 暂无其他语言版本 there, PLAN §2.6) while the context
     /// stays Unit — a light never survives page
-    /// navigation (navigate_to drops it), so the editor
-    /// door's own frame check (open_light_editor) can only
-    /// ever pair this light with the frame it was opened
-    /// over, and the 106 path 详情 → 105 → 编辑这一页 stays
-    /// whole. A single-page target holds just its page —
+    /// navigation (navigate_to drops it). A single-page
+    /// target holds just its page —
     /// the retired view's single-page form, one page in the
     /// sequence, not the whole version at that page.
     pub(crate) fn open_unit_light(

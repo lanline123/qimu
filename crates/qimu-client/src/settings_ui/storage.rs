@@ -137,32 +137,6 @@ impl App {
 
         ui.add_space(12.0);
         settings_card(ui, |ui| {
-            section_title(
-                ui,
-                "放映临时缓存",
-                "服务器下发的稿件首次放映时拆页缓存在本机（不进本地库），之后直接放映；总量超限时自动清除最久未用的，也可在此手动清空。",
-            );
-            let (temp_decks, temp_bytes) = crate::temp_cache::usage();
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "已缓存 {} 份 · {:.1} MB",
-                        temp_decks,
-                        temp_bytes as f64 / 1_048_576.0
-                    ))
-                    .size(12.0)
-                    .line_height(Some(12.0 * SETTINGS_NOTE_LINE_HEIGHT))
-                    .color(palette_color(TEXT_WEAK)),
-                );
-                if temp_decks > 0 && btn_danger(ui, tr("清除放映缓存")).clicked() {
-                    crate::temp_cache::clear_all();
-                    self.say("已清除放映临时缓存");
-                }
-            });
-        });
-
-        ui.add_space(12.0);
-        settings_card(ui, |ui| {
             self.cache_path_ui(ui);
         });
 

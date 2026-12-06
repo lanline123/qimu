@@ -142,8 +142,8 @@ const ASSEMBLE_LOCK_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration:
 
 /// Disk budget for the rendered-thumbnail cache under
 /// `<root>/thumbs/deckcraft-v2` (render-fix 2026-12-03):
-/// 512 MB — the same order as the temporary deck cache's
-/// budget (temp_cache), spent on the same kind of
+/// 512 MB — the same order as the retired temporary
+/// deck cache's budget, spent on the same kind of
 /// re-derivable render output. The cache is content-keyed,
 /// so nothing under it is precious: an evicted page simply
 /// re-renders on its next view.
@@ -1819,7 +1819,7 @@ impl LocalStore {
     /// Bound the thumbnail disk cache to THUMB_DISK_CAP_BYTES,
     /// evicting whole key directories (one page entity, or
     /// one legacy version) least-recently-rendered first —
-    /// the temp_cache discipline (fill/hit-triggered,
+    /// the retired temp cache's discipline (fill/hit-triggered,
     /// whole-entry, best-effort) adapted to a cache with no
     /// manifest: a key's recency is the newest file mtime
     /// under it, i.e. when it last rendered. Hits do not

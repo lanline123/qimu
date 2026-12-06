@@ -443,7 +443,6 @@ impl App {
         let Some(mut st) = self.view_slots.thumbnails.take() else {
             return;
         };
-        let mut open: Option<(String, Value, usize)> = None;
         // A double-clicked page the held legacy context
         // does not cover: the canonical fallback's
         // candidate (line VM) — a module version id is
@@ -520,27 +519,18 @@ impl App {
                                 st.selected = Some(idx);
                             }
                             if response.double_clicked() {
-                                if let Some((uid, ver)) = st
-                                    .ctx
-                                    .get(&page.version_id)
-                                {
-                                    open = Some((
-                                        uid.clone(),
-                                        ver.clone(),
-                                        page.slot,
-                                    ));
-                                } else {
-                                    // The canonical fallback
-                                    // (line VM): the page's
-                                    // version may be a module
-                                    // version, whose light is
-                                    // built from the canonical
-                                    // reads after the body —
-                                    // only a failure there
-                                    // earns the not-ready
-                                    // report below.
-                                    open_canon = Some(page.clone());
-                                }
+                                // The canonical construction
+                                // (line VM): the page's version
+                                // may be a module version, whose
+                                // light is built from the
+                                // canonical reads after the body —
+                                // only a failure there earns the
+                                // not-ready report below. (The
+                                // legacy Plain construction that
+                                // used to serve held-context
+                                // versions retired with the old
+                                // model, line XJ.)
+                                open_canon = Some(page.clone());
                             }
                         });
                     }
@@ -552,42 +542,6 @@ impl App {
             });
         });
         self.view_slots.thumbnails = Some(st);
-        if let Some((unit_id, version, slot)) = open {
-            // The 20.1 entry cards' Light construction: the
-            // version payload rides whole — and, since the
-            // language modules (phase 1, PLAN §2.6), its bind
-            // data rides too, read directly for the unit (it
-            // used to ride empty and the sidebar then claimed
-            // 暂无其他语言版本 for blocks that have versions).
-            let pages = light_pages_of(&version);
-            let (targets, cur_lang) =
-                self.light_target_data(&unit_id, &s(&version, "id"));
-            self.overlays
-                .retain(|o| !matches!(o, Overlay::Light(_)));
-            self.overlays.push(Overlay::Light(LightState {
-                unit_id,
-                version,
-                slot,
-                pages,
-                index: slot,
-                ctx: LightCtx::Plain,
-                targets,
-                target_index: 0,
-                note_edit: None,
-                note_edit_focus: false,
-                note_mine: false,
-                my_note: None,
-                my_note_key: None,
-                variants: None,
-                variants_for: None,
-                canon_notes: std::collections::HashMap::new(),
-                main_lang: None,
-                cur_lang,
-                module_sel: None,
-                lang_menu_open: false,
-                lang_input: String::new(),
-            }));
-        }
         if let Some(page) = open_canon {
             // The canonical construction (line VM): on
             // success the light stands; on failure the

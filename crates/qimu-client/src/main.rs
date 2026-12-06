@@ -63,7 +63,6 @@ mod showroom_cache;
 mod showroom_walls;
 mod sidebar;
 mod stats_hello;
-mod temp_cache;
 mod thumbs;
 mod toolbar;
 mod translate_service;
@@ -450,17 +449,6 @@ enum ConfirmAction {
     /// the listed per-version jobs join the translate
     /// batch (or start it).
     TranslateExisting(Vec<TranslateJob>),
-    /// Page edit lock (phase 1, design §5.5): the
-    /// contention dialog's affirmative answer — try the
-    /// claim again for the same unit/version/page; still
-    /// held → the dialog comes back, free → the editor
-    /// opens. Carries the open's own arguments, so the
-    /// retry re-runs open_page_editor verbatim.
-    RetryEditOpen {
-        unit: Value,
-        version: Value,
-        page: usize,
-    },
     /// Canonical page edit lock (line VN): the canonical
     /// contention dialog's answers — the affirmative retries
     /// the claim through the spec, the alt answer opens it
@@ -2841,7 +2829,7 @@ impl App {
                             if let Some(key) = &pe.lock_key {
                                 let vid = pe.version_id.clone();
                                 let key = key.clone();
-                                self.release_edit_lock(pe.canon.is_some(), &vid, &key);
+                                self.release_edit_lock(&vid, &key);
                             }
                             // #106 Context isolation: give the host
                             // its captured fonts + style + zoom back
@@ -2973,7 +2961,7 @@ impl App {
         };
         if matches!(
             c.action,
-            ConfirmAction::RetryEditOpen { .. } | ConfirmAction::RetryCanonEditOpen { .. }
+            ConfirmAction::RetryCanonEditOpen { .. }
         ) {
             spec = spec.alt(tr("只读打开"));
         }
@@ -2986,14 +2974,6 @@ impl App {
             modal_kit::ConfirmOutcome::Pending => {}
         }
         if readonly {
-            if let ConfirmAction::RetryEditOpen {
-                ref unit,
-                ref version,
-                page,
-            } = c.action
-            {
-                self.open_page_editor_readonly(unit, version, page);
-            }
             if let ConfirmAction::RetryCanonEditOpen { spec, page } = c.action {
                 self.open_canonical_page_editor_readonly(spec, page);
             }
@@ -3004,13 +2984,6 @@ impl App {
                 ConfirmAction::Acknowledge => {}
                 ConfirmAction::TranslateExisting(jobs) => {
                     self.enqueue_translate_existing(jobs)
-                }
-                ConfirmAction::RetryEditOpen {
-                    unit,
-                    version,
-                    page,
-                } => {
-                    self.open_page_editor(&unit, &version, page);
                 }
                 ConfirmAction::RetryCanonEditOpen { spec, page } => {
                     self.open_canonical_page_editor(spec, page);
@@ -3084,7 +3057,7 @@ impl App {
                             if let Some(key) = &pe.lock_key {
                                 let vid = pe.version_id.clone();
                                 let key = key.clone();
-                                self.release_edit_lock(pe.canon.is_some(), &vid, &key);
+                                self.release_edit_lock(&vid, &key);
                             }
                         }
                         if let Some(ctx) = &self.egui_ctx {

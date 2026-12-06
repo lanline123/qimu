@@ -1880,26 +1880,6 @@ impl App {
         }
     }
 
-    pub(crate) fn open_light_editor(&mut self) {
-        let Some(Overlay::Light(light_ref)) = self.overlays.last() else {
-            return;
-        };
-        let light = light_ref.clone();
-        // The editor door belongs to the Unit context only:
-        // a Plain / Deck light's version does not belong to
-        // the unit frame underneath, and pairing them would
-        // edit the wrong object.
-        if !matches!(light.ctx, LightCtx::Unit) {
-            return;
-        }
-        let unit = match self.content.stack.top() {
-            ContentFrame::Unit(st) => st.detail["unit"].clone(),
-            _ => return,
-        };
-        self.overlays.pop();
-        self.open_page_editor(&unit, &light.version, light.slot);
-    }
-
     /// The 编辑这一页 door over a canonical light (line
     /// WC): the #105 canonical light (line VM) carries a
     /// synthesized version row, so the Unit door above

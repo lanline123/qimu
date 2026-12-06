@@ -646,22 +646,14 @@ impl App {
         }
         if canon_light.is_some() {
             // 编辑这一页 over a canonical light (line WC):
-            // the canonical fullscreen editor is the door —
-            // the Unit door below pairs the light's version
-            // with the unit frame underneath, which a Canon
-            // light's synthesized version must never reach.
+            // the canonical fullscreen editor is the door.
+            // (The legacy Unit door retired with the old
+            // editor chain, line XJ.)
             if ChromeIcons
                 .tool(ui, ChromeIcon::Doc, "编辑这一页", true, false, true)
                 .clicked()
             {
                 self.open_canon_light_editor();
-            }
-        } else if self.page == Page::Content && self.content_light_open() {
-            if ChromeIcons
-                .tool(ui, ChromeIcon::Doc, "编辑这一页", true, false, true)
-                .clicked()
-            {
-                self.open_light_editor();
             }
         }
         tool_vsep(ui);

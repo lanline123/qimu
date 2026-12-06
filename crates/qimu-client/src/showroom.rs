@@ -4121,53 +4121,19 @@ impl App {
             // what is held, as a failed read always did.
             self.finish_normal_deck_light(item, pages.clone(), values, index);
         } else {
-            let ctx = self.held_ctx(&st.pages);
-            let Some((unit_id, version)) = ctx.get(&page.version_id) else {
-                // The canonical fallback (line VM): the
-                // page's version may be a module version —
-                // the held context is built from legacy
-                // payloads and can never cover one — whose
-                // light is built from the canonical reads.
-                // Only a failure there earns the not-ready
-                // report.
-                if !self.open_canonical_light(&page.version_id, page.slot) {
-                    self.msg = "该页的版本信息未就绪，无法打开预览".into();
-                }
-                return;
-            };
-            let (unit_id, version) = (unit_id.clone(), version.clone());
-            let slot = page.slot;
-            let pages = light_pages_of(&version);
-            // Plain lights carry their bind data from the
-            // start (language module phase 1, PLAN §2.6): the
-            // sidebar's language modules read it, and an empty
-            // ride is what used to claim 暂无其他语言版本 here.
-            let (targets, cur_lang) =
-                self.light_target_data(&unit_id, &s(&version, "id"));
-            self.overlays.retain(|o| !matches!(o, Overlay::Light(_)));
-            self.overlays.push(Overlay::Light(LightState {
-                unit_id,
-                version,
-                slot,
-                pages,
-                index: slot,
-                ctx: LightCtx::Plain,
-                targets,
-                target_index: 0,
-                note_edit: None,
-                note_edit_focus: false,
-                note_mine: false,
-                my_note: None,
-                my_note_key: None,
-                variants: None,
-                variants_for: None,
-                canon_notes: std::collections::HashMap::new(),
-                main_lang: None,
-                cur_lang,
-                module_sel: None,
-                lang_menu_open: false,
-                lang_input: String::new(),
-            }));
+            // The canonical construction (line VM): the
+            // page's version may be a module version — the
+            // held context is built from legacy payloads and
+            // can never cover one — whose light is built from
+            // the canonical reads. (The legacy Plain
+            // construction that used to serve held-context
+            // versions retired with the old model, line XJ:
+            // a legacy version now earns the same not-ready
+            // report a failed canonical read does.)
+            if !self.open_canonical_light(&page.version_id, page.slot) {
+                self.msg = "该页的版本信息未就绪，无法打开预览".into();
+            }
+            return;
         }
     }
 
