@@ -13,6 +13,7 @@
 //! 新功能落点规矩：新分区页面方法按其分区归入对应子模块；跨分区共用的小件（卡片 / 标题 / 分区注册表 / `SettingsState`）留在 mod.rs，不新开文件。
 
 use super::*;
+use std::collections::BTreeMap;
 
 mod personal;
 mod storage;

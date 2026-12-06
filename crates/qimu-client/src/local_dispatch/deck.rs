@@ -1,5 +1,6 @@
 use super::*;
 use super::payload::str_field;
+use std::collections::BTreeMap;
 
 /// Assemble a deck from commit entries entirely in-process —
 /// the server's `build_export` with the library owner as the

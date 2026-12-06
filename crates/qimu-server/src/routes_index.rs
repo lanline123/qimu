@@ -64,21 +64,6 @@ pub(crate) async fn list_indexes(State(st): State<St>, headers: HeaderMap) -> Ap
 }
 
 #[derive(Deserialize)]
-pub(crate) struct IndexReq {
-    name: String,
-    folder_id: Option<String>,
-    group_id: String,
-    scope: Option<String>,
-    // Protocol field discipline (see the note in main.rs):
-    // an index is born valid empty and filled by later
-    // commits, so an absent entry list honestly means
-    // "no entries yet" and may default. Identity fields
-    // (name / group_id) stay required.
-    #[serde(default)]
-    entries: Vec<EntryReq>,
-}
-
-#[derive(Deserialize)]
 pub(crate) struct BranchQuery {
     branch: Option<String>,
 }
