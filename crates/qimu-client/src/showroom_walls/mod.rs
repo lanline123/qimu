@@ -1,13 +1,16 @@
-//! 演示厅墙面域：三区墙与聚合、卡片与封面（impl App 自 showroom.rs 拆出）。
+//! 演示厅墙面域：五区墙与聚合、卡片与封面（impl App 自 showroom.rs 拆出）。
+//!
+//! 顶层五区并列（用户裁定 2026-12-06 23:52，线 VX）：
+//! 全部 / 组织 / 我的 / 分享 / 群组。
 //!
 //! 子模块划分（2026-12-03 拆分；2026-12-04 中转模型收敛改组）：
-//! - `org` — 组织墙：可见集的四种摆法分发（文件夹 / 全组织分组 / 群组 / 合并）。
-//! - `all` — 组织墙的合并集机器：可见集推导、计数与组织卡片（命名沿革见文件头）。
-//! - `allwall` — 全部墙（2026-12-04 恢复）：四源合并集、计数与聚合卡片（uni_* 一族）。
+//! - `org` — 组织墙：可见集的摆法分发（文件夹分组 / 合并平铺）。
+//! - `all` — 组织墙的合并集机器：可见集推导与组织卡片（命名沿革见文件头）。
+//! - `allwall` — 全部墙（2026-12-04 恢复）：五源合并集、计数与聚合卡片（uni_* 一族）。
 //! - `plaza` — 服务器列表墙面形态（文件夹平铺/分组）与广场卡片。
 //! - `library` — 我的墙：`library_view` 与本地卡片（本地层，不收敛）。
 //! - `inbox` — 收件墙：收件视图与分享卡片（分享通道，不收敛）。
-//! - `groups` — 群组空间的头（成员与组长加成员），由组织墙调用。
+//! - `groups` — 群组区：群组范围已发布演示的墙面与群组空间的头（成员与组长加成员）。
 //! - `review` — 审核面。
 //! 新功能落点规矩：新墙面独立成子模块；跨墙共用的文件夹 / 顺序 / 卡片机器留在 mod.rs，不复制进各墙。
 
@@ -104,18 +107,27 @@ impl App {
     }
 
     pub(super) fn sr_nav_body(&mut self, ui: &mut egui::Ui) {
-        // Zone order (restored 2026-12-04): 全部 heads
-        // the row again, as it did before the convergence
-        // retired it. An unknown (legacy) zone value
-        // highlights 组织 — the seat showroom_wall
-        // normalises it to — for the one frame before the
-        // stored value is rewritten.
-        let zones = ["all", "org", "library", "inbox"];
+        // Zone order (restored 2026-12-04; five zones
+        // since the 2026-12-06 23:52 ruling, line VX):
+        // 全部 / 组织 / 我的 / 分享 / 群组 stand side by
+        // side — 全部 kept its top seat, 群组 rose from
+        // the org wall's sidebar section to its own zone.
+        // An unknown (legacy) zone value highlights 组织
+        // — the seat showroom_wall normalises it to — for
+        // the one frame before the stored value is
+        // rewritten.
+        let zones = ["all", "org", "library", "inbox", "groups"];
         let active = zones
             .iter()
             .position(|id| *id == self.showroom.zone)
             .unwrap_or(1);
-        let labels = [tr("全部"), tr("组织"), tr("我的"), tr("分享")];
+        let labels = [
+            tr("全部"),
+            tr("组织"),
+            tr("我的"),
+            tr("分享"),
+            tr("群组"),
+        ];
         ui.horizontal(|ui| {
             if let Some(next) = segmented(ui, &labels, active, SegStyle::Soft) {
                 self.showroom.zone = zones[next].to_string();
@@ -145,12 +157,39 @@ impl App {
                         self.showroom.all_filter = 0;
                         self.showroom.folder = None;
                         self.showroom.folder_anchor = None;
+                        // Entering the zone lands on the
+                        // structure tree's root （全部）, the
+                        // zone-entry discipline's standing
+                        // selection.
+                        self.showroom.org_tree_sel = None;
                     }
                     // The library wall has no sidebar
                     // selection to reset: its source rows
                     // were retired (user ruling 2026-12-05)
                     // and the wall always shows every group.
                     "library" => {}
+                    // Entering 群组 lands on a standing
+                    // group: the current pick while it
+                    // still names a space, else the first
+                    // space — the wall never opens on a
+                    // group the sidebar does not show.
+                    "groups" => {
+                        let standing = self
+                            .showroom
+                            .group_id
+                            .as_ref()
+                            .is_some_and(|gid| {
+                                self.group_spaces
+                                    .iter()
+                                    .any(|sp| s(&sp["group"], "id") == *gid)
+                            });
+                        if !standing {
+                            self.showroom.group_id = self
+                                .group_spaces
+                                .first()
+                                .map(|sp| s(&sp["group"], "id"));
+                        }
+                    }
                     _ => self.showroom.share_source = 0,
                 }
             }
@@ -194,7 +233,14 @@ impl App {
                 let counts = self.uni_counts();
                 for (idx, (label, icon)) in [
                     (tr("全部"), ChromeIcon::Settings),
-                    (tr("公共"), ChromeIcon::Showroom),
+                    // Renamed from 公共 (user ruling
+                    // 2026-12-06 23:53): the public tier
+                    // folded into the organization source,
+                    // and the filter row takes the zone's
+                    // own name — the five rows now mirror
+                    // the five top-level zones, same names,
+                    // same order.
+                    (tr("组织"), ChromeIcon::Showroom),
                     (tr("我的"), ChromeIcon::Folder),
                     (tr("分享"), ChromeIcon::Share),
                     (tr("群组"), ChromeIcon::Directory),
@@ -263,6 +309,12 @@ impl App {
                     ("全部", ChromeIcon::Settings),
                     ("个人分享", ChromeIcon::Share),
                     ("部门分享", ChromeIcon::Directory),
+                    // Group shares land in the inbox since
+                    // line VX (their old home, the group
+                    // space, re-sourced to group-scope
+                    // publications): the source filter gains
+                    // their row.
+                    ("群组分享", ChromeIcon::Folder),
                 ]
                 .into_iter()
                 .enumerate()
@@ -313,79 +365,18 @@ impl App {
                 // the landing — the wall itself is the target.
                 self.tree_click_landing(TreeDomain::ShowroomInbox, &gestures, inbox_sel);
             }
-            _ => {
-                // The org sidebar (org slice convergence,
-                // 2026-12-04): one face's controls in one
-                // column — a search box and the scope filter
-                // rows over the derived visible set, the
-                // showroom-scope folder tree (the wall's
-                // folder filter and the deck drag's drop
-                // target), and the group list with its create
-                // seat. The filters take turns — the last one
-                // touched wins: a scope pick clears the
-                // folder, a group pick clears both and
-                // focuses the wall on that group, a folder
-                // pick leaves the scope rows behind (the wall
-                // follows the folder; the rows then show no
-                // active seat).
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.showroom.all_search)
-                        .hint_text(tr("搜索"))
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                let counts = self.all_zone_counts();
-                for (idx, (label, icon)) in [
-                    (tr("全部"), ChromeIcon::Settings),
-                    (tr("全组织"), ChromeIcon::Showroom),
-                    (tr("部门"), ChromeIcon::Directory),
-                    (tr("群组"), ChromeIcon::Folder),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if tree_row(
-                        ui,
-                        self.showroom.folder_anchor.is_none()
-                            && self.showroom.all_filter == idx,
-                        0.0,
-                        Some(icon),
-                        &format!("{label} · {}", counts[idx]),
-                        12.5,
-                    )
-                    .clicked()
-                    {
-                        self.showroom.all_filter = idx;
-                        self.showroom.folder = None;
-                        self.showroom.folder_anchor = None;
-                        self.showroom.stack.pop_to(0);
-                    }
-                }
-                ui.add_space(8.0);
-                self.sr_folder_header(ui, "showroom");
-                let mut selected = self.showroom.folder.clone();
-                let anchor = self.showroom.folder_anchor.clone();
-                let gestures =
-                    self.folder_tree(ui, &mut selected, false, "showroom", anchor.as_deref());
-                // The shared landing (user ruling 2026-12-05):
-                // a plain click retires a live filter (the
-                // filters take turns; a folder pick is the
-                // last touch), returns to the wall from any
-                // depth — the resident folder included — and
-                // registers the scroll intent the grouped
-                // presentation spends on the folder's group;
-                // a double-click anchors the filter state on
-                // the folder's subtree (dual-state tree, user
-                // ruling 2026-12-04).
-                self.tree_click_landing(TreeDomain::ShowroomOrg, &gestures, selected);
-                ui.add_space(8.0);
-                // The group list (the retired groups zone's
-                // sidebar, kept whole): the header row's
-                // button creates a GROUP (user ruling
-                // 2026-11-24), not a folder; it toggles an
-                // inline name editor under the header that
-                // submits through the same path as the
-                // groups view's form.
+            "groups" => {
+                // The group zone's sidebar (line VX; the
+                // section lived in the org sidebar until the
+                // 2026-12-06 23:52 ruling raised 群组 to a
+                // top-level zone): the group list with its
+                // create seat. The header row's button
+                // creates a GROUP (user ruling 2026-11-24),
+                // not a folder; it toggles an inline name
+                // editor under the header that submits
+                // through the same path as the groups view's
+                // form. A row pick focuses the zone's wall
+                // on that group.
                 if self.sr_header_row(ui, "群组", ChromeIcon::Directory, tr("新建群组")) {
                     self.team_create_open = !self.team_create_open;
                 }
@@ -434,9 +425,7 @@ impl App {
                     );
                     if tree_row(
                         ui,
-                        self.showroom.folder_anchor.is_none()
-                            && self.showroom.all_filter == 3
-                            && active_group.as_ref() == Some(&id),
+                        active_group.as_ref() == Some(&id),
                         0.0,
                         Some(ChromeIcon::Folder),
                         &label,
@@ -445,13 +434,289 @@ impl App {
                     .clicked()
                     {
                         self.showroom.group_id = Some(id);
-                        self.showroom.all_filter = 3;
-                        self.showroom.folder = None;
-                        self.showroom.folder_anchor = None;
                         self.showroom.stack.pop_to(0);
                     }
                 }
             }
+            _ => {
+                // The org sidebar (org slice convergence,
+                // 2026-12-04): a search box, the
+                // organisation structure tree (the wall's
+                // structure filter — see sr_nav_org_tree),
+                // and the showroom-scope folder tree (the
+                // wall's folder filter and the deck drag's
+                // drop target). The hardcoded scope rows
+                // that once stood between the search and
+                // the folder tree （全部 / 全组织 / 部门 /
+                // 群组 counts) were replaced by the real
+                // structure tree at the same seat (user
+                // ruling 2026-12-07 00:15, correcting the
+                // same-day deletion ruling).
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.showroom.all_search)
+                        .hint_text(tr("搜索"))
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                self.sr_nav_org_tree(ui);
+                ui.add_space(8.0);
+                self.sr_folder_header(ui, "showroom");
+                let mut selected = self.showroom.folder.clone();
+                let anchor = self.showroom.folder_anchor.clone();
+                let gestures =
+                    self.folder_tree(ui, &mut selected, false, "showroom", anchor.as_deref());
+                // The shared landing (user ruling 2026-12-05):
+                // a plain click retires a live filter (the
+                // filters take turns; a folder pick is the
+                // last touch), returns to the wall from any
+                // depth — the resident folder included — and
+                // registers the scroll intent the grouped
+                // presentation spends on the folder's group;
+                // a double-click anchors the filter state on
+                // the folder's subtree (dual-state tree, user
+                // ruling 2026-12-04).
+                self.tree_click_landing(TreeDomain::ShowroomOrg, &gestures, selected);
+            }
+        }
+    }
+
+    /// The org zone's organisation structure tree
+    /// (user ruling 2026-12-07 00:15): the sidebar seat
+    /// the retired scope rows held, now carrying the real
+    /// structure — 全部 as the always-standing root, the
+    /// server org structure's departments by their
+    /// parent hierarchy, and my custom groups under a
+    /// 群组 branch. Parent nodes carry a collapse
+    /// chevron (the folder tree's discipline); a node
+    /// click filters the org wall to that node's slice
+    /// and retires the folder filter (the sidebar's
+    /// last-touch discipline — a folder pick in turn
+    /// visually supersedes the tree while it stands).
+    /// With no org structure at all (no departments, no
+    /// groups) the tree is the root row alone. Data:
+    /// `org["departments"]` (+ `org["users"]` for the
+    /// department anchor) and the group spaces' group
+    /// list, both standing sweeps.
+    pub(super) fn sr_nav_org_tree(&mut self, ui: &mut egui::Ui) {
+        // Flatten the visible structure rows first: the
+        // render loop below mutates the pick / collapse
+        // state, so the rows are computed up front.
+        enum Row {
+            Root(usize),
+            Branch(usize),
+            Dept(String, String, usize, bool, usize),
+            Group(String, String, usize),
+        }
+        let depts = self
+            .org
+            .get("departments")
+            .and_then(|d| d.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let closed = self.showroom.org_tree_closed.clone();
+        let mut rows: Vec<Row> = vec![Row::Root(self.all_zone_entries_cached().len())];
+        fn collect_depts(
+            depts: &[Value],
+            parent: &str,
+            depth: usize,
+            closed: &std::collections::HashSet<String>,
+            out: &mut Vec<(String, String, usize, bool)>,
+        ) {
+            for d in depts {
+                if s(d, "parent_id") != parent {
+                    continue;
+                }
+                let id = s(d, "id");
+                if id.is_empty() {
+                    continue;
+                }
+                let has_children = depts.iter().any(|x| s(x, "parent_id") == id);
+                out.push((id.clone(), s(d, "name"), depth, has_children));
+                if !closed.contains(&id) {
+                    collect_depts(depts, &id, depth + 1, closed, out);
+                }
+            }
+        }
+        let mut dept_rows: Vec<(String, String, usize, bool)> = Vec::new();
+        // Roots: departments without a parent in the list
+        // (an empty parent, or a parent the payload does
+        // not carry).
+        let known: std::collections::HashSet<String> =
+            depts.iter().map(|d| s(d, "id")).collect();
+        for d in &depts {
+            let parent = s(d, "parent_id");
+            if parent.is_empty() || !known.contains(&parent) {
+                let id = s(d, "id");
+                if id.is_empty() {
+                    continue;
+                }
+                let has_children = depts.iter().any(|x| s(x, "parent_id") == id);
+                dept_rows.push((id.clone(), s(d, "name"), 0, has_children));
+                if !closed.contains(&id) {
+                    collect_depts(&depts, &id, 1, &closed, &mut dept_rows);
+                }
+            }
+        }
+        let dept_counts: Vec<usize> = dept_rows
+            .iter()
+            .map(|(id, ..)| self.org_tree_dept_items(id).len())
+            .collect();
+        for ((id, name, depth, has_children), count) in
+            dept_rows.into_iter().zip(dept_counts)
+        {
+            rows.push(Row::Dept(id, name, depth, has_children, count));
+        }
+        if !self.group_spaces.is_empty() {
+            let total: usize = self
+                .group_spaces
+                .iter()
+                .map(|space| {
+                    space["items"].as_array().map(|a| a.len()).unwrap_or(0)
+                })
+                .sum();
+            rows.push(Row::Branch(total));
+            if !closed.contains("#groups") {
+                for space in &self.group_spaces {
+                    let group = &space["group"];
+                    let count =
+                        space["items"].as_array().map(|a| a.len()).unwrap_or(0);
+                    rows.push(Row::Group(s(group, "id"), s(group, "name"), count));
+                }
+            }
+        }
+        let folder_free =
+            self.showroom.folder.is_none() && self.showroom.folder_anchor.is_none();
+        let sel = self.showroom.org_tree_sel.clone();
+        let mut pick: Option<Option<OrgTreeSel>> = None;
+        let mut toggle: Option<String> = None;
+        for row in rows {
+            match row {
+                Row::Root(count) => {
+                    let label = format!("{} · {}", tr("全部"), count);
+                    if tree_row(
+                        ui,
+                        folder_free && sel.is_none(),
+                        16.0,
+                        Some(ChromeIcon::Settings),
+                        &label,
+                        12.5,
+                    )
+                    .clicked()
+                    {
+                        pick = Some(None);
+                    }
+                }
+                Row::Branch(count) => {
+                    let label = format!("{} · {}", tr("群组"), count);
+                    let is_closed = closed.contains("#groups");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        Self::org_tree_chevron(ui, "#groups", is_closed, &mut toggle);
+                        if tree_row(
+                            ui,
+                            false,
+                            0.0,
+                            Some(ChromeIcon::Folder),
+                            &label,
+                            12.5,
+                        )
+                        .clicked()
+                        {
+                            toggle = Some("#groups".to_string());
+                        }
+                    });
+                }
+                Row::Dept(id, name, depth, has_children, count) => {
+                    let label = format!("{} · {}", name, count);
+                    let selected = folder_free
+                        && matches!(&sel, Some(OrgTreeSel::Dept(d)) if *d == id);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if has_children {
+                            let is_closed = closed.contains(&id);
+                            Self::org_tree_chevron(ui, &id, is_closed, &mut toggle);
+                        } else {
+                            ui.allocate_exact_size(
+                                egui::vec2(14.0, 24.0),
+                                egui::Sense::hover(),
+                            );
+                        }
+                        if tree_row(
+                            ui,
+                            selected,
+                            depth as f32 * 15.0,
+                            Some(ChromeIcon::Directory),
+                            &label,
+                            12.5,
+                        )
+                        .clicked()
+                        {
+                            pick = Some(Some(OrgTreeSel::Dept(id.clone())));
+                        }
+                    });
+                }
+                Row::Group(id, name, count) => {
+                    let label = format!("{} · {}", name, count);
+                    let selected = folder_free
+                        && matches!(&sel, Some(OrgTreeSel::Group(g)) if *g == id);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.allocate_exact_size(
+                            egui::vec2(14.0, 24.0),
+                            egui::Sense::hover(),
+                        );
+                        if tree_row(
+                            ui,
+                            selected,
+                            15.0,
+                            Some(ChromeIcon::Folder),
+                            &label,
+                            12.5,
+                        )
+                        .clicked()
+                        {
+                            pick = Some(Some(OrgTreeSel::Group(id.clone())));
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(key) = toggle {
+            if !self.showroom.org_tree_closed.remove(&key) {
+                self.showroom.org_tree_closed.insert(key);
+            }
+        }
+        if let Some(pick) = pick {
+            self.showroom.org_tree_sel = pick;
+            self.showroom.folder = None;
+            self.showroom.folder_anchor = None;
+        }
+    }
+
+    /// One collapse chevron seat of the org structure
+    /// tree: a 14px click zone painting the right / down
+    /// chevron by the node's collapse state (the folder
+    /// tree's glyph discipline), reporting the toggle
+    /// through `toggle`.
+    fn org_tree_chevron(
+        ui: &mut egui::Ui,
+        key: &str,
+        closed: bool,
+        toggle: &mut Option<String>,
+    ) {
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(14.0, 24.0), egui::Sense::click());
+        let glyph = if closed {
+            ChromeIcon::ChevronRight
+        } else {
+            ChromeIcon::ChevronDown
+        };
+        glyph.image(10.0, palette_color(ICON_TINT)).paint_at(
+            ui,
+            egui::Rect::from_center_size(rect.center(), egui::vec2(10.0, 10.0)),
+        );
+        if resp.clicked() {
+            *toggle = Some(key.to_string());
         }
     }
 
@@ -462,10 +727,32 @@ impl App {
             .or_else(|| self.group_spaces.first())
     }
 
+    /// One group-zone item by its id (the P0 group
+    /// bucket's rows, derived into `group_spaces` by
+    /// `rebuild_group_spaces`): group publications stand
+    /// outside the org list, so the cover / open
+    /// resolution that reads `showroom_live` falls back
+    /// to the item's own payload here — it carries the
+    /// same `canon_entries` presentation.
+    pub(super) fn group_space_item(&self, item_id: &str) -> Option<Value> {
+        self.group_spaces.iter().find_map(|space| {
+            space["items"]
+                .as_array()?
+                .iter()
+                .find(|x| s(x, "item_id") == item_id || s(x, "id") == item_id)
+                .cloned()
+        })
+    }
+
     pub(super) fn share_matches_source(item: &Value, source: usize) -> bool {
         match source {
             1 => item["target_kind"] == "user",
             2 => item["target_kind"] == "dept",
+            // Group shares land in the inbox since line
+            // VX (the group zone presents group-scope
+            // publications instead): they take the filter's
+            // fourth seat.
+            3 => item["target_kind"] == "group",
             _ => true,
         }
     }
@@ -523,6 +810,11 @@ impl App {
                 .iter()
                 .map(Self::sr_entry_sel_id)
                 .collect(),
+            "groups" => self
+                .active_showroom_group()
+                .and_then(|space| space["items"].as_array())
+                .map(|items| items.iter().map(|x| s(x, "item_id")).collect())
+                .unwrap_or_default(),
             "org" => {
                 if self.showroom.folder_anchor.is_some() {
                     // The folder presentation reads the
@@ -531,16 +823,32 @@ impl App {
                         .iter()
                         .map(|x| s(x, "id"))
                         .collect()
-                } else if self.showroom.all_filter == 1 {
-                    self.plaza_wall_items_face(Some("org"))
-                        .iter()
-                        .map(|x| s(x, "id"))
-                        .collect()
-                } else if self.showroom.all_filter == 3 {
-                    self.active_showroom_group()
-                        .and_then(|space| space["items"].as_array())
-                        .map(|items| items.iter().map(|x| s(x, "item_id")).collect())
-                        .unwrap_or_default()
+                } else if self.showroom.folder.is_none() {
+                    // The structure tree's presentations
+                    // read their own filtered orders (the
+                    // merged wall's order stands behind the
+                    // None pick).
+                    match &self.showroom.org_tree_sel {
+                        Some(OrgTreeSel::Dept(dept_id)) => self
+                            .org_tree_dept_items(dept_id)
+                            .iter()
+                            .map(Self::sr_entry_sel_id)
+                            .collect(),
+                        Some(OrgTreeSel::Group(gid)) => self
+                            .group_spaces
+                            .iter()
+                            .find(|space| s(&space["group"], "id") == *gid)
+                            .and_then(|space| space["items"].as_array())
+                            .map(|items| {
+                                items.iter().map(|x| s(x, "item_id")).collect()
+                            })
+                            .unwrap_or_default(),
+                        None => self
+                            .all_wall_items()
+                            .iter()
+                            .map(Self::sr_entry_sel_id)
+                            .collect(),
+                    }
                 } else {
                     self.all_wall_items()
                         .iter()
@@ -637,20 +945,29 @@ impl App {
     }
 
     pub(super) fn showroom_cover(&self, item_id: &str) -> String {
-        let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
+        let item = self
+            .showroom_live
+            .iter()
+            .find(|item| item["id"] == item_id)
+            .cloned()
+            // Group-zone items stand outside the org list:
+            // their own payload carries the same canonical
+            // presentation (line VX).
+            .or_else(|| self.group_space_item(item_id));
+        let Some(item) = item else {
             return String::new();
         };
         // Canon-anchored items (line SR1-b) have no legacy
         // source index to take a cover from: the cover
         // version is the first canonical entry's resolved
         // version.
-        if showroom_is_canon(item) {
-            return showroom_canon_entries(item)
+        if showroom_is_canon(&item) {
+            return showroom_canon_entries(&item)
                 .first()
                 .map(|e| s(e, "version_id"))
                 .unwrap_or_default();
         }
-        self.cover_vid(&s(item, "source_index_id"))
+        self.cover_vid(&s(&item, "source_index_id"))
     }
 
     /// Whether a live item's wall cover is a fallback
@@ -660,15 +977,22 @@ impl App {
     /// mark 缺译 with. Rides the cover resolution itself;
     /// no extra fetch for the mark.
     pub(super) fn showroom_cover_fell_back(&self, item_id: &str) -> bool {
-        let Some(item) = self.showroom_live.iter().find(|item| item["id"] == item_id) else {
+        let item = self
+            .showroom_live
+            .iter()
+            .find(|item| item["id"] == item_id)
+            .cloned()
+            // Group-zone items: see `showroom_cover`.
+            .or_else(|| self.group_space_item(item_id));
+        let Some(item) = item else {
             return false;
         };
         // Canon-anchored items (line SR1-b): the presented
         // entry's reported language against the caller's
         // preference, the local_row_cover derivation.
-        if showroom_is_canon(item) {
+        if showroom_is_canon(&item) {
             let pref = self.pref_lang();
-            return showroom_canon_entries(item)
+            return showroom_canon_entries(&item)
                 .first()
                 .map(|e| {
                     let lang = s(e, "language");
@@ -678,7 +1002,7 @@ impl App {
                 })
                 .unwrap_or(false);
         }
-        self.cover_fell_back(&s(item, "source_index_id"))
+        self.cover_fell_back(&s(&item, "source_index_id"))
     }
 
     /// Cover for a library （收藏） row whose item is no longer
@@ -740,10 +1064,16 @@ impl App {
         if items.is_empty() {
             return;
         }
+        // The standard card grid (style convergence,
+        // user ruling 2026-12-07 00:08): the same shared
+        // pieces the #30 and #20 walls build with — the
+        // widgets.rs column helper at the 280 minimum
+        // (user ruling 2026-11-30: the #6 standard,
+        // replacing this helper's own 216) and the (12,
+        // 12) item spacing, saved and restored around the
+        // grid exactly as the #30 wall does.
+        let prev_spacing = ui.spacing().item_spacing;
         ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-        // Width standard (user ruling 2026-11-30): the
-        // showroom walls take the #6 standard — the 280
-        // minimum — replacing this helper's own 216.
         let (columns, width) = showroom_columns(ui, 280.0);
         for row in items.chunks(columns) {
             ui.horizontal_top(|ui| {
@@ -752,6 +1082,7 @@ impl App {
                 }
             });
         }
+        ui.spacing_mut().item_spacing = prev_spacing;
     }
 
     pub(super) fn showroom_card(

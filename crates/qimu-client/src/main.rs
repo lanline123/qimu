@@ -848,6 +848,18 @@ struct App {
     org_copies: std::collections::HashMap<String, Value>,
     inbox: Vec<Value>,
     group_spaces: Vec<Value>,
+    /// The P0 channel's raw scope-bucket rows (line VX):
+    /// the org wall's feed is the union of the `org` and
+    /// `dept` buckets, kept apart so each bucket's landing
+    /// recomputes `showroom_live` from both standing parts
+    /// (a bucket that has not landed yet contributes its
+    /// previous rows, never a blank). The `group` bucket's
+    /// rows are the group zone's feed: `group_spaces` is
+    /// derived from them (grouped under my teams) by
+    /// `rebuild_group_spaces`, never assigned directly.
+    canon_org_rows: Vec<Value>,
+    canon_dept_rows: Vec<Value>,
+    canon_group_rows: Vec<Value>,
     /// Cache for the 全部 zone merge (see
     /// `all_zone_entries_cached`): the fingerprint of the
     /// four source lists the cached merge was computed
@@ -1417,6 +1429,9 @@ impl App {
             org_copies: load_org_copies(),
             inbox: vec![],
             group_spaces: vec![],
+            canon_org_rows: vec![],
+            canon_dept_rows: vec![],
+            canon_group_rows: vec![],
             all_zone_cache: std::cell::RefCell::new(None),
             uni_cache: std::cell::RefCell::new(None),
             my_teams: vec![],

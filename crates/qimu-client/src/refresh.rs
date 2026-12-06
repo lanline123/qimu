@@ -945,20 +945,69 @@ impl App {
         );
     }
 
-    /// The O2 slice: the public showroom wall, with its three
-    /// §1.2 side effects (cache staleness reconciliation, empty
-    /// cover eviction + cover resolution) and the offline cache
-    /// backfill when the fetch itself fails — all of which run
-    /// in the fill-in when the fetch lands (the cover
-    /// resolution itself submits one TM GET per unresolved
-    /// item; see `submit_showroom_covers`).
+    /// The O2 slice: the organization wall's feed, with its
+    /// three §1.2 side effects (cache staleness
+    /// reconciliation, empty cover eviction + cover
+    /// resolution) and the offline cache backfill when a
+    /// fetch itself fails — all of which run in the fill-in
+    /// when a fetch lands (see `apply_canon_live`).
+    ///
+    /// Line VX: the feed is the P0 member-side channel
+    /// (VP), no longer the showroom list — the org wall
+    /// presents the caller's approved canonical
+    /// presentations of the organization tiers, which the
+    /// channel serves as two scope buckets (`org` =
+    /// org-wide + parent-org, `dept` = my departments'
+    /// tiers). Two GETs land independently; the fill-in
+    /// keeps each bucket's rows apart and recomputes the
+    /// wall's one list (`showroom_live`) from both. The
+    /// public tier rides the `org` bucket (org_public is
+    /// one of its scopes — the plaza source folded into
+    /// the organization source, user ruling 2026-12-06
+    /// 23:53), and group-scope publications have their own
+    /// bucket and zone (see `reread_group_spaces`).
     pub(super) fn reread_showroom_live(&mut self) {
-        self.submit_sweep_get(
-            RemoteKind::SweepShowroomLive,
-            "sweep:showroom-live",
-            self.showroom_list_url("live"),
-            0,
-        );
+        let head = self.pref_lang();
+        for bucket in ["org", "dept"] {
+            let url = if head.is_empty() {
+                format!("/v1/presentations?scope={bucket}")
+            } else {
+                format!(
+                    "/v1/presentations?scope={bucket}&lang={}",
+                    query_component(&head)
+                )
+            };
+            self.submit_sweep_get(
+                RemoteKind::SweepShowroomLive,
+                &format!("sweep:showroom-live:{bucket}"),
+                url,
+                0,
+            );
+        }
+    }
+
+    /// Recompute the org wall's list from the two standing
+    /// P0 buckets and run the O2 landing side effects over
+    /// the result (the fill-in's per-bucket arm calls this;
+    /// a bucket that has not landed yet contributes its
+    /// previous rows, so a partial landing never blanks
+    /// the wall).
+    fn apply_canon_live(&mut self) {
+        let mut merged = self.canon_org_rows.clone();
+        for item in &self.canon_dept_rows {
+            let id = s(item, "id");
+            if !id.is_empty() && !merged.iter().any(|x| s(x, "id") == id) {
+                merged.push(item.clone());
+            }
+        }
+        self.showroom_live = self.org_unshadowed(merged);
+        self.reconcile_cache_staleness();
+        // A guest pass earlier in this session may have
+        // parked empty placeholders for covers it could not
+        // resolve; a named session re-resolves instead of
+        // inheriting the blanks.
+        self.index_covers.retain(|_, c| !c.vid.is_empty());
+        self.submit_showroom_covers();
     }
 
     /// The O3 slice: the pending-review showroom wall.
@@ -1055,12 +1104,27 @@ impl App {
         );
     }
 
-    /// The O8 slice: group spaces.
+    /// The O8 slice: the group zone's feed — the P0
+    /// channel's `group` bucket (line VX; the retired
+    /// group-space endpoint served group SHARES, which
+    /// now land in the inbox). The landing keeps the raw
+    /// rows in `canon_group_rows`; `group_spaces` is
+    /// derived from them under my teams by
+    /// `rebuild_group_spaces`.
     pub(super) fn reread_group_spaces(&mut self) {
+        let head = self.pref_lang();
+        let url = if head.is_empty() {
+            "/v1/presentations?scope=group".to_string()
+        } else {
+            format!(
+                "/v1/presentations?scope=group&lang={}",
+                query_component(&head)
+            )
+        };
         self.submit_sweep_get(
             RemoteKind::SweepGroupSpaces,
             "sweep:group-spaces",
-            "/v1/group-space".to_string(),
+            url,
             0,
         );
     }
@@ -1557,20 +1621,22 @@ impl App {
             }
             RemoteKind::SweepShowroomLive => match outcome {
                 Ok(v) => {
-                    self.showroom_live = self.org_unshadowed(
-                        v.get("items")
-                            .and_then(|f| f.as_array())
-                            .cloned()
-                            .unwrap_or_default(),
-                    );
-                    self.reconcile_cache_staleness();
-                    // A guest pass earlier in this session may
-                    // have parked empty placeholders for covers
-                    // it could not resolve; a named session
-                    // re-resolves instead of inheriting the
-                    // blanks.
-                    self.index_covers.retain(|_, c| !c.vid.is_empty());
-                    self.submit_showroom_covers();
+                    // One P0 bucket landed (line VX): keep
+                    // its rows in its own part and recompute
+                    // the wall's list from both standing
+                    // parts — the other bucket's previous
+                    // rows stand in until its own landing.
+                    let items = v
+                        .get("items")
+                        .and_then(|f| f.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if res_key.ends_with(":dept") {
+                        self.canon_dept_rows = items;
+                    } else {
+                        self.canon_org_rows = items;
+                    }
+                    self.apply_canon_live();
                 }
                 Err(_) => {
                     self.backfill_showroom_from_cache();
@@ -1630,11 +1696,15 @@ impl App {
             },
             RemoteKind::SweepGroupSpaces => match outcome {
                 Ok(v) => {
-                    self.group_spaces = v
-                        .get("spaces")
+                    // The P0 group bucket's raw rows (line
+                    // VX): the spaces the walls read are
+                    // derived from them under my teams.
+                    self.canon_group_rows = v
+                        .get("items")
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    self.rebuild_group_spaces();
                     self.persist_org_floor();
                 }
                 Err(_) => {
@@ -1648,6 +1718,11 @@ impl App {
                         .and_then(|f| f.as_array())
                         .cloned()
                         .unwrap_or_default();
+                    // The group spaces derive from the
+                    // teams list (line VX): a teams landing
+                    // re-derives them over the standing
+                    // group-bucket rows.
+                    self.rebuild_group_spaces();
                     self.persist_org_floor();
                 }
                 Err(_) => {

@@ -34,6 +34,11 @@ impl App {
         let cover = self.showroom_cover(&id);
         let cover_fb = self.showroom_cover_fell_back(&id);
         let saved = self.share_in_library(item);
+        // The offline state (T3 ruling), computed once
+        // for the body closure and the context menu below.
+        let offline = item["item_kind"] == "showroom"
+            && !self.org_online()
+            && !self.sr_bundle_cached(&id);
         let cover_response = self.showroom_card(
             ui,
             width,
@@ -63,9 +68,6 @@ impl App {
                             .color(palette_color(TEXT_WEAK)),
                     );
                 }
-                let offline = item["item_kind"] == "showroom"
-                    && !app.org_online()
-                    && !app.sr_bundle_cached(&id);
                 let pages = showroom_card_pages(item);
                 // The merged tags (user ruling 2026-12-06
                 // 23:08): 页数 and 缺译 ride the tag set;
@@ -106,30 +108,13 @@ impl App {
                         );
                     }
                 });
-                if !offline {
-                    ui.horizontal_wrapped(|ui| {
-                        let kind = s(item, "item_kind");
-                        if (kind == "showroom"
-                            || ((kind == "unit" || kind == "index") && app.org_online()))
-                            && ui.small_button(tr("打开详情")).clicked()
-                        {
-                            app.open_shared_ref(&kind, &id, &title);
-                        }
-                        if item["item_kind"] == "product"
-                            && app.org_online()
-                            && ui.small_button(tr("打开详情")).clicked()
-                        {
-                            app.open_shared_product(&id);
-                        }
-                        if !saved
-                            && app.org_online()
-                            && ui.small_button(tr("保存到我的库")).clicked()
-                        {
-                            let sid = s(item, "id");
-                            app.open_pull_dialog(item, Some(sid));
-                        }
-                    });
-                }
+                // No visible button row (style
+                // convergence, user ruling 2026-12-07
+                // 00:08): the standard card's face is
+                // title / tag row / rule / info, exactly
+                // the #30 / #20 form — this card's actions
+                // live in the cover's context menu below,
+                // beside the double-click open.
             },
         );
         // While this card belongs to an armed inbox drag it
@@ -248,6 +233,36 @@ impl App {
             ui.scope_id().with(("share", s(item, "id"))),
             egui::Sense::click(),
         );
+        // The card's actions in the cover's context menu
+        // (the set the retired visible button row carried
+        // — style convergence, user ruling 2026-12-07
+        // 00:08), gated exactly as the buttons were; the
+        // offline state keeps no menu actions, as it kept
+        // no buttons.
+        if !offline {
+            signals.response.context_menu(|ui| {
+                let kind = s(item, "item_kind");
+                if (kind == "showroom"
+                    || ((kind == "unit" || kind == "index") && self.org_online()))
+                    && ui.button(tr("打开详情")).clicked()
+                {
+                    self.open_shared_ref(&kind, &id, &title);
+                }
+                if item["item_kind"] == "product"
+                    && self.org_online()
+                    && ui.button(tr("打开详情")).clicked()
+                {
+                    self.open_shared_product(&id);
+                }
+                if !saved
+                    && self.org_online()
+                    && ui.button(tr("保存到我的库")).clicked()
+                {
+                    let sid = s(item, "id");
+                    self.open_pull_dialog(item, Some(sid));
+                }
+            });
+        }
         if inbox_armed {
             // An armed drag owns this gesture: no open, no
             // select (the folder tree or the housekeeping

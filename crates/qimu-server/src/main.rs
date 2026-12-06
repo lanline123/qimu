@@ -1070,7 +1070,10 @@ async fn main() {
         .route("/v1/link-shares/resolve", post(resolve_link_share))
         .route("/v1/link-shares/claim", post(claim_link_share))
         .route("/v1/shares/:id/accept", post(accept_share))
-        .route("/v1/group-space", get(group_space))
+        // The group-space endpoint is retired (line VX, plan
+        // VG item 6): group-scope publications ride the
+        // presentations channel (scope=group) and group
+        // shares land in the inbox — no reader remains.
         .route("/v1/library", get(list_library).post(save_to_library))
         .route("/v1/library/:id/delete", post(remove_library_entry))
         .route("/v1/products", get(list_products_h).post(create_product_h))

@@ -16,8 +16,12 @@ impl App {
     /// The 全部 wall's items under the sidebar source
     /// filter and search (uni_wall's own filter), shared
     /// by the wall render and the selection display
-    /// order. Filter seats: 1 = 公共， 2 = 我的， 3 =
-    /// 分享， 4 = 群组， 0 = the whole merged set.
+    /// order. Filter seats: 1 = 组织， 2 = 我的， 3 =
+    /// 分享， 4 = 群组， 0 = the whole merged set. (The
+    /// seat-1 source was named 公共 until the 2026-12-06
+    /// 23:53 ruling folded the public tier into the
+    /// organization source and renamed the row 组织 —
+    /// same seat, same `_zone` stamp.)
     pub(crate) fn uni_wall_items(&self) -> Vec<Value> {
         let filter = self.showroom.uni_filter;
         let query = self.showroom.uni_search.trim().to_lowercase();
@@ -149,11 +153,11 @@ impl App {
     }
 
     /// The 全部 wall's merged entries (user ruling
-    /// 2026-11-30, restored 2026-12-04): the four zones'
+    /// 2026-11-30, restored 2026-12-04): the zones'
     /// loaded showroom entries in one list, deduped by
     /// entry id — a share record's entry id is its
     /// `item_id`, the other lists carry it in `id`.
-    /// Ownership priority 我的 > 群组 > 分享 > 公共： the
+    /// Ownership priority 我的 > 群组 > 分享 > 组织： the
     /// highest-priority zone's record wins, and the
     /// winner is stamped with `_zone` / `_src` so the
     /// wall renders it with its owning zone's card and
@@ -162,12 +166,16 @@ impl App {
     /// one, else created_ms — no list's records carry an
     /// updated stamp today), then re-seated by the wall's
     /// manual seat list when one stands (see uni_seats).
-    /// The library zone contributes its own showroom
-    /// rows (local_showroom): its 收藏 are references
-    /// into the other zones' entries (already represented
-    /// by the owning records), and its 缓存 / 组装 are a
-    /// local cache list and assembly records, not
-    /// showroom entries.
+    /// The library zone contributes its own canonical
+    /// showroom rows (local_showroom, canon-anchored
+    /// only — line VX, plan VG item 4): its 收藏 are
+    /// references into the other zones' entries (already
+    /// represented by the owning records), and its
+    /// 缓存 / 组装 are a local cache list and assembly
+    /// records, not showroom entries. The organization
+    /// source is the P0 org + dept buckets
+    /// (showroom_live; the public tier rides the org
+    /// bucket — user ruling 2026-12-06 23:53).
     pub(crate) fn compute_uni_entries(&self) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out: Vec<Value> = Vec::new();
@@ -181,6 +189,9 @@ impl App {
             out.push(entry);
         };
         for item in &self.local_showroom {
+            if !showroom_is_canon(item) {
+                continue;
+            }
             let id = s(item, "id");
             push(item, id, "library", "我的");
         }
@@ -198,7 +209,7 @@ impl App {
         }
         for item in &self.showroom_live {
             let id = s(item, "id");
-            push(item, id, "plaza", "公共");
+            push(item, id, "plaza", "组织");
         }
         out.sort_by(|a, b| {
             let key = |e: &Value| {
@@ -235,7 +246,7 @@ impl App {
     }
 
     /// Per-filter entry counts for the 全部 sidebar
-    /// rows, after the wall's dedupe: [全部， 公共，
+    /// rows, after the wall's dedupe: [全部， 组织，
     /// 我的， 分享， 群组].
     pub(crate) fn uni_counts(&self) -> [usize; 5] {
         let entries = self.uni_entries_cached();

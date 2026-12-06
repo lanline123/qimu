@@ -96,7 +96,10 @@ fn presentation_item_value(
 /// private`). Each row is the item plus its presentation
 /// summary (entry count, page count, landed languages,
 /// cover page) read through the unified resolution chain
-/// in the caller's presented language (`lang`, optional).
+/// in the caller's presented language (`lang`, optional),
+/// and the `canon_entries` payload the showroom list
+/// attaches to the same records (line VX: the walls'
+/// cover / language machinery reads it).
 /// A row whose anchor no longer resolves presents a zero
 /// summary rather than failing the whole list — the same
 /// posture the showroom list takes toward broken rows.
@@ -174,6 +177,25 @@ pub(crate) async fn list_presentations(
         value["page_count"] = json!(page_count);
         value["languages"] = json!(languages);
         value["cover_page_id"] = json!(cover_page_id);
+        // The wall presentation rides the same payload the
+        // showroom list attaches to the same records (line
+        // VX): `canon_entries` — the pin board read through
+        // the unified resolution chain in the caller's
+        // presented language — is what the walls' cover /
+        // language machinery consumes, and the retired
+        // legacy resolution leaves `resolved_entries`
+        // empty, exactly as the showroom list presents it.
+        value["resolved_entries"] = json!([]);
+        if let Some(canon_index_id) = &item.canon_index_id {
+            let store = st.store.lock().unwrap();
+            if let Ok(canon_entries) = store.read_showroom_canon_entries(
+                canon_index_id,
+                item.canon_commit_id.as_deref(),
+                lang,
+            ) {
+                value["canon_entries"] = json!(canon_entries);
+            }
+        }
         rows.push(value);
     }
     Ok(Json(json!({ "items": rows })))

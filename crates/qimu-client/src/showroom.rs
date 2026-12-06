@@ -20,8 +20,17 @@ pub(super) struct DeckInfoState {
 /// Showroom page state (drill retrofit): zone + folder filter
 /// are page-level; the deck is a frame. The live/pending lists
 /// stay App-level data caches, like units/indexes.
+/// One picked node of the org zone's structure tree
+/// (user ruling 2026-12-07 00:15): a department of the
+/// server org structure, or one of my custom groups.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum OrgTreeSel {
+    Dept(String),
+    Group(String),
+}
+
 pub(super) struct ShowroomState {
-    pub(super) zone: String, // org | library | inbox
+    pub(super) zone: String, // all | org | library | inbox | groups
     /// One-shot landing correction for the org zone (org
     /// slice convergence, 2026-12-04): the state is born on
     /// the org wall, but a client with no organisation
@@ -83,17 +92,21 @@ pub(super) struct ShowroomState {
     /// convergence, 2026-12-04; the field keeps its name —
     /// it is the same seat the retired 全部 zone's filter
     /// sat in): 0 = the whole derived visible set, 1 =
-    /// 全组织面 only, 2 = 部门面 only, 3 = group spaces
-    /// only. A pure presentation filter over the org wall —
-    /// the zone itself stays "org".
+    /// 全组织面 only, 2 = 部门面 only. The sidebar rows
+    /// that set it were deleted (user ruling 2026-12-06
+    /// 23:54), so it stands at 0 — the field and its seats
+    /// stay as the org wall's own filter seam. A pure
+    /// presentation filter over the org wall — the zone
+    /// itself stays "org".
     pub(super) all_filter: usize,
     /// The org zone's sidebar search text (title match).
     pub(super) all_search: String,
     /// The restored 全部 zone's sidebar source filter
     /// (user ruling 2026-12-04 restoring the zone the
     /// same day's convergence retired): 0 = the whole
-    /// four-source merged set, 1 = 公共 only, 2 = 我的
-    /// only, 3 = 分享 only, 4 = 群组 only. The org zone
+    /// merged set, 1 = 组织 only (named 公共 until the
+    /// 2026-12-06 23:53 rename), 2 = 我的 only, 3 = 分享
+    /// only, 4 = 群组 only. The org zone
     /// took over all_filter / all_search at the
     /// convergence, so the 全部 zone carries its own
     /// pair rather than fight over the org seats. A pure
@@ -118,6 +131,20 @@ pub(super) struct ShowroomState {
     /// inbox wall honors under a selected folder.
     pub(super) inbox_press: Option<InboxPress>,
     pub(super) group_id: Option<String>,
+    /// The org zone's structure-tree filter (user ruling
+    /// 2026-12-07 00:15): the org sidebar's organisation
+    /// tree — departments by their parent hierarchy, the
+    /// custom groups under their own branch, 全部 as the
+    /// always-standing root — filters the org wall by the
+    /// picked node. None is the root （全部， the whole
+    /// merged set). Replaces the retired hardcoded scope
+    /// rows at the same sidebar seat.
+    pub(super) org_tree_sel: Option<OrgTreeSel>,
+    /// Collapsed nodes of the org structure tree, by node
+    /// key (a department id, or "#groups" for the groups
+    /// branch): the folder tree's collapse discipline —
+    /// a collapsed node's subtree rows are not built.
+    pub(super) org_tree_closed: std::collections::HashSet<String>,
     pub(super) selected_card: Option<String>,
     /// Ctrl/⌘-click multi-selection, in click order, over
     /// the same id space as `selected_card` (the shared
@@ -175,6 +202,8 @@ impl Default for ShowroomState {
             inbox_unsaved_only: false,
             inbox_press: None,
             group_id: None,
+            org_tree_sel: None,
+            org_tree_closed: std::collections::HashSet::new(),
             selected_card: None,
             multi: Vec::new(),
             frame_rects: Vec::new(),
@@ -875,11 +904,15 @@ pub(super) fn canon_presentation_rows(
 /// and present its length, exactly as before. A
 /// canon-anchored item's list payload carries entries, not
 /// pages — its page sequence is assembled from the
-/// canonical page store (line SR1-c) — so the card presents
-/// no count rather than a fabricated zero.
+/// canonical page store (line SR1-c) — so the card
+/// presents the count only where the row itself carries
+/// one: the P0 channel's rows stamp the presentation's
+/// page count on the row (line VX), and a row without the
+/// stamp (a local mirror row) presents no count rather
+/// than a fabricated zero.
 pub(super) fn showroom_card_pages(item: &Value) -> Option<i64> {
     if showroom_is_canon(item) {
-        return None;
+        return item["page_count"].as_i64();
     }
     Some(showroom_pages(item).len() as i64)
 }
@@ -1298,6 +1331,12 @@ impl App {
             .find(|x| s(x, "id") == item_id)
             .cloned()
         {
+            self.open_showroom_deck(&it);
+        } else if let Some(it) = self.group_space_item(item_id) {
+            // A group-zone publication (line VX): outside
+            // the org list, but its own payload is the full
+            // canonical presentation — open it directly
+            // rather than through the cache fallback below.
             self.open_showroom_deck(&it);
         } else {
             self.showroom.stack.pop_to(0);

@@ -42,6 +42,15 @@ impl App {
         let local_items: Vec<Value> = self
             .local_showroom
             .iter()
+            // The 本地演示 group presents this library's
+            // canonical presentations only (line VX, plan
+            // VG item 4): index-push locals and landed
+            // copies are canon-anchored by construction;
+            // legacy-anchored local rows are old-format
+            // stock and no longer presented (they stay
+            // resolvable through find_showroom_item for
+            // stray references).
+            .filter(|e| showroom_is_canon(e))
             .filter(|e| match &lib_anchor_set {
                 None => true,
                 Some(set) => set.contains(&self.library_folder_of(&s(e, "id"))),

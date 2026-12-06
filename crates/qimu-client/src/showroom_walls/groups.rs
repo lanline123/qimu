@@ -1,20 +1,106 @@
-//! 群组空间的头：群组标题、成员名单与组长加成员。
+//! 群组区：群组范围已发布演示的墙面与群组空间的头。
 //!
-//! 群组作为独立区已退役（中转模型收敛，2026-12-04）：
-//! 群组条目并入组织墙的可见集（部门面），按群组浏览时
-//! org_view 在卡片上方摆这一段头——成员管理（组长加
-//! 成员）随头保留，功能不随区退役而消失。
+//! 群组于 2026-12-06 23:52 用户裁定升回顶层独立区
+//! （线 VX）：墙面读 P0 通道的 `group` 桶——发布时选
+//! 群组范围、经审批的 canonical 演示，按其 `group:<id>`
+//! 范围归到各群组名下（`rebuild_group_spaces` 从桶行与
+//! 我的群组列表派生 `group_spaces`，形状与旧组空间
+//! 一致）。旧组空间端点供的「分享到群组」记录改落
+//! 收件箱（服务端 list_inbox 一并投递），不再经此区。
+//! 群组的头（成员名单与组长加成员）随墙保留。
 
 use crate::*;
 use super::*;
 
 impl App {
-    /// One group space's header block (the org wall's
-    /// group presentation): name + owner line, the member
-    /// list, and — for the group's owner — the add-member
-    /// picker row. The caller files the block's rect into
-    /// frame_rects (it is content for the blank-click
-    /// test, never background).
+    /// Derive the group spaces the walls read from the
+    /// P0 group bucket's raw rows (`canon_group_rows`)
+    /// grouped under my teams (`my_teams` — the same
+    /// group records the retired group-space endpoint
+    /// headed its spaces with): one space per team, its
+    /// items the bucket rows published at that group's
+    /// scope, each stamped into the share-record keying
+    /// the shared card and the selection model read
+    /// (`item_id` = the row's own id, `item_kind` =
+    /// "showroom"). A row whose group is not among my
+    /// teams has no header to stand under and is skipped
+    /// — the channel's bucket is built from the same team
+    /// list, so this only covers a group dissolved
+    /// between the two reads. Called from both landings
+    /// (bucket rows, teams) so either order settles.
+    pub(crate) fn rebuild_group_spaces(&mut self) {
+        let mut spaces = Vec::new();
+        for team in &self.my_teams {
+            let gid = s(team, "id");
+            if gid.is_empty() {
+                continue;
+            }
+            let want = format!("group:{gid}");
+            let items = self
+                .canon_group_rows
+                .iter()
+                .filter(|row| s(row, "scope") == want)
+                .map(|row| {
+                    let mut item = row.clone();
+                    item["item_id"] = json!(s(row, "id"));
+                    item["item_kind"] = json!("showroom");
+                    item
+                })
+                .collect::<Vec<_>>();
+            spaces.push(json!({ "group": team.clone(), "items": items }));
+        }
+        self.group_spaces = spaces;
+    }
+
+    /// The group zone's wall (user ruling 2026-12-06
+    /// 23:52: 群组 is a top-level zone with its own
+    /// wall): the sidebar's active group — its header
+    /// (members, the owner's add-member seat) over its
+    /// published presentations. No active group (no
+    /// teams at all) renders blank, the standing
+    /// empty-wall rule.
+    pub(crate) fn groups_view(&mut self, ui: &mut egui::Ui) {
+        let Some(space) = self.active_showroom_group().cloned() else {
+            return;
+        };
+        egui::ScrollArea::vertical()
+            .id_salt("showroom-groups")
+            // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let head_top = ui.cursor().min.y;
+                self.group_space_header(ui, &space);
+                // The group header is content for the
+                // blank-click test, never background (its
+                // member picker must not read as a wall
+                // click).
+                let clip = ui.clip_rect();
+                self.showroom.frame_rects.push(egui::Rect::from_min_max(
+                    egui::pos2(clip.min.x, head_top),
+                    egui::pos2(clip.max.x, ui.cursor().min.y),
+                ));
+                ui.add_space(12.0);
+                let items = space["items"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                self.showroom_cards(ui, items, Self::showroom_shared_card);
+                // Blank click clears the selection (the
+                // shared wall model).
+                if blank_click_clear(ui, &self.showroom.frame_rects) {
+                    self.showroom.selected_card = None;
+                    self.showroom.multi.clear();
+                }
+            });
+    }
+
+    /// One group space's header block (the group zone's
+    /// wall): the shared group header (name + owner
+    /// note), the member list, and — for the group's
+    /// owner — the add-member picker row. The caller
+    /// files the block's rect into frame_rects (it is
+    /// content for the blank-click test, never
+    /// background).
     pub(crate) fn group_space_header(&mut self, ui: &mut egui::Ui, space: &Value) {
         let users = self
             .org
@@ -24,10 +110,21 @@ impl App {
             .unwrap_or_default();
         let g = space.get("group").cloned().unwrap_or(json!({}));
         let gid = s(&g, "id");
-        ui.label(panel_title_text(craft_i18n::fmt(
-            tr("{name} · 组长 {owner}"),
-            &[("name", &s(&g, "name")), ("owner", &s(&g, "owner_name"))],
-        )));
+        // The header's title line takes the one shared
+        // wall group header (widgets.rs group_header —
+        // the #30 form the style convergence of
+        // 2026-12-07 00:08 names): the group name as the
+        // section title, the owner line in its note slot,
+        // the anchored rule under it. The member list and
+        // the add-member seat below are this zone's
+        // functional rows, not header styling, and stay.
+        let owner = s(&g, "owner_name");
+        let owner_note = if owner.is_empty() {
+            None
+        } else {
+            Some(craft_i18n::fmt(tr("组长 {owner}"), &[("owner", &owner)]))
+        };
+        group_header(ui, &s(&g, "name"), owner_note.as_deref(), 0, |_| {});
         let members = g
             .get("members")
             .and_then(|m| m.as_array())

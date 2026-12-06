@@ -6,15 +6,13 @@ use super::*;
 impl App {
     /// Review queue below the showroom wall for super admins.
     pub(crate) fn sr_review_body(&mut self, ui: &mut egui::Ui) {
-        egui::Frame::NONE
-            .fill(palette_color(APP_BG))
-            .inner_margin(egui::Margin {
-                left: 22,
-                right: 22,
-                top: 20,
-                bottom: 16,
-            })
-            .show(ui, |ui| {
+        // The shared page frame (style convergence, user
+        // ruling 2026-12-07 00:08): this panel used to hand
+        // -roll a near-copy of body_frame's margins — it
+        // calls the one implementation now. The queue rows
+        // inside are the approval workflow's working form
+        // (inline act buttons), not wall cards, and stay.
+        body_frame().show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 egui::ScrollArea::vertical()
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).

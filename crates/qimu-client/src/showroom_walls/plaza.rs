@@ -61,11 +61,18 @@ impl App {
         self.inbox_drag_housekeep(ui);
         self.all_order_housekeep(ui);
         // Zone normalisation (org slice convergence,
-        // 2026-12-04): the retired zone values (plaza /
-        // groups — an old QIMU_ZONE, a stale writer) land
-        // on the org zone, their successor. "all" is a
-        // live zone again (restored the same day).
-        if !matches!(self.showroom.zone.as_str(), "all" | "org" | "library" | "inbox") {
+        // 2026-12-04): the retired zone value plaza (an
+        // old QIMU_ZONE, a stale writer) lands on the org
+        // zone, its successor. "all" is a live zone again
+        // (restored the same day), and "groups" is one
+        // since the 2026-12-06 23:52 ruling raised it
+        // back to a top-level zone (line VX) — the five
+        // standing zones are all / org / library / inbox /
+        // groups.
+        if !matches!(
+            self.showroom.zone.as_str(),
+            "all" | "org" | "library" | "inbox" | "groups"
+        ) {
             self.showroom.zone = "org".into();
         }
         // One-shot landing correction: a client with no
@@ -109,6 +116,10 @@ impl App {
         }
         if self.showroom.zone == "inbox" {
             self.inbox_view(ui);
+            return;
+        }
+        if self.showroom.zone == "groups" {
+            self.groups_view(ui);
             return;
         }
     }
@@ -258,53 +269,14 @@ impl App {
                     // (user ruling 2026-12-04 22:38).
                     app.paint_review_chip_for(ui, &cover);
                 });
-                ui.horizontal_wrapped(|ui| {
-                if ui.small_button(tr("打开详情")).clicked() {
-                    app.open_showroom_deck(item);
-                }
-                if ui.small_button(tr("开始演示")).clicked() {
-                    // The deck frame stays as the return context;
-                    // presenting tries the hosted show, then
-                    // DeckCraft, and the built-in presenter is the
-                    // fallback when neither engine could start it.
-                    app.open_showroom_deck(item);
-                    if !app.present_via_deckcraft(&id, &title, DcMode::Play, 0) {
-                        app.start_present_from_deck(ui);
-                    }
-                }
-                if app.org_online()
-                    && !app
-                        .library_refs
-                        .iter()
-                        .any(|entry| entry["item_id"] == item["id"])
-                    && ui.small_button(tr("保存到我的库")).clicked()
-                {
-                    app.open_pull_dialog(item, None);
-                }
-                if app.org_online() && !s(item, "source_index_id").is_empty() {
-                    let key = format!("sr_{id}");
-                    let cached = app.cache_entries.iter().any(|entry| entry["key"] == key);
-                    let label = if cached {
-                        tr("已缓存（点击更新缓存）")
-                    } else {
-                        tr("缓存到本地")
-                    };
-                    if app.tool_slot(ui, true, cached, label, ChromeIcon::Download) {
-                        app.cache_showroom_deck(item);
-                    }
-                }
-                if app.org_online()
-                    && (app.role() == "super"
-                        || app
-                            .user
-                            .as_ref()
-                            .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id")))
-                {
-                    if text_action(ui, tr("删除"), palette_color(BADGE_BAD_FG), 12.0) {
-                        app.trash_add("showroom", &id);
-                    }
-                }
-            });
+                // No visible button row (style
+                // convergence, user ruling 2026-12-07
+                // 00:08): the standard card's face is
+                // title / tag row / rule / info, exactly
+                // the #30 / #20 form — this card's actions
+                // live in the cover's context menu below,
+                // beside the double-click open and the
+                // bottom bar's deck actions.
         });
         // While this card belongs to an armed deck drag it
         // wears the content wall's wash: the gesture is a
@@ -331,15 +303,65 @@ impl App {
                 s(item, "submitted_by"),
                 fmt_time(i(item, "created_ms"))
             ));
-        // Move-to-folder (option (a) intake): a right-click menu
-        // on the cover — the same response that takes the card's
-        // click/double-click, and the same context-menu form the
-        // sidebar folder rows use. The assignment is local state,
-        // so the menu is offered offline and on cache-backfilled
-        // cards too. The pick is captured and applied after the
-        // menu closes (the folder_tree discipline).
+        // The card's actions + move-to-folder (option (a)
+        // intake) share one right-click menu on the cover —
+        // the same response that takes the card's
+        // click/double-click, and the same context-menu
+        // form the sidebar folder rows use. The assignment
+        // is local state, so the menu is offered offline
+        // and on cache-backfilled cards too. Picks are
+        // captured and applied after the menu closes (the
+        // folder_tree discipline). The action set is the
+        // one the retired visible button row carried
+        // (style convergence, user ruling 2026-12-07
+        // 00:08 — the actions move, the button row does
+        // not stay).
+        let mut menu_action: Option<&'static str> = None;
         let mut move_pick: Option<String> = None;
         response.context_menu(|ui| {
+            if ui.button(tr("打开详情")).clicked() {
+                menu_action = Some("open");
+                ui.close();
+            }
+            if ui.button(tr("开始演示")).clicked() {
+                menu_action = Some("present");
+                ui.close();
+            }
+            if self.org_online()
+                && !self
+                    .library_refs
+                    .iter()
+                    .any(|entry| entry["item_id"] == item["id"])
+                && ui.button(tr("保存到我的库")).clicked()
+            {
+                menu_action = Some("pull");
+                ui.close();
+            }
+            if self.org_online() && !s(item, "source_index_id").is_empty() {
+                let key = format!("sr_{id}");
+                let cached = self.cache_entries.iter().any(|entry| entry["key"] == key);
+                let label = if cached {
+                    tr("已缓存（点击更新缓存）")
+                } else {
+                    tr("缓存到本地")
+                };
+                if ui.button(label).clicked() {
+                    menu_action = Some("cache");
+                    ui.close();
+                }
+            }
+            if self.org_online()
+                && (self.role() == "super"
+                    || self
+                        .user
+                        .as_ref()
+                        .is_some_and(|u| s(u, "id") == s(item, "submitted_by_id")))
+                && ui.button(tr("删除")).clicked()
+            {
+                menu_action = Some("trash");
+                ui.close();
+            }
+            ui.separator();
             ui.menu_button("移动到文件夹", |ui| {
                 let cur = self.plaza_folder_of(&id);
                 let mut pick = |ui: &mut egui::Ui, target: &str, label: String| {
@@ -369,6 +391,24 @@ impl App {
         });
         if let Some(target) = move_pick {
             self.set_plaza_item_folder(&id, &target);
+        }
+        match menu_action {
+            Some("open") => self.open_showroom_deck(item),
+            Some("present") => {
+                // The deck frame stays as the return
+                // context; presenting tries the hosted
+                // show, then DeckCraft, and the built-in
+                // presenter is the fallback when neither
+                // engine could start it.
+                self.open_showroom_deck(item);
+                if !self.present_via_deckcraft(&id, &title, DcMode::Play, 0) {
+                    self.start_present_from_deck(ui);
+                }
+            }
+            Some("pull") => self.open_pull_dialog(item, None),
+            Some("cache") => self.cache_showroom_deck(item),
+            Some("trash") => self.trash_add("showroom", &id),
+            _ => {}
         }
         // Move-to-folder drag (user ruling 2026-12-02): a
         // fresh primary press on the cover starts the shared

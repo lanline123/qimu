@@ -1421,9 +1421,11 @@ pub(crate) fn share_item_still_valid(store: &Store, user: &UserRec, share: &Valu
     }
 }
 
-/// Shares landing in my inbox: targeted at me directly, or at a
-/// department I belong to (incl. sub-department reach). Group shares
-/// live in the group space instead.
+/// Shares landing in my inbox: targeted at me directly, at a
+/// department I belong to (incl. sub-department reach), or at a
+/// custom group I belong to (line VX — the group space's share
+/// deliveries moved here when the group zone re-sourced to
+/// group-scope publications).
 pub(crate) async fn list_inbox(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
     let user = auth(&st, &headers)?;
     let store = st.store.lock().unwrap();
@@ -1447,6 +1449,18 @@ pub(crate) async fn list_inbox(State(st): State<St>, headers: HeaderMap) -> Api<
                 }
                 v
             }
+            // Group shares land in the inbox too (line VX):
+            // the group zone now presents group-SCOPE
+            // publications, so the share channel's group
+            // deliveries keep their one landing here — the
+            // inbox is the share channel's landing face for
+            // personal, department and group shares alike
+            // (plan VG item 5).
+            Some("group") => store
+                .custom_group_members(s["target_id"].as_str().unwrap_or(""))
+                .map_err(bad)?
+                .iter()
+                .any(|m| m == &user.id),
             _ => false,
         };
         if visible && !share_expired(&s) && share_item_still_valid(&store, &user, &s).map_err(bad)? {
@@ -1456,34 +1470,6 @@ pub(crate) async fn list_inbox(State(st): State<St>, headers: HeaderMap) -> Api<
         }
     }
     Ok(Json(json!({ "shares": out })))
-}
-
-pub(crate) fn group_space_items(store: &Store, user: &UserRec) -> SResult<Vec<Value>> {
-    let groups = store.list_custom_groups_for(&user.id)?;
-    let shares = store.list_shares()?;
-    let mut out = Vec::new();
-    for g in &groups {
-        let mut items = Vec::new();
-        for s in &shares {
-            if s["target_kind"] == "group"
-                && s["target_id"] == g["id"]
-                && !share_expired(s)
-                && share_item_still_valid(store, user, s)?
-            {
-                items.push(s.clone());
-            }
-        }
-        out.push(json!({ "group": g, "items": items }));
-    }
-    Ok(out)
-}
-
-/// Group space: shares targeted at custom groups I belong to, grouped.
-pub(crate) async fn group_space(State(st): State<St>, headers: HeaderMap) -> Api<Value> {
-    let user = auth(&st, &headers)?;
-    let store = st.store.lock().unwrap();
-    let out = group_space_items(&store, &user).map_err(bad)?;
-    Ok(Json(json!({ "spaces": out })))
 }
 
 #[derive(Deserialize)]
