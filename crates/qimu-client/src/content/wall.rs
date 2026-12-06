@@ -174,161 +174,6 @@ impl App {
             .map(|vid| (vid, name))
     }
 
-    /// The opened module's version management (the canonical
-    /// workspace's right column, line Q), kept whole as the
-    /// wall's side panel (line UF): every version operation —
-    /// drafts, import, formalize, reorder, version merge, the
-    /// drag-merge between version rows — lives here exactly as
-    /// it did in the two-column workspace; only its seat moved.
-    /// Since line UW the panel's module is the opened one
-    /// (`module_panel_id`, set by the double-click open) —
-    /// the selection never re-seats it.
-    fn module_version_panel(&mut self, ui: &mut egui::Ui, module_id: &str) {
-        ui.label(section_title_text("版本管理"));
-        if let Some(detail) = self.call_work("GET", &format!("/v1/modules/{module_id}"), None).ok() {
-            let module = detail.get("module").cloned().unwrap_or(Value::Null);
-            let versions = detail.get("versions").and_then(Value::as_array).cloned().unwrap_or_default();
-            ui.label(title_text(s(&module, "name")));
-            ui.horizontal(|ui| {
-                if ui.button("＋ 新建草稿").clicked() {
-                    match self.call_work("POST", &format!("/v1/modules/{module_id}/versions"), Some(json!({"kind":"draft"}))) {
-                        Ok(_) => self.msg = "已创建独立草稿".to_string(),
-                        Err(e) => self.msg = format!("创建草稿失败：{e}"),
-                    }
-                }
-                if ui.button("导入 PPT（新建正式版）").clicked() {
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("PowerPoint", &["pptx"])
-                        .pick_file()
-                    {
-                        self.import_module_ppt_path(path, module_id.to_string());
-                    }
-                }
-            });
-            if let Some(source) = self.content.module_merge_source.clone() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("合并来源：{}（选择目标版本完成合并）", source));
-                    if ui.small_button("取消").clicked() { self.content.module_merge_source = None; }
-                });
-            }
-            egui::ScrollArea::vertical().id_salt("canonical-version-list").show(ui, |ui| {
-                for (index, version) in versions.iter().enumerate() {
-                    let version_id = s(version, "id");
-                    let kind = s(version, "kind");
-                    let number = version.get("number").and_then(Value::as_str).unwrap_or("草稿");
-                    let card_response = egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let drag_handle = ui.add(
-                                egui::Label::new("⠿").sense(egui::Sense::drag())
-                            );
-                            if drag_handle.drag_started() || drag_handle.dragged() {
-                                self.content.module_drag_payload = Some((module_id.to_string(), version_id.clone()));
-                            }
-                            if let Some((source_module, source_version)) = self.content.module_drag_payload.clone() {
-                                if ui.input(|i| i.pointer.primary_down()) {
-                                    egui::DragAndDrop::set_payload(ui.ctx(), ModuleVersionDrag {
-                                        module_id: source_module,
-                                        version_id: source_version,
-                                    });
-                                }
-                            }
-                            ui.label(egui::RichText::new(if kind == "draft" { "草稿" } else { number }).strong());
-                            ui.label(format!("位置 {}", index + 1));
-                            if kind == "draft" && ui.button("正式化").clicked() {
-                                self.content.module_pending_formalize = Some(version_id.clone());
-                            }
-                            if kind == "draft" && ui.small_button("删除草稿").clicked() {
-                                match self.call_work("DELETE", &format!("/v1/module-versions/{version_id}"), None) {
-                                    Ok(_) => self.msg = "草稿已删除".to_string(),
-                                    Err(e) => self.msg = format!("删除草稿失败：{e}"),
-                                }
-                            }
-                            if index > 0 && ui.small_button("↑").clicked() {
-                                let mut ids = versions.iter().map(|v| s(v, "id")).collect::<Vec<_>>();
-                                ids.swap(index, index - 1);
-                                if kind == "formal" {
-                                    self.content.module_pending_move = Some((module_id.to_string(), version_id.clone(), ids));
-                                } else {
-                                    match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(json!({
-                                        "moved_version_id": version_id, "ordered_version_ids": ids
-                                    }))) {
-                                        Ok(_) => self.msg = "草稿顺序已调整".to_string(),
-                                        Err(e) => self.msg = format!("移动草稿失败：{e}"),
-                                    }
-                                }
-                            }
-                            if index + 1 < versions.len() && ui.small_button("↓").clicked() {
-                                let mut ids = versions.iter().map(|v| s(v, "id")).collect::<Vec<_>>();
-                                ids.swap(index, index + 1);
-                                if kind == "formal" {
-                                    self.content.module_pending_move = Some((module_id.to_string(), version_id.clone(), ids));
-                                } else {
-                                    match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(json!({
-                                        "moved_version_id": version_id, "ordered_version_ids": ids
-                                    }))) {
-                                        Ok(_) => self.msg = "草稿顺序已调整".to_string(),
-                                        Err(e) => self.msg = format!("移动草稿失败：{e}"),
-                                    }
-                                }
-                            }
-                            if self.content.module_merge_source.as_deref() == Some(version_id.as_str()) {
-                                ui.label("待合并来源");
-                            } else if self.content.module_merge_source.is_some() {
-                                if ui.small_button("合并到此版本").clicked() {
-                                    let source = self.content.module_merge_source.clone().unwrap_or_default();
-                                    match self.call_work("POST", "/v1/module-versions/merge", Some(json!({
-                                        "subject_version_id": version_id, "consumed_version_ids": [source]
-                                    }))) {
-                                        Ok(_) => {
-                                            self.content.module_merge_source = None;
-                                            self.msg = "版本已合并；目标版本身份与版本号保留".to_string();
-                                        }
-                                        Err(e) => self.msg = format!("合并失败：{e}"),
-                                    }
-                                }
-                            } else if versions.len() > 1 && ui.small_button("设为合并来源").clicked() {
-                                self.content.module_merge_source = Some(version_id.clone());
-                            }
-                        });
-                        if let Ok(languages) = self.call_work("GET", &format!("/v1/module-versions/{version_id}/languages"), None) {
-                            let names = languages.get("languages").and_then(Value::as_array).map(|a|
-                                a.iter().map(|l| s(l, "language")).collect::<Vec<_>>().join("、")
-                            ).unwrap_or_default();
-                            ui.label(if names.is_empty() { "语言页面组：尚未创建".to_string() } else { format!("语言页面组：{names}") });
-                        }
-                        ui.label(egui::RichText::new(format!("ID：{version_id}")).small().weak());
-                    });
-                    let drop_target = ui.interact(
-                        card_response.response.rect,
-                        ui.id().with(("canonical-version-drop", version_id.as_str())),
-                        egui::Sense::hover(),
-                    );
-                    if drop_target.hovered() && ui.input(|i| i.pointer.any_released()) {
-                        if let Some((source_module, source_version)) = self.content.module_drag_payload.take() {
-                            if source_module == module_id && source_version != version_id {
-                                match self.call_work("POST", "/v1/module-versions/merge", Some(json!({
-                                    "subject_version_id": version_id,
-                                    "consumed_version_ids": [source_version]
-                                }))) {
-                                    Ok(_) => {
-                                        self.content.module_merge_source = None;
-                                        self.msg = "拖拽合并完成：目标版本保留身份与版本号".to_string();
-                                    }
-                                    Err(e) => self.msg = format!("拖拽合并失败：{e}"),
-                                }
-                            }
-                        }
-                    }
-                }
-            });
-            if ui.input(|i| i.pointer.any_released()) {
-                self.content.module_drag_payload = None;
-            }
-        } else {
-            ui.label("读取模块版本失败，请重试");
-        }
-    }
-
     /// Run the module-level merge (line M route) from the
     /// wall: the source module's versions all transfer into
     /// the target as drafts and the source dissolves. No
@@ -347,9 +192,6 @@ impl App {
                     .and_then(Value::as_u64).unwrap_or(0);
                 if self.content.module_selected_id.as_deref() == Some(source) {
                     self.content.module_selected_id = Some(target.to_string());
-                }
-                if self.content.module_panel_id.as_deref() == Some(source) {
-                    self.content.module_panel_id = Some(target.to_string());
                 }
                 self.content.module_multi.retain(|m| m != source);
                 self.content.module_merge_module_source = None;
@@ -379,9 +221,11 @@ impl App {
     /// read (the same read `canonical_module_seat_target`
     /// resolves from: each module's follow-latest
     /// presentation in the presentation language, line A2).
-    /// The workspace's version management stands in the
-    /// side panel while a module is selected; the face's
-    /// writes are all canonical module-model routes.
+    /// Version management lives on the #31 detail face
+    /// (user ruling 2026-12-06 22:47 — no side panel on
+    /// this wall; the card open gesture drills into #31);
+    /// the face's writes are all canonical module-model
+    /// routes.
     ///
     /// The old wall's gestures were re-judged one by one
     /// under the new foundation, never revived wholesale:
@@ -515,16 +359,10 @@ impl App {
         let merge_source_now = self.content.module_merge_module_source.clone();
         let modules_len = modules.len();
 
-        // The version panel stands to the right while a
-        // module is open (its own reads and writes are
-        // the panel method's); the wall keeps the rest. The
-        // panel follows the open gesture only — a click
-        // selects and leaves it untouched (line UW). The
-        // split is a plain allocation — no panel widget —
-        // in the body's own frame. Both columns pin top-down
-        // layout explicitly so `ui.horizontal_top` never leaks
-        // left-to-right placement into `Frame` or `ScrollArea`.
-        let panel_module = self.content.module_panel_id.clone();
+        // No version panel on this wall (user ruling
+        // 2026-12-06 22:47): version management lives on
+        // the #31 detail face, reached by the card open
+        // gesture — the wall is the pure card wall.
         let mut blank_clear = false;
         let mut ctx = ModuleWallRenderCtx {
             wall_scroll,
@@ -540,45 +378,7 @@ impl App {
             acts: &mut acts,
             blank_clear: &mut blank_clear,
         };
-        if let Some(module_id) = &panel_module {
-            let avail = ui.available_size();
-            ui.horizontal_top(|ui| {
-                let panel_w = 400.0;
-                let gap = ui.spacing().item_spacing.x;
-                let wall_w = (avail.x - panel_w - gap).max(280.0);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(wall_w, avail.y),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        self.module_wall_body(ui, &mut ctx);
-                    },
-                );
-                ui.allocate_ui_with_layout(
-                    egui::vec2(panel_w, avail.y),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                        let r = ui.max_rect();
-                        ui.painter().vline(
-                            r.min.x + 0.5,
-                            r.y_range(),
-                            egui::Stroke::new(1.0, palette_color(SEPARATOR)),
-                        );
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin {
-                                left: 16,
-                                right: 20,
-                                top: 20,
-                                bottom: 20,
-                            })
-                            .show(ui, |ui| {
-                                self.module_version_panel(ui, module_id);
-                            });
-                    },
-                );
-            });
-        } else {
-            self.module_wall_body(ui, &mut ctx);
-        }
+        self.module_wall_body(ui, &mut ctx);
 
         // The drag state outlives the render only while the
         // drag does.
@@ -590,8 +390,6 @@ impl App {
             && self.content.module_pending_create.is_none()
             && self.content.module_rename.is_none()
             && self.content.module_pending_merge_drop.is_none()
-            && self.content.module_pending_formalize.is_none()
-            && self.content.module_pending_move.is_none()
         {
             self.content.module_selected_id = None;
             self.content.module_multi.clear();
@@ -630,8 +428,12 @@ impl App {
                     }
                 }
                 ModuleWallAct::Open(id) => {
+                    // The drill lands on the #31 detail face
+                    // (open_unit_detail's canonical frame);
+                    // version management lives there — this
+                    // wall keeps no panel state (user ruling
+                    // 2026-12-06 22:47).
                     self.content.module_selected_id = Some(id.clone());
-                    self.content.module_panel_id = Some(id.clone());
                     self.open_unit_detail(&id);
                 }
                 ModuleWallAct::Rename(id, name, description) => {
@@ -808,80 +610,6 @@ impl App {
                 }
             } else if cancel {
                 self.content.module_rename = None;
-            }
-        }
-        // Formalization and formal-version moves are explicit
-        // decisions, never implicit defaults. Draft reordering and
-        // version merging do not open this prompt.
-        if let Some(version_id) = self.content.module_pending_formalize.clone() {
-            let mut confirm = false;
-            let mut cancel = false;
-            egui::Window::new("草稿正式化")
-                .collapsible(false).resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label("请选择本次正式化的版本增量");
-                    egui::ComboBox::from_id_salt("formalize-increment-dialog")
-                        .selected_text(match self.content.module_increment.as_str() {
-                            "minor" => "大版本（Minor）", "major" => "新主版本（Major）",
-                            _ => "小版本（Patch）",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.content.module_increment, "patch".to_string(), "小版本（Patch）");
-                            ui.selectable_value(&mut self.content.module_increment, "minor".to_string(), "大版本（Minor）");
-                            ui.selectable_value(&mut self.content.module_increment, "major".to_string(), "新主版本（Major）");
-                        });
-                    ui.horizontal(|ui| {
-                        confirm = ui.button("确认正式化").clicked();
-                        cancel = ui.button("取消").clicked();
-                    });
-                });
-            if confirm {
-                match self.call_work("POST", &format!("/v1/module-versions/{version_id}/formalize"), Some(json!({
-                    "increment": self.content.module_increment
-                }))) {
-                    Ok(_) => self.msg = "草稿已正式化，版本 ID 保持不变".to_string(),
-                    Err(e) => self.msg = format!("正式化失败：{e}"),
-                }
-                self.content.module_pending_formalize = None;
-            } else if cancel {
-                self.content.module_pending_formalize = None;
-            }
-        }
-
-        if let Some((module_id, moved_id, ordered_ids)) = self.content.module_pending_move.clone() {
-            let mut confirm = false;
-            let mut cancel = false;
-            egui::Window::new("移动正式版本")
-                .collapsible(false).resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label("移动正式版本会生成新版本号，请选择增量");
-                    egui::ComboBox::from_id_salt("move-increment-dialog")
-                        .selected_text(match self.content.module_increment.as_str() {
-                            "minor" => "大版本（Minor）", "major" => "新主版本（Major）",
-                            _ => "小版本（Patch）",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.content.module_increment, "patch".to_string(), "小版本（Patch）");
-                            ui.selectable_value(&mut self.content.module_increment, "minor".to_string(), "大版本（Minor）");
-                            ui.selectable_value(&mut self.content.module_increment, "major".to_string(), "新主版本（Major）");
-                        });
-                    ui.horizontal(|ui| {
-                        confirm = ui.button("确认移动").clicked();
-                        cancel = ui.button("取消").clicked();
-                    });
-                });
-            if confirm {
-                match self.call_work("POST", &format!("/v1/modules/{module_id}/versions/reorder"), Some(json!({
-                    "moved_version_id": moved_id,
-                    "ordered_version_ids": ordered_ids,
-                    "increment": self.content.module_increment
-                }))) {
-                    Ok(_) => self.msg = "正式版本已移动并生成新版本号；版本 ID 保持不变".to_string(),
-                    Err(e) => self.msg = format!("移动版本失败：{e}"),
-                }
-                self.content.module_pending_move = None;
-            } else if cancel {
-                self.content.module_pending_move = None;
             }
         }
     }

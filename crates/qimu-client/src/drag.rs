@@ -78,14 +78,6 @@ pub(super) fn deck_drag_target(rects: &[(usize, egui::Rect)], pos: egui::Pos2) -
 #[derive(Clone)]
 pub(super) struct FolderDrag(pub(super) String);
 
-/// Drag payload for moving a module version onto another version
-/// as the explicit merge subject/source gesture in the canonical #31 UI.
-#[derive(Clone)]
-pub(super) struct ModuleVersionDrag {
-    pub(super) module_id: String,
-    pub(super) version_id: String,
-}
-
 
 /// One in-progress press on an index overview card, tracked
 /// by `App::index_overview` — the CardPress pattern on the

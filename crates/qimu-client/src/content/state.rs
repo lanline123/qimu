@@ -43,16 +43,7 @@ pub(crate) struct ContentState {
     /// module list — the legacy content wall retired wholesale
     /// in phase 6 (line R2, ruling D1), so no face flag remains.
     pub(crate) module_selected_id: Option<String>,
-    /// The module whose versions the wall's right panel
-    /// shows (line UW): written ONLY by the card open
-    /// gesture (double-click). A single click selects and
-    /// never moves the panel (user ruling 2026-12-06
-    /// 21:56 — a click is selection only, no other
-    /// effect).
-    pub(crate) module_panel_id: Option<String>,
     pub(crate) module_new_name: String,
-    pub(crate) module_increment: String,
-    pub(crate) module_pending_formalize: Option<String>,
     /// The empty-folder placeholder's create dialog (line
     /// UK): the folder id a new module will be filed into
     /// while the dialog stands; the name rides in
@@ -61,15 +52,11 @@ pub(crate) struct ContentState {
     /// 2026-12-06 18:07); the placeholder's entry now
     /// opens this dialog instead.
     pub(crate) module_pending_create: Option<String>,
-    pub(crate) module_pending_move: Option<(String, String, Vec<String>)>,
-    pub(crate) module_merge_source: Option<String>,
     /// Module-level merge source on the canonical wall (line Q):
     /// the module whose versions will transfer into the target
     /// module the user picks next (POST /v1/modules/merge, line
-    /// M). Separate from `module_merge_source`, which arms a
-    /// VERSION merge inside one module.
+    /// M).
     pub(crate) module_merge_module_source: Option<String>,
-    pub(crate) module_drag_payload: Option<(String, String)>,
     /// The #30 wall's own interaction state (line UF, the
     /// original wall's form restored over the canonical data):
     /// the name search over the card grid (presentation only),
@@ -107,15 +94,9 @@ impl Default for ContentState {
             import_group: String::new(),
             cache_open: false,
             module_selected_id: None,
-            module_panel_id: None,
             module_new_name: String::new(),
-            module_increment: "patch".to_string(),
-            module_pending_formalize: None,
             module_pending_create: None,
-            module_pending_move: None,
-            module_merge_source: None,
             module_merge_module_source: None,
-            module_drag_payload: None,
             module_search: String::new(),
             module_multi: Vec::new(),
             module_rename: None,
