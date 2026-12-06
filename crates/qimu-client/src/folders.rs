@@ -1056,10 +1056,11 @@ impl App {
         // and releasing on a row files the page out of its
         // block into a new single-page block in that folder
         // (App::page_folder_drop_move). The tree renders before
-        // the detail body, so consuming the drop here — and
-        // retiring the wall's press state on its frame — keeps
+        // the detail body, so consuming the drop here keeps
         // the body from resolving the same release as a
-        // reorder. The 全部 / 未分类 rows are not in row_rects
+        // reorder. (It also retired the wall's press state on
+        // its frame until those fields retired with the #31
+        // old body, line R3.) The 全部 / 未分类 rows are not in row_rects
         // and are not drop targets, exactly as for card drags.
         if scope == "content" {
             let page_drag: Option<PageFolderDrag> =
@@ -1089,12 +1090,6 @@ impl App {
                         ui.painter().add(shape);
                     }
                     if ui.input(|i| i.pointer.any_released()) {
-                        if let ContentFrame::Unit(st) = self.content.stack.top_mut() {
-                            if st.unit_id == drag.unit_id {
-                                st.page_press = None;
-                                st.page_drag = None;
-                            }
-                        }
                         self.page_folder_drop_move(drag, tid);
                     }
                 }
