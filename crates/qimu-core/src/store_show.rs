@@ -781,21 +781,6 @@ impl Store {
         Ok(())
     }
 
-    /// The showroom twin of `advance_submission_dept_gate`.
-    pub fn advance_showroom_dept_gate(&self, id: &str) -> SResult<()> {
-        let n = self
-            .conn
-            .execute(
-                "UPDATE showroom SET state='pending_admin' WHERE id=?1 AND state='pending_dept'",
-                params![id],
-            )
-            .map_err(db_err)?;
-        if n == 0 {
-            return Err("该演示不在部门审核环节，不能通过部门审核".into());
-        }
-        Ok(())
-    }
-
     /// Append one review-trail row (DESIGN §2.4). Events are
     /// write-once: no update or delete path exists.
     pub fn insert_review_event(&self, ev: &ReviewEvent) -> SResult<()> {

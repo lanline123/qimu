@@ -1003,16 +1003,6 @@ enum CanonicalAction {
     OpenHistory(String),
     PublishPins(String),
     ClearPins,
-    /// Open the submission dialog for the open index (line
-    /// XM1; publish retired, user ruling 2026-12-07 03:29):
-    /// the payload names the commit the package will freeze;
-    /// None rides core's standing freeze choice (the pin
-    /// board first, else the main-branch head). The click
-    /// only opens the dialog — the folder + publication
-    /// scope are the submitter's choices, made at submission
-    /// time, and ConfirmSubmission builds the package and
-    /// sends it.
-    OpenSubmission(Option<String>),
     /// Confirm the open submission dialog: build the
     /// format-2 package from the local library and POST it
     /// to the server's submission door.
@@ -3367,9 +3357,6 @@ impl App {
             if btn_default(ui, "发布此提交到钉板").clicked() {
                 actions.push(CanonicalAction::PublishPins(open.clone()));
             }
-            if btn_default(ui, "推送此提交到演示厅").clicked() {
-                actions.push(CanonicalAction::OpenSubmission(Some(open.clone())));
-            }
         });
         ui.add_space(10.0);
         let mut path = format!("/v1/module-indexes/{index_id}/commits/{open}");
@@ -3446,9 +3433,6 @@ impl App {
             if !head_commit_id.is_empty() && btn_default(ui, "发布当前头部").clicked() {
                 actions.push(CanonicalAction::PublishPins(head_commit_id.clone()));
             }
-            if !head_commit_id.is_empty() && btn_default(ui, "推送到演示厅").clicked() {
-                actions.push(CanonicalAction::OpenSubmission(None));
-            }
             return;
         }
         ui.horizontal(|ui| {
@@ -3459,9 +3443,6 @@ impl App {
             ));
             if btn_default(ui, "清除钉板").clicked() {
                 actions.push(CanonicalAction::ClearPins);
-            }
-            if btn_default(ui, "推送到演示厅").clicked() {
-                actions.push(CanonicalAction::OpenSubmission(Some(commit_id.clone())));
             }
         });
         ui.add_space(10.0);
@@ -4322,32 +4303,6 @@ impl App {
                         Ok(_) => self.msg = "钉板已清除".to_string(),
                         Err(e) => self.msg = format!("清除钉板失败：{e}"),
                     }
-                }
-                CanonicalAction::OpenSubmission(commit_id) => {
-                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
-                    let title = indexes
-                        .iter()
-                        .find(|x| s(x, "id") == index_id)
-                        .map(|x| s(x, "name"))
-                        .unwrap_or_default();
-                    // Line XM1: the click opens the submission
-                    // dialog instead of firing — where the
-                    // landed item files and how wide it
-                    // publishes are the submitter's choices,
-                    // made at submission time. The defaults
-                    // mirror the retired publish panel's
-                    // opening state (unfiled, widest tier), so
-                    // a submitter who changes nothing gets the
-                    // historical audience.
-                    self.index.canonical_submission = Some(CanonicalSubmission {
-                        index_id,
-                        title,
-                        commit_id,
-                        folder_id: String::new(),
-                        scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
-                        intro: String::new(),
-                        note: String::new(),
-                    });
                 }
                 CanonicalAction::ConfirmSubmission => {
                     let Some(submission) = self.index.canonical_submission.take() else { continue };

@@ -5,8 +5,11 @@
 //! entry/page sequence, and fetch one presentation's
 //! object-level bundle for landing.
 //!
-//! The publish side (POST /v1/showroom, the two-gate review)
-//! is untouched — this file is read-only and serves only
+//! The publish side that once produced these rows
+//! (POST /v1/showroom, the two-gate review) is retired
+//! (line XM2): the live canon rows this channel serves
+//! are now produced solely by approved submission
+//! landings. This file is read-only and serves only
 //! canon-anchored items. Every read runs under the item
 //! access rule the showroom list already enforces
 //! (`showroom_item_access`; guests keep exactly their
@@ -23,8 +26,8 @@
 use super::*;
 
 /// The `scope` query bucket → the publication tiers it
-/// names. The tiers are the §7.8 set the publish dialog
-/// froze at publish time; the bucket is only a read filter
+/// names. The tiers are the §7.8 set the submission
+/// froze at landing time; the bucket is only a read filter
 /// over them (the walls' zones: org / dept / group / plaza).
 fn scope_bucket_matches(scope: &str, bucket: Option<&str>) -> Result<bool, (StatusCode, Json<Value>)> {
     match bucket {
@@ -377,15 +380,17 @@ pub(crate) async fn presentation_thumb(
 #[cfg(test)]
 mod presentation_channel_tests {
     //! Line VP's end-to-end evidence for the member-side
-    //! channel: a canonical index published at the dept tier
-    //! crosses the standing two-gate chain, and only then —
-    //! and only inside its scope — does the new channel list
-    //! it, read its page sequence and hand over its fetch
-    //! bundle. While it waits, and outside its scope, all
-    //! three doors answer as if it were not there. The
-    //! fixture follows the SR3-c publish-scope fixture's
-    //! cast and builds its content through the core's own
-    //! model doors.
+    //! channel: a canonical item waiting at the dept gate
+    //! is invisible to the channel, and only once it stands
+    //! live — and only inside its scope — does the channel
+    //! list it, read its page sequence and hand over its
+    //! fetch bundle. Outside its scope, all three doors
+    //! answer as if it were not there. The fixture follows
+    //! the SR3-c publish-scope fixture's cast and builds
+    //! its content through the core's own model doors;
+    //! approval below is a direct store state flip — the
+    //! publish review door it once used retired with the
+    //! publish chain (line XM2).
     use super::*;
     use qimu_core::module_model::{ModuleIndexEntry, VersionKind};
     use qimu_core::semver::Increment;
@@ -506,10 +511,10 @@ mod presentation_channel_tests {
         let commit_id = store
             .commit_module_index_entries(&index.id, "main", "membera", "c1", &[entry])
             .unwrap();
-        // Publish at the dept tier through the submit door's
-        // own store writes (the door itself is covered by the
-        // SR3-c route tests): the item waits at the dept
-        // gate, and the publish freeze sets the pin board.
+        // Seed at the dept tier through the store writes
+        // the retired submit door performed: the item waits
+        // at the dept gate, and the freeze sets the pin
+        // board.
         let item = store
             .insert_showroom_canonical(
                 "发布演示",
@@ -609,19 +614,12 @@ mod presentation_channel_tests {
         .await
         .is_err());
 
-        // The dept gate approves (the chain's end for a dept
-        // tier) — the channel opens, inside the scope only.
-        review_showroom(
-            State(cast.st.clone()),
-            headers(&cast.head_tok),
-            Path(id.clone()),
-            Json(ReviewReq {
-                state: "live".to_string(),
-                note: Some(String::new()),
-            }),
-        )
-        .await
-        .unwrap();
+        // Approval lands (the row stands live) — the
+        // channel opens, inside the scope only.
+        {
+            let store = cast.st.store.lock().unwrap();
+            store.set_showroom_state(&id, "live").unwrap();
+        }
 
         let Json(list) = list_presentations(
             State(cast.st.clone()),
@@ -880,18 +878,11 @@ mod presentation_channel_tests {
         .await
         .is_err());
 
-        // The dept gate approves — the channel opens.
-        review_showroom(
-            State(cast.st.clone()),
-            headers(&cast.head_tok),
-            Path(id.clone()),
-            Json(ReviewReq {
-                state: "live".to_string(),
-                note: Some(String::new()),
-            }),
-        )
-        .await
-        .unwrap();
+        // Approval lands — the channel opens.
+        {
+            let store = cast.st.store.lock().unwrap();
+            store.set_showroom_state(&id, "live").unwrap();
+        }
 
         // The cover renders: a real PNG, and a second read
         // serves the same bytes (the disk cache's hit).

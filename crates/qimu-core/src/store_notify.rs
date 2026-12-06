@@ -1027,10 +1027,16 @@ impl Store {
                     // is NOT unconditionally revived (F3): a
                     // rejected entry stays rejected -- a
                     // submission approval refreshes content, it
-                    // does not overrule the showroom face's own
-                    // takedown; re-publishing a rejected entry
-                    // goes through showroom review. Any other
-                    // state publishes as before.
+                    // does not overrule a takedown. The review
+                    // door that once could revive such an entry
+                    // retired with the publish chain (line XM2;
+                    // user ruling 2026-12-07 03:30: publish is
+                    // gone, submission is the only road), and
+                    // no replacement revival door exists -- a
+                    // rejected SUBMISSION is remedied by fixing
+                    // the local original and submitting a new
+                    // package, never by reviving this row. Any
+                    // other state publishes as before.
                     self.conn
                         .execute(
                             "UPDATE showroom SET title=?2, intro=?3, source_index_id=NULL, commit_id=NULL, canon_index_id=?4, canon_commit_id=?5, state=CASE WHEN state='rejected' THEN 'rejected' ELSE 'live' END WHERE id=?1",

@@ -234,28 +234,6 @@ fn submission_chain_transitions() {
 }
 
 #[test]
-fn showroom_chain_transitions() {
-    let o = org("shr");
-    let s = &o.store;
-    let rec = s
-        .insert_showroom(
-            "演示",
-            "",
-            None,
-            None,
-            &o.member_c.id,
-            "pending_dept",
-            None,
-            "org_public",
-        )
-        .unwrap();
-    s.advance_showroom_dept_gate(&rec.id).unwrap();
-    let after = s.get_showroom_any(&rec.id).unwrap().unwrap();
-    assert_eq!(after.state, "pending_admin");
-    assert!(s.advance_showroom_dept_gate(&rec.id).is_err());
-}
-
-#[test]
 fn review_events_roundtrip() {
     let o = org("events");
     let s = &o.store;

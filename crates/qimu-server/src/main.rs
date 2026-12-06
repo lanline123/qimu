@@ -994,10 +994,9 @@ async fn main() {
             get(list_attachments).post(add_attachment),
         )
         .route("/v1/attachments/:id/download", get(download_attachment))
-        .route("/v1/showroom", get(list_showroom).post(submit_showroom))
+        .route("/v1/showroom", get(list_showroom))
         .route("/v1/showroom/:id/rename", post(rename_showroom))
         .route("/v1/showroom/:id/folder", post(set_showroom_folder))
-        .route("/v1/showroom/:id/review", post(review_showroom))
         .route("/v1/notifications", get(list_notifications))
         .route("/v1/submissions", get(list_submissions).post(create_submission))
         .route("/v1/submissions/:id/review", post(review_submission))
