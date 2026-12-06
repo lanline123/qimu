@@ -407,7 +407,9 @@ impl App {
             }
             Some("pull") => self.open_pull_dialog(item, None),
             Some("cache") => self.cache_showroom_deck(item),
-            Some("trash") => self.trash_add("showroom", &id),
+            Some("trash") => {
+                self.trash_add("showroom", &id);
+            }
             _ => {}
         }
         // Move-to-folder drag (user ruling 2026-12-02): a

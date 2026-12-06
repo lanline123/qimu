@@ -150,6 +150,37 @@ mod collaboration_tests {
         }
     }
 
+    /// The group-targeted share channel's current landing
+    /// (line VX): the group-space read model behind the
+    /// retired /v1/group-space endpoint (`group_space_items`)
+    /// was deleted with that endpoint — the group zone now
+    /// presents group-SCOPE publications, and group shares
+    /// land in the inbox instead. `list_inbox`'s group arm
+    /// composes exactly these live predicates: the share is
+    /// not the user's own, it targets a custom group the
+    /// user belongs to, it is unexpired, and its item is
+    /// still valid. The group-share tests below assert reach
+    /// through that composition rather than the retired
+    /// space-shaped aggregation, which has no successor.
+    fn group_shares_landing(store: &Store, user: &UserRec) -> Vec<Value> {
+        store
+            .list_shares()
+            .unwrap()
+            .into_iter()
+            .filter(|s| {
+                s["from_user"] != user.id
+                    && s["target_kind"] == "group"
+                    && store
+                        .custom_group_members(s["target_id"].as_str().unwrap_or(""))
+                        .unwrap()
+                        .iter()
+                        .any(|m| m == &user.id)
+                    && !share_expired(s)
+                    && share_item_still_valid(store, user, s).unwrap()
+            })
+            .collect()
+    }
+
     #[test]
     fn members_cannot_enumerate_org_contacts() {
         let departments = vec![DeptRec {
@@ -245,14 +276,11 @@ mod collaboration_tests {
             )
             .unwrap();
 
-        let bob_spaces = group_space_items(&store, &bob).unwrap();
-        assert_eq!(bob_spaces.len(), 1);
-        assert_eq!(bob_spaces[0]["group"]["id"], group_id);
-        assert_eq!(bob_spaces[0]["items"][0]["item_id"], item.id);
-        assert_eq!(bob_spaces[0]["items"][0]["note"], "请查收");
-        assert!(group_space_items(&store, &outsider)
-            .unwrap()
-            .is_empty());
+        let bob_landing = group_shares_landing(&store, &bob);
+        assert_eq!(bob_landing.len(), 1);
+        assert_eq!(bob_landing[0]["item_id"], item.id);
+        assert_eq!(bob_landing[0]["note"], "请查收");
+        assert!(group_shares_landing(&store, &outsider).is_empty());
     }
 
     #[test]
@@ -307,35 +335,27 @@ mod collaboration_tests {
             )
             .unwrap();
 
-        // The member's group space lists both kinds; the share
-        // itself grants him read access; the outsider gets
-        // neither.
-        let bob_spaces = group_space_items(&store, &bob).unwrap();
-        assert_eq!(bob_spaces.len(), 1);
-        let kinds: Vec<&str> = bob_spaces[0]["items"]
-            .as_array()
-            .unwrap()
+        // Both kinds land for the member; the share itself
+        // grants him read access; the outsider gets neither.
+        let bob_landing = group_shares_landing(&store, &bob);
+        assert_eq!(bob_landing.len(), 2);
+        let kinds: Vec<&str> = bob_landing
             .iter()
             .map(|i| i["item_kind"].as_str().unwrap())
             .collect();
         assert!(kinds.contains(&"unit") && kinds.contains(&"index"));
         assert!(store.unit_access(&bob, &unit).unwrap());
         assert!(store.index_access(&bob, &index).unwrap());
-        assert!(group_space_items(&store, &outsider)
-            .unwrap()
-            .is_empty());
+        assert!(group_shares_landing(&store, &outsider).is_empty());
         assert!(!store.unit_access(&outsider, &unit).unwrap());
 
         // Once the unit is trashed, its share stops validating
-        // and drops out of the group space; the index share is
-        // unaffected.
+        // and no longer lands; the index share is unaffected.
         store
             .trash_add("unit", &unit.id, &unit.name, "", &alice.id)
             .unwrap();
-        let bob_spaces = group_space_items(&store, &bob).unwrap();
-        let remaining: Vec<&str> = bob_spaces[0]["items"]
-            .as_array()
-            .unwrap()
+        let bob_landing = group_shares_landing(&store, &bob);
+        let remaining: Vec<&str> = bob_landing
             .iter()
             .map(|i| i["item_kind"].as_str().unwrap())
             .collect();
@@ -391,13 +411,13 @@ mod collaboration_tests {
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
         assert!(!live_code.chars().any(|c| "0O1IL".contains(c)));
-        let bob_spaces = group_space_items(&store, &bob).unwrap();
-        assert_eq!(bob_spaces[0]["items"].as_array().unwrap().len(), 1);
-        assert_eq!(bob_spaces[0]["items"][0]["code"], live_code);
+        let bob_landing = group_shares_landing(&store, &bob);
+        assert_eq!(bob_landing.len(), 1);
+        assert_eq!(bob_landing[0]["code"], live_code);
 
         // An already-expired share is closed from birth:
-        // invisible in the group space and no access grant —
-        // a code claim on it changes nothing.
+        // it never lands and grants no access — a code claim
+        // on it changes nothing.
         let (dead_id, dead_code) = store
             .create_share_coded(
                 "showroom",
@@ -411,8 +431,7 @@ mod collaboration_tests {
             )
             .unwrap();
         assert_ne!(live_code, dead_code);
-        let bob_spaces = group_space_items(&store, &bob).unwrap();
-        assert_eq!(bob_spaces[0]["items"].as_array().unwrap().len(), 1);
+        assert_eq!(group_shares_landing(&store, &bob).len(), 1);
         let shares = store.list_shares().unwrap();
         let dead = shares.iter().find(|s| s["id"] == dead_id).unwrap();
         assert!(share_expired(dead));
