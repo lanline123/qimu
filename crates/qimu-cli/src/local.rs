@@ -3072,9 +3072,15 @@ mod tests {
                 .flatten()
                 .filter(|e| e.path().extension().map(|x| x == "reg").unwrap_or(false))
                 .collect();
-            assert_eq!(regs.len(), 1, "one registration per process");
-            let text = std::fs::read_to_string(regs[0].path()).unwrap();
-            assert!(text.starts_with(&std::process::id().to_string()));
+            // One registration file per (pid, start-second): the
+            // two opens may straddle a second boundary and leave
+            // two files -- both are this process's, and both are
+            // removed on drop (asserted below).
+            assert!(!regs.is_empty(), "the open registered this process");
+            for reg in &regs {
+                let text = std::fs::read_to_string(reg.path()).unwrap();
+                assert!(text.starts_with(&std::process::id().to_string()));
+            }
         }
         assert!(
             !reg_dir.exists() || std::fs::read_dir(&reg_dir).unwrap().next().is_none(),
