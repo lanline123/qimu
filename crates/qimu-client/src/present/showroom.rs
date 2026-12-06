@@ -124,7 +124,12 @@ impl App {
                         st.pages[idx].slot,
                     );
                     let title = st.titles.get(idx).cloned().unwrap_or_default();
-                    let covered = st.scripts.contains_key(&vid);
+                    // A canonical row's save base is its
+                    // page entity ref, not a scripts array
+                    // (line UB's channel, re-based by line
+                    // VY): either base covers the row.
+                    let covered = st.scripts.contains_key(&vid)
+                        || st.canon_notes.contains_key(&(vid.clone(), slot));
                     // Dual-track state for this page identity,
                     // loaded lazily on first render (org mode
                     // only — outside it the box is the one

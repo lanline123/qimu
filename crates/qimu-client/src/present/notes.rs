@@ -135,16 +135,15 @@ impl App {
     }
 
     /// The 备注视图 rows of a canon-anchored payload (line
-    /// UB, gap G-U2): for each canonical entry, the pages
-    /// of the version it resolved to, read through the
-    /// unified page channel in the entry's landed language,
-    /// each page's notes_text riding as its script (line
-    /// N1). Returns the rows, their titles, and each row's
-    /// canonical save base (the page entity + its standing
-    /// meta). An entry whose pages this client cannot read
-    /// — the version is not held in the local library —
-    /// contributes no rows: the view presents what it can
-    /// actually read and write.
+    /// UB, gap G-U2; re-based by line VY): the deck's
+    /// canonical presentation object (VP's channel, the
+    /// one read the #211 frame itself stands on) flattened
+    /// into rows — each page's notes_text riding as its
+    /// script (line N1) — plus the rows' titles and each
+    /// row's canonical save base (the page entity + its
+    /// standing meta). A deck whose presentation this
+    /// client cannot read contributes no rows: the view
+    /// presents what it can actually read and write.
     fn canon_notes_pages(
         &self,
         item: &Value,
@@ -153,50 +152,10 @@ impl App {
         Vec<String>,
         std::collections::HashMap<(String, usize), CanonNoteRef>,
     ) {
-        let mut pages = Vec::new();
-        let mut titles = Vec::new();
-        let mut canon: std::collections::HashMap<(String, usize), CanonNoteRef> =
-            std::collections::HashMap::new();
-        for entry in showroom_canon_entries(item) {
-            let version_id = s(&entry, "version_id");
-            let language = s(&entry, "language");
-            if version_id.is_empty() || language.is_empty() {
-                continue;
-            }
-            let Ok(resp) = self.call_work(
-                "GET",
-                &format!("/v1/module-versions/{version_id}/pages?language={language}"),
-                None,
-            ) else {
-                continue;
-            };
-            let Some(rows) = resp.get("pages").and_then(Value::as_array) else {
-                continue;
-            };
-            for row in rows {
-                let page_id = s(row, "id");
-                if page_id.is_empty() {
-                    continue;
-                }
-                let slot = i(row, "position").max(0) as usize;
-                pages.push(ShowroomPage {
-                    version_id: version_id.clone(),
-                    slot,
-                    note: s(row, "notes_text"),
-                });
-                titles.push(s(row, "title"));
-                canon.insert(
-                    (version_id.clone(), slot),
-                    CanonNoteRef {
-                        page_id,
-                        content_hash: s(row, "content_hash"),
-                        title: s(row, "title"),
-                        description: s(row, "description"),
-                    },
-                );
-            }
-        }
-        (pages, titles, canon)
+        let Some(pres) = self.canon_item_presentation(item) else {
+            return (Vec::new(), Vec::new(), std::collections::HashMap::new());
+        };
+        canon_presentation_rows(&pres)
     }
 
     /// Open the 备注视图 for the deck on top of the showroom
@@ -1162,6 +1121,20 @@ impl App {
             ) {
                 Ok(_) => {
                     st.pages[idx].note = new_text.clone();
+                    // The notes write rebuilt the page's
+                    // package and moved its content hash
+                    // while the store hard-checks the
+                    // asserted hash (line VY): re-read the
+                    // presentation and refresh every row's
+                    // save base, so a second edit in this
+                    // same view never rides a dead hash (the
+                    // #105 line's pitfall, line VM).
+                    if let Some(pres) = self.canon_item_presentation(&st.item) {
+                        let (_, _, fresh) = canon_presentation_rows(&pres);
+                        if !fresh.is_empty() {
+                            st.canon_notes = fresh;
+                        }
+                    }
                     if !st.saved_once {
                         st.saved_once = true;
                         self.msg = "已就地保存这一页。".into();

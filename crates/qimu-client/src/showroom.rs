@@ -649,6 +649,17 @@ pub(super) struct SrNormalState {
     /// here — PUTting a partial array would blank scripts at
     /// slots this page never loaded.
     pub(super) scripts: std::collections::HashMap<String, Vec<String>>,
+    /// Canonical rows' save base (line VY): the page entity
+    /// behind each canonical row of this opening, read off
+    /// the deck's presentation object — SrPresentState's
+    /// `canon_notes` twin. A row present here saves through
+    /// the canonical notes channel (its page entity's
+    /// notes_text); a row absent here saves through the
+    /// legacy scripts array in `scripts` — the two channels
+    /// never mix for one row, and legacy openings leave
+    /// this map empty.
+    pub(super) canon_notes:
+        std::collections::HashMap<(String, usize), CanonNoteRef>,
     /// The open note editor's buffer (the #406 note box's
     /// shape): Some while the box is in edit mode, committed
     /// on focus loss / page switch / close, dropped on Esc.
@@ -807,6 +818,56 @@ pub(super) fn showroom_canon_entries(item: &Value) -> Vec<Value> {
 /// construction).
 pub(super) fn showroom_is_canon(item: &Value) -> bool {
     !s(item, "canon_index_id").is_empty()
+}
+
+/// The #211 family's rows of a canonical presentation
+/// object (line VY): the flattened page sequence the deck
+/// frame stands on — each page addressed by its entry's
+/// resolved version and its position in the entry's landed
+/// language group, the page's notes_text riding as the
+/// row's note — plus the rows' titles and each row's
+/// canonical notes save base (line UB's per-page entity
+/// ref, now read off the one object instead of per-entry
+/// page reads). An entry resolved to no version, and a
+/// page with no entity behind it, contribute no rows.
+pub(super) fn canon_presentation_rows(
+    pres: &qimu_core::canon_presentation::CanonPresentation,
+) -> (
+    Vec<ShowroomPage>,
+    Vec<String>,
+    std::collections::HashMap<(String, usize), CanonNoteRef>,
+) {
+    let mut pages = Vec::new();
+    let mut titles = Vec::new();
+    let mut canon: std::collections::HashMap<(String, usize), CanonNoteRef> =
+        std::collections::HashMap::new();
+    for entry in &pres.entries {
+        if entry.version_id.is_empty() {
+            continue;
+        }
+        for page in &entry.pages {
+            if page.page_id.is_empty() {
+                continue;
+            }
+            let slot = page.position.max(0) as usize;
+            pages.push(ShowroomPage {
+                version_id: entry.version_id.clone(),
+                slot,
+                note: page.notes_text.clone(),
+            });
+            titles.push(page.title.clone());
+            canon.insert(
+                (entry.version_id.clone(), slot),
+                CanonNoteRef {
+                    page_id: page.page_id.clone(),
+                    content_hash: page.content_hash.clone(),
+                    title: page.title.clone(),
+                    description: page.description.clone(),
+                },
+            );
+        }
+    }
+    (pages, titles, canon)
 }
 
 /// The page count a wall card presents for an item. Legacy
@@ -1378,6 +1439,26 @@ impl App {
             self.settle_deck_pages();
             return;
         }
+        if showroom_is_canon(item) {
+            // Canonical decks (line VY): the item payload
+            // carries entries, not pages — the frame's page
+            // sequence is the canonical presentation
+            // object's, read through the one channel
+            // (`canon_item_presentation`: local dispatch for
+            // items this library holds, the server for
+            // organization items). A failed read leaves the
+            // wall empty — the honest posture for a deck
+            // whose content this client cannot read, the
+            // same face an unreadable legacy deck presents.
+            if let Some(pres) = self.canon_item_presentation(item) {
+                let (pages, _, _) = canon_presentation_rows(&pres);
+                if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+                    d.pages = pages;
+                }
+            }
+            self.settle_deck_pages();
+            return;
+        }
         let src = s(item, "source_index_id");
         if src.is_empty() {
             self.settle_deck_pages();
@@ -1612,6 +1693,7 @@ impl App {
                 }
                 d.view_lang = None;
             }
+            self.rebuild_canon_deck_pages();
             self.say("已切回原文");
             return;
         };
@@ -1639,6 +1721,7 @@ impl App {
                     d.item["canon_entries"] = json!(entries);
                     d.view_lang = Some(target.clone());
                 }
+                self.rebuild_canon_deck_pages();
                 self.say(format!(
                     "已切换为{}视图（只读）",
                     self.lang_list_name(&target)
@@ -1646,6 +1729,65 @@ impl App {
             }
             None => {
                 self.msg = "语言切换失败：该演示的索引不在本地库".into();
+            }
+        }
+    }
+
+    /// Rebuild the top canonical deck frame's page
+    /// sequence after a language switch landed or cleared
+    /// (line VY): the frame's item now carries the entries
+    /// of the language it presents, so the presentation
+    /// re-read (`canon_item_presentation` asks for the
+    /// frame's switch target while one stands) lands
+    /// exactly where the frame presents, and the wall, the
+    /// normal view's projection and the light all follow
+    /// from the one sequence. The switch's per-entry marks
+    /// ride along: the spans are the entries' page
+    /// segments, and an entry that landed in a language
+    /// other than the target is kept （缺译） — canonical
+    /// resolution lands a whole group in one language, so
+    /// no entry is ever scattered, and availability is the
+    /// resolution's own outcome, never a counterpart
+    /// probe. An unswitched frame clears the marks. A
+    /// failed re-read leaves the standing pages untouched.
+    fn rebuild_canon_deck_pages(&mut self) {
+        let item = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => d.item.clone(),
+            _ => return,
+        };
+        let Some(pres) = self.canon_item_presentation(&item) else {
+            return;
+        };
+        let (pages, _, _) = canon_presentation_rows(&pres);
+        let target = match self.showroom.stack.top() {
+            SrFrame::Deck(d) => d.view_lang.clone(),
+            _ => None,
+        };
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        let mut kept: Vec<bool> = Vec::new();
+        if let Some(target) = &target {
+            let mut start = 0usize;
+            for entry in &pres.entries {
+                spans.push((start, entry.pages.len()));
+                kept.push(!target.is_empty() && lang_code_of(&entry.language) != *target);
+                start += entry.pages.len();
+            }
+        }
+        if let SrFrame::Deck(d) = self.showroom.stack.top_mut() {
+            d.pages = pages;
+            // A working order or a press in flight addresses
+            // the previous presentation's pages positionally:
+            // neither survives the sequence change (the
+            // view-projection refresh's discipline).
+            d.reorder = None;
+            d.page_press = None;
+            d.page_drag = None;
+            d.lang_spans = spans;
+            let kept_len = kept.len();
+            d.lang_kept = kept;
+            d.lang_scattered = vec![false; kept_len];
+            if d.selected_page.is_some_and(|sel| sel >= d.pages.len()) {
+                d.selected_page = None;
             }
         }
     }
@@ -1809,6 +1951,18 @@ impl App {
         for (k, arr) in lang_scripts {
             scripts.entry(k).or_insert(arr);
         }
+        // Canonical decks (line VY): the scripts map above
+        // is the legacy save base and stays empty for them —
+        // their rows' save base is the presentation
+        // object's per-page entity refs, the #212
+        // constructor's own read of the same object.
+        let canon_notes = if showroom_is_canon(&item) {
+            self.canon_item_presentation(&item)
+                .map(|pres| canon_presentation_rows(&pres).2)
+                .unwrap_or_default()
+        } else {
+            std::collections::HashMap::new()
+        };
         let selected_page = selected.min(pages.len() - 1);
         Some(SrNormalState {
             item,
@@ -1822,6 +1976,7 @@ impl App {
             rail_w,
             notes_h,
             scripts,
+            canon_notes,
             note_edit: None,
             note_edit_page: 0,
             note_edit_focus: false,
@@ -1938,6 +2093,7 @@ impl App {
             rail_w: 150.0,
             notes_h: 132.0,
             scripts,
+            canon_notes: std::collections::HashMap::new(),
             note_edit: None,
             note_edit_page: 0,
             note_edit_focus: false,
@@ -1984,6 +2140,7 @@ impl App {
             rail_w: 150.0,
             notes_h: 132.0,
             scripts,
+            canon_notes: std::collections::HashMap::new(),
             note_edit: None,
             note_edit_page: 0,
             note_edit_focus: false,
@@ -2340,6 +2497,19 @@ impl App {
                 // a sequence change.
                 st.page_press = None;
                 st.page_drag = None;
+                // Canonical decks (line VY): the save base
+                // follows the sequence — the identities just
+                // changed (a language switch landing is the
+                // standing cause), so the rows' per-page
+                // entity refs re-read from the presentation
+                // object. The same-identities path above
+                // never re-reads: this runs on the change,
+                // not per frame.
+                if showroom_is_canon(&st.item) {
+                    if let Some(pres) = self.canon_item_presentation(&st.item) {
+                        st.canon_notes = canon_presentation_rows(&pres).2;
+                    }
+                }
             }
         }
         self.view_slots.normal = Some(st);
@@ -2466,6 +2636,59 @@ impl App {
             return;
         }
         let (vid, slot) = (page.version_id.clone(), page.slot);
+        // Canonical rows (line VY): the row's note is its
+        // page entity's notes_text, written back through
+        // the canonical notes channel — save_present_script's
+        // canonical arm, the #212 save shape (the site-wide
+        // notes unification: one channel, one discipline).
+        // The write is synchronous, like the canonical
+        // faces' own writes. A notes write rebuilds the
+        // page's package and moves its content hash while
+        // the store hard-checks the asserted hash, so a
+        // filed save re-reads the presentation and refreshes
+        // every row's save base — a second edit in this same
+        // view never rides a dead hash (the #105 line's
+        // pitfall, line VM). A failure restores the buffer,
+        // exactly as the legacy arm's discipline below.
+        if let Some(cref) = st.canon_notes.get(&(vid.clone(), slot)).cloned() {
+            match self.call_work(
+                "PUT",
+                &format!("/v1/module-pages/{}", cref.page_id),
+                Some(json!({
+                    "content_hash": cref.content_hash,
+                    "title": cref.title,
+                    "description": cref.description,
+                    "notes_text": text,
+                })),
+            ) {
+                Ok(_) => {
+                    st.pages[idx].note = text.clone();
+                    // Projection write-through, the legacy
+                    // arm's own move: the saved note lands in
+                    // the host deck frame too, so the next
+                    // frame's derivation keeps it.
+                    if matches!(st.src, NormalSrc::Deck) {
+                        let item_id = s(&st.item, "id");
+                        self.write_note_to_deck_frame(&item_id, &vid, slot, &text);
+                    }
+                    if let Some(pres) = self.canon_item_presentation(&st.item) {
+                        let (_, _, fresh) = canon_presentation_rows(&pres);
+                        if !fresh.is_empty() {
+                            st.canon_notes = fresh;
+                        }
+                    }
+                    if !st.saved_once {
+                        st.saved_once = true;
+                        self.msg = "已就地保存这一页。".into();
+                    }
+                }
+                Err(e) => {
+                    st.note_edit = Some(text);
+                    self.msg = format!("讲稿保存失败：{e}");
+                }
+            }
+            return;
+        }
         // Phase 2 merged save (content_light's
         // put_scripts_merged): the view's array is the merge
         // base — only this call's slot is laid over the
@@ -3659,7 +3882,11 @@ impl App {
                 // a version bump), Esc cancels. A page whose
                 // version the save base does not cover stays
                 // read-only, and the hover says why.
-                let editable = st.scripts.contains_key(&vid);
+                // A canonical row's save base is its page
+                // entity ref, not a scripts array (line VY):
+                // either base makes the box editable.
+                let editable = st.scripts.contains_key(&vid)
+                    || st.canon_notes.contains_key(&(vid.clone(), slot));
                 let editing = st.note_edit.is_some() && st.note_edit_page == sel;
                 let mut commit = false;
                 let mut cancel = false;

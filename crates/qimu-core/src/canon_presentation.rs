@@ -49,6 +49,12 @@ pub struct CanonPresentationPage {
     pub reference_id: String,
     pub position: i64,
     pub title: String,
+    /// The page entity's description: part of the notes
+    /// save base the detail faces write back with a notes
+    /// edit (line VY — the canonical notes channel's PUT
+    /// carries the page's standing meta, so the object
+    /// carries it too).
+    pub description: String,
     pub notes_text: String,
     /// The page entity's exact content fingerprint (the
     /// import reuse key); empty for record-less stock.
@@ -199,6 +205,7 @@ impl Store {
                     reference_id: p.reference_id,
                     position: p.position,
                     title: p.title,
+                    description: p.description,
                     notes_text: p.notes_text,
                     fingerprint: p.fingerprint,
                     content_hash: p.content_hash,

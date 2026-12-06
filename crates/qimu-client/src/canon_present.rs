@@ -19,10 +19,11 @@
 //! local_dispatch), so a consumer cannot tell a local item
 //! from an organization item by the shape it receives.
 //!
-//! No face renders through this module yet — the showroom
-//! walls and the #211 detail family migrate onto the
-//! object in the follow-up wave; this line lays the object
-//! and the channel only.
+//! Line VY: the #211 detail family (the deck frame and
+//! its 缩略 / 普通 / 备注 views) consumes the object
+//! through `App::canon_item_presentation` below; the
+//! showroom walls migrate onto the list channel in their
+//! own wave.
 
 use super::*;
 use std::collections::HashMap;
@@ -127,6 +128,44 @@ pub fn presentation_fetch_path(item_id: &str, lang: &str) -> String {
             "/v1/presentations/{item_id}/fetch?lang={}",
             query_component(lang)
         )
+    }
+}
+
+impl App {
+    /// The canonical presentation object of a canon-anchored
+    /// showroom item (line VY): the #211 detail family's one
+    /// read of a canonical deck. The detail door answers
+    /// from the local dispatch for items this library holds
+    /// and from the server for organization items, in the
+    /// one wire shape, so a consumer cannot tell the two
+    /// apart. The requested language is the standing deck
+    /// frame's switch target when this item's deck stands
+    /// open switched (a switched presentation is a re-read
+    /// at the target, never a counterpart lookup), else the
+    /// caller's content-language preference — the language
+    /// the wall presented the item in. None when the item
+    /// is not canon-anchored or the read fails; the caller
+    /// keeps its honest empty posture.
+    pub(crate) fn canon_item_presentation(&self, item: &Value) -> Option<CanonPresentation> {
+        if !showroom_is_canon(item) {
+            return None;
+        }
+        let item_id = s(item, "id");
+        if item_id.is_empty() {
+            return None;
+        }
+        let lang = match self.showroom.stack.top() {
+            SrFrame::Deck(d) if s(&d.item, "id") == item_id => {
+                d.view_lang.clone().unwrap_or_else(|| self.pref_lang())
+            }
+            _ => self.pref_lang(),
+        };
+        let payload = self
+            .call_work("GET", &presentation_path(&item_id, &lang), None)
+            .ok()?;
+        presentation_from_detail(&payload)
+            .ok()
+            .map(|(_, presentation)| presentation)
     }
 }
 
