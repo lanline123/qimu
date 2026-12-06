@@ -1354,14 +1354,29 @@ impl App {
                             && sec.note.is_some()
                             && sec.rows.is_empty()
                         {
+                            // Match the shared StdCard geometry (#20 / #30):
+                            // one card column width and the same 16:9 cover +
+                            // standard body height, rather than a full-width
+                            // 64px strip that distorts the card grid.
+                            let prior_spacing = ui.spacing().item_spacing;
+                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                            let (_, placeholder_width) = showroom_columns(ui, 280.0);
+                            ui.spacing_mut().item_spacing = prior_spacing;
+                            let placeholder_height =
+                                placeholder_width * 9.0 / 16.0 + CARD_BODY_H;
                             let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 64.0),
+                                egui::vec2(placeholder_width, placeholder_height),
                                 egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                rect,
+                                6.0,
+                                palette_color(CARD_BG),
                             );
                             ui.painter().rect_stroke(
                                 rect,
                                 6.0,
-                                egui::Stroke::new(1.0, palette_color(CARD_BORDER)),
+                                egui::Stroke::new(1.5, palette_color(CARD_BORDER)),
                                 egui::StrokeKind::Middle,
                             );
                             let mut want_new = false;
