@@ -2428,8 +2428,9 @@ mod tests {
     fn g3_new_index_flow_is_answered_locally_end_to_end() {
         // Line G3 (ruling 2026-12-06 11:00): a new index is
         // born in the LOCAL library only. This drives the
-        // exact call sequence the one-step create dialog
-        // runs — module reads, the create (name + folder
+        // exact call sequence the build session's finish
+        // runs (the retired one-step create dialog ran the
+        // same shared write path) — module reads, the create (name + folder
         // landing, no group, no scope), the first commit
         // with the picked entries — through the call_work
         // seat: every call must be Answered by the local

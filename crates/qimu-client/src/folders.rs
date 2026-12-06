@@ -219,8 +219,8 @@ impl App {
         // write set the bottom bar's back seat spends on
         // the same step (deck_bar/keys.rs): the open field
         // clears, the activation target leaves the
-        // workspace, and no half-open history, pins or
-        // create dialog rides into the wall. Without this,
+        // workspace, and no half-open history or pins
+        // ride into the wall. Without this,
         // a gesture from the detail wrote a scroll intent
         // the detail branch takes and drops, and the user
         // stayed in the detail — the any-depth return this
@@ -230,7 +230,6 @@ impl App {
             self.page_ref.target.leave_workspace();
             self.index.canonical_history = None;
             self.index.canonical_pins_open = false;
-            self.index.canonical_create_open = false;
         }
         match domain {
             TreeDomain::Content => self.content.folder_filter = selected,

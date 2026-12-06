@@ -990,14 +990,6 @@ enum CanonicalAction {
     },
     ConfirmPick,
     CancelPick,
-    /// Set the create dialog's folder landing (a draft
-    /// choice; the write happens at the confirm).
-    SetCreateFolder(String),
-    /// Confirm the create dialog: create the index locally,
-    /// then land its first commit with the picked entries.
-    ConfirmCreateIndex,
-    /// Close the create dialog without creating anything.
-    CancelCreateIndex,
     ReplaceWith {
         entry_id: String,
         module_id: String,
@@ -1097,11 +1089,11 @@ impl App {
         }
     }
 
-    /// THE create-an-index write path, shared by both of
-    /// its callers (operation-layer rule: same end effect,
-    /// one implementation): the create dialog's confirm
-    /// (until line XN-4 retires that face) and the build
-    /// session's finish (line XN-1). The name is the
+    /// THE create-an-index write path (operation-layer
+    /// rule: same end effect, one implementation): its
+    /// caller is the build session's finish (line XN-1);
+    /// the one-step create dialog's confirm ran this same
+    /// road until line XN-4 retired that face. The name is the
     /// caller's already-validated draft; `picks` are
     /// prepared one by one BEFORE any write — the module's
     /// versions, then the landing language the pick's
@@ -1432,12 +1424,6 @@ impl App {
         // will carry.
         if self.index.canonical_submission.is_some() {
             self.canonical_submission_panel(ui, &mut actions);
-        }
-        // The one-step create dialog (line G3) stands at the
-        // same face level: its own name field, the folder
-        // landing, and the two-stage pick in new-index mode.
-        if self.index.canonical_create_open {
-            self.canonical_create_panel(ui, &modules, &mut actions);
         }
 
         let selected_id = self.index.canonical_selected_id.clone();
@@ -1947,7 +1933,6 @@ impl App {
             // clicks belong to the dialog, not the wall.
             if self.index.canonical_index_manage.is_none()
                 && self.index.canonical_submission.is_none()
-                && !self.index.canonical_create_open
                 && !self.index.canonical_pick_open
                 && blank_click_clear(ui, &wall_content_rects)
             {
@@ -1968,7 +1953,6 @@ impl App {
             if self.index.canonical_wall_press.is_none()
                 && self.index.canonical_index_manage.is_none()
                 && self.index.canonical_submission.is_none()
-                && !self.index.canonical_create_open
                 && !self.index.canonical_pick_open
                 && ui.input(|i| i.pointer.primary_pressed())
             {
@@ -2235,89 +2219,6 @@ impl App {
                 format!("已移动 {moved} 个索引")
             };
         }
-    }
-
-    /// Open the one-step create dialog (line G3) with the
-    /// given folder as its landing — or, with None, the
-    /// face's current folder seat (line DF3). Every entry
-    /// point (the empty-folder placeholder, `act_new_index`
-    /// from the toolbar / menus / home) funnels through here,
-    /// so the dialog always
-    /// starts from the same clean state: an empty pick
-    /// selection and no other picker standing.
-    pub(super) fn canonical_open_create_index(&mut self, folder: Option<String>) {
-        let seat = self
-            .index
-            .canonical_folder
-            .clone()
-            .filter(|f| !f.is_empty());
-        self.index.canonical_create_folder = folder
-            .filter(|f| !f.is_empty())
-            .or(seat)
-            .unwrap_or_default();
-        self.index.canonical_create_open = true;
-        self.index.canonical_pick_selection.clear();
-        self.index.canonical_pick_open = false;
-        self.index.canonical_replace_for = None;
-        self.index.canonical_version_for = None;
-    }
-
-    /// The one-step create dialog (line G3): the folder
-    /// landing over the two-stage pick in new-index mode;
-    /// the name field stands at the dialog's own head (line
-    /// UM: the wall's top form is gone, so the dialog is the
-    /// name draft's only home, for every entry point). One
-    /// confirm creates the index in the LOCAL library and
-    /// lands its first commit with the picked entries. No
-    /// scope or visibility control stands here (ruling
-    /// 2026-12-06 11:00): an index is born local; sharing is
-    /// the later, explicit showroom push, where the scope
-    /// is chosen at publish time (ruling 2026-12-06 11:03).
-    fn canonical_create_panel(
-        &mut self,
-        ui: &mut egui::Ui,
-        modules: &[Value],
-        actions: &mut Vec<CanonicalAction>,
-    ) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(panel_title_text("新建索引（本地）"));
-            ui.horizontal(|ui| {
-                ui.label("索引名称");
-                let name_resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.index.canonical_new_name)
-                        .hint_text("输入索引名称")
-                        .desired_width(260.0),
-                );
-                if self.index.canonical_name_focus {
-                    name_resp.request_focus();
-                    self.index.canonical_name_focus = false;
-                }
-            });
-            ui.label(
-                "索引建在本机库中；需要共享时，把建好的索引投稿给组织，公开范围在投稿时选择，审批通过后落地。",
-            );
-            ui.label("建在文件夹：");
-            let priority = self.lang_priority_codes();
-            let current = self.index.canonical_create_folder.clone();
-            if ui.selectable_label(current.is_empty(), "未分类（根目录）").clicked() {
-                actions.push(CanonicalAction::SetCreateFolder(String::new()));
-            }
-            for folder in &self.folders {
-                if s(folder, "scope") != "index" {
-                    continue;
-                }
-                let fid = s(folder, "id");
-                if fid.is_empty() {
-                    continue;
-                }
-                let label = index_controls::folder_chain_label(&self.folders, folder, &priority);
-                if ui.selectable_label(current == fid, label).clicked() {
-                    actions.push(CanonicalAction::SetCreateFolder(fid));
-                }
-            }
-        });
-        ui.add_space(6.0);
-        self.canonical_pick_panel(ui, modules, &[], actions, true);
     }
 
     /// The index-level management dialog (line DF4, gap G4),
@@ -2760,7 +2661,7 @@ impl App {
         // Pickers render above the list; opening or cancelling
         // them never touches the target (spec SS3.5).
         if self.index.canonical_pick_open {
-            self.canonical_pick_panel(ui, modules, &stored_entries, actions, false);
+            self.canonical_pick_panel(ui, modules, &stored_entries, actions);
         }
         if let Some(entry_id) = self.index.canonical_replace_for.clone() {
             self.canonical_replace_panel(ui, &entry_id, modules, &stored_entries, actions);
@@ -3181,19 +3082,13 @@ impl App {
         modules: &[Value],
         stored_entries: &[Value],
         actions: &mut Vec<CanonicalAction>,
-        for_new_index: bool,
     ) {
         let taken: Vec<(String, String)> = stored_entries
             .iter()
             .map(canonical_stored_entry_slot)
             .collect();
         detail_card_frame(false).show(ui, |ui| {
-            let heading = if for_new_index {
-                "选择要放入新索引的模块与版本（按点击顺序）"
-            } else {
-                "选择要插入的模块与版本（按点击顺序插入）"
-            };
-            ui.label(panel_title_text(heading));
+            ui.label(panel_title_text("选择要插入的模块与版本（按点击顺序插入）"));
             for module in modules {
                 let module_id = s(module, "id");
                 let detail = self
@@ -3245,20 +3140,11 @@ impl App {
                 });
             }
             ui.horizontal(|ui| {
-                if for_new_index {
-                    if ui.button("创建索引").clicked() {
-                        actions.push(CanonicalAction::ConfirmCreateIndex);
-                    }
-                    if ui.button("取消").clicked() {
-                        actions.push(CanonicalAction::CancelCreateIndex);
-                    }
-                } else {
-                    if ui.button("确认插入").clicked() {
-                        actions.push(CanonicalAction::ConfirmPick);
-                    }
-                    if ui.button("取消").clicked() {
-                        actions.push(CanonicalAction::CancelPick);
-                    }
+                if ui.button("确认插入").clicked() {
+                    actions.push(CanonicalAction::ConfirmPick);
+                }
+                if ui.button("取消").clicked() {
+                    actions.push(CanonicalAction::CancelPick);
                 }
             });
         });
@@ -3902,7 +3788,6 @@ impl App {
                         self.index.canonical_history = None;
                         self.index.canonical_pins_open = false;
                         self.index.canonical_pick_open = false;
-                        self.index.canonical_create_open = false;
                         self.index.canonical_replace_for = None;
                         self.index.canonical_version_for = None;
                     }
@@ -3913,39 +3798,6 @@ impl App {
                     // clearing — the drill opens on the
                     // card's double click (SelectIndex) only.
                     self.index.canonical_wall_selected_id = Some(id);
-                }
-                CanonicalAction::SetCreateFolder(folder_id) => {
-                    self.index.canonical_create_folder = folder_id;
-                }
-                CanonicalAction::CancelCreateIndex => {
-                    // No target was ever armed for the
-                    // create dialog (it has no insertion
-                    // position), so closing it is purely the
-                    // dialog's own state.
-                    self.index.canonical_create_open = false;
-                    self.index.canonical_pick_selection.clear();
-                }
-                CanonicalAction::ConfirmCreateIndex => {
-                    let name = self.index.canonical_new_name.trim().to_string();
-                    if name.is_empty() {
-                        self.msg = "请先填写索引名称".to_string();
-                        continue;
-                    }
-                    // The write path itself is the shared
-                    // one (canonical_perform_create_index —
-                    // the build session's finish runs the
-                    // same road, line XN-1); this arm only
-                    // retires the dialog's own draft state
-                    // once the index stands created. On a
-                    // refusal the dialog keeps its picks and
-                    // its name, as it always has.
-                    let picks = self.index.canonical_pick_selection.clone();
-                    let folder = self.index.canonical_create_folder.clone();
-                    if self.canonical_perform_create_index(&name, &folder, &picks) {
-                        self.index.canonical_new_name.clear();
-                        self.index.canonical_create_open = false;
-                        self.index.canonical_pick_selection.clear();
-                    }
                 }
                 CanonicalAction::OpenWorkFace => {
                     self.index.canonical_history = None;
@@ -4027,7 +3879,6 @@ impl App {
                                 self.index.canonical_history = None;
                                 self.index.canonical_pins_open = false;
                                 self.index.canonical_pick_open = false;
-                                self.index.canonical_create_open = false;
                                 self.index.canonical_pick_selection.clear();
                                 self.index.canonical_replace_for = None;
                                 self.index.canonical_version_for = None;
@@ -4168,7 +4019,6 @@ impl App {
                 CanonicalAction::OpenPick => {
                     self.page_ref.target.picker_opened();
                     self.index.canonical_pick_open = true;
-                    self.index.canonical_create_open = false;
                     self.index.canonical_pick_selection.clear();
                     self.index.canonical_replace_for = None;
                     self.index.canonical_version_for = None;
@@ -4197,15 +4047,14 @@ impl App {
                         continue;
                     }
                     // The taken slots the default strategy
-                    // is chosen against: the target index's
-                    // stored entries for an insert — none at
-                    // all when the panel targets a NEW index
-                    // (line G3: a fresh index holds nothing,
-                    // so every slot is free and no index
-                    // needs to be open).
-                    let taken: Vec<(String, String)> = if self.index.canonical_create_open {
-                        Vec::new()
-                    } else {
+                    // is chosen against: the open index's
+                    // stored entries. (The panel once also
+                    // targeted a NEW index for the create
+                    // dialog, where every slot was free by
+                    // construction; that face was retired by
+                    // line XN-4 — new indexes are picked in
+                    // the build session on #30 now.)
+                    let taken: Vec<(String, String)> = {
                         let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
                         let (stored, _) = self.canonical_head_entries(&index_id);
                         stored.iter().map(canonical_stored_entry_slot).collect()
@@ -6025,6 +5874,5 @@ mod tests {
         assert!(st.canonical_filter.is_none());
         assert!(st.canonical_scroll.is_none());
         assert!(st.canonical_index_folders.is_empty());
-        assert!(!st.canonical_name_focus);
     }
 }

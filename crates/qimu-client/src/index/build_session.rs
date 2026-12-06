@@ -20,14 +20,14 @@ impl App {
     /// selection as follow-latest picks); a plain create
     /// entry passes an empty Vec.
     ///
-    /// Opening runs the create dialog's own mutual-
-    /// exclusion cleanup (canonical_open_create_index's
-    /// set): no other picker of the index face stands
+    /// Opening runs the standing mutual-exclusion
+    /// cleanup: no other picker of the index face stands
     /// while the session opens — the insert / replace /
-    /// version pickers close and the create dialog
-    /// retires. The dialog's face itself is retired by
-    /// line XN-4; its write path is this session's finish
-    /// now. The session's picks are its OWN Vec, never an
+    /// version pickers close and their shared pick
+    /// selection clears. (The one-step create dialog
+    /// this cleanup once also closed was retired by
+    /// line XN-4; its write path is this session's
+    /// finish now.) The session's picks are its OWN Vec, never an
     /// alias of the panels' canonical_pick_selection, so
     /// the two flows cannot leak picks into each other.
     ///
@@ -49,7 +49,6 @@ impl App {
             .filter(|f| !f.is_empty())
             .or(seat)
             .unwrap_or_default();
-        self.index.canonical_create_open = false;
         self.index.canonical_pick_open = false;
         self.index.canonical_replace_for = None;
         self.index.canonical_version_for = None;
