@@ -1196,3 +1196,25 @@
 	{name} 副本	{name} copy
 	已按模板带入 {n} 个条目，可在 #30 继续增删，横条里改名后点完成即建	Brought in {n} entries from the template; keep adding or removing on #30, rename in the bar, then Finish to create
 	索引已创建（模板来源未能记录）	Index created (the template source could not be recorded)
+# Line ZC: the lightweight assembly seats (save-as on the module page, the File-menu panel).
+	拼装	Assembly
+	拼装…	Assemblies…
+	拼装名称	Assembly name
+	存为拼装	Save as assembly
+	存为拼装…	Save as assembly…
+	已存为拼装	Saved as assembly
+	暂无拼装	No assemblies yet
+	在 #31 选中页面后，右键「存为拼装」新建拼装	Select pages on the module page, then right-click "Save as assembly" to create one
+	选择左侧拼装查看	Select an assembly on the left to view it
+	读取拼装失败	Could not read the assembly
+	改名	Rename
+	已改名	Renamed
+	改名失败	Rename failed
+	导出 PPTX	Export PPTX
+	导出失败	Export failed
+	拼装不存在	The assembly no longer exists
+	排序失败	Reorder failed
+	删除拼装	Delete assembly
+	只删拼装本身，不删页面	Deletes the assembly only — the pages stay
+	已删除拼装	Assembly deleted
+	删除失败	Delete failed

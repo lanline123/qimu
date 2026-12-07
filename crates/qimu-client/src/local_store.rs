@@ -1385,6 +1385,20 @@ impl LocalStore {
         Some(run())
     }
 
+    /// One lightweight assembly as deck bytes (line ZC):
+    /// the seat the assembly panel's export spends. Core
+    /// assembles the assembly's references in their saved
+    /// order; `None` when this library holds no such
+    /// assembly, so the caller can say so in local words.
+    pub fn module_assembly_deck(&self, assembly_id: &str) -> Option<Result<Vec<u8>, String>> {
+        let store = self.store.lock().unwrap();
+        match store.get_module_assembly(assembly_id) {
+            Ok(Some(_)) => Some(store.module_assembly_deck_bytes(assembly_id)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     /// Assemble ONE content-block version's deck from this library
     /// (views unification, user ruling 2026-11-25): a version is a
     /// frozen page sequence — an index of one block — so opening it
@@ -3396,6 +3410,63 @@ mod tests {
                 .assemble_product_material_deck("deck", "deck-1")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn module_assembly_deck_follows_the_saved_reference_order() {
+        use qimu_core::module_model::VersionKind;
+
+        let dir = TestDir::new();
+        let local = LocalStore::open(&dir.0).unwrap();
+        let assembly_id = {
+            let mut store = local.store.lock().unwrap();
+            let module = store.create_module_record("拼装模块", "").unwrap();
+            let draft = store
+                .create_module_version(&module.id, VersionKind::Draft, None)
+                .unwrap();
+            let page_a = store
+                .append_module_page_content(
+                    &draft.id,
+                    "zh",
+                    &page_package("ZC-PAGE-A"),
+                    "fp-zc-a",
+                    "ZC-PAGE-A",
+                    "",
+                )
+                .unwrap();
+            let page_b = store
+                .append_module_page_content(
+                    &draft.id,
+                    "zh",
+                    &page_package("ZC-PAGE-B"),
+                    "fp-zc-b",
+                    "ZC-PAGE-B",
+                    "",
+                )
+                .unwrap();
+            // Saved B-before-A: the deck must follow the
+            // assembly's order, not the pages' home order.
+            let assembly = store
+                .create_module_assembly("拼装导出", &[page_b.id.clone(), page_a.id.clone()])
+                .unwrap();
+            assembly.id
+        };
+
+        let bytes = local
+            .module_assembly_deck(&assembly_id)
+            .expect("an assembly held by this library is local")
+            .unwrap();
+        let deck = Package::load(&bytes).unwrap();
+        let slides = qimu_core::pptx::slides(&deck).unwrap();
+        assert_eq!(slides.len(), 2);
+        let texts: Vec<String> = slides
+            .iter()
+            .map(|slide| deck.get_text(&slide.part).unwrap())
+            .collect();
+        assert!(texts[0].contains("ZC-PAGE-B"), "texts: {texts:?}");
+        assert!(texts[1].contains("ZC-PAGE-A"), "texts: {texts:?}");
+
+        assert!(local.module_assembly_deck("asm-missing").is_none());
     }
 
     // -----------------------------------------------------------------

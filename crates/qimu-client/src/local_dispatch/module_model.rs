@@ -1692,6 +1692,68 @@ pub(super) fn dispatch(
                     Ok(json!({ "ok": true }))
                 }
             }
+            ("POST", ["v1", "module-assemblies"]) => {
+                // Create a lightweight assembly (line ZC):
+                // an ordered list of page-entity references
+                // under a name — no version slots, no
+                // commits. The local arm is the only arm:
+                // an assembly is a purely local working
+                // object (the G3 local-only caliber), so no
+                // server twin stands here.
+                let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+                let page_ids: Vec<String> = body
+                    .get("page_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let assembly = store.create_module_assembly(name, &page_ids)?;
+                Ok(json!({ "assembly": assembly }))
+            }
+            ("GET", ["v1", "module-assemblies"]) => {
+                let store = local.store.lock().unwrap();
+                let assemblies = store.list_module_assemblies()?;
+                Ok(json!({ "assemblies": assemblies }))
+            }
+            ("GET", ["v1", "module-assemblies", assembly_id]) => {
+                let store = local.store.lock().unwrap();
+                let detail = store
+                    .get_module_assembly(assembly_id)?
+                    .ok_or_else(|| "拼装不存在".to_string())?;
+                Ok(json!({ "assembly": detail.assembly, "pages": detail.pages }))
+            }
+            ("POST", ["v1", "module-assemblies", assembly_id, "rename"]) => {
+                let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
+                let store = local.store.lock().unwrap();
+                let assembly = store.rename_module_assembly(assembly_id, name)?;
+                Ok(json!({ "assembly": assembly }))
+            }
+            ("POST", ["v1", "module-assemblies", assembly_id, "reorder"]) => {
+                let page_ids: Vec<String> = body
+                    .get("page_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let detail = store.reorder_module_assembly(assembly_id, &page_ids)?;
+                Ok(json!({ "assembly": detail.assembly, "pages": detail.pages }))
+            }
+            ("POST", ["v1", "module-assemblies", assembly_id, "delete"]) => {
+                // Deleting an assembly removes only the
+                // assembly and its reference rows — the page
+                // entities stand (§2.6, line ZC).
+                let store = local.store.lock().unwrap();
+                store.delete_module_assembly(assembly_id)?;
+                Ok(json!({ "ok": true }))
+            }
             ("POST", ["v1", "module-indexes", index_id, "branches", "merge-plan"]) => {
                 // The branch merge preview (line YU): the
                 // three-way plan of merging source into

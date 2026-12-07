@@ -10,7 +10,7 @@ use crate::semver::{Increment, SemVer};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 19;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -284,7 +284,7 @@ const MIGRATION_BASE_VERSION: i64 = 13;
 /// test pins the chain's top to SCHEMA_VERSION, so a bump
 /// without its migration step fails CI instead of wiping the
 /// libraries of everyone who installs the new package.
-const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18)];
+const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18), (18, 19)];
 
 /// Install the canonical normalized model. Idempotent and safe to run on every open.
 ///
@@ -535,6 +535,33 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             kind TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL
          );
+         -- Schema 19 (line ZC): the lightweight assemblies —
+         -- the 手工拼装 rebuilt on the canonical model. An
+         -- assembly is an ordered list of page-entity
+         -- references and nothing more: no version slots, no
+         -- commits, no branches. Its reference rows cascade
+         -- away with the assembly, while the page entities
+         -- they name are RESTRICT-protected exactly as group
+         -- references protect them — deleting an assembly can
+         -- never delete a page (§2.6).
+         CREATE TABLE IF NOT EXISTS module_assemblies (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            created_ms INTEGER NOT NULL,
+            updated_ms INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS module_assembly_pages (
+            id TEXT PRIMARY KEY,
+            assembly_id TEXT NOT NULL REFERENCES module_assemblies(id) ON DELETE CASCADE,
+            page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE RESTRICT,
+            position INTEGER NOT NULL CHECK(position>=0),
+            created_ms INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(assembly_id, position)
+         );
+         CREATE INDEX IF NOT EXISTS module_assembly_pages_by_assembly
+            ON module_assembly_pages(assembly_id, position);
+         CREATE INDEX IF NOT EXISTS module_assembly_pages_by_page
+            ON module_assembly_pages(page_id);
          CREATE TABLE IF NOT EXISTS module_index_branches (
             index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
             name TEXT NOT NULL,
@@ -727,7 +754,9 @@ fn run_migration_chain(conn: &Connection, from: i64) -> rusqlite::Result<()> {
 /// — each step is exactly the delta its version bump shipped:
 /// 13→14 the index wall seat (line WJ), 14→15 the module wall
 /// seat (line WK), 15→16 the whole-module recycle bin (line
-/// XT-1), 16→17 the pinned in-use version (line YC). Every
+/// XT-1), 16→17 the pinned in-use version (line YC), 17→18 the
+/// index export + lineage ledgers (line YQ), 18→19 the
+/// lightweight assembly ledgers (line ZC). Every
 /// statement is idempotent, so a library that somehow already
 /// carries part of a step still migrates cleanly.
 fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
@@ -774,6 +803,33 @@ fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
                     kind TEXT NOT NULL DEFAULT '',
                     created_ms INTEGER NOT NULL
                  );",
+            )
+        }
+        18 => {
+            // The lightweight assembly ledgers (line ZC):
+            // pure additions — two new tables, every
+            // existing row untouched, and a library that
+            // already carries them (a retried migration)
+            // passes through unchanged.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS module_assemblies (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    created_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS module_assembly_pages (
+                    id TEXT PRIMARY KEY,
+                    assembly_id TEXT NOT NULL REFERENCES module_assemblies(id) ON DELETE CASCADE,
+                    page_id TEXT NOT NULL REFERENCES module_pages(id) ON DELETE RESTRICT,
+                    position INTEGER NOT NULL CHECK(position>=0),
+                    created_ms INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(assembly_id, position)
+                 );
+                 CREATE INDEX IF NOT EXISTS module_assembly_pages_by_assembly
+                    ON module_assembly_pages(assembly_id, position);
+                 CREATE INDEX IF NOT EXISTS module_assembly_pages_by_page
+                    ON module_assembly_pages(page_id);",
             )
         }
         _ => Err(rusqlite::Error::InvalidParameterName(format!(
@@ -3605,6 +3661,274 @@ pub fn list_index_exports(
         })
     })?;
     rows.collect()
+}
+
+/// One lightweight assembly (line ZC, schema 19): an
+/// ordered handful of page-entity references saved under a
+/// name — the 手工拼装 the retired library wall carried,
+/// rebuilt on the canonical model. An assembly is NOT an
+/// index: it holds no version slots, takes no part in
+/// commits or branches, and is never submitted or landed.
+/// Its whole life is build → view → reorder → export, and
+/// its rows are pure references (§2.2): the same entity may
+/// stand twice, and deleting the assembly deletes only the
+/// reference rows — the entities live on (§2.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleAssembly {
+    pub id: String,
+    pub name: String,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+    pub page_count: i64,
+}
+
+/// One reference row of an assembly, in presentation
+/// order: the entity's identity and its current title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleAssemblyPage {
+    pub page_id: String,
+    pub title: String,
+    pub position: i64,
+}
+
+/// An assembly with its ordered references.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleAssemblyDetail {
+    pub assembly: ModuleAssembly,
+    pub pages: Vec<ModuleAssemblyPage>,
+}
+
+fn read_assembly(conn: &Connection, assembly_id: &str) -> rusqlite::Result<Option<ModuleAssembly>> {
+    conn.query_row(
+        "SELECT a.id,a.name,a.created_ms,a.updated_ms,
+                (SELECT COUNT(*) FROM module_assembly_pages p WHERE p.assembly_id=a.id)
+         FROM module_assemblies a WHERE a.id=?1",
+        params![assembly_id],
+        |r| {
+            Ok(ModuleAssembly {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                created_ms: r.get(2)?,
+                updated_ms: r.get(3)?,
+                page_count: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Every assembly in the library, most recently touched
+/// first.
+pub fn list_assemblies(conn: &Connection) -> rusqlite::Result<Vec<ModuleAssembly>> {
+    let mut stmt = conn.prepare(
+        "SELECT a.id,a.name,a.created_ms,a.updated_ms,
+                (SELECT COUNT(*) FROM module_assembly_pages p WHERE p.assembly_id=a.id)
+         FROM module_assemblies a ORDER BY a.updated_ms DESC,a.id DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(ModuleAssembly {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            created_ms: r.get(2)?,
+            updated_ms: r.get(3)?,
+            page_count: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// One assembly with its references in saved order.
+pub fn get_assembly(
+    conn: &Connection,
+    assembly_id: &str,
+) -> rusqlite::Result<Option<ModuleAssemblyDetail>> {
+    let Some(assembly) = read_assembly(conn, assembly_id)? else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT p.page_id,pg.title,p.position
+         FROM module_assembly_pages p
+         JOIN module_pages pg ON pg.id=p.page_id
+         WHERE p.assembly_id=?1 ORDER BY p.position",
+    )?;
+    let rows = stmt.query_map(params![assembly_id], |r| {
+        Ok(ModuleAssemblyPage {
+            page_id: r.get(0)?,
+            title: r.get(1)?,
+            position: r.get(2)?,
+        })
+    })?;
+    Ok(Some(ModuleAssemblyDetail {
+        assembly,
+        pages: rows.collect::<Result<_, _>>()?,
+    }))
+}
+
+/// Create an assembly from page entities in the given
+/// order. Every named page must exist — a dangling
+/// reference is refused whole, never silently dropped —
+/// and the same entity may stand more than once, exactly
+/// as a language group may reference one entity twice
+/// (§15.4). One transaction: the assembly and all its
+/// reference rows land together or not at all.
+pub fn create_assembly(
+    conn: &mut Connection,
+    name: &str,
+    page_ids: &[String],
+) -> rusqlite::Result<ModuleAssembly> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "assembly name is required".into(),
+        ));
+    }
+    if page_ids.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "an assembly needs at least one page".into(),
+        ));
+    }
+    let tx = conn.transaction()?;
+    for page_id in page_ids {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)",
+            params![page_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "page not found: {page_id}"
+            )));
+        }
+    }
+    let now = crate::auth::now_ms();
+    let assembly = ModuleAssembly {
+        id: crate::auth::new_id("asm"),
+        name: name.to_string(),
+        created_ms: now,
+        updated_ms: now,
+        page_count: page_ids.len() as i64,
+    };
+    tx.execute(
+        "INSERT INTO module_assemblies(id,name,created_ms,updated_ms) VALUES(?1,?2,?3,?4)",
+        params![assembly.id, assembly.name, assembly.created_ms, assembly.updated_ms],
+    )?;
+    for (position, page_id) in page_ids.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO module_assembly_pages(id,assembly_id,page_id,position,created_ms)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![
+                crate::auth::new_id("asp"),
+                assembly.id,
+                page_id,
+                position as i64,
+                now
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(assembly)
+}
+
+/// Rename an assembly; the references are untouched.
+pub fn rename_assembly(
+    conn: &Connection,
+    assembly_id: &str,
+    name: &str,
+) -> rusqlite::Result<ModuleAssembly> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "assembly name is required".into(),
+        ));
+    }
+    let changed = conn.execute(
+        "UPDATE module_assemblies SET name=?2,updated_ms=?3 WHERE id=?1",
+        params![assembly_id, name, crate::auth::now_ms()],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "assembly not found: {assembly_id}"
+        )));
+    }
+    read_assembly(conn, assembly_id)?.ok_or_else(|| {
+        rusqlite::Error::InvalidParameterName(format!("assembly not found: {assembly_id}"))
+    })
+}
+
+/// Rewrite an assembly's order. The given sequence must be
+/// exactly the assembly's current references as a
+/// multiset — a reorder moves references, it never adds or
+/// drops them (membership changes are a new assembly or a
+/// future edit surface, not a reorder).
+pub fn reorder_assembly(
+    conn: &mut Connection,
+    assembly_id: &str,
+    ordered_page_ids: &[String],
+) -> rusqlite::Result<ModuleAssemblyDetail> {
+    let tx = conn.transaction()?;
+    let mut current: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT page_id FROM module_assembly_pages WHERE assembly_id=?1 ORDER BY position",
+        )?;
+        let rows = stmt.query_map(params![assembly_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<_, _>>()?
+    };
+    if current.is_empty() && read_assembly(&tx, assembly_id)?.is_none() {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "assembly not found: {assembly_id}"
+        )));
+    }
+    let mut given: Vec<String> = ordered_page_ids.to_vec();
+    current.sort();
+    given.sort();
+    if current != given {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "reorder must name exactly the assembly's current pages".into(),
+        ));
+    }
+    let now = crate::auth::now_ms();
+    tx.execute(
+        "DELETE FROM module_assembly_pages WHERE assembly_id=?1",
+        params![assembly_id],
+    )?;
+    for (position, page_id) in ordered_page_ids.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO module_assembly_pages(id,assembly_id,page_id,position,created_ms)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![
+                crate::auth::new_id("asp"),
+                assembly_id,
+                page_id,
+                position as i64,
+                now
+            ],
+        )?;
+    }
+    tx.execute(
+        "UPDATE module_assemblies SET updated_ms=?2 WHERE id=?1",
+        params![assembly_id, now],
+    )?;
+    tx.commit()?;
+    get_assembly(conn, assembly_id)?.ok_or_else(|| {
+        rusqlite::Error::InvalidParameterName(format!("assembly not found: {assembly_id}"))
+    })
+}
+
+/// Delete an assembly and its reference rows. The page
+/// entities are never touched (§2.6): the rows go away by
+/// cascade, the entities and every other reference to them
+/// stand.
+pub fn delete_assembly(conn: &Connection, assembly_id: &str) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "DELETE FROM module_assemblies WHERE id=?1",
+        params![assembly_id],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "assembly not found: {assembly_id}"
+        )));
+    }
+    Ok(())
 }
 
 /// One end of an index lineage relation, as the 派生关系
@@ -9046,6 +9370,162 @@ mod tests {
     }
 
     #[test]
+    fn schema_18_library_migrates_to_19_adding_assemblies_preserving_rows() {
+        // A library exactly as schema 18 left it: the full
+        // chain through 18 applied (pin column + the two
+        // schema-18 ledgers), the assembly tables absent,
+        // stamped 18.
+        let conn = historical_library(16);
+        seed_historical_library(&conn, 16);
+        conn.execute_batch(
+            "ALTER TABLE modules ADD COLUMN pinned_in_use_version_id TEXT;
+             CREATE TABLE module_index_exports (
+                id TEXT PRIMARY KEY,
+                index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                file_name TEXT NOT NULL DEFAULT '',
+                byte_count INTEGER NOT NULL DEFAULT 0,
+                created_ms INTEGER NOT NULL
+             );
+             CREATE TABLE module_index_lineage (
+                index_id TEXT PRIMARY KEY,
+                source_index_id TEXT NOT NULL DEFAULT '',
+                source_index_name TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL DEFAULT '',
+                created_ms INTEGER NOT NULL
+             );
+             UPDATE module_model_meta SET value='18' WHERE key='schema_version';",
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        assert_migrated_library_intact(&conn, 16);
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('module_assemblies','module_assembly_pages')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2);
+    }
+
+    /// Three bare page entities for the assembly tests:
+    /// assemblies reference entities, so rows in
+    /// module_pages are all a reference needs to land on.
+    fn seed_assembly_pages(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO module_pages(id,title) VALUES('pa','Page A');
+             INSERT INTO module_pages(id,title) VALUES('pb','Page B');
+             INSERT INTO module_pages(id,title) VALUES('pc','Page C');",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn assembly_create_preserves_order_and_allows_duplicate_pages() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        seed_assembly_pages(&conn);
+        let order = vec!["pb".to_string(), "pa".to_string(), "pb".to_string()];
+        let assembly = create_assembly(&mut conn, " 拼装甲 ", &order).unwrap();
+        assert_eq!(assembly.name, "拼装甲");
+        assert_eq!(assembly.page_count, 3);
+        let detail = get_assembly(&conn, &assembly.id).unwrap().unwrap();
+        let ids: Vec<&str> = detail.pages.iter().map(|p| p.page_id.as_str()).collect();
+        assert_eq!(ids, ["pb", "pa", "pb"]);
+        let titles: Vec<&str> = detail.pages.iter().map(|p| p.title.as_str()).collect();
+        assert_eq!(titles, ["Page B", "Page A", "Page B"]);
+        let positions: Vec<i64> = detail.pages.iter().map(|p| p.position).collect();
+        assert_eq!(positions, [0, 1, 2]);
+        let listed = list_assemblies(&conn).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, assembly.id);
+        // Refusals: blank name, no pages, a dangling page.
+        assert!(create_assembly(&mut conn, "  ", &order).is_err());
+        assert!(create_assembly(&mut conn, "x", &[]).is_err());
+        assert!(create_assembly(&mut conn, "x", &["nope".to_string()]).is_err());
+        assert_eq!(list_assemblies(&conn).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn assembly_reorder_requires_exactly_the_same_pages() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        seed_assembly_pages(&conn);
+        let assembly = create_assembly(
+            &mut conn,
+            "拼装乙",
+            &["pa".to_string(), "pb".to_string(), "pc".to_string()],
+        )
+        .unwrap();
+        let detail = reorder_assembly(
+            &mut conn,
+            &assembly.id,
+            &["pc".to_string(), "pa".to_string(), "pb".to_string()],
+        )
+        .unwrap();
+        let ids: Vec<&str> = detail.pages.iter().map(|p| p.page_id.as_str()).collect();
+        assert_eq!(ids, ["pc", "pa", "pb"]);
+        // A dropped page, an added page, and an unknown
+        // assembly are all refused, leaving the order as-is.
+        assert!(reorder_assembly(
+            &mut conn,
+            &assembly.id,
+            &["pa".to_string(), "pb".to_string()],
+        )
+        .is_err());
+        assert!(reorder_assembly(
+            &mut conn,
+            &assembly.id,
+            &["pa".to_string(), "pb".to_string(), "pc".to_string(), "pa".to_string()],
+        )
+        .is_err());
+        assert!(reorder_assembly(&mut conn, "missing", &["pa".to_string()]).is_err());
+        let after = get_assembly(&conn, &assembly.id).unwrap().unwrap();
+        let ids: Vec<&str> = after.pages.iter().map(|p| p.page_id.as_str()).collect();
+        assert_eq!(ids, ["pc", "pa", "pb"]);
+        // Rename rides the same record.
+        let renamed = rename_assembly(&conn, &assembly.id, "拼装乙改").unwrap();
+        assert_eq!(renamed.name, "拼装乙改");
+        assert!(rename_assembly(&conn, "missing", "x").is_err());
+    }
+
+    #[test]
+    fn assembly_delete_keeps_page_entities_and_other_references() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        seed_assembly_pages(&conn);
+        // The same entity also stands in a version's
+        // language group — the reference an assembly delete
+        // must never reach.
+        conn.execute_batch(
+            "INSERT INTO modules(id,name,description,created_ms) VALUES('m1','Alpha','',100);
+             INSERT INTO module_versions(id,module_id,kind,number,created_ms)
+             VALUES('v1','m1','formal','1.0.0',100);
+             INSERT INTO module_language_contents(id,version_id,language)
+             VALUES('lc1','v1','en');
+             INSERT INTO module_page_groups(id,language_content_id) VALUES('g1','lc1');
+             INSERT INTO module_page_references(id,group_id,page_id,position,created_ms)
+             VALUES('r1','g1','pa',0,100);",
+        )
+        .unwrap();
+        let assembly = create_assembly(
+            &mut conn,
+            "拼装丙",
+            &["pa".to_string(), "pb".to_string()],
+        )
+        .unwrap();
+        delete_assembly(&conn, &assembly.id).unwrap();
+        assert!(get_assembly(&conn, &assembly.id).unwrap().is_none());
+        let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM module_pages"), 3);
+        assert_eq!(count("SELECT COUNT(*) FROM module_page_references"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM module_assembly_pages"), 0);
+        assert!(delete_assembly(&conn, &assembly.id).is_err());
+    }
+
+    #[test]
     fn index_export_ledger_records_and_lists_newest_first() {
         let mut conn = Connection::open_in_memory().unwrap();
         install(&conn).unwrap();
@@ -14383,6 +14863,74 @@ impl crate::store::Store {
         index_id: &str,
     ) -> Result<Vec<ModuleIndexExport>, String> {
         list_index_exports(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// Create a lightweight assembly (line ZC) from page
+    /// entities in the given order.
+    pub fn create_module_assembly(
+        &mut self,
+        name: &str,
+        page_ids: &[String],
+    ) -> Result<ModuleAssembly, String> {
+        create_assembly(&mut self.conn, name, page_ids).map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_assemblies(&self) -> Result<Vec<ModuleAssembly>, String> {
+        list_assemblies(&self.conn).map_err(|e| e.to_string())
+    }
+
+    pub fn get_module_assembly(
+        &self,
+        assembly_id: &str,
+    ) -> Result<Option<ModuleAssemblyDetail>, String> {
+        get_assembly(&self.conn, assembly_id).map_err(|e| e.to_string())
+    }
+
+    pub fn rename_module_assembly(
+        &self,
+        assembly_id: &str,
+        name: &str,
+    ) -> Result<ModuleAssembly, String> {
+        rename_assembly(&self.conn, assembly_id, name).map_err(|e| e.to_string())
+    }
+
+    pub fn reorder_module_assembly(
+        &mut self,
+        assembly_id: &str,
+        ordered_page_ids: &[String],
+    ) -> Result<ModuleAssemblyDetail, String> {
+        reorder_assembly(&mut self.conn, assembly_id, ordered_page_ids)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn delete_module_assembly(&self, assembly_id: &str) -> Result<(), String> {
+        delete_assembly(&self.conn, assembly_id).map_err(|e| e.to_string())
+    }
+
+    /// The assembly as one deck (line ZC): each reference's
+    /// page package in reference order through the standing
+    /// assembly engine — the same material caliber the
+    /// canonical export seats spend (one single-page package
+    /// per page, notes riding each page's own package). A
+    /// reference whose content is gone fails the whole
+    /// export, as an unresolvable entry fails an index
+    /// materialization.
+    pub fn module_assembly_deck_bytes(&self, assembly_id: &str) -> Result<Vec<u8>, String> {
+        let detail = self
+            .get_module_assembly(assembly_id)?
+            .ok_or_else(|| "拼装不存在".to_string())?;
+        if detail.pages.is_empty() {
+            return Err("拼装里没有页面".to_string());
+        }
+        let mut pkgs = Vec::with_capacity(detail.pages.len());
+        for page in &detail.pages {
+            let bytes = self
+                .get_module_page_content(&page.page_id)?
+                .ok_or_else(|| format!("页面内容不存在：{}", page.page_id))?;
+            pkgs.push(crate::pptx::Package::load(&bytes).map_err(|e| e.to_string())?);
+        }
+        let assembled = crate::assemble::assemble(&pkgs).map_err(|e| e.to_string())?;
+        assembled.to_bytes().map_err(|e| e.to_string())
     }
 
     /// The index's lineage in both directions (line YQ).

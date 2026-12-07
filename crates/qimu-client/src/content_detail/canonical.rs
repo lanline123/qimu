@@ -155,6 +155,11 @@ pub(crate) enum CanonicalGroupInput {
     /// Reference an existing page entity into the shown
     /// group by id (the field is `CanonicalUnit::ref_page_id`).
     ReferencePage,
+    /// Save the shown page selection as a lightweight
+    /// assembly (line ZC): the field is
+    /// `CanonicalUnit::assembly_name`; the payload is the
+    /// selection in shown order at confirm time.
+    NewAssembly,
 }
 
 /// Deferred outcomes of one canonical body draw, executed
@@ -214,6 +219,16 @@ pub(crate) enum CanonicalAct {
         page_id: String,
     },
     RemoveReference(String),
+    /// Save the shown page selection as a lightweight
+    /// assembly (line ZC): the selected entities in shown
+    /// order become the assembly's reference list through
+    /// POST /v1/module-assemblies. The assembly is a local
+    /// working collection — no version slot, no commit —
+    /// managed from the 文件 → 拼装 panel.
+    CreateAssembly {
+        name: String,
+        page_ids: Vec<String>,
+    },
     /// Merge one page entity into another (line P5-7, design
     /// V2 §2): every reference to the loser repoints to the
     /// winner through POST /v1/module-pages/merge; the loser
@@ -358,6 +373,10 @@ pub(crate) struct CanonicalUnit {
     pub new_page_title: String,
     pub ref_page_id: String,
     pub new_language: String,
+    /// The name field of the save-as-assembly input
+    /// (line ZC): the page menu's 存为拼装 seat collects
+    /// it through the group-input modal.
+    pub assembly_name: String,
     pub edit_title: String,
     pub edit_desc: String,
     pub edit_notes: String,
@@ -410,6 +429,7 @@ impl CanonicalUnit {
             new_page_title: String::new(),
             ref_page_id: String::new(),
             new_language: String::new(),
+            assembly_name: String::new(),
             edit_title: String::new(),
             edit_desc: String::new(),
             edit_notes: String::new(),
@@ -943,6 +963,7 @@ impl App {
             new_page_title: String::new(),
             ref_page_id: String::new(),
             new_language: String::new(),
+            assembly_name: String::new(),
             edit_title: String::new(),
             edit_desc: String::new(),
             edit_notes: String::new(),
@@ -1468,6 +1489,25 @@ impl App {
                         .unwrap_or_default();
                     self.page_ref_delete(&pages, &[reference_id])?;
                     Ok(Some(tr("已移除引用").to_string()))
+                }
+                CanonicalAct::CreateAssembly { name, page_ids } => {
+                    // A purely local working object (line
+                    // ZC): the local dispatch arm is the only
+                    // arm, and the receipt names the panel
+                    // where the assembly is viewed, reordered
+                    // and exported.
+                    let resp = self
+                        .call_work(
+                            "POST",
+                            "/v1/module-assemblies",
+                            Some(json!({ "name": name, "page_ids": page_ids })),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    let saved = resp
+                        .get("assembly")
+                        .map(|a| s(a, "name"))
+                        .unwrap_or(name);
+                    Ok(Some(format!("{}「{}」", tr("已存为拼装"), saved)))
                 }
                 CanonicalAct::AddLanguage {
                     version_id,
@@ -3174,6 +3214,12 @@ impl App {
                         CardMenuNode::Separator,
                         CardMenuNode::item(105, tr("新建页面…")),
                         CardMenuNode::item(106, tr("引用已有页面…")),
+                        CardMenuNode::Separator,
+                        CardMenuNode::item_enabled(
+                            107,
+                            tr("存为拼装…"),
+                            !distinct_sel.is_empty(),
+                        ),
                     ];
                     match card_context_menu(&signals.response, 160.0, &page_nodes) {
                         Some(n) if n < 100 => {
@@ -3230,6 +3276,16 @@ impl App {
                         Some(106) => {
                             cu.group_input =
                                 Some(CanonicalGroupInput::ReferencePage);
+                        }
+                        Some(107) => {
+                            // Save the selection as an
+                            // assembly (line ZC): the name
+                            // comes through the group-input
+                            // modal, the payload is the
+                            // selection in shown order at
+                            // confirm time.
+                            cu.group_input =
+                                Some(CanonicalGroupInput::NewAssembly);
                         }
                         _ => {}
                     }
@@ -4174,6 +4230,9 @@ impl App {
                 CanonicalGroupInput::ReferencePage => {
                     (tr("引用已有页面"), tr("已有页面 ID"), tr("引用"))
                 },
+                CanonicalGroupInput::NewAssembly => {
+                    (tr("存为拼装"), tr("拼装名称"), tr("保存"))
+                }
             };
             let mut submitted = false;
             let resp = crate::modal_kit::show(
@@ -4195,6 +4254,9 @@ impl App {
                             CanonicalGroupInput::ReferencePage => {
                                 &mut cu.ref_page_id
                             }
+                            CanonicalGroupInput::NewAssembly => {
+                                &mut cu.assembly_name
+                            }
                         };
                         ui.add(
                             egui::TextEdit::singleline(buffer)
@@ -4209,6 +4271,9 @@ impl App {
                         }
                         CanonicalGroupInput::ReferencePage => {
                             !cu.ref_page_id.trim().is_empty()
+                        }
+                        CanonicalGroupInput::NewAssembly => {
+                            !cu.assembly_name.trim().is_empty()
                         }
                     };
                     submitted = crate::modal_kit::footer(ui, confirm_label, enabled);
@@ -4249,6 +4314,21 @@ impl App {
                                 });
                                 cu.ref_page_id.clear();
                             }
+                        }
+                    }
+                    CanonicalGroupInput::NewAssembly => {
+                        let name = cu.assembly_name.trim().to_string();
+                        let page_ids: Vec<String> = cu
+                            .selected_in_shown_order()
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect();
+                        if !name.is_empty() && !page_ids.is_empty() {
+                            acts.push(CanonicalAct::CreateAssembly {
+                                name,
+                                page_ids,
+                            });
+                            cu.assembly_name.clear();
                         }
                     }
                 }

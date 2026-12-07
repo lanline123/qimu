@@ -39,6 +39,10 @@ impl App {
                                 self.act_new_index_from_template();
                                 ui.close();
                             }
+                            if ui.button(tr("拼装…")).clicked() {
+                                self.open_assemblies();
+                                ui.close();
+                            }
                             if ui.button(tr("导入 PPT")).clicked() {
                                 self.navigate_to(Page::Content);
                                 self.act_import_ppt();

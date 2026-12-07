@@ -6,6 +6,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod account_menu;
+mod assemblies;
 mod cards;
 mod cache_crypto;
 #[allow(dead_code)] // Line VP: object + channel laid; faces migrate onto it next wave
@@ -393,6 +394,11 @@ enum Overlay {
     Confirm(ConfirmState),
     DeckInfo(DeckInfoState),
     ModuleInfo(ModuleInfoState),
+    /// The lightweight assembly panel (line ZC): the
+    /// local working collections built from page
+    /// selections on #31 — viewed, reordered, exported
+    /// and deleted here; created on the #31 page wall.
+    Assemblies(AssemblyPanelState),
 }
 
 struct ConfirmState {
@@ -2904,6 +2910,9 @@ impl App {
                 Some(Overlay::ModuleInfo(_)) => {
                     self.overlays.pop();
                 }
+                Some(Overlay::Assemblies(_)) => {
+                    self.overlays.pop();
+                }
                 None => {}
             }
         }
@@ -2967,6 +2976,7 @@ impl App {
             Overlay::Confirm(c) => self.confirm_ui(ui, c),
             Overlay::DeckInfo(st) => self.deck_info_ui(ui, st),
             Overlay::ModuleInfo(st) => self.module_info_ui(ui, st),
+            Overlay::Assemblies(st) => self.assemblies_ui(ui, st),
             Overlay::PageEdit(pe) => self.page_edit_ui(ui, screen, pe),
             // The content/unit condition is the original
             // gate, verbatim. (A matching index/detail arm
