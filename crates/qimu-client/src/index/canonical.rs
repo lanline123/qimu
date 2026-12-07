@@ -2161,44 +2161,41 @@ impl App {
                             // the tabs follow in reverse so
                             // their reading order stands
                             // 条目图墙 / 历史版本 / 钉板.
-                            let manage_btn = egui::Button::new(
+                            ui.menu_button(
                                 egui::RichText::new("管理")
                                     .size(12.5)
                                     .color(palette_color(TEXT_WEAK)),
-                            )
-                            .fill(egui::Color32::TRANSPARENT)
-                            .corner_radius(5)
-                            .min_size(egui::vec2(0.0, 26.0));
-                            ui.menu_button(manage_btn, |ui| {
-                                if ui.button("重命名").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: index_id.clone(),
-                                        kind: CanonicalIndexManageKind::Rename,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("编辑备注").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: index_id.clone(),
-                                        kind: CanonicalIndexManageKind::Note,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("移动到文件夹").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: index_id.clone(),
-                                        kind: CanonicalIndexManageKind::MoveFolder,
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("删除索引").clicked() {
-                                    actions.push(CanonicalAction::OpenIndexManage {
-                                        index_id: index_id.clone(),
-                                        kind: CanonicalIndexManageKind::Delete,
-                                    });
-                                    ui.close();
-                                }
-                            });
+                                |ui| {
+                                    if ui.button("重命名").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: index_id.clone(),
+                                            kind: CanonicalIndexManageKind::Rename,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("编辑备注").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: index_id.clone(),
+                                            kind: CanonicalIndexManageKind::Note,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("移动到文件夹").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: index_id.clone(),
+                                            kind: CanonicalIndexManageKind::MoveFolder,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("删除索引").clicked() {
+                                        actions.push(CanonicalAction::OpenIndexManage {
+                                            index_id: index_id.clone(),
+                                            kind: CanonicalIndexManageKind::Delete,
+                                        });
+                                        ui.close();
+                                    }
+                                },
+                            );
                             if canonical_pill_button(ui, "钉板", self.index.canonical_pins_open) {
                                 actions.push(CanonicalAction::OpenPinsFace);
                             }
