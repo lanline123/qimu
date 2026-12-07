@@ -572,47 +572,8 @@ impl Store {
                 }
             };
             if version_built.insert(entry.version_id.clone()) {
-                // The whole version travels: every language
-                // group it owns, each in reference order —
-                // never only the group this read landed in.
-                let mut groups = Vec::new();
-                for content in self.list_module_languages(&entry.version_id)? {
-                    let pages = self.list_module_pages(&entry.version_id, &content.language)?;
-                    if pages.is_empty() {
-                        continue;
-                    }
-                    let mut group_pages = Vec::with_capacity(pages.len());
-                    for page in &pages {
-                        if page.fingerprint.is_empty() {
-                            return Err(format!("投稿页面缺少内容指纹，不能投稿：{}", page.id));
-                        }
-                        let bytes = self
-                            .get_module_page_content(&page.id)?
-                            .ok_or_else(|| format!("投稿页面内容不存在：{}", page.id))?;
-                        let mut h = Sha256::new();
-                        h.update(&bytes);
-                        let content_hash = format!("{:x}", h.finalize());
-                        if file_seen.insert(content_hash.clone()) {
-                            files.push((content_hash.clone(), bytes));
-                        }
-                        group_pages.push(crate::store::CanonSubmissionPage {
-                            fingerprint: page.fingerprint.clone(),
-                            content_hash,
-                            notes_text: page.notes_text.clone(),
-                        });
-                    }
-                    groups.push(crate::store::CanonSubmissionGroup {
-                        language: content.language.clone(),
-                        pages: group_pages,
-                    });
-                }
-                if groups.is_empty() {
-                    return Err(format!(
-                        "投稿条目解析到的版本没有任何页面，不能投稿：{}",
-                        entry.version_id
-                    ));
-                }
-                versions[vpos].groups = groups;
+                versions[vpos].groups =
+                    self.collect_submission_version(&version, &mut files, &mut file_seen)?;
             }
             entries.push(crate::store::CanonSubmissionEntry {
                 entry: ModuleIndexEntry {
@@ -639,6 +600,192 @@ impl Store {
             },
             modules,
             versions,
+        };
+        Ok((manifest, files))
+    }
+
+    /// Collect one version WHOLE for a submission package
+    /// (shared by the index packager and the module
+    /// packager, line YH): every language group the version
+    /// owns, each in reference order — never only the group
+    /// a read landed in — with each page's bytes appended to
+    /// `files` under their SHA-256 (deduped through
+    /// `file_seen`). An empty group (a language content with
+    /// no pages left) carries nothing and is skipped; a
+    /// version left with no group at all fails, as the
+    /// landing would refuse it. A page with no fingerprint
+    /// or no canonical content record fails the whole
+    /// collection — a partial package would land content
+    /// that is not what the submitter sees.
+    fn collect_submission_version(
+        &self,
+        version: &crate::module_model::ModuleVersion,
+        files: &mut Vec<(String, Vec<u8>)>,
+        file_seen: &mut std::collections::HashSet<String>,
+    ) -> Result<Vec<crate::store::CanonSubmissionGroup>, String> {
+        let mut groups = Vec::new();
+        for content in self.list_module_languages(&version.id)? {
+            let pages = self.list_module_pages(&version.id, &content.language)?;
+            if pages.is_empty() {
+                continue;
+            }
+            let mut group_pages = Vec::with_capacity(pages.len());
+            for page in &pages {
+                if page.fingerprint.is_empty() {
+                    return Err(format!("投稿页面缺少内容指纹，不能投稿：{}", page.id));
+                }
+                let bytes = self
+                    .get_module_page_content(&page.id)?
+                    .ok_or_else(|| format!("投稿页面内容不存在：{}", page.id))?;
+                let mut h = Sha256::new();
+                h.update(&bytes);
+                let content_hash = format!("{:x}", h.finalize());
+                if file_seen.insert(content_hash.clone()) {
+                    files.push((content_hash.clone(), bytes));
+                }
+                group_pages.push(crate::store::CanonSubmissionPage {
+                    fingerprint: page.fingerprint.clone(),
+                    content_hash,
+                    notes_text: page.notes_text.clone(),
+                });
+            }
+            groups.push(crate::store::CanonSubmissionGroup {
+                language: content.language.clone(),
+                pages: group_pages,
+            });
+        }
+        if groups.is_empty() {
+            return Err(format!(
+                "投稿条目解析到的版本没有任何页面，不能投稿：{}",
+                version.id
+            ));
+        }
+        Ok(groups)
+    }
+
+    /// Build the submission package of ONE canonical module
+    /// (line YH): the 投稿 object of the module wall (#30)
+    /// and of the version face (#31) — one formal version of
+    /// the module, carried WHOLE (every language group, in
+    /// full) in the same format-2 vocabulary the index
+    /// package speaks, as a one-entry package whose single
+    /// entry is FROZEN on the carried version (policy
+    /// locked): a module submission names a version, never a
+    /// moving target, so what the reviewer approves is
+    /// exactly what lands. The landing is the standing
+    /// submission landing, unchanged — the landed index
+    /// (named after the module) presents in the organization
+    /// zone as a presentation.
+    ///
+    /// `version_id` names the version explicitly (the #31
+    /// face's selected version); it must belong to the
+    /// module and be a formal, numbered, active version —
+    /// drafts, trashed versions and other modules' versions
+    /// are refused. Without one (the #30 wall's seat), the
+    /// target is the module's standing resolution under no
+    /// specific language request — the base-order walk the
+    /// read chain runs
+    /// (`latest_active_formal_version_for_language` with an
+    /// empty request): the pinned in-use version stands in
+    /// front when one stands, else the greatest-numbered
+    /// active formal carrying each language in base order.
+    /// The entry's language is that resolution's landing
+    /// language; an explicit version's entry language is the
+    /// first language it carries in base order (else its
+    /// first carried language — the reporting rule the pin
+    /// branch of the same resolution uses). Either way the
+    /// version itself travels with every group it owns, and
+    /// the landed index re-resolves other languages through
+    /// the standing fallback chain.
+    ///
+    /// The manifest's index name is the module's name; the
+    /// commit rides branch "main" with an empty message —
+    /// no source index commit stands behind a module
+    /// package, and the landing commits onto the landed
+    /// index's own main branch regardless.
+    pub fn build_module_submission_package(
+        &self,
+        module_id: &str,
+        version_id: Option<&str>,
+    ) -> Result<(CanonSubmissionManifest, Vec<(String, Vec<u8>)>), String> {
+        let module = self
+            .get_module_record(module_id)?
+            .ok_or_else(|| "投稿的模块不存在".to_string())?;
+        let (version, language) = match version_id {
+            Some(id) => {
+                let version = self
+                    .get_module_version(id)?
+                    .ok_or_else(|| "投稿的版本不存在".to_string())?;
+                if version.module_id != module_id {
+                    return Err("投稿的版本不属于该模块".into());
+                }
+                if version.kind != VersionKind::Formal {
+                    return Err("草稿不能投稿，请先转正".into());
+                }
+                if version.trashed_ms.is_some() {
+                    return Err("回收站中的版本不能投稿".into());
+                }
+                let base_order = self.base_lang_order();
+                let languages = self.list_module_languages(&version.id)?;
+                let language = base_order
+                    .iter()
+                    .find(|lang| languages.iter().any(|c| &c.language == *lang))
+                    .cloned()
+                    .or_else(|| languages.first().map(|c| c.language.clone()))
+                    .ok_or_else(|| "投稿的版本没有任何页面，不能投稿".to_string())?;
+                (version, language)
+            }
+            None => {
+                let base_order = self.base_lang_order();
+                let resolution =
+                    crate::module_model::latest_active_formal_version_for_language(
+                        &self.conn,
+                        module_id,
+                        "",
+                        &base_order,
+                    )
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "模块没有可投稿的正式版".to_string())?;
+                (resolution.version, resolution.language)
+            }
+        };
+        let number = version
+            .number
+            .clone()
+            .ok_or_else(|| "投稿的正式版没有版本号".to_string())?;
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut file_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let groups = self.collect_submission_version(&version, &mut files, &mut file_seen)?;
+        let entry = ModuleIndexEntry {
+            version_id: version.id.clone(),
+            language,
+            policy_json: "{\"mode\":\"locked\"}".to_string(),
+            entry_json: serde_json::json!({
+                "module_id": module_id,
+                "version_id": version.id,
+            })
+            .to_string(),
+        };
+        let manifest = CanonSubmissionManifest {
+            format: 2,
+            index_name: module.name.clone(),
+            commit: crate::store::CanonSubmissionCommit {
+                branch: "main".to_string(),
+                message: String::new(),
+                entries: vec![crate::store::CanonSubmissionEntry { entry }],
+            },
+            modules: vec![crate::store::CanonSubmissionModule {
+                id: module.id.clone(),
+                name: module.name.clone(),
+                description: module.description.clone(),
+            }],
+            versions: vec![crate::store::CanonSubmissionVersion {
+                id: version.id.clone(),
+                module_id: module.id.clone(),
+                number,
+                created_ms: version.created_ms,
+                groups,
+            }],
         };
         Ok((manifest, files))
     }
@@ -853,5 +1000,66 @@ impl Store {
                 Err(err)
             }
         }
+    }
+
+    /// Freeze one canonical index into a NEW local index of
+    /// frozen entries (line YH — the local-fix road, the
+    /// 固定 button's engine): the index is packaged by the
+    /// standing submission packager, so the frozen set is
+    /// the pin board when one exists, else the caller's
+    /// commit, else the main head — the index exactly as it
+    /// currently resolves. Every follow-latest entry's
+    /// policy is then rewritten to the frozen form
+    /// (`{"mode":"locked"}`): the resolved entry already
+    /// names the version it resolves to today, so locking
+    /// its policy pins exactly that version, while
+    /// already-fixed entries ride verbatim. One collapse: a
+    /// follow-latest entry resolving to a version an
+    /// existing fixed entry already pins would, once locked,
+    /// collide with that entry's fixed slot (slot uniqueness
+    /// is per (module, version), language-independent) — it
+    /// is dropped instead, as the fixed entry already
+    /// presents that very version and the frozen copy must
+    /// stay a legal index; the presentation loses nothing,
+    /// since both entries named the same version.
+    ///
+    /// The rewritten package lands back into THIS store
+    /// through the standing landing, minting fresh local
+    /// stock (new module/version/index ids) in `group_id`;
+    /// the source index is never written. Purely local by
+    /// construction: no server round-trip exists anywhere on
+    /// this road. The product is an ordinary local index;
+    /// the caller files it as a local presentation (「我的」)
+    /// through the standing showroom composition.
+    pub fn land_module_index_frozen_copy(
+        &self,
+        index_id: &str,
+        commit_id: Option<&str>,
+        group_id: &str,
+        author: &str,
+    ) -> Result<CanonLanding, String> {
+        let (mut manifest, files) =
+            self.build_module_index_submission_package(index_id, commit_id)?;
+        let mut fixed_versions: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for entry in &manifest.commit.entries {
+            if !crate::module_model::entry_policy_is_latest(&entry.entry.policy_json) {
+                fixed_versions.insert(entry.entry.version_id.clone());
+            }
+        }
+        manifest.commit.entries.retain(|entry| {
+            if crate::module_model::entry_policy_is_latest(&entry.entry.policy_json) {
+                !fixed_versions.contains(&entry.entry.version_id)
+            } else {
+                true
+            }
+        });
+        for entry in &mut manifest.commit.entries {
+            if crate::module_model::entry_policy_is_latest(&entry.entry.policy_json) {
+                entry.entry.policy_json = "{\"mode\":\"locked\"}".to_string();
+            }
+        }
+        let files: HashMap<String, Vec<u8>> = files.into_iter().collect();
+        self.land_canon_presentation(&manifest, &files, group_id, author)
     }
 }

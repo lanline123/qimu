@@ -19,6 +19,30 @@ pub(super) fn swap_lang_row(label: String, current: bool) -> egui::Button<'stati
     }
 }
 
+/// What the toolbar's 投稿 seat will package when it
+/// fires (line YH — the submission road's four object
+/// kinds, user ruling 2026-12-07 13:20): an index (from
+/// #20, or from the showroom, where the target is the
+/// presentation's anchored index and commit), a module
+/// (from the #30 wall — its standing resolution, frozen),
+/// or one named version of a module (from #31 — that
+/// version, frozen; the dialog title rides along, built
+/// from the face's own snapshot).
+enum SubmitObject {
+    Index {
+        index_id: String,
+        commit_id: Option<String>,
+    },
+    Module {
+        module_id: String,
+    },
+    Version {
+        module_id: String,
+        version_id: String,
+        title: String,
+    },
+}
+
 impl App {
     pub(super) fn index_toolbar(&mut self, ui: &mut egui::Ui) {
         let on_index = self.page == Page::Index;
@@ -185,25 +209,112 @@ impl App {
         };
         // Submission seat (line XM1; the Publish seat's
         // successor — publish retired wholesale, user ruling
-        // 2026-12-07 03:29): the object is this face's open
-        // index, else its wall selection — the open-first-
-        // else-selection read the face's own seats use. Off
-        // the index page there is no object and the seat
-        // stands down, as the retired seat did on every
-        // non-detail page.
-        let submit_target = if on_index {
-            self.index
-                .canonical_selected_id
-                .clone()
-                .or_else(|| self.index.canonical_wall_selected_id.clone())
+        // 2026-12-07 03:29; the target set widened to four
+        // object kinds by line YH, user ruling 2026-12-07
+        // 13:20): the object is the one the current face
+        // presents, in the open-first-else-selection read the
+        // faces' own seats use — the open or wall-selected
+        // index on #20; the #30 wall's selected module; the
+        // #31 face's selected version (formal only — the
+        // packager refuses drafts, and the seat says so
+        // before the dialog ever opens); the open or
+        // wall-selected presentation on the showroom wall,
+        // which is the item's anchored index and commit,
+        // submittable only while THIS library holds that
+        // index (the package is built from the local
+        // library; an organization deck this machine does
+        // not hold has nothing to package). On a face with
+        // no submittable object the seat stands down, as the
+        // retired seat did on every non-detail page.
+        let on_content = self.page == Page::Content;
+        let on_showroom = self.page == Page::Showroom;
+        let on_submit_face = on_index || on_content || on_showroom;
+        let (submit_object, submit_reason): (Option<SubmitObject>, &'static str) = if on_index {
+            (
+                self.index
+                    .canonical_selected_id
+                    .clone()
+                    .or_else(|| self.index.canonical_wall_selected_id.clone())
+                    .map(|index_id| SubmitObject::Index {
+                        index_id,
+                        commit_id: None,
+                    }),
+                "先打开一个索引",
+            )
+        } else if on_content {
+            match self.content.stack.top() {
+                ContentFrame::Unit(st) => (
+                    st.canonical.as_ref().and_then(|cu| {
+                        if !cu.found {
+                            return None;
+                        }
+                        let version = cu.selected()?;
+                        if !version.is_formal() {
+                            return None;
+                        }
+                        Some(SubmitObject::Version {
+                            module_id: st.unit_id.clone(),
+                            version_id: version.id.clone(),
+                            title: format!(
+                                "{} · {}",
+                                s(&cu.module, "name"),
+                                version.number.clone().unwrap_or_default()
+                            ),
+                        })
+                    }),
+                    "先选中一个正式版",
+                ),
+                ContentFrame::Wall(_) => (
+                    self.content
+                        .module_selected_id
+                        .clone()
+                        .map(|module_id| SubmitObject::Module { module_id }),
+                    "先选中一个模块",
+                ),
+            }
+        } else if on_showroom {
+            let item = match self.showroom.stack.top() {
+                SrFrame::Deck(d) => Some(d.item.clone()),
+                _ => self.showroom.selected_card.as_ref().and_then(|id| {
+                    self.local_showroom
+                        .iter()
+                        .find(|row| s(row, "id") == *id)
+                        .cloned()
+                }),
+            };
+            match item {
+                Some(item) => {
+                    let index_id = s(&item, "canon_index_id");
+                    if index_id.is_empty() {
+                        (None, "该演示没有新版内容可投稿")
+                    } else if !self
+                        .local
+                        .as_ref()
+                        .map(|l| l.holds_module_index(&index_id))
+                        .unwrap_or(false)
+                    {
+                        (None, "该演示不在本地库")
+                    } else {
+                        let commit_id = s(&item, "canon_commit_id");
+                        (
+                            Some(SubmitObject::Index {
+                                index_id,
+                                commit_id: if commit_id.is_empty() {
+                                    None
+                                } else {
+                                    Some(commit_id)
+                                },
+                            }),
+                            "",
+                        )
+                    }
+                }
+                None => (None, "先打开一个演示"),
+            }
         } else {
-            None
+            (None, "")
         };
-        let (submit_ready, submit_reason) = if on_index {
-            (submit_target.is_some(), "先打开一个索引")
-        } else {
-            (false, "")
-        };
+        let submit_ready = submit_object.is_some();
         // Whole-index language switch (langswitch line B):
         // the legacy detail's probe / view state fed this
         // seat until the face's deletion (line I-2) — the
@@ -251,8 +362,10 @@ impl App {
             // other seats' picks below. The Push seat that
             // stood beside it (「提交到演示」, a standing grey
             // seat with no consumer) is deleted: one seat, one
-            // action — submit the current index to the
-            // organization for review.
+            // action — submit the current face's object (line
+            // YH: an index, a presentation, a module, or one
+            // version of a module) to the organization for
+            // review.
             let submit = if switch_switched {
                 icons.tool_with_tip(
                     ui,
@@ -263,7 +376,7 @@ impl App {
                     false,
                     true,
                 )
-            } else if submit_ready || !on_index {
+            } else if submit_ready || !on_submit_face {
                 icons.tool(ui, ChromeIcon::Publish, "投稿", submit_ready, false, true)
             } else {
                 icons.tool_with_tip(
@@ -482,12 +595,37 @@ impl App {
                 // posture: they speak through msg, and only a
                 // gated-through click arms the dialog. The
                 // dialog itself is the canonical face's state;
-                // arming it here opens it over the wall or the
-                // workspace alike, with core's standing freeze
-                // choice (pin board first, else the head).
+                // arming it here opens it over the current
+                // face, whichever of the four object faces
+                // (line YH) the seat fired on — the index face
+                // renders it in place, the shell's overlay
+                // renders it over the others. An index target
+                // builds with core's standing freeze choice
+                // (pin board first, else the named commit,
+                // else the head).
                 if self.require_org_online("投稿") && self.need_identity("投稿") {
-                    if let Some(index_id) = &submit_target {
-                        self.canonical_open_submission(index_id, None);
+                    match &submit_object {
+                        Some(SubmitObject::Index {
+                            index_id,
+                            commit_id,
+                        }) => {
+                            self.canonical_open_submission(index_id, commit_id.clone());
+                        }
+                        Some(SubmitObject::Module { module_id }) => {
+                            self.canonical_open_submission_module(module_id);
+                        }
+                        Some(SubmitObject::Version {
+                            module_id,
+                            version_id,
+                            title,
+                        }) => {
+                            self.canonical_open_submission_version(
+                                module_id,
+                                version_id,
+                                title.clone(),
+                            );
+                        }
+                        None => {}
                     }
                 }
             }

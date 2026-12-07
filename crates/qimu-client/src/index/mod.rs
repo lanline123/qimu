@@ -221,35 +221,65 @@ pub(super) struct CanonicalIndexManage {
     pub(super) note: String,
 }
 
+/// What a submission packages (line YH — the submission
+/// road takes four object kinds, user ruling 2026-12-07
+/// 13:20): an index as it stands on #20, a presentation as
+/// it stands on the showroom wall (the same index, named by
+/// the commit its showroom item anchors), one module from
+/// the #30 wall (its standing resolution, frozen), or one
+/// named version of a module from #31 (that version,
+/// frozen). Every kind rides the same format-2 package and
+/// the same review/landing chain; only the packager and
+/// the provenance differ — `source_index_id` is sent for
+/// the index/presentation kinds only, since a module or a
+/// version has no source index to name.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CanonicalSubmissionTarget {
+    Index {
+        index_id: String,
+        /// The frozen commit the package builds from (None =
+        /// core's standing freeze choice in the package
+        /// builder: the pin board first, else the caller's
+        /// commit, else the main-branch head). A presentation
+        /// target names its item's anchored commit here.
+        commit_id: Option<String>,
+    },
+    Module {
+        module_id: String,
+    },
+    Version {
+        module_id: String,
+        version_id: String,
+    },
+}
+
 /// The canonical surface's submission dialog state (line
 /// XM1; publish retired wholesale, user ruling 2026-12-07
 /// 03:29 — the only road into the organization is a
-/// submission: package → review → landing). The dialog
-/// freezes the choices the server's SubmissionReq consumes
-/// natively: where the landed item files and how wide its
-/// audience is — made here, at submission time, never at
-/// index-creation time (the index itself is a local object
-/// with no scope field at all). `commit_id` is the frozen
-/// commit the package builds from (None = core's standing
-/// freeze choice in the package builder: the pin board
-/// first, else the main-branch head); `folder_id` is a
-/// showroom-tree folder ("" = unfiled); `scope` carries
-/// the §7.8 tier (`org_public` | `parent_org` | `dept_sub`
-/// | `dept` | `group:<id>`); `intro` rides as the landed
-/// item's intro and `note` is the submitter's note to the
-/// reviewers. There is no public/private switch: an index
-/// that is not submitted is not public at all, and the
-/// scope's lowest tier is the department. The confirm
-/// builds the package and POSTs exactly these choices, so
-/// the review chain that follows (department gate, then
-/// the admin gate) approves the audience the submitter
-/// actually picked — approval cannot silently re-file or
-/// re-scope the item.
+/// submission: package → review → landing; the target set
+/// widened to four object kinds by line YH, user ruling
+/// 2026-12-07 13:20). The dialog freezes the choices the
+/// server's SubmissionReq consumes natively: where the
+/// landed item files and how wide its audience is — made
+/// here, at submission time, never at index-creation time
+/// (the index itself is a local object with no scope field
+/// at all). `folder_id` is a showroom-tree folder
+/// ("" = unfiled); `scope` carries the §7.8 tier
+/// (`org_public` | `parent_org` | `dept_sub` | `dept` |
+/// `group:<id>`); `intro` rides as the landed item's intro
+/// and `note` is the submitter's note to the reviewers.
+/// There is no public/private switch: an object that is
+/// not submitted is not public at all, and the scope's
+/// lowest tier is the department. The confirm builds the
+/// package and POSTs exactly these choices, so the review
+/// chain that follows (department gate, then the admin
+/// gate) approves the audience the submitter actually
+/// picked — approval cannot silently re-file or re-scope
+/// the item.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CanonicalSubmission {
-    pub(super) index_id: String,
+    pub(super) target: CanonicalSubmissionTarget,
     pub(super) title: String,
-    pub(super) commit_id: Option<String>,
     pub(super) folder_id: String,
     pub(super) scope: String,
     pub(super) intro: String,
@@ -485,9 +515,11 @@ mod canonical_pick_session_tests {
                 note: String::new(),
             }),
             canonical_submission: Some(CanonicalSubmission {
-                index_id: "idx-1".to_string(),
+                target: CanonicalSubmissionTarget::Index {
+                    index_id: "idx-1".to_string(),
+                    commit_id: None,
+                },
                 title: "索引".to_string(),
-                commit_id: None,
                 folder_id: String::new(),
                 scope: "dept".to_string(),
                 intro: "投稿说明草稿".to_string(),

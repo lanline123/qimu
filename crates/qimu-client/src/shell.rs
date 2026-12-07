@@ -215,6 +215,13 @@ impl App {
         self.workspace_control_windows(ui.ctx());
         self.share_dialogs_ui(ui.ctx());
         self.media_dialogs_ui(ui.ctx());
+        // The submission dialog's cross-face seat (line YH):
+        // the toolbar's 投稿 seat arms the dialog from the
+        // showroom, #30 and #31 as well as #20 — on those
+        // faces the overlay renders it over the page; on the
+        // index page the face renders it itself and the
+        // overlay stands down.
+        self.canonical_submission_overlay_ui(ui.ctx());
     }
 
     pub(super) fn navigate_to(&mut self, page: Page) {

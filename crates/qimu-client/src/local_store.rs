@@ -724,6 +724,75 @@ impl LocalStore {
         store.build_module_index_submission_package(index_id, commit_id)
     }
 
+    /// The submission package of ONE module THIS library
+    /// holds (line YH, core builder in canon_presentation):
+    /// the format-2 manifest + page bytes of one formal
+    /// version carried whole — the module's standing
+    /// resolution when `version_id` is None (the #30 wall's
+    /// seat), else exactly the named version (the #31
+    /// face's seat) — as a one-entry package whose entry is
+    /// frozen on the carried version. Building writes
+    /// nothing, here or anywhere; the client sends the
+    /// package to the server's submission door.
+    pub fn build_module_submission_package(
+        &self,
+        module_id: &str,
+        version_id: Option<&str>,
+    ) -> Result<
+        (
+            qimu_core::store::CanonSubmissionManifest,
+            Vec<(String, Vec<u8>)>,
+        ),
+        String,
+    > {
+        let store = self.store.lock().unwrap();
+        store.build_module_submission_package(module_id, version_id)
+    }
+
+    /// Fix one index THIS library holds down as a local
+    /// presentation (line YH — the local-fix road): core
+    /// freezes the index at its current resolution into a
+    /// fresh local index of frozen entries
+    /// (`land_module_index_frozen_copy`), and the product
+    /// stands up as a local showroom item through the same
+    /// composition every local copy uses
+    /// (`save_canonical_showroom_copy`, pin board frozen
+    /// over the new index's head), named after the source
+    /// index. The source index is never written. Purely
+    /// local: nothing on this road leaves the machine.
+    /// Returns the created row in exactly the shape
+    /// `list_local_showroom` feeds the wall.
+    pub fn fix_index_as_local_presentation(&self, index_id: &str) -> Result<Value, String> {
+        let (new_index_id, title) = {
+            let store = self.store.lock().unwrap();
+            let index = store
+                .get_module_index(index_id)?
+                .ok_or_else(|| "本地库中没有这个索引".to_string())?;
+            let title = index.name.clone();
+            let landing = store.land_module_index_frozen_copy(
+                index_id,
+                None,
+                &self.default_group_id,
+                &self.owner.display_name,
+            )?;
+            (landing.index_id, title)
+        };
+        self.save_canonical_showroom_copy(&title, "", &new_index_id)
+    }
+
+    /// Whether THIS library holds the named canonical index
+    /// (line YH): the toolbar's presentation 投稿 seat reads
+    /// it to tell a locally held deck (whose anchored index
+    /// can be packaged in-process) from an organization deck
+    /// this machine does not hold.
+    pub fn holds_module_index(&self, index_id: &str) -> bool {
+        if index_id.is_empty() {
+            return false;
+        }
+        let store = self.store.lock().unwrap();
+        matches!(store.get_module_index(index_id), Ok(Some(_)))
+    }
+
     /// Land a fetched presentation bundle into THIS
     /// library (line VP): the relay model's landing for
     /// received presentations — core mints fresh local

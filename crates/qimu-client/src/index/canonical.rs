@@ -200,11 +200,18 @@ pub(super) fn canonical_submission_body(
 ) -> Value {
     let mut body = json!({
         "title": submission.title,
-        "source_index_id": submission.index_id,
         "scope": submission.scope,
         "manifest": manifest,
         "files": files,
     });
+    // Provenance (line YH): only the index/presentation
+    // targets name a source index — the server's
+    // resubmission-lineage key. A module or version target
+    // has no source index; the field stays absent, which
+    // the server's SubmissionReq reads as no lineage.
+    if let CanonicalSubmissionTarget::Index { index_id, .. } = &submission.target {
+        body["source_index_id"] = json!(index_id);
+    }
     if !submission.folder_id.is_empty() {
         body["folder_id"] = json!(submission.folder_id);
     }
@@ -1066,6 +1073,13 @@ enum CanonicalAction {
     ConfirmSubmission,
     /// Close the submission dialog without submitting.
     CancelSubmission,
+    /// Fix the named index down as a local presentation
+    /// (line YH — the local-fix road, a separate button from
+    /// 投稿 by the user's ruling): freeze every entry at
+    /// its current resolution into a fresh local index and
+    /// file it in the local showroom (「我的」). Purely
+    /// local — no gates, no server call.
+    FixLocalPresentation(String),
     /// Open one index-level management dialog (rename /
     /// note / move folder / delete, line DF4 gap G4) for the
     /// named index, snapshotting its stored fields.
@@ -2248,6 +2262,22 @@ impl App {
                                 && !self.index.canonical_pins_open;
                             if canonical_pill_button(ui, "条目图墙", on_work) {
                                 actions.push(CanonicalAction::OpenWorkFace);
+                            }
+                            // The local-fix seat (line YH, user
+                            // ruling 2026-12-07 13:20): a pill
+                            // of its own at the cluster's left
+                            // end — deliberately NOT the 投稿
+                            // seat and not inside 管理, since
+                            // the two roads never cross: this
+                            // one freezes the index at its
+                            // current resolution into a local
+                            // presentation in 「我的」, with no
+                            // organization and no review. Purely
+                            // local, so no gate stands on it.
+                            if canonical_pill_button(ui, "固定到演示", false) {
+                                actions.push(CanonicalAction::FixLocalPresentation(
+                                    index_id.clone(),
+                                ));
                             }
                         });
                     });
@@ -4560,14 +4590,102 @@ impl App {
             .map(|x| s(x, "name"))
             .unwrap_or_default();
         self.index.canonical_submission = Some(CanonicalSubmission {
-            index_id: index_id.to_string(),
+            target: CanonicalSubmissionTarget::Index {
+                index_id: index_id.to_string(),
+                commit_id,
+            },
             title,
-            commit_id,
             folder_id: String::new(),
             scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
             intro: String::new(),
             note: String::new(),
         });
+    }
+
+    /// Arm the submission dialog on a MODULE target (line
+    /// YH — the #30 wall's 投稿 seat): the package will
+    /// carry the module's standing resolution, frozen. The
+    /// dialog title is the module's own name, read through
+    /// the same modules list read the faces spend.
+    pub(crate) fn canonical_open_submission_module(&mut self, module_id: &str) {
+        let modules = self
+            .call_work("GET", "/v1/modules", None)
+            .ok()
+            .and_then(|v| v.get("modules").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let title = modules
+            .iter()
+            .find(|m| s(m, "id") == module_id)
+            .map(|m| s(m, "name"))
+            .unwrap_or_default();
+        self.index.canonical_submission = Some(CanonicalSubmission {
+            target: CanonicalSubmissionTarget::Module {
+                module_id: module_id.to_string(),
+            },
+            title,
+            folder_id: String::new(),
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            intro: String::new(),
+            note: String::new(),
+        });
+    }
+
+    /// Arm the submission dialog on a VERSION target (line
+    /// YH — the #31 face's 投稿 seat): the package will
+    /// carry exactly the named version, frozen. The caller
+    /// (the toolbar seat) builds the dialog title from the
+    /// face's own snapshot — module name and version number
+    /// are both already on that face, so no extra read
+    /// stands behind this seat.
+    pub(crate) fn canonical_open_submission_version(
+        &mut self,
+        module_id: &str,
+        version_id: &str,
+        title: String,
+    ) {
+        self.index.canonical_submission = Some(CanonicalSubmission {
+            target: CanonicalSubmissionTarget::Version {
+                module_id: module_id.to_string(),
+                version_id: version_id.to_string(),
+            },
+            title,
+            folder_id: String::new(),
+            scope: qimu_core::store::SCOPE_ORG_PUBLIC.to_string(),
+            intro: String::new(),
+            note: String::new(),
+        });
+    }
+
+    /// Render the armed submission dialog on a face OTHER
+    /// than the index face (line YH): the dialog state lives
+    /// on the index face's state, but the toolbar's 投稿
+    /// seat now arms it from the showroom, #30 and #31 as
+    /// well — the shell calls this after the page body on
+    /// every non-index page, and the same panel (its own
+    /// title rides inside) renders in a window so the dialog
+    /// stands over whatever face armed it. The actions drain
+    /// through the same apply path the index face spends;
+    /// the confirm/cancel arms never read the index/module
+    /// lists, so empty lists are honest here. On the index
+    /// page the face itself renders the panel — this seat
+    /// stands down there.
+    pub(crate) fn canonical_submission_overlay_ui(&mut self, ctx: &egui::Context) {
+        if self.page == Page::Index || self.index.canonical_submission.is_none() {
+            return;
+        }
+        let mut actions: Vec<CanonicalAction> = Vec::new();
+        egui::Window::new("canonical-submission-overlay")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(egui::Frame::popup(&ctx.style()))
+            .show(ctx, |ui| {
+                self.canonical_submission_panel(ui, &mut actions);
+            });
+        if !actions.is_empty() {
+            self.canonical_apply_actions(actions, &[], &[]);
+        }
     }
 
     /// Arm the face's own index-management dialog on its
@@ -5213,15 +5331,32 @@ impl App {
                         continue;
                     }
                     // Build the package from the local library
-                    // (line XM0's core builder through the
-                    // LocalStore seat): every language group
-                    // of every resolved version, frozen at
-                    // the dialog's commit choice.
-                    let package = self.local.as_ref().map(|l| {
-                        l.build_module_index_submission_package(
-                            &submission.index_id,
-                            submission.commit_id.as_deref(),
-                        )
+                    // through the LocalStore seat, by target
+                    // (line YH): an index/presentation target
+                    // rides XM0's index packager (every
+                    // language group of every resolved
+                    // version, frozen at the dialog's commit
+                    // choice); a module/version target rides
+                    // the module packager — one version,
+                    // whole, the single entry frozen on it.
+                    let package = self.local.as_ref().map(|l| match &submission.target {
+                        CanonicalSubmissionTarget::Index {
+                            index_id,
+                            commit_id,
+                        } => l.build_module_index_submission_package(
+                            index_id,
+                            commit_id.as_deref(),
+                        ),
+                        CanonicalSubmissionTarget::Module { module_id } => {
+                            l.build_module_submission_package(module_id, None)
+                        }
+                        CanonicalSubmissionTarget::Version {
+                            module_id,
+                            version_id,
+                        } => l.build_module_submission_package(
+                            module_id,
+                            Some(version_id.as_str()),
+                        ),
                     });
                     let (manifest, files) = match package {
                         Some(Ok(p)) => p,
@@ -5283,6 +5418,33 @@ impl App {
                 }
                 CanonicalAction::CancelSubmission => {
                     self.index.canonical_submission = None;
+                }
+                CanonicalAction::FixLocalPresentation(index_id) => {
+                    // The local-fix road (line YH): purely
+                    // local, no org gates — the freeze and
+                    // the showroom filing both run against
+                    // the local library in-process, and the
+                    // receipt names where the product stands
+                    // (the VZ copy seat's wording discipline).
+                    match self
+                        .local
+                        .as_ref()
+                        .map(|l| l.fix_index_as_local_presentation(&index_id))
+                    {
+                        Some(Ok(row)) => {
+                            self.refresh_local();
+                            self.msg = format!(
+                                "已固定为本机演示「{}」，在演示厅「我的」· 本地演示",
+                                s(&row, "title")
+                            );
+                        }
+                        Some(Err(e)) => {
+                            self.msg = format!("固定失败：{e}");
+                        }
+                        None => {
+                            self.msg = "固定失败：本地库未打开".to_string();
+                        }
+                    }
                 }
                 CanonicalAction::Paste => {
                     self.canonical_service_paste();
@@ -6001,9 +6163,11 @@ mod tests {
 
     fn submission_fixture() -> CanonicalSubmission {
         CanonicalSubmission {
-            index_id: "midx-1".to_string(),
+            target: CanonicalSubmissionTarget::Index {
+                index_id: "midx-1".to_string(),
+                commit_id: None,
+            },
             title: "演示索引".to_string(),
-            commit_id: None,
             folder_id: String::new(),
             scope: "org_public".to_string(),
             intro: String::new(),
@@ -6064,6 +6228,32 @@ mod tests {
             canonical_submission_body(&submission, &manifest, &files)["scope"],
             "group:g-7"
         );
+    }
+
+    #[test]
+    fn submission_body_module_and_version_targets_carry_no_source_index() {
+        // Line YH: provenance is the index kinds' alone. A
+        // module or version submission has no source index,
+        // so the field stays absent (the server reads it as
+        // no resubmission lineage) while the rest of the
+        // body — title, scope, manifest, files — rides
+        // exactly as the index form carries it.
+        let manifest = json!({ "format": 2 });
+        let files = json!({});
+        let mut submission = submission_fixture();
+        submission.target = CanonicalSubmissionTarget::Module {
+            module_id: "mod-1".to_string(),
+        };
+        let body = canonical_submission_body(&submission, &manifest, &files);
+        assert!(body.get("source_index_id").is_none());
+        assert_eq!(body["title"], "演示索引");
+        assert_eq!(body["manifest"], manifest);
+        submission.target = CanonicalSubmissionTarget::Version {
+            module_id: "mod-1".to_string(),
+            version_id: "ver-1".to_string(),
+        };
+        let body = canonical_submission_body(&submission, &manifest, &files);
+        assert!(body.get("source_index_id").is_none());
     }
 
     #[test]
