@@ -2161,41 +2161,79 @@ impl App {
                             // the tabs follow in reverse so
                             // their reading order stands
                             // 条目图墙 / 历史版本 / 钉板.
-                            ui.menu_button(
-                                egui::RichText::new("管理")
-                                    .size(12.5)
-                                    .color(palette_color(TEXT_WEAK)),
-                                |ui| {
-                                    if ui.button("重命名").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: index_id.clone(),
-                                            kind: CanonicalIndexManageKind::Rename,
-                                        });
-                                        ui.close();
-                                    }
-                                    if ui.button("编辑备注").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: index_id.clone(),
-                                            kind: CanonicalIndexManageKind::Note,
-                                        });
-                                        ui.close();
-                                    }
-                                    if ui.button("移动到文件夹").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: index_id.clone(),
-                                            kind: CanonicalIndexManageKind::MoveFolder,
-                                        });
-                                        ui.close();
-                                    }
-                                    if ui.button("删除索引").clicked() {
-                                        actions.push(CanonicalAction::OpenIndexManage {
-                                            index_id: index_id.clone(),
-                                            kind: CanonicalIndexManageKind::Delete,
-                                        });
-                                        ui.close();
-                                    }
-                                },
-                            );
+                            // The 管理 pill (line YF): menu_button
+                            // takes text, not a Button widget —
+                            // the E0277 YE fixed by passing the
+                            // RichText bare — so the pill form the
+                            // three neighbour tabs get from
+                            // canonical_pill_button (transparent
+                            // fill, radius 5, 26px tall) is
+                            // restored here by scoping the style
+                            // around the call: inactive fill
+                            // transparent, widget radius 5, the
+                            // 26px interact floor. Hover/active
+                            // fills stay the global ones, exactly
+                            // as the pill helper's Button reads
+                            // them. The four items below take the
+                            // C07 form (btn_default): under the
+                            // global style the bare ui.button
+                            // already renders the same fill,
+                            // radius, text and 28px floor, so the
+                            // switch is a pin to the shared
+                            // helper, not a visual change — and
+                            // the items stay immune to this
+                            // scope's overrides by their own
+                            // explicit fill/radius/min-size.
+                            ui.scope(|ui| {
+                                let style = ui.style_mut();
+                                style.visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                                style.visuals.widgets.inactive.weak_bg_fill =
+                                    egui::Color32::TRANSPARENT;
+                                for w in [
+                                    &mut style.visuals.widgets.inactive,
+                                    &mut style.visuals.widgets.hovered,
+                                    &mut style.visuals.widgets.active,
+                                    &mut style.visuals.widgets.open,
+                                ] {
+                                    w.corner_radius = egui::CornerRadius::same(5);
+                                }
+                                style.spacing.interact_size.y = 26.0;
+                                ui.menu_button(
+                                    egui::RichText::new("管理")
+                                        .size(12.5)
+                                        .color(palette_color(TEXT_WEAK)),
+                                    |ui| {
+                                        if btn_default(ui, "重命名").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::Rename,
+                                            });
+                                            ui.close();
+                                        }
+                                        if btn_default(ui, "编辑备注").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::Note,
+                                            });
+                                            ui.close();
+                                        }
+                                        if btn_default(ui, "移动到文件夹").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::MoveFolder,
+                                            });
+                                            ui.close();
+                                        }
+                                        if btn_default(ui, "删除索引").clicked() {
+                                            actions.push(CanonicalAction::OpenIndexManage {
+                                                index_id: index_id.clone(),
+                                                kind: CanonicalIndexManageKind::Delete,
+                                            });
+                                            ui.close();
+                                        }
+                                    },
+                                );
+                            });
                             if canonical_pill_button(ui, "钉板", self.index.canonical_pins_open) {
                                 actions.push(CanonicalAction::OpenPinsFace);
                             }
