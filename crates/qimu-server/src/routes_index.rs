@@ -423,6 +423,10 @@ fn finish_export(
         exported_ms: qimu_core::auth::now_ms(),
         bindings,
     };
+    // The managed-file manifest rides inside the product (line
+    // ZD rebuilt the family on the canonical model); the gate
+    // below runs on the final, embedded bytes.
+    let deck = qimu_core::manifest::embed_manifest(&deck, &manifest).map_err(bad)?;
     // Export gate: a structurally broken package is refused here —
     // never registered as an export, never handed to the caller —
     // with the problem list as the error.

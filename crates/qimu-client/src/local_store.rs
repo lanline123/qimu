@@ -20,7 +20,7 @@
 //! graphs) from this library, so working data is written here,
 //! in-process; organization surfaces fall through to REST.
 
-use qimu_core::manifest::SourceRef;
+use qimu_core::manifest::{Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use qimu_core::store::{
     FolderDeleteMode, FolderDeleteSnapshot, FolderPosition, FolderRec, IndexPosition,
@@ -1172,17 +1172,21 @@ impl LocalStore {
         let t0 = std::time::Instant::now();
         let run = || -> Result<(Vec<u8>, i64), String> {
             let mut pkgs: Vec<Package> = Vec::new();
+            let mut bindings: Vec<qimu_core::manifest::Binding> = Vec::new();
             let mut binding_scripts: Vec<Vec<String>> = Vec::new();
+            let mut source_commit_id = String::new();
             if let Some(canon_index_id) = &item.canon_index_id {
                 let entries = store.read_showroom_canon_entries(
                     canon_index_id,
                     item.canon_commit_id.as_deref(),
                     None,
                 )?;
-                let (canon_pkgs, _canon_bindings, canon_scripts) =
+                let (canon_pkgs, canon_bindings, canon_scripts) =
                     store.canon_export_material(&entries)?;
                 pkgs = canon_pkgs;
+                bindings = canon_bindings;
                 binding_scripts = canon_scripts;
+                source_commit_id = item.canon_commit_id.clone().unwrap_or_default();
             } else {
                 let commit = match &item.commit_id {
                     Some(cid) => store.get_commit(cid)?,
@@ -1193,6 +1197,7 @@ impl LocalStore {
                         store.get_commit(&head)?
                     }
                 };
+                source_commit_id = commit.id.clone();
                 // The item's entries resolve by their own
                 // policy (the publish-pin layer was retired
                 // with the legacy showroom anchor, line R6).
@@ -1207,11 +1212,22 @@ impl LocalStore {
                         None => (0..singles.len()).collect(),
                     };
                     let mut scripts = Vec::new();
+                    let mut fps = Vec::new();
                     for i in &chosen {
                         scripts.push(version.scripts.get(*i).cloned().unwrap_or_default());
+                        if let Some(p) = version.pages.get(*i) {
+                            fps.push(p.fp.clone());
+                        }
                         pkgs.push(singles[*i].clone());
                     }
                     binding_scripts.push(scripts);
+                    bindings.push(qimu_core::manifest::Binding {
+                        unit_id: e.unit_id.0.clone(),
+                        rendition_id: e.rendition_id.0.clone(),
+                        version_id: version.id.clone(),
+                        version_semver: version.semver.clone(),
+                        page_fps: fps,
+                    });
                 }
             }
             if pkgs.is_empty() {
@@ -1272,6 +1288,22 @@ impl LocalStore {
                 ));
             }
             let deck = assembled.to_bytes()?;
+            // The managed-file manifest rides inside the deck
+            // (line ZD rebuilt the family on the canonical
+            // model), anchored at the item's source index/commit.
+            let manifest = Manifest {
+                deck_id: qimu_core::auth::new_id("deck"),
+                kind: "personal".to_string(),
+                source: Some(SourceRef {
+                    index_id: idx_id.clone(),
+                    branch: "main".to_string(),
+                    commit_id: source_commit_id,
+                    tag: None,
+                }),
+                exported_ms: qimu_core::auth::now_ms(),
+                bindings,
+            };
+            let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
             Ok((deck, page_count))
         };
         let out = run();

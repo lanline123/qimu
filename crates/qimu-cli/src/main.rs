@@ -6,7 +6,7 @@
 
 use base64::Engine;
 use clap::{Parser, Subcommand};
-use qimu_core::manifest::{read_deck_id, read_manifest};
+use qimu_core::manifest::{read_deck_id, read_manifest, Manifest, SourceRef};
 use qimu_core::pptx::{self, Package};
 use serde_json::{json, Value};
 use std::process::ExitCode;
@@ -236,6 +236,32 @@ enum DeckCommand {
     },
     SplitVerify {
         path: String,
+    },
+    /// Print the embedded manifest of a managed deck (when an
+    /// editor stripped the embedded copies and only the deck-id
+    /// token survives, the local export ledger restores it).
+    Manifest {
+        path: String,
+    },
+    /// Compare the deck's manifest against what its source index
+    /// resolves to NOW in the local library — entries missing
+    /// from the file, changed, or no longer in the index.
+    /// Exit 2 when differences exist.
+    Check {
+        path: String,
+        /// Resolve entries for this content language (default: the
+        /// library's base-language chain, as at export).
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    /// Accept the current resolution IN PLACE: the same file at
+    /// the same path is synced surgically — only the ranges the
+    /// check names are touched; locally modified ranges are kept
+    /// and reported as conflicts. Exit 2 if conflicts remain.
+    Apply {
+        path: String,
+        #[arg(long)]
+        lang: Option<String>,
     },
 }
 
@@ -919,11 +945,147 @@ fn read_deck(path: &str) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("read {path}: {e}"))
 }
 
+// ---------------- deck manifest / check / apply (local family) ----------------
+
+/// The deck's manifest: the embedded copy first; if an editor
+/// stripped it on save, fall back to the deck-id token (core
+/// keywords) + the local library's export ledger.
+fn deck_manifest_local(library: &Option<String>, path: &str) -> Result<Manifest, String> {
+    let bytes = read_deck(path)?;
+    if let Some(m) = read_manifest(&bytes) {
+        return Ok(m);
+    }
+    if let Some(deck_id) = read_deck_id(&bytes) {
+        let lib = local::LibCtx::open(library)?;
+        for rec in lib.store.list_exports(None)? {
+            if rec.deck_id == deck_id && !rec.manifest_json.is_empty() {
+                let m: Manifest =
+                    serde_json::from_str(&rec.manifest_json).map_err(|e| e.to_string())?;
+                eprintln!("（内嵌清单已被编辑器剥离，已凭文件中的 deck 标识从本地导出台账恢复清单）");
+                return Ok(m);
+            }
+        }
+    }
+    Err("该文件没有内嵌清单（不是受管文件，或清单已被编辑器剥离且本地台账无此稿记录）".to_string())
+}
+
+/// What the file's source index resolves to NOW: the branch
+/// head's entries, materialized through the same canonical
+/// export material the export funnel consumes. Returns the
+/// current manifest (the file's own deck identity, the head
+/// commit as its source) and the current page packages grouped
+/// per binding — each entry's speaker scripts written back into
+/// its pages, mirroring the funnel's notes write-back.
+fn deck_current_state(
+    store: &qimu_core::store::Store,
+    file_manifest: &Manifest,
+    lang: Option<&str>,
+) -> Result<(Manifest, Vec<Vec<Package>>), String> {
+    let src = file_manifest
+        .source
+        .clone()
+        .ok_or_else(|| "该文件不是由索引导出的受管文件（清单无来源信息）".to_string())?;
+    let head = store
+        .get_module_index_branch_head(&src.index_id, &src.branch)?
+        .ok_or_else(|| "来源分支尚无提交".to_string())?;
+    let entries = store.read_module_index_entries_resolved_for_language(&head, lang)?;
+    let (pkgs, bindings, scripts) = store.canon_export_material(&entries)?;
+    let mut grouped: Vec<Vec<Package>> = Vec::with_capacity(bindings.len());
+    let mut cursor = 0usize;
+    for (bi, b) in bindings.iter().enumerate() {
+        let mut group = Vec::with_capacity(b.page_fps.len());
+        for k in 0..b.page_fps.len() {
+            let mut p = pkgs[cursor + k].clone();
+            let script = scripts
+                .get(bi)
+                .and_then(|ss| ss.get(k))
+                .cloned()
+                .unwrap_or_default();
+            if !script.is_empty() {
+                qimu_core::pptx::set_notes_text(&mut p, 0, &script);
+            }
+            group.push(p);
+        }
+        cursor += b.page_fps.len();
+        grouped.push(group);
+    }
+    let current = Manifest {
+        deck_id: file_manifest.deck_id.clone(),
+        kind: file_manifest.kind.clone(),
+        source: Some(SourceRef {
+            index_id: src.index_id.clone(),
+            branch: src.branch.clone(),
+            commit_id: head,
+            tag: src.tag.clone(),
+        }),
+        exported_ms: qimu_core::auth::now_ms(),
+        bindings,
+    };
+    Ok((current, grouped))
+}
+
+fn deck_check(library: &Option<String>, path: &str, lang: Option<&str>) -> Result<i32, String> {
+    let m = deck_manifest_local(library, path)?;
+    let src = m
+        .source
+        .clone()
+        .ok_or_else(|| "该文件不是由索引导出的受管文件（清单无来源信息）".to_string())?;
+    let lib = local::LibCtx::open(library)?;
+    if lib.store.get_module_index(&src.index_id)?.is_none() {
+        print(&json!({
+            "deck_id": m.deck_id, "status": "source_gone", "updates": []
+        }));
+        return Ok(2);
+    }
+    let (current, _pages) = deck_current_state(&lib.store, &m, lang)?;
+    let diffs = qimu_core::manifest::diff_bindings(&m.bindings, &current.bindings);
+    print(&json!({
+        "deck_id": m.deck_id,
+        "status": "ok",
+        "index_id": src.index_id,
+        "branch": src.branch,
+        "exported_commit": src.commit_id,
+        "head_commit": current.source.as_ref().map(|s| s.commit_id.clone()),
+        "up_to_date": diffs.is_empty(),
+        "updates": serde_json::to_value(&diffs).unwrap(),
+    }));
+    Ok(if diffs.is_empty() { 0 } else { 2 })
+}
+
+fn deck_apply(library: &Option<String>, path: &str, lang: Option<&str>) -> Result<i32, String> {
+    let bytes = read_deck(path)?;
+    let m = deck_manifest_local(library, path)?;
+    let lib = local::LibCtx::open(library)?;
+    let (current, grouped) = deck_current_state(&lib.store, &m, lang)?;
+    if qimu_core::manifest::diff_bindings(&m.bindings, &current.bindings).is_empty() {
+        print(&json!({
+            "applied": [], "inserted": [], "removed": [], "conflicts": [],
+            "note": "已是最新",
+        }));
+        return Ok(0);
+    }
+    let (out_bytes, report) =
+        qimu_core::manifest::apply_manifest_update(&bytes, &m, &current, &grouped)?;
+    // Atomic in-place write: same path, crash-safe replace via
+    // craft-atomic — readers never see a partial file.
+    craft_atomic::atomic_write(std::path::Path::new(path), &out_bytes)
+        .map_err(|e| e.to_string())?;
+    print(&json!({
+        "applied": serde_json::to_value(&report.updated).unwrap(),
+        "inserted": serde_json::to_value(&report.inserted).unwrap(),
+        "removed": serde_json::to_value(&report.removed).unwrap(),
+        "conflicts": serde_json::to_value(&report.conflicts).unwrap(),
+        "path": path,
+    }));
+    Ok(if report.conflicts.is_empty() { 0 } else { 2 })
+}
+
 // ---------------- run ----------------
 
 fn run() -> Result<i32, String> {
     let cli = Cli::parse();
     let ctx = Ctx::new(&cli.server);
+    let library = cli.library.clone();
     match cli.command {
         Command::Login { username, password } => {
             let ctx2 = Ctx {
@@ -979,6 +1141,13 @@ fn run() -> Result<i32, String> {
                     Err("verification failed".into())
                 }
             }
+            DeckCommand::Manifest { path } => {
+                let m = deck_manifest_local(&library, &path)?;
+                print(&serde_json::to_value(&m).unwrap());
+                Ok(0)
+            }
+            DeckCommand::Check { path, lang } => deck_check(&library, &path, lang.as_deref()),
+            DeckCommand::Apply { path, lang } => deck_apply(&library, &path, lang.as_deref()),
         },
         Command::ImportPropose { path, lang } => {
             let bytes = read_deck(&path)?;

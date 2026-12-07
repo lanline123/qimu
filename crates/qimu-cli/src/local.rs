@@ -1045,6 +1045,10 @@ fn assemble_deck(
         exported_ms: qimu_core::auth::now_ms(),
         bindings,
     };
+    // The managed-file manifest rides inside the product (line
+    // ZD rebuilt the family on the canonical model): `deck
+    // check` / `deck apply` read it back from the file itself.
+    let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
     Ok((deck, manifest, page_count))
 }
 

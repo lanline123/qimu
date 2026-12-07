@@ -518,6 +518,9 @@ pub(crate) fn build_deck_local_asof(
         exported_ms: qimu_core::auth::now_ms(),
         bindings,
     };
+    // The managed-file manifest rides inside the product (line
+    // ZD rebuilt the family on the canonical model).
+    let deck = qimu_core::manifest::embed_manifest(&deck, &manifest)?;
     Ok((deck, manifest, page_count))
 }
 
