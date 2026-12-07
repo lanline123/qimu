@@ -952,6 +952,27 @@ pub(super) fn canonical_entry_drag_target(
     card_rects.len()
 }
 
+/// The original detail page's backbar button form (line YD):
+/// 12.5px text, corner radius 5, 26px tall — the pill the
+/// face tabs and the backbar's far-right seats are built
+/// from. Active paints ACCENT with white text; inactive is
+/// transparent with weak text. Returns true on click.
+pub(super) fn canonical_pill_button(ui: &mut egui::Ui, label: &str, active: bool) -> bool {
+    let btn = egui::Button::new(egui::RichText::new(label).size(12.5).color(if active {
+        egui::Color32::WHITE
+    } else {
+        palette_color(TEXT_WEAK)
+    }))
+    .fill(if active {
+        ACCENT
+    } else {
+        egui::Color32::TRANSPARENT
+    })
+    .corner_radius(5)
+    .min_size(egui::vec2(0.0, 26.0));
+    ui.add(btn).clicked()
+}
+
 // ---------------------------------------------------------------------------
 // The surface
 // ---------------------------------------------------------------------------
@@ -962,6 +983,7 @@ pub(super) fn canonical_entry_drag_target(
 struct CanonicalCardData {
     stored: Value,
     resolved: Value,
+    module_id: String,
     module_name: String,
     version_number: String,
     /// The resolved module version's id — the rich card's
@@ -971,6 +993,14 @@ struct CanonicalCardData {
     page_count: usize,
     missing_translation: bool,
     is_latest: bool,
+    /// The entry module's formal versions as (id, number),
+    /// newest first — the version quick strip's feed (line
+    /// YD: the original entry card's strip, seated on the
+    /// canonical switchable set: formals only, because a
+    /// strip pick lands through ChangeVersion and a draft
+    /// can never be a landing, fixed-purity ruling
+    /// 2026-12-06 00:12).
+    strip_versions: Vec<(String, String)>,
 }
 
 enum CanonicalAction {
@@ -2067,83 +2097,127 @@ impl App {
             }
         }
         if let Some(index_id) = selected_id.clone() {
-          // The drill page stands in the same 20px page margin
-          // as its wall (line UV modernization, user ruling
-          // 2026-12-06 21:55): the wall branch above carries
-          // Margin::same(20) since line UM; the workspace
-          // branch rendered edge-to-edge until now.
-          egui::Frame::new()
-            .inner_margin(egui::Margin::same(20))
-            .show(ui, |ui| {
+            // ── The drill page's shell (line YD, user ruling
+            // 2026-12-07 12:38: the page is rebuilt wholesale
+            // on the retired original detail page's form —
+            // route 甲, the original UI as shell with the
+            // canonical capabilities seated in it). The UV
+            // modernization's 20px margin frame around the
+            // workspace is gone: the page mount gives the
+            // title row its 12px top, the backbar adds 8 of
+            // its own so the title sits at the standard 20,
+            // and the faces below lay out against the same
+            // right line the original's reserve discipline
+            // held (12 mount + 10 reserve = 22).
             // No way back at the workspace's head: the drill's
             // return is the bottom bar's back button, whose
             // Index arm clears this selection with the same
             // session clearing (back convergence, user ruling
             // 2026-12-06 17:50).
-            // Detail header (line DF4, gap G4): the open
-            // index's name with its note following as small
-            // text, and the four management actions — the
-            // detail-side entry to the same dialogs the wall's
-            // right-click menu opens.
-            if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
-                ui.horizontal(|ui| {
-                    ui.label(title_text(s(current, "name")));
-                    let note = s(current, "note");
-                    if !note.is_empty() {
-                        ui.label(title_note_text(note));
-                    }
+            ui.add_space(8.0);
+            // ── Backbar: 索引名称 | flex | 面签 + 管理 ──
+            // One row, as the original's: the index name at
+            // the std_title caliber on the left (double-click
+            // renames — the original edited in place through
+            // its own channel; the canonical rename seat is
+            // the DF4 dialog, so the double-click opens that
+            // dialog instead of an in-place editor, and the
+            // note no longer rides the title bar, the
+            // original's own 2026-12-01 ruling), the face
+            // tabs inline at the right in the pill form, and
+            // the four index-management dialogs (line DF4)
+            // under one 管理 menu pill at the far right —
+            // the original backbar's only far-right seat was
+            // a single button, and the menu keeps all four
+            // capabilities one click from the header without
+            // growing a second row.
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: 10,
+                    top: 0,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
+                            let name = s(current, "name");
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(std_title_text(&name))
+                                        .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("双击重命名");
+                            if resp.double_clicked() {
+                                actions.push(CanonicalAction::OpenIndexManage {
+                                    index_id: index_id.clone(),
+                                    kind: CanonicalIndexManageKind::Rename,
+                                });
+                            }
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // Right-to-left: 管理 renders
+                            // first, so it lands far right;
+                            // the tabs follow in reverse so
+                            // their reading order stands
+                            // 条目图墙 / 历史版本 / 钉板.
+                            let manage_btn = egui::Button::new(
+                                egui::RichText::new("管理")
+                                    .size(12.5)
+                                    .color(palette_color(TEXT_WEAK)),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .corner_radius(5)
+                            .min_size(egui::vec2(0.0, 26.0));
+                            ui.menu_button(manage_btn, |ui| {
+                                if ui.button("重命名").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: index_id.clone(),
+                                        kind: CanonicalIndexManageKind::Rename,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("编辑备注").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: index_id.clone(),
+                                        kind: CanonicalIndexManageKind::Note,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("移动到文件夹").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: index_id.clone(),
+                                        kind: CanonicalIndexManageKind::MoveFolder,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("删除索引").clicked() {
+                                    actions.push(CanonicalAction::OpenIndexManage {
+                                        index_id: index_id.clone(),
+                                        kind: CanonicalIndexManageKind::Delete,
+                                    });
+                                    ui.close();
+                                }
+                            });
+                            if canonical_pill_button(ui, "钉板", self.index.canonical_pins_open) {
+                                actions.push(CanonicalAction::OpenPinsFace);
+                            }
+                            if canonical_pill_button(
+                                ui,
+                                "历史版本",
+                                self.index.canonical_history.is_some(),
+                            ) {
+                                actions.push(CanonicalAction::OpenHistoryList);
+                            }
+                            let on_work = self.index.canonical_history.is_none()
+                                && !self.index.canonical_pins_open;
+                            if canonical_pill_button(ui, "条目图墙", on_work) {
+                                actions.push(CanonicalAction::OpenWorkFace);
+                            }
+                        });
+                    });
                 });
-                ui.horizontal(|ui| {
-                    if btn_default(ui, "重命名").clicked() {
-                        actions.push(CanonicalAction::OpenIndexManage {
-                            index_id: index_id.clone(),
-                            kind: CanonicalIndexManageKind::Rename,
-                        });
-                    }
-                    if btn_default(ui, "编辑备注").clicked() {
-                        actions.push(CanonicalAction::OpenIndexManage {
-                            index_id: index_id.clone(),
-                            kind: CanonicalIndexManageKind::Note,
-                        });
-                    }
-                    if btn_default(ui, "移动到文件夹").clicked() {
-                        actions.push(CanonicalAction::OpenIndexManage {
-                            index_id: index_id.clone(),
-                            kind: CanonicalIndexManageKind::MoveFolder,
-                        });
-                    }
-                    if btn_default(ui, "删除索引").clicked() {
-                        actions.push(CanonicalAction::OpenIndexManage {
-                            index_id: index_id.clone(),
-                            kind: CanonicalIndexManageKind::Delete,
-                        });
-                    }
-                });
-                ui.add_space(4.0);
-            }
-            // Face switch: working face / history / pin board.
-            ui.horizontal(|ui| {
-                let on_work = self.index.canonical_history.is_none() && !self.index.canonical_pins_open;
-                if ui
-                    .selectable_label(on_work, "工作面")
-                    .clicked()
-                {
-                    actions.push(CanonicalAction::OpenWorkFace);
-                }
-                if ui
-                    .selectable_label(self.index.canonical_history.is_some(), "历史版本")
-                    .clicked()
-                {
-                    actions.push(CanonicalAction::OpenHistoryList);
-                }
-                if ui
-                    .selectable_label(self.index.canonical_pins_open, "钉板（发布面）")
-                    .clicked()
-                {
-                    actions.push(CanonicalAction::OpenPinsFace);
-                }
-            });
-            ui.add_space(10.0);
+            ui.add_space(15.0);
             if self.index.canonical_pins_open {
                 self.canonical_pins_face(ui, &index_id, &module_names, &mut actions);
             } else if self.index.canonical_history.is_some() {
@@ -2151,9 +2225,7 @@ impl App {
             } else {
                 self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions);
             }
-            });
         }
-
 
         // The empty-folder placeholder's buttons, spent now
         // that the render is done. 新建索引 joins every
@@ -2639,23 +2711,59 @@ impl App {
             .as_ref()
             .is_some_and(|p| p.gate.armed);
 
+        // The face strip (line YD): the original detail page
+        // carried nothing between its backbar and the wall
+        // but space; the canonical face's orientation facts
+        // and its activation-target seat (spec SS3.2/SS5)
+        // have no original counterpart, so they share ONE
+        // weak-text row here — the presentation language,
+        // branch and head on the left (the language is the
+        // global preference, line L2: named for orientation,
+        // switched only from the toolbar — this face offers
+        // no switch of its own), the current target and the
+        // paste / clear seats right-aligned in the backbar's
+        // pill form.
+        let target_text = match self.page_ref.target.current() {
+            crate::page_ref_state::ActivationTarget::None => {
+                "当前目标：无（粘贴将失败）".to_string()
+            }
+            crate::page_ref_state::ActivationTarget::Seam(_) => "当前目标：插入缝".to_string(),
+            crate::page_ref_state::ActivationTarget::Card(card) => {
+                format!(
+                    "当前目标：卡片 {}",
+                    &card.reference_id[..card.reference_id.len().min(8)]
+                )
+            }
+        };
         ui.horizontal(|ui| {
-            // The presentation language is the global preference
-            // (line L2): named here for orientation, switched only
-            // from the toolbar — this face offers no switch
-            // of its own.
             ui.label(title_note_text(format!(
                 "呈现语言：{}（全局偏好）",
-                if lang.is_empty() { "默认".to_string() } else { lang.clone() }
+                if lang.is_empty() {
+                    "默认".to_string()
+                } else {
+                    lang.clone()
+                }
             )));
             ui.add_space(12.0);
             ui.label(title_note_text(format!("分支 {branch}")));
             if !head_commit_id.is_empty() {
+                ui.add_space(12.0);
                 ui.label(title_note_text(format!(
                     "头部 {}",
                     &head_commit_id[..head_commit_id.len().min(8)]
                 )));
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if *self.page_ref.target.current() != crate::page_ref_state::ActivationTarget::None
+                    && canonical_pill_button(ui, "清除目标", false)
+                {
+                    actions.push(CanonicalAction::ClearTarget);
+                }
+                if canonical_pill_button(ui, "粘贴", false) {
+                    actions.push(CanonicalAction::Paste);
+                }
+                ui.label(title_note_text(target_text.clone()));
+            });
         });
         ui.add_space(10.0);
 
@@ -2700,11 +2808,31 @@ impl App {
             } else {
                 canonical_missing_translation(&resolved, &lang)
             };
+            let module_id = canonical_entry_module_id(&stored);
+            // The quick strip's feed: the module's formal
+            // versions, newest first (the version panel's
+            // own read, taken here with the card's other
+            // reads — never inside a closure).
+            let strip_versions: Vec<(String, String)> = self
+                .call_work("GET", &format!("/v1/modules/{module_id}"), None)
+                .ok()
+                .and_then(|d| d.get("versions").and_then(Value::as_array).cloned())
+                .map(|versions| {
+                    let mut formals: Vec<(String, String)> = versions
+                        .iter()
+                        .filter(|v| s(v, "kind") == "formal")
+                        .map(|v| (s(v, "id"), s(v, "number")))
+                        .collect();
+                    formals.sort_by(|a, b| semver_key(&b.1).cmp(&semver_key(&a.1)));
+                    formals
+                })
+                .unwrap_or_default();
             cards.push(CanonicalCardData {
                 module_name: module_names
-                    .get(&canonical_entry_module_id(&stored))
+                    .get(&module_id)
                     .cloned()
-                    .unwrap_or_else(|| canonical_entry_module_id(&stored)),
+                    .unwrap_or_else(|| module_id.clone()),
+                module_id,
                 version_number,
                 resolved_version_id: resolved_id,
                 page_count,
@@ -2712,30 +2840,12 @@ impl App {
                 is_latest: canonical_policy_is_latest(&s(&stored, "policy_json")),
                 stored,
                 resolved,
+                strip_versions,
             });
         }
 
-        // Target toolbar: the one activation target (spec SS3.2)
-        // and the paste entry point (spec SS5).
-        let target_text = match self.page_ref.target.current() {
-            crate::page_ref_state::ActivationTarget::None => "当前目标：无（粘贴将失败）".to_string(),
-            crate::page_ref_state::ActivationTarget::Seam(_) => "当前目标：插入缝".to_string(),
-            crate::page_ref_state::ActivationTarget::Card(card) => {
-                format!("当前目标：卡片 {}", &card.reference_id[..card.reference_id.len().min(8)])
-            }
-        };
-        ui.horizontal(|ui| {
-            ui.label(title_note_text(target_text));
-            if btn_default(ui, "粘贴").clicked() {
-                actions.push(CanonicalAction::Paste);
-            }
-            if *self.page_ref.target.current() != crate::page_ref_state::ActivationTarget::None
-                && btn_default(ui, "清除目标").clicked()
-            {
-                actions.push(CanonicalAction::ClearTarget);
-            }
-        });
-        ui.add_space(10.0);
+        // (The activation-target seat rides the face strip
+        // above since line YD — see its note there.)
 
         // Pickers render above the list; opening or cancelling
         // them never touches the target (spec SS3.5).
@@ -2759,204 +2869,128 @@ impl App {
         // seam and its painting.
         let mut entry_card_rects: Vec<(usize, egui::Rect)> = Vec::new();
         let mut entry_seam_rects: Vec<egui::Rect> = Vec::new();
+        // The wall's width arithmetic is the original
+        // detail page's (line YD): the cards are laid out
+        // against the width outside the scroll area minus
+        // the 10pt right reserve the scroll area below
+        // carries, and the card's inner width subtracts
+        // the frame's whole horizontal footprint (24 of
+        // inner margins + the 2×1.5 stroke ring), so the
+        // PAINTED card lands exactly on the content box's
+        // right edge — the title row's own line.
+        let body_w = ui.available_width() - 10.0;
         egui::ScrollArea::vertical()
             .id_salt("canonical-entry-list")
+            // Right reserve (the original detail faces'
+            // form): parks the floating scroll bar in the
+            // gap the mount's right line leaves.
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
-                for i in 0..=cards.len() {
-                    // Seam i sits before card i (the last seam
-                    // trails the list). Its anchor is the
-                    // neighbouring entry IDs, never the index i.
-                    let before = if i == 0 {
-                        None
-                    } else {
-                        Some(canonical_entry_id(&cards[i - 1].stored))
-                    };
-                    let after = if i < cards.len() {
-                        Some(canonical_entry_id(&cards[i].stored))
-                    } else {
-                        None
-                    };
-                    let seam_rect =
-                        self.canonical_seam_ui(ui, &list_id, before, after, actions);
-                    entry_seam_rects.push(seam_rect);
-                    if i == cards.len() {
-                        break;
-                    }
+                let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
+                // Seam 0 stands before the first card; each
+                // card is followed by its trailing seam (the
+                // original wall's rhythm: card, 4px, seam,
+                // 4px). A seam's anchor is the neighbouring
+                // entry IDs, never the index i.
+                let seam_rect = self.canonical_seam_ui(
+                    ui,
+                    &list_id,
+                    None,
+                    cards.first().map(|c| canonical_entry_id(&c.stored)),
+                    actions,
+                );
+                entry_seam_rects.push(seam_rect);
+                for i in 0..cards.len() {
                     let card = &cards[i];
                     let entry_id = canonical_entry_id(&card.stored);
                     let is_active_card = matches!(
                         self.page_ref.target.current(),
                         crate::page_ref_state::ActivationTarget::Card(card) if card.reference_id == entry_id
                     );
-                    let card_frame = detail_card_frame(is_active_card).show(ui, |ui| {
-                        // Header row (line UE, the original
-                        // entry card's chip order): position
-                        // chip, the missing-translation mark
-                        // riding directly behind it (ruling
-                        // 2026-12-03), the module title — the
-                        // card's activation click, unchanged —
-                        // the version-policy mark, the page
-                        // count, and the resolved version's
-                        // review mark borrowed onto the card
-                        // (ruling 2026-12-04 22:38).
-                        ui.horizontal_wrapped(|ui| {
-                            chip(
-                                ui,
-                                &format!("{}", i + 1),
-                                palette_color(ACCENT_DEEP),
-                                CHIP_BLUE_BG,
-                            );
-                            if card.missing_translation {
-                                chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
-                            }
-                            let title = format!("{} · {}", card.module_name, {
-                                if card.version_number.is_empty() {
-                                    "草稿".to_string()
-                                } else {
-                                    format!("v{}", card.version_number)
-                                }
-                            });
-                            let title_text = if is_active_card {
-                                egui::RichText::new(title).strong().color(palette_color(ACCENT_DEEP))
-                            } else {
-                                egui::RichText::new(title).strong()
-                            };
-                            if !entry_drag_armed
-                                && ui.selectable_label(is_active_card, title_text).clicked()
-                            {
-                                actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
-                            }
-                            if card.is_latest {
-                                chip(
-                                    ui,
-                                    tr("保持最新"),
-                                    palette_color(CHIP_GREEN_FG),
-                                    CHIP_GREEN_BG,
-                                );
-                            } else {
-                                let lock_label = if card.version_number.is_empty() {
-                                    tr("版本锁定").to_string()
-                                } else {
-                                    format!("{} v{}", tr("版本锁定"), card.version_number)
-                                };
-                                chip(
-                                    ui,
-                                    &lock_label,
-                                    palette_color(CHIP_ORANGE_FG),
-                                    CHIP_ORANGE_BG,
-                                );
-                            }
-                            chip(
-                                ui,
-                                &format!("{} 页", card.page_count),
-                                palette_color(CHIP_GRAY_FG),
-                                CHIP_GRAY_BG,
-                            );
-                            self.paint_review_chip_for(ui, &card.resolved_version_id);
-                        });
-                        // Image row (line UE): the whole card
-                        // presents ONE language group — the
-                        // resolved version's group for the
-                        // presentation language (ruling
-                        // 2026-12-05: the big cover and the
-                        // thumbnail column take the same
-                        // presented group; when the chain fell
-                        // back, the mark behind the position
-                        // chip says so — another language's
-                        // pages are never silently passed off
-                        // as the requested one). Left: the
-                        // group's first page, large. Right:
-                        // every page of the group as a small
-                        // tile, in page order. Both ride the
-                        // canonical thumbnail channel (line
-                        // UA): the tiles key on the module
-                        // version id and the page's ordinal in
-                        // the resolved group — the same
-                        // resolution the page count above was
-                        // read through.
-                        if card.resolved_version_id.is_empty() {
-                            ui.label(tr("无可用版本"));
-                        } else if card.page_count == 0 {
-                            ui.label(tr("暂无页面"));
-                        } else {
-                            ui.horizontal_top(|ui| {
-                                let inner_w = ui.available_width();
-                                let cover_w = (inner_w * 0.40).clamp(200.0, 400.0);
-                                self.thumb_ui(ui, &card.resolved_version_id, 0, cover_w);
-                                ui.add_space(10.0);
-                                let tile_w = 88.0;
-                                let tile_gap = 6.0;
-                                let right_w = (inner_w - cover_w - 10.0).max(tile_w);
-                                let cols = ((right_w + tile_gap) / (tile_w + tile_gap))
-                                    .floor()
-                                    .max(1.0)
-                                    as usize;
-                                let ordinals: Vec<usize> = (0..card.page_count).collect();
-                                ui.vertical(|ui| {
-                                    for chunk in ordinals.chunks(cols) {
-                                        ui.horizontal(|ui| {
-                                            for &page in chunk {
-                                                self.thumb_ui(
-                                                    ui,
-                                                    &card.resolved_version_id,
-                                                    page,
-                                                    tile_w,
-                                                );
-                                            }
-                                        });
-                                    }
-                                });
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            // The policy toggle: the label is the
-                            // stored policy (the resolved read
-                            // never rewrites it), the lock target
-                            // is the presented version. When a
-                            // sibling entry already holds the slot
-                            // the toggle would move this entry
-                            // into, the button renders disabled
-                            // with the reason on hover instead of
-                            // letting the click fail at commit.
-                            let policy_label = if card.is_latest { "保持最新" } else { "版本锁定" };
-                            let toggle_block = canonical_toggle_block_reason(
-                                &stored_entries,
-                                &card.stored,
-                                &card.resolved,
-                            );
-                            let toggle = btn_default_enabled(ui, toggle_block.is_none(), policy_label);
-                            let toggle = match toggle_block {
-                                Some(reason) => toggle.on_disabled_hover_text(reason),
-                                None => toggle,
-                            };
-                            if !entry_drag_armed && toggle.clicked() {
-                                actions.push(CanonicalAction::TogglePolicy(i));
-                            }
-                            if !entry_drag_armed && btn_default(ui, "↑").clicked() {
-                                actions.push(CanonicalAction::MoveEntry(i, true));
-                            }
-                            if !entry_drag_armed && btn_default(ui, "↓").clicked() {
-                                actions.push(CanonicalAction::MoveEntry(i, false));
-                            }
-                            if !entry_drag_armed && btn_default(ui, "模块更换").clicked() {
-                                actions.push(CanonicalAction::OpenReplace(entry_id.clone()));
-                            }
-                            if !entry_drag_armed && btn_default(ui, "更换版本").clicked() {
-                                actions.push(CanonicalAction::OpenVersion(entry_id.clone()));
-                            }
-                            if !entry_drag_armed && btn_default(ui, "复制").clicked() {
-                                actions.push(CanonicalAction::CopyEntry(entry_id.clone()));
-                            }
-                            if !entry_drag_armed && btn_default(ui, "剪切").clicked() {
-                                actions.push(CanonicalAction::CutEntry(entry_id.clone()));
-                            }
-                            if !entry_drag_armed && btn_default(ui, "删除").clicked() {
-                                actions.push(CanonicalAction::DeleteEntry(i));
-                            }
-                        });
+                    let (card_rect, blocked_rects) = self.canonical_entry_card_ui(
+                        ui,
+                        i,
+                        card,
+                        &stored_entries,
+                        card_inner_width,
+                        entry_drag_armed,
+                        actions,
+                    );
+                    entry_card_rects.push((i, card_rect));
+                    // While the drag is armed its card is
+                    // dimmed out of the wall (the original
+                    // wall's painting).
+                    if self
+                        .index
+                        .canonical_entry_press
+                        .as_ref()
+                        .is_some_and(|p| p.gate.armed && p.pos == i)
+                    {
+                        ui.painter().rect_filled(
+                            card_rect,
+                            6.0,
+                            palette_color(APP_BG).gamma_multiply(0.55),
+                        );
+                    }
+                    // The missing-translation frame (the
+                    // original's missing-counterpart orange,
+                    // canonical's one shared mark): colour
+                    // only, 1.5px inside — and the active
+                    // card's accent frame paints over it
+                    // exactly, so an active card reads active.
+                    if card.missing_translation {
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            6.0,
+                            egui::Stroke::new(1.5, palette_color(CHIP_ORANGE_FG)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if is_active_card {
+                        ui.painter().rect_stroke(
+                            card_rect,
+                            6.0,
+                            egui::Stroke::new(1.5, ACCENT),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    // Card click activation (spec SS3.2):
+                    // the whole card is the click surface,
+                    // as on the original wall — a click that
+                    // lands on a child seat (a button, a
+                    // tile, a strip thumb) belongs to that
+                    // seat and never also activates.
+                    let interact_pos = ui.input(|i| i.pointer.interact_pos());
+                    let over_child = interact_pos.is_some_and(|p| {
+                        blocked_rects.iter().any(|rect| rect.contains(p))
                     });
-                    entry_card_rects.push((i, card_frame.response.rect));
-                    ui.add_space(8.0);
+                    if !over_child && !entry_drag_armed {
+                        let resp = ui.interact(
+                            card_rect,
+                            ui.id().with(("canon_entry_card", i)),
+                            egui::Sense::click(),
+                        );
+                        if resp.clicked() {
+                            actions.push(CanonicalAction::ActivateCard(entry_id.clone()));
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let seam_rect = self.canonical_seam_ui(
+                        ui,
+                        &list_id,
+                        Some(entry_id),
+                        cards
+                            .get(i + 1)
+                            .map(|c| canonical_entry_id(&c.stored)),
+                        actions,
+                    );
+                    entry_seam_rects.push(seam_rect);
+                    ui.add_space(4.0);
                 }
                 if cards.is_empty() {
                     empty_note(ui, "暂无条目：点击任意插入缝上的 ＋ 选择模块加入。");
@@ -3015,11 +3049,12 @@ impl App {
                 {
                     let target = canonical_entry_drag_target(&entry_card_rects, pos);
                     if let Some(seam) = entry_seam_rects.get(target) {
-                        let y = seam.center().y;
-                        ui.painter().line_segment(
-                            [egui::pos2(seam.left(), y), egui::pos2(seam.right(), y)],
-                            egui::Stroke::new(2.0, palette_color(ACCENT)),
-                        );
+                        // The active seam is the insert
+                        // affordance itself, lit — dragging
+                        // and clicking share one exact
+                        // insertion line (the original wall's
+                        // painting).
+                        paint_insert_affordance(ui, *seam, true);
                     }
                     let clip = ui.clip_rect();
                     let ghost = drag_ghost_rect(pos, press.grab, press.size, clip);
@@ -3062,36 +3097,669 @@ impl App {
             self.page_ref.target.current(),
             crate::page_ref_state::ActivationTarget::Seam(current) if *current == anchor
         );
-        let mut line_rect = egui::Rect::NOTHING;
-        ui.horizontal(|ui| {
-            if ui.small_button("＋").clicked() {
-                // The + claims its own seam as the insertion
-                // position and opens the picker; the position is
-                // kept through the whole pick flow (spec SS3.5).
-                actions.push(CanonicalAction::ActivateSeam {
-                    before: before.clone(),
-                    after: after.clone(),
+        let width = ui.available_width();
+        // The seam in the original detail page's insert-bar
+        // form (line YD): a 28px strip between cards. While
+        // this seam is the activation target it opens into
+        // the choice row — the original's activated-strip
+        // form, its seats mapped to the canonical actions
+        // （从页面库选 = the module picker, 粘贴剪贴板页到此位
+        // = the paste at this target, 取消 = clear target);
+        // the original's 插入 PPT 文件 seat has no canonical
+        // counterpart on this face (import lands through
+        // the #30 / wall funnels) and is not revived. While
+        // the picker stands open the strip stays in its lit
+        // plain form — the panel above the list is the
+        // choice surface then.
+        if active && !self.index.canonical_pick_open {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.label("插入条目：");
+                    if ui.button("从页面库选").clicked() {
+                        actions.push(CanonicalAction::OpenPick);
+                    }
+                    if ui.button("粘贴剪贴板页到此位").clicked() {
+                        actions.push(CanonicalAction::Paste);
+                    }
+                    if ui.button("取消").clicked() {
+                        actions.push(CanonicalAction::ClearTarget);
+                    }
                 });
-                actions.push(CanonicalAction::OpenPick);
-            }
-            let width = (ui.available_width() - 8.0).max(24.0);
-            let (rect, response) =
-                ui.allocate_exact_size(egui::vec2(width, 14.0), egui::Sense::click());
-            line_rect = rect;
-            let color = if active {
-                palette_color(ACCENT_DEEP)
-            } else {
-                ui.visuals().weak_text_color()
-            };
-            ui.painter().line_segment(
-                [rect.left_center(), rect.right_center()],
-                egui::Stroke::new(if active { 2.0 } else { 1.0 }, color),
-            );
-            if response.clicked() {
-                actions.push(CanonicalAction::ActivateSeam { before, after });
-            }
-        });
-        line_rect
+            });
+            return rect;
+        }
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+        paint_insert_affordance(ui, rect, resp.hovered() || active);
+        // The circular + is a distinct hit target. It alone
+        // claims the seam and opens the module picker; the
+        // surrounding strip only activates this seam as the
+        // paste / insert target (spec SS3.1 — the original
+        // kept the same two zones apart for the same reason).
+        let plus_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(24.0, 24.0));
+        let plus = ui.interact(
+            plus_rect,
+            ui.id()
+                .with(("canonical-insert-plus", before.clone(), after.clone())),
+            egui::Sense::click(),
+        );
+        if plus.clicked() {
+            // The + claims its own seam as the insertion
+            // position and opens the picker; the position is
+            // kept through the whole pick flow (spec SS3.5).
+            actions.push(CanonicalAction::ActivateSeam {
+                before: before.clone(),
+                after: after.clone(),
+            });
+            actions.push(CanonicalAction::OpenPick);
+        } else if resp.clicked() {
+            actions.push(CanonicalAction::ActivateSeam { before, after });
+        }
+        plus.on_hover_text("从页面库选择并插入");
+        resp.on_hover_text("激活插入位置；可粘贴到此处");
+        rect
+    }
+
+    /// One entry card on the working face, in the original
+    /// detail page's entry-card form (line YD): the square
+    /// card frame at (12, 12, 9, 9) inner margins, a 220px
+    /// minimum height, the presented group's page tiles
+    /// wrapping inside the left cover column, and the right
+    /// column carrying the chip row (position, the
+    /// missing-translation mark, the module title, the
+    /// policy chip, the page count), the right-aligned
+    /// small action buttons, the marks row and the version
+    /// quick strip. Every canonical seat the UV-era card
+    /// carried lands here: the policy toggle (with its
+    /// slot-block greying), the ↑/↓ reorder pair, module
+    /// replacement, version change and entry delete ride
+    /// the button cluster; copy / cut stay on the bottom
+    /// bar's seats for this face (line XT-3), which read
+    /// the same active entry. Returns the card's frame
+    /// rect and the child seats' rects — a click landing
+    /// on any of them belongs to that seat, never to the
+    /// card's own activation click (the original wall's
+    /// blocked-rects discipline).
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_entry_card_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        pos: usize,
+        card: &CanonicalCardData,
+        stored_entries: &[Value],
+        card_inner_width: f32,
+        entry_drag_armed: bool,
+        actions: &mut Vec<CanonicalAction>,
+    ) -> (egui::Rect, Vec<egui::Rect>) {
+        let entry_id = canonical_entry_id(&card.stored);
+        let mut blocked_rects: Vec<egui::Rect> = Vec::new();
+        let column_gap = 16.0;
+        let thumb_gap = ui.spacing().item_spacing.x;
+        // The presented group's whole page list is the tile
+        // span (the original's rule): an empty version
+        // still paints its one placeholder tile.
+        let tile_pages: Vec<usize> = if card.resolved_version_id.is_empty() {
+            Vec::new()
+        } else if card.page_count == 0 {
+            vec![0]
+        } else {
+            (0..card.page_count).collect()
+        };
+        // The cover column's width adapts to the list's
+        // length, the original's arithmetic verbatim: a
+        // version with exactly ONE page keeps the
+        // pre-adaptive cover width (half the inner width,
+        // clamped); longer lists spread to at most three
+        // tile columns while the right column keeps its
+        // 240 floor.
+        let cover_width = if tile_pages.len() == 1 && card.page_count == 1 {
+            ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0)
+        } else {
+            let n = tile_pages.len().max(1);
+            let cols = n.min(3) as f32;
+            let want = cols * 188.0 + (cols - 1.0) * thumb_gap;
+            let max_w = (card_inner_width - column_gap - 240.0).max(240.0);
+            want.clamp(240.0, max_w)
+        };
+        let frame_resp = card_frame_square()
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 9,
+                bottom: 9,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(card_inner_width);
+                ui.set_min_height(220.0);
+                ui.vertical(|ui| {
+                    ui.set_width(card_inner_width);
+                    ui.horizontal(|ui| {
+                        // LEFT — the presented group's page
+                        // tiles wrap inside the cover column.
+                        ui.vertical(|ui| {
+                            ui.set_width(cover_width);
+                            if card.resolved_version_id.is_empty() {
+                                ui.label(tr("无可用版本"));
+                            } else {
+                                let vid = card.resolved_version_id.clone();
+                                let n = tile_pages.len();
+                                let columns = if n <= 1 {
+                                    1
+                                } else {
+                                    ((cover_width + thumb_gap) / 190.0).floor().max(1.0) as usize
+                                };
+                                let tile_w = if columns == 1 {
+                                    cover_width
+                                } else {
+                                    (cover_width - thumb_gap * (columns - 1) as f32)
+                                        / columns as f32
+                                };
+                                for (row_start, chunk) in
+                                    tile_pages.chunks(columns.max(1)).enumerate()
+                                {
+                                    if row_start > 0 {
+                                        ui.add_space(thumb_gap);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        for &page in chunk {
+                                            // A tile's double
+                                            // click opens the
+                                            // page in the
+                                            // lightbox — the
+                                            // canonical
+                                            // counterpart of
+                                            // the original's
+                                            // open_entry_light
+                                            // (open_canonical_
+                                            // light over the
+                                            // resolved version).
+                                            let tile_resp =
+                                                self.thumb_response(ui, &vid, page, tile_w, false);
+                                            blocked_rects.push(tile_resp.rect);
+                                            if tile_resp.double_clicked() && !entry_drag_armed {
+                                                self.open_canonical_light(&vid, page);
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(column_gap);
+                        // RIGHT — chips, buttons, marks, strip.
+                        ui.vertical(|ui| {
+                            ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                chip(
+                                    ui,
+                                    &format!("{}", pos + 1),
+                                    palette_color(ACCENT_DEEP),
+                                    CHIP_BLUE_BG,
+                                );
+                                // The missing-translation mark
+                                // rides directly behind the
+                                // page number (ruling
+                                // 2026-12-03): solid bright
+                                // red, white text.
+                                if card.missing_translation {
+                                    chip(ui, tr("缺译"), egui::Color32::WHITE, CHIP_RED_BG);
+                                }
+                                let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                                // The title in a fixed-width
+                                // left-aligned box (the
+                                // original's construction —
+                                // a sized container would
+                                // centre the text against
+                                // the label's own alignment).
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(card.module_name.as_str())
+                                                    .strong()
+                                                    .size(13.5)
+                                                    .color(palette_color(TEXT_MAIN)),
+                                            )
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                        );
+                                    },
+                                );
+                                if card.is_latest {
+                                    chip(
+                                        ui,
+                                        tr("保持最新"),
+                                        palette_color(CHIP_GREEN_FG),
+                                        CHIP_GREEN_BG,
+                                    );
+                                } else {
+                                    let lock_label = if card.version_number.is_empty() {
+                                        tr("版本锁定").to_string()
+                                    } else {
+                                        format!("{} v{}", tr("版本锁定"), card.version_number)
+                                    };
+                                    chip(
+                                        ui,
+                                        &lock_label,
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                                if card.page_count > 0 {
+                                    chip(
+                                        ui,
+                                        &format!("{} 页", card.page_count),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                }
+                                // The card's action cluster,
+                                // right-aligned on the same
+                                // row (the original's seats):
+                                // delete, module replacement,
+                                // the policy toggle, version
+                                // change — plus the canonical
+                                // ↑/↓ reorder pair, which has
+                                // no original counterpart on
+                                // the card and rides at the
+                                // cluster's inner end.
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let delete_resp = ui
+                                            .add_enabled(
+                                                !entry_drag_armed,
+                                                egui::Button::new(
+                                                    egui::RichText::new("删除")
+                                                        .size(11.5)
+                                                        .color(palette_color(ROSE)),
+                                                ),
+                                            )
+                                            .on_hover_text("从这个索引移除这个条目（模块保留）");
+                                        blocked_rects.push(delete_resp.rect);
+                                        if delete_resp.clicked() {
+                                            actions.push(CanonicalAction::DeleteEntry(pos));
+                                        }
+                                        let maint_resp = ui
+                                            .add_enabled(
+                                                !entry_drag_armed && !card.module_id.is_empty(),
+                                                egui::Button::new(
+                                                    egui::RichText::new(tr("模块更换")).size(11.5),
+                                                ),
+                                            )
+                                            .on_hover_text("到选页页为这个条目更换引用的模块");
+                                        blocked_rects.push(maint_resp.rect);
+                                        if maint_resp.clicked() {
+                                            actions.push(CanonicalAction::OpenReplace(
+                                                entry_id.clone(),
+                                            ));
+                                        }
+                                        // The policy toggle: the
+                                        // button speaks the
+                                        // ACTION in both states
+                                        // (the original's form —
+                                        // the chip above carries
+                                        // the state). Following:
+                                        // the accent pill, a
+                                        // click locks the
+                                        // presented version.
+                                        // Locked: the plain
+                                        // button, a click
+                                        // releases to follow-
+                                        // latest. A sibling
+                                        // holding the target
+                                        // slot greys it with
+                                        // the reason on hover
+                                        // (the standing pre-
+                                        // check; the core slot
+                                        // check stays final).
+                                        let toggle_block = canonical_toggle_block_reason(
+                                            stored_entries,
+                                            &card.stored,
+                                            &card.resolved,
+                                        );
+                                        let toggle_resp = if card.is_latest {
+                                            ui.add_enabled(
+                                                !entry_drag_armed && toggle_block.is_none(),
+                                                egui::Button::new(
+                                                    egui::RichText::new(tr("保持最新"))
+                                                        .size(11.5)
+                                                        .color(egui::Color32::WHITE),
+                                                )
+                                                .fill(ACCENT)
+                                                .corner_radius(5),
+                                            )
+                                            .on_hover_text("锁定当前版本")
+                                        } else {
+                                            ui.add_enabled(
+                                                !entry_drag_armed && toggle_block.is_none(),
+                                                egui::Button::new(
+                                                    egui::RichText::new(tr("保持最新")).size(11.5),
+                                                ),
+                                            )
+                                        };
+                                        let toggle_resp = match toggle_block {
+                                            Some(reason) => {
+                                                toggle_resp.on_disabled_hover_text(reason)
+                                            }
+                                            None => toggle_resp,
+                                        };
+                                        blocked_rects.push(toggle_resp.rect);
+                                        if toggle_resp.clicked() {
+                                            actions.push(CanonicalAction::TogglePolicy(pos));
+                                        }
+                                        let version_resp = ui
+                                            .add_enabled(
+                                                !entry_drag_armed,
+                                                egui::Button::new(
+                                                    egui::RichText::new(tr("更换版本"))
+                                                        .size(11.5)
+                                                        .color(palette_color(ACCENT_DEEP)),
+                                                ),
+                                            )
+                                            .on_hover_text(tr(
+                                                "打开版本管理，切换这个条目引用的版本",
+                                            ));
+                                        blocked_rects.push(version_resp.rect);
+                                        if version_resp.clicked() {
+                                            actions.push(CanonicalAction::OpenVersion(
+                                                entry_id.clone(),
+                                            ));
+                                        }
+                                        let down_resp = ui.add_enabled(
+                                            !entry_drag_armed,
+                                            egui::Button::new(egui::RichText::new("↓").size(11.5)),
+                                        );
+                                        blocked_rects.push(down_resp.rect);
+                                        if down_resp.clicked() {
+                                            actions.push(CanonicalAction::MoveEntry(pos, false));
+                                        }
+                                        let up_resp = ui.add_enabled(
+                                            !entry_drag_armed,
+                                            egui::Button::new(egui::RichText::new("↑").size(11.5)),
+                                        );
+                                        blocked_rects.push(up_resp.rect);
+                                        if up_resp.clicked() {
+                                            actions.push(CanonicalAction::MoveEntry(pos, true));
+                                        }
+                                    },
+                                );
+                            });
+                            // Marks row: the draft mark (a
+                            // resolved draft — read off the
+                            // presented version's number,
+                            // never stored on the entry) and
+                            // the presented version's review
+                            // mark borrowed onto the card
+                            // (ruling 2026-12-04 22:38). The
+                            // original's remaining marks
+                            // were its language-switch
+                            // dispositions; canonical's one
+                            // shared 缺译 mark above covers
+                            // the fallback family and the
+                            // rest have no counterpart.
+                            ui.horizontal_wrapped(|ui| {
+                                if card.version_number.is_empty()
+                                    && !card.resolved_version_id.is_empty()
+                                {
+                                    chip(
+                                        ui,
+                                        tr("草稿"),
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                                self.paint_review_chip_for(ui, &card.resolved_version_id);
+                            });
+                            // Version quick strip (the
+                            // original's .entry-quick): one
+                            // small card per formal version
+                            // of the entry's module, new to
+                            // old — thumbnail + version
+                            // number; the presented one
+                            // carries the accent frame. A
+                            // single click switches the
+                            // entry through ChangeVersion
+                            // (its landing rule decides
+                            // latest vs locked); a double
+                            // click previews the version in
+                            // the lightbox and does NOT
+                            // switch (the original's
+                            // arbitration — the branch order
+                            // is the arbitration). Overflow
+                            // goes to the version panel, the
+                            // canonical version manager.
+                            if !card.strip_versions.is_empty() {
+                                let cur_id = card.resolved_version_id.clone();
+                                let max_quick = ((ui.available_width() + 8.0) / 168.0)
+                                    .floor()
+                                    .clamp(1.0, 6.0)
+                                    as usize;
+                                let shown = max_quick.min(card.strip_versions.len());
+                                ui.horizontal_wrapped(|ui| {
+                                    for (vid, number) in card.strip_versions.iter().take(shown) {
+                                        let is_cur = *vid == cur_id;
+                                        ui.vertical(|ui| {
+                                            let thumb_resp =
+                                                self.thumb_response(ui, vid, 0, 160.0, is_cur);
+                                            blocked_rects.push(thumb_resp.rect);
+                                            if thumb_resp.double_clicked() && !entry_drag_armed {
+                                                self.open_canonical_light(vid, 0);
+                                            } else if thumb_resp.clicked()
+                                                && !entry_drag_armed
+                                                && !is_cur
+                                            {
+                                                actions.push(CanonicalAction::ChangeVersion {
+                                                    entry_id: entry_id.clone(),
+                                                    version_id: vid.clone(),
+                                                });
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format!("v{number}"))
+                                                    .size(10.5)
+                                                    .color(palette_color(if is_cur {
+                                                        ACCENT_DEEP
+                                                    } else {
+                                                        TEXT_WEAK
+                                                    })),
+                                            );
+                                        });
+                                    }
+                                    if shown < card.strip_versions.len() {
+                                        let more_resp = ui.button(craft_i18n::fmt(
+                                            tr("更多 · +{n}"),
+                                            &[(
+                                                "n",
+                                                (card.strip_versions.len() - shown)
+                                                    .to_string()
+                                                    .as_str(),
+                                            )],
+                                        ));
+                                        blocked_rects.push(more_resp.rect);
+                                        if more_resp.clicked() && !entry_drag_armed {
+                                            actions.push(CanonicalAction::OpenVersion(
+                                                entry_id.clone(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                });
+            });
+        (frame_resp.response.rect, blocked_rects)
+    }
+
+    /// One read-only entry card (line YD): the same card
+    /// form as the working face's, inert — the original
+    /// snapshot wall rendered its entries through the very
+    /// same entry card with its live seats removed, and
+    /// the canonical history and pin faces are that wall's
+    /// counterparts. Cover column and chip row as on the
+    /// working card; no button cluster and no quick strip
+    /// (a read-only face has nothing to switch — the
+    /// policy and page chips carry the entry's facts, and
+    /// the caller's note line rides under them, the
+    /// snapshot card's own seat).
+    #[allow(clippy::too_many_arguments)]
+    fn canonical_entry_card_readonly(
+        &mut self,
+        ui: &mut egui::Ui,
+        pos: usize,
+        name: &str,
+        version_id: &str,
+        version_number: &str,
+        is_latest: bool,
+        page_count: usize,
+        note: Option<&str>,
+        card_inner_width: f32,
+    ) {
+        let column_gap = 16.0;
+        let thumb_gap = ui.spacing().item_spacing.x;
+        let tile_pages: Vec<usize> = if version_id.is_empty() {
+            Vec::new()
+        } else if page_count == 0 {
+            vec![0]
+        } else {
+            (0..page_count).collect()
+        };
+        let cover_width = if tile_pages.len() == 1 && page_count == 1 {
+            ((card_inner_width - column_gap) / 2.0).clamp(240.0, 480.0)
+        } else {
+            let n = tile_pages.len().max(1);
+            let cols = n.min(3) as f32;
+            let want = cols * 188.0 + (cols - 1.0) * thumb_gap;
+            let max_w = (card_inner_width - column_gap - 240.0).max(240.0);
+            want.clamp(240.0, max_w)
+        };
+        card_frame_square()
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 12,
+                top: 9,
+                bottom: 9,
+            })
+            .show(ui, |ui| {
+                ui.set_min_width(card_inner_width);
+                ui.set_min_height(220.0);
+                ui.vertical(|ui| {
+                    ui.set_width(card_inner_width);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(cover_width);
+                            if version_id.is_empty() {
+                                ui.label(tr("无可用版本"));
+                            } else {
+                                let n = tile_pages.len();
+                                let columns = if n <= 1 {
+                                    1
+                                } else {
+                                    ((cover_width + thumb_gap) / 190.0).floor().max(1.0) as usize
+                                };
+                                let tile_w = if columns == 1 {
+                                    cover_width
+                                } else {
+                                    (cover_width - thumb_gap * (columns - 1) as f32)
+                                        / columns as f32
+                                };
+                                for (row_start, chunk) in
+                                    tile_pages.chunks(columns.max(1)).enumerate()
+                                {
+                                    if row_start > 0 {
+                                        ui.add_space(thumb_gap);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        for &page in chunk {
+                                            // Inert tiles: the
+                                            // response is
+                                            // deliberately
+                                            // unused — a
+                                            // read-only face
+                                            // opens nothing.
+                                            let _ = self.thumb_response(
+                                                ui, version_id, page, tile_w, false,
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                        ui.add_space(column_gap);
+                        ui.vertical(|ui| {
+                            ui.set_width((card_inner_width - cover_width - column_gap).max(0.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                chip(
+                                    ui,
+                                    &format!("{}", pos + 1),
+                                    palette_color(ACCENT_DEEP),
+                                    CHIP_BLUE_BG,
+                                );
+                                let title_w = (ui.available_width() - 150.0).clamp(72.0, 220.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_w, 20.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(name)
+                                                    .strong()
+                                                    .size(13.5)
+                                                    .color(palette_color(TEXT_MAIN)),
+                                            )
+                                            .truncate()
+                                            .halign(egui::Align::LEFT),
+                                        );
+                                    },
+                                );
+                                if is_latest {
+                                    chip(
+                                        ui,
+                                        tr("保持最新"),
+                                        palette_color(CHIP_GREEN_FG),
+                                        CHIP_GREEN_BG,
+                                    );
+                                } else {
+                                    let lock_label = if version_number.is_empty() {
+                                        tr("版本锁定").to_string()
+                                    } else {
+                                        format!("{} v{}", tr("版本锁定"), version_number)
+                                    };
+                                    chip(
+                                        ui,
+                                        &lock_label,
+                                        palette_color(CHIP_ORANGE_FG),
+                                        CHIP_ORANGE_BG,
+                                    );
+                                }
+                                if page_count > 0 {
+                                    chip(
+                                        ui,
+                                        &format!("{} 页", page_count),
+                                        palette_color(CHIP_GRAY_FG),
+                                        CHIP_GRAY_BG,
+                                    );
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                self.paint_review_chip_for(ui, version_id);
+                            });
+                            if let Some(note) = note {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(note)
+                                        .size(12.0)
+                                        .color(palette_color(TEXT_WEAK)),
+                                );
+                            }
+                        });
+                    });
+                });
+            });
     }
 
     /// One strategy option under a module in the insert
@@ -3424,6 +4092,14 @@ impl App {
             ui.label(panel_title_text(format!("历史提交（{}）", commits.len())));
             egui::ScrollArea::vertical()
                 .id_salt("canonical-commit-list")
+                // The detail faces' right reserve (line YD,
+                // the original history view's own form).
+                .content_margin(egui::Margin {
+                    left: 0,
+                    right: 10,
+                    top: 0,
+                    bottom: 0,
+                })
                 .show(ui, |ui| {
                     for commit in &commits {
                         let commit_id = s(commit, "id");
@@ -3457,30 +4133,75 @@ impl App {
             .ok()
             .and_then(|v| v.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
+        // The open commit's entries render as read-only
+        // entry cards (line YD — the original snapshot
+        // wall's form), their facts read ahead of the
+        // render like the working face's.
+        let mut rows: Vec<(String, String, String, bool, usize)> = Vec::new();
+        for entry in &entries {
+            let module_id = canonical_entry_module_id(entry);
+            let name = module_names.get(&module_id).cloned().unwrap_or(module_id);
+            let version_id = s(entry, "version_id");
+            let number = self
+                .call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+                .ok()
+                .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
+                .unwrap_or_default();
+            let entry_lang = {
+                let l = s(entry, "language");
+                if l.is_empty() {
+                    lang.clone()
+                } else {
+                    l
+                }
+            };
+            let page_count = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-versions/{version_id}/pages?language={entry_lang}"),
+                    None,
+                )
+                .ok()
+                .and_then(|p| {
+                    p.get("pages")
+                        .and_then(Value::as_array)
+                        .map(|list| list.len())
+                })
+                .unwrap_or(0);
+            rows.push((
+                name,
+                version_id,
+                number,
+                canonical_policy_is_latest(&s(entry, "policy_json")),
+                page_count,
+            ));
+        }
+        let body_w = ui.available_width() - 10.0;
         egui::ScrollArea::vertical()
             .id_salt("canonical-history-entries")
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
-                for entry in &entries {
-                    let module_id = canonical_entry_module_id(entry);
-                    let name = module_names
-                        .get(&module_id)
-                        .cloned()
-                        .unwrap_or(module_id);
-                    let number = self
-                        .call_work(
-                            "GET",
-                            &format!("/v1/module-versions/{}", s(entry, "version_id")),
-                            None,
-                        )
-                        .ok()
-                        .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
-                        .unwrap_or_default();
-                    let policy = if canonical_policy_is_latest(&s(entry, "policy_json")) {
-                        "保持最新"
-                    } else {
-                        "版本锁定"
-                    };
-                    ui.label(format!("{name} · v{number} · {policy}"));
+                let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
+                for (pos, (name, version_id, number, is_latest, page_count)) in
+                    rows.iter().enumerate()
+                {
+                    self.canonical_entry_card_readonly(
+                        ui,
+                        pos,
+                        name,
+                        version_id,
+                        number,
+                        *is_latest,
+                        *page_count,
+                        None,
+                        card_inner_width,
+                    );
+                    ui.add_space(8.0);
                 }
             });
     }
@@ -3510,12 +4231,14 @@ impl App {
             .and_then(|p| p.get("entries").and_then(Value::as_array).cloned())
             .unwrap_or_default();
         if pin_set.is_null() {
-            ui.label(
-                egui::RichText::new("尚未发布到钉板。").color(palette_color(TEXT_WEAK)),
-            );
+            ui.label(egui::RichText::new("尚未发布到钉板。").color(palette_color(TEXT_WEAK)));
             let branch = self.index.canonical_branch.clone();
             let head_commit_id = self
-                .call_work("GET", &format!("/v1/module-indexes/{index_id}/branches/{branch}"), None)
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-indexes/{index_id}/branches/{branch}"),
+                    None,
+                )
                 .ok()
                 .and_then(|h| h.get("head").map(|c| s(c, "id")))
                 .unwrap_or_default();
@@ -3526,10 +4249,7 @@ impl App {
         }
         ui.horizontal(|ui| {
             let commit_id = s(&pin_set, "commit_id");
-            ui.label(format!(
-                "钉板提交 {}",
-                &commit_id[..commit_id.len().min(8)]
-            ));
+            ui.label(format!("钉板提交 {}", &commit_id[..commit_id.len().min(8)]));
             if btn_default(ui, "清除钉板").clicked() {
                 actions.push(CanonicalAction::ClearPins);
             }
@@ -3540,34 +4260,88 @@ impl App {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // The frozen set's entries render as read-only
+        // entry cards (line YD — the original snapshot
+        // wall's form), resolved through the unified
+        // chain; the drift against the frozen row rides
+        // the card's note line, the snapshot card's own
+        // disclosure seat, so drift is visible on the
+        // card and never hidden in a text row.
+        let mut rows: Vec<(String, String, String, bool, usize, Option<String>)> = Vec::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let module_id = canonical_entry_module_id(entry);
+            let name = module_names.get(&module_id).cloned().unwrap_or(module_id);
+            let version_id = s(entry, "version_id");
+            let number = self
+                .call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+                .ok()
+                .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
+                .unwrap_or_default();
+            let entry_lang = {
+                let l = s(entry, "language");
+                if l.is_empty() {
+                    lang.clone()
+                } else {
+                    l
+                }
+            };
+            let page_count = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-versions/{version_id}/pages?language={entry_lang}"),
+                    None,
+                )
+                .ok()
+                .and_then(|p| {
+                    p.get("pages")
+                        .and_then(Value::as_array)
+                        .map(|list| list.len())
+                })
+                .unwrap_or(0);
+            let frozen_id = frozen
+                .get(i)
+                .map(|p| s(p, "version_id"))
+                .unwrap_or_default();
+            let note = if frozen_id == version_id {
+                None
+            } else {
+                Some("已随解析链漂移：当前呈现的版本与钉板冻结的版本不一致".to_string())
+            };
+            rows.push((
+                name,
+                version_id,
+                number,
+                canonical_policy_is_latest(&s(entry, "policy_json")),
+                page_count,
+                note,
+            ));
+        }
+        let body_w = ui.available_width() - 10.0;
         egui::ScrollArea::vertical()
             .id_salt("canonical-pin-entries")
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
             .show(ui, |ui| {
-                for (i, entry) in entries.iter().enumerate() {
-                    let module_id = canonical_entry_module_id(entry);
-                    let name = module_names
-                        .get(&module_id)
-                        .cloned()
-                        .unwrap_or(module_id);
-                    let number = self
-                        .call_work(
-                            "GET",
-                            &format!("/v1/module-versions/{}", s(entry, "version_id")),
-                            None,
-                        )
-                        .ok()
-                        .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
-                        .unwrap_or_default();
-                    let frozen_id = frozen
-                        .get(i)
-                        .map(|p| s(p, "version_id"))
-                        .unwrap_or_default();
-                    let drift = if frozen_id == s(entry, "version_id") {
-                        String::new()
-                    } else {
-                        "（已随解析链漂移）".to_string()
-                    };
-                    ui.label(format!("{name} · v{number}{drift}"));
+                let card_inner_width = (body_w - 24.0 - 3.0).max(0.0);
+                for (pos, (name, version_id, number, is_latest, page_count, note)) in
+                    rows.iter().enumerate()
+                {
+                    self.canonical_entry_card_readonly(
+                        ui,
+                        pos,
+                        name,
+                        version_id,
+                        number,
+                        *is_latest,
+                        *page_count,
+                        note.as_deref(),
+                        card_inner_width,
+                    );
+                    ui.add_space(8.0);
                 }
             });
     }
