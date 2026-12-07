@@ -2443,7 +2443,7 @@ impl App {
                     return;
                 }
                 let title = format!("所选 {} 个模块", seats.len());
-                self.open_deck_views(&title, &bytes, count, mode, 0);
+                self.open_deck_views(&title, &bytes, count as i64, mode, 0);
             }
             Err(e) => {
                 self.say(format!("{}：{e}", tr("演示失败")));

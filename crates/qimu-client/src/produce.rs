@@ -854,6 +854,19 @@ pub(super) async fn exec_produce(
                             }
                             crate::share_dialogs::ShareSubject::Version { .. } => "version",
                             crate::share_dialogs::ShareSubject::Product { .. } => "product",
+                            // Canonical module subjects (line
+                            // XT-4) ride the link form too; the
+                            // server validates the kind label
+                            // against its fixed set, so each
+                            // takes the label of its nearest
+                            // seated analog: one whole version
+                            // is a "version", picked pages are
+                            // "pages", and several versions
+                            // concatenated into one file are a
+                            // "deck".
+                            crate::share_dialogs::ShareSubject::ModuleVersion { .. } => "version",
+                            crate::share_dialogs::ShareSubject::ModuleVersions { .. } => "deck",
+                            crate::share_dialogs::ShareSubject::ModulePages { .. } => "pages",
                         };
                         let file_name =
                             format!("{}.pptx", sanitize_file_stem(&title));

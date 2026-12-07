@@ -82,11 +82,13 @@ fn schema_v11_carries_the_provenance_column() {
     // (line P5-5) only added the import index-failure table,
     // v12 (line P5-4) only the lazy pending-import tables,
     // v13 (line DF4) only the index note column, v14 (line
-    // WJ) only the module_indexes seat column, and v15 (line
-    // WK) only the modules seat column, so the version pin
+    // WJ) only the module_indexes seat column, v15 (line
+    // WK) only the modules seat column, and v16 (line
+    // XT-1) only the module trash table and the version
+    // trash batch column, so the version pin
     // follows the bumps and the provenance assertions below
     // stand as written.
-    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 15);
+    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 16);
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let version: String = conn
         .query_row(
@@ -95,7 +97,7 @@ fn schema_v11_carries_the_provenance_column() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "15");
+    assert_eq!(version, "16");
     let failure_table: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='module_import_index_failures'",
