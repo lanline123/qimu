@@ -1560,6 +1560,30 @@ pub(super) fn dispatch(
                 )?;
                 Ok(json!({ "commit": commit, "entries": entries }))
             }
+            ("GET", ["v1", "module-indexes", index_id, "compare"]) => {
+                // The history face's two-commit comparison
+                // (line YV): core's read-only diff of the two
+                // named commits' stored entry sets. Both
+                // commits must belong to this index, like the
+                // single-commit read below; the pair rides the
+                // query string as from/to.
+                let from = query_value(query, "from").unwrap_or_default();
+                let to = query_value(query, "to").unwrap_or_default();
+                if from.is_empty() || to.is_empty() {
+                    return Err("对比需要两个提交".into());
+                }
+                let store = local.store.lock().unwrap();
+                for commit_id in [&from, &to] {
+                    let commit = store
+                        .get_module_index_commit(commit_id)?
+                        .ok_or_else(|| "提交不存在".to_string())?;
+                    if commit.index_id != *index_id {
+                        return Err("提交不存在".into());
+                    }
+                }
+                let diff = store.diff_module_index_commits(&from, &to)?;
+                Ok(json!({ "diff": diff }))
+            }
             ("GET", ["v1", "module-indexes", index_id, "commits", commit_id]) => {
                 let store = local.store.lock().unwrap();
                 let commit = store
@@ -3613,6 +3637,98 @@ mod tests {
             json!({}),
         );
         assert_eq!(head["entries"].as_array().unwrap().len(), 2);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn local_index_compare_reports_the_diff_between_two_commits() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1","modules"], "", json!({
+            "name":"Compare module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"].clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        let draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"].clone();
+        let formal = call(
+            &local,
+            "POST",
+            &["v1", "module-versions", draft["id"].as_str().unwrap(), "formalize"],
+            "",
+            json!({"increment":"patch"}),
+        )["version"].clone();
+        call(
+            &local,
+            "POST",
+            &["v1", "module-versions", formal["id"].as_str().unwrap(), "languages"],
+            "",
+            json!({"language":"en"}),
+        );
+        let index = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes"],
+            "",
+            json!({"name":"Compare index","group_id":local.default_group_id,"folder_id":""}),
+        )["index"].clone();
+        let index_id = index["id"].as_str().unwrap().to_string();
+        let first = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes", &index_id, "branches", "main", "commits"],
+            "",
+            json!({"message":"first","entries":[
+                {"version_id":formal["id"],"language":"en","policy_json":"{\"mode\":\"latest\"}","entry_json":"{}"}
+            ]}),
+        );
+        let first_id = first["commit"]["id"].as_str().unwrap().to_string();
+        // Second commit: the same entry re-committed as fixed —
+        // one slot change, nothing else.
+        let stored_entry = first["entries"][0].clone();
+        let second = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes", &index_id, "branches", "main", "commits"],
+            "",
+            json!({"message":"second","entries":[
+                {"version_id":formal["id"],"language":"en","policy_json":"{\"mode\":\"locked\"}","entry_json":stored_entry["entry_json"]}
+            ]}),
+        );
+        let second_id = second["commit"]["id"].as_str().unwrap().to_string();
+        let compared = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "compare"],
+            &format!("from={first_id}&to={second_id}"),
+            json!({}),
+        );
+        let diff = &compared["diff"];
+        assert_eq!(diff["from_commit_id"], first_id);
+        assert_eq!(diff["to_commit_id"], second_id);
+        assert_eq!(diff["added"].as_array().unwrap().len(), 0);
+        assert_eq!(diff["removed"].as_array().unwrap().len(), 0);
+        assert_eq!(diff["moved"].as_array().unwrap().len(), 0);
+        let slot_changes = diff["slot_changes"].as_array().unwrap();
+        assert_eq!(slot_changes.len(), 1);
+        assert_eq!(slot_changes[0]["from_latest"], true);
+        assert_eq!(slot_changes[0]["to_latest"], false);
+        // A missing half of the pair is an error, not an
+        // empty diff.
+        let rejected = dispatch(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &index_id, "compare"],
+            &format!("from={first_id}"),
+            &json!({}),
+        );
+        assert!(matches!(rejected, Some(Err(_))));
 
         drop(local);
         let _ = std::fs::remove_dir_all(root);

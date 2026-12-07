@@ -905,6 +905,7 @@ async fn main() {
         .route("/v1/module-indexes/:index_id/branches/:branch", get(get_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/branches/:branch/commits", get(list_module_index_commits_v2).post(commit_module_index_branch_v2))
         .route("/v1/module-indexes/:index_id/commits/:commit_id", get(get_module_index_commit_v2))
+        .route("/v1/module-indexes/:index_id/compare", get(compare_module_index_commits_v2))
         .route("/v1/module-indexes/:index_id/pins", get(get_module_index_pins_v2).post(set_module_index_pins_v2).delete(clear_module_index_pins_v2))
         .route("/v1/module-indexes/:index_id/exports", get(list_module_index_exports_v2).post(record_module_index_export_v2))
         .route("/v1/module-indexes/:index_id/lineage", get(get_module_index_lineage_v2))

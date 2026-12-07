@@ -237,6 +237,33 @@ pub(crate) async fn get_module_index_commit_v2(
     Ok(Json(json!({ "commit": commit, "entries": entries })))
 }
 
+/// The two-commit comparison of one index (line YV): the
+/// history face's 对比 read — core's read-only diff of the
+/// two named commits' stored entry sets, aligned by the
+/// entries' stable IDs. Both commits must belong to this
+/// index, like the single-commit read above.
+pub(crate) async fn compare_module_index_commits_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Query(query): Query<std::collections::HashMap<String,String>>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "read")?;
+    let from = query.get("from").cloned().unwrap_or_default();
+    let to = query.get("to").cloned().unwrap_or_default();
+    if from.is_empty() || to.is_empty() {
+        return Err(bad("对比需要两个提交"));
+    }
+    let store = st.store.lock().unwrap();
+    for commit_id in [&from, &to] {
+        let commit = store.get_module_index_commit(commit_id).map_err(bad)?.ok_or_else(not_found)?;
+        if commit.index_id != index_id { return Err(not_found()); }
+    }
+    let diff = store.diff_module_index_commits(&from, &to).map_err(bad)?;
+    Ok(Json(json!({ "diff": diff })))
+}
+
 pub(crate) async fn set_module_index_pins_v2(
     State(st): State<St>,
     headers: HeaderMap,

@@ -1036,6 +1036,15 @@ enum CanonicalAction {
     /// index's entries, else the first entry (the original
     /// backbar button's anchor rule).
     RePickEntry,
+    /// Pick or unpick one commit for the history face's
+    /// two-commit comparison (line YV).
+    ToggleComparePick(String),
+    /// Open the comparison of the two picked commits
+    /// (line YV), ordered by commit time.
+    OpenCompare,
+    /// Close the comparison, back to the commit list
+    /// (line YV).
+    CloseCompare,
     ActivateSeam {
         before: Option<String>,
         after: Option<String>,
@@ -2333,6 +2342,8 @@ impl App {
             ui.add_space(15.0);
             if self.index.canonical_pins_open {
                 self.canonical_pins_face(ui, &index_id, &module_names, &mut actions);
+            } else if self.index.canonical_compare.is_some() && self.index.canonical_history.is_some() {
+                self.canonical_compare_face(ui, &index_id, &module_names, &mut actions);
             } else if self.index.canonical_history.is_some() {
                 self.canonical_history_face(ui, &index_id, &module_names, &mut actions);
             } else if self.index.canonical_submissions_open {
@@ -4210,6 +4221,20 @@ impl App {
                 .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
                 .unwrap_or_default();
             ui.label(panel_title_text(format!("历史提交（{}）", commits.len())));
+            // The two-commit comparison's pick bar (line
+            // YV): each row below carries a pick toggle; with
+            // two commits picked, this bar opens the diff.
+            let picks = self.index.canonical_compare_picks.clone();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("勾选两个提交，对比它们的条目差异")
+                        .color(palette_color(TEXT_WEAK)),
+                );
+                if picks.len() == 2 && btn_default(ui, "开始对比").clicked() {
+                    actions.push(CanonicalAction::OpenCompare);
+                }
+            });
+            ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .id_salt("canonical-commit-list")
                 // The detail faces' right reserve (line YD,
@@ -4228,9 +4253,19 @@ impl App {
                             s(commit, "message"),
                             &commit_id[..commit_id.len().min(8)]
                         );
-                        if ui.selectable_label(false, label).clicked() {
-                            actions.push(CanonicalAction::OpenHistory(commit_id));
-                        }
+                        ui.horizontal(|ui| {
+                            let pick_no = picks.iter().position(|pick| pick == &commit_id);
+                            let pick_label = match pick_no {
+                                Some(no) => format!("已选 {}", no + 1),
+                                None => "＋对比".to_string(),
+                            };
+                            if ui.small_button(pick_label).clicked() {
+                                actions.push(CanonicalAction::ToggleComparePick(commit_id.clone()));
+                            }
+                            if ui.selectable_label(pick_no.is_some(), label).clicked() {
+                                actions.push(CanonicalAction::OpenHistory(commit_id));
+                            }
+                        });
                     }
                 });
             return;
@@ -4321,6 +4356,216 @@ impl App {
                         None,
                         card_inner_width,
                     );
+                    ui.add_space(8.0);
+                }
+            });
+    }
+
+    /// The history face's two-commit comparison (line YV):
+    /// the picked pair's stored entry sets, diffed in the
+    /// core and presented read-only in four groups — added,
+    /// removed, slot-changed, order-changed. Nothing here
+    /// writes; closing returns to the commit list.
+    fn canonical_compare_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        module_names: &std::collections::HashMap<String, String>,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some((from_id, to_id)) = self.index.canonical_compare.clone() else {
+            return;
+        };
+        let branch = self.index.canonical_branch.clone();
+        let commits = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+                None,
+            )
+            .ok()
+            .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let caption = |commit_id: &str| -> String {
+            commits
+                .iter()
+                .find(|commit| s(commit, "id") == commit_id)
+                .map(|commit| {
+                    format!(
+                        "{} · {} · {}",
+                        s(commit, "message"),
+                        &commit_id[..commit_id.len().min(8)],
+                        fmt_time(
+                            commit
+                                .get("created_ms")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_default(),
+                        )
+                    )
+                })
+                .unwrap_or_else(|| commit_id[..commit_id.len().min(8)].to_string())
+        };
+        ui.horizontal(|ui| {
+            ui.label(panel_title_text("提交对比".to_string()));
+            if btn_default(ui, "关闭对比").clicked() {
+                actions.push(CanonicalAction::CloseCompare);
+            }
+        });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!("较早：{}", caption(&from_id)))
+                .color(palette_color(TEXT_WEAK)),
+        );
+        ui.label(
+            egui::RichText::new(format!("较新：{}", caption(&to_id)))
+                .color(palette_color(TEXT_WEAK)),
+        );
+        ui.add_space(10.0);
+        let response = self.call_work(
+            "GET",
+            &format!("/v1/module-indexes/{index_id}/compare?from={from_id}&to={to_id}"),
+            None,
+        );
+        let diff = response
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("diff").cloned())
+            .unwrap_or(Value::Null);
+        // Every display line is computed ahead of the scroll
+        // area, like the history snapshot wall's rows: module
+        // names from the face's map, version numbers from the
+        // version records, slot texts from the stored policy
+        // modes the diff reports.
+        let failed = diff.is_null();
+        let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+        if !failed {
+            let rows_of = |key: &str| -> Vec<Value> {
+                diff.get(key).and_then(Value::as_array).cloned().unwrap_or_default()
+            };
+            let added = rows_of("added");
+            let removed = rows_of("removed");
+            let slot_changes = rows_of("slot_changes");
+            let moved = rows_of("moved");
+            if added.is_empty() && removed.is_empty() && slot_changes.is_empty() && moved.is_empty() {
+                sections.push(("".to_string(), vec!["两个提交的条目完全一致。".to_string()]));
+            } else {
+                let number_of = |version_id: &str| -> String {
+                    self.call_work("GET", &format!("/v1/module-versions/{version_id}"), None)
+                        .ok()
+                        .and_then(|v| v.get("version").map(|ver| s(ver, "number")))
+                        .unwrap_or_default()
+                };
+                let slot_text = |latest: bool, version_id: &str| -> String {
+                    if latest {
+                        "保持最新".to_string()
+                    } else {
+                        let number = number_of(version_id);
+                        if number.is_empty() {
+                            "固定版本".to_string()
+                        } else {
+                            format!("固定 v{number}")
+                        }
+                    }
+                };
+                let name_of = |module_id: &str| -> String {
+                    module_names
+                        .get(module_id)
+                        .cloned()
+                        .unwrap_or_else(|| module_id.to_string())
+                };
+                let flag = |row: &Value, key: &str| -> bool {
+                    row.get(key).and_then(Value::as_bool).unwrap_or(false)
+                };
+                let pos = |row: &Value, key: &str| -> i64 {
+                    row.get(key).and_then(Value::as_i64).unwrap_or_default() + 1
+                };
+                if !added.is_empty() {
+                    let lines = added
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} · {} · 第 {} 位",
+                                name_of(&s(row, "module_id")),
+                                slot_text(flag(row, "latest"), &s(row, "version_id")),
+                                pos(row, "position_to")
+                            )
+                        })
+                        .collect();
+                    sections.push((format!("新增条目（{}）", added.len()), lines));
+                }
+                if !removed.is_empty() {
+                    let lines = removed
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} · {} · 原第 {} 位",
+                                name_of(&s(row, "module_id")),
+                                slot_text(flag(row, "latest"), &s(row, "version_id")),
+                                pos(row, "position_from")
+                            )
+                        })
+                        .collect();
+                    sections.push((format!("删除条目（{}）", removed.len()), lines));
+                }
+                if !slot_changes.is_empty() {
+                    let lines = slot_changes
+                        .iter()
+                        .map(|row| {
+                            let from_module = s(row, "from_module_id");
+                            let to_module = s(row, "to_module_id");
+                            let name = if from_module == to_module {
+                                name_of(&to_module)
+                            } else {
+                                format!("{} → {}", name_of(&from_module), name_of(&to_module))
+                            };
+                            format!(
+                                "{} · {} → {}",
+                                name,
+                                slot_text(flag(row, "from_latest"), &s(row, "from_version_id")),
+                                slot_text(flag(row, "to_latest"), &s(row, "to_version_id"))
+                            )
+                        })
+                        .collect();
+                    sections.push((format!("版本槽变化（{}）", slot_changes.len()), lines));
+                }
+                if !moved.is_empty() {
+                    let lines = moved
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} · 第 {} 位 → 第 {} 位",
+                                name_of(&s(row, "module_id")),
+                                pos(row, "position_from"),
+                                pos(row, "position_to")
+                            )
+                        })
+                        .collect();
+                    sections.push((format!("顺序变化（{}）", moved.len()), lines));
+                }
+            }
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-compare")
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                if failed {
+                    empty_note(ui, "对比读取失败，请稍后重试。");
+                    return;
+                }
+                for (header, lines) in &sections {
+                    if !header.is_empty() {
+                        ui.label(egui::RichText::new(header).strong());
+                        ui.add_space(4.0);
+                    }
+                    for line in lines {
+                        ui.label(line);
+                        ui.add_space(4.0);
+                    }
                     ui.add_space(8.0);
                 }
             });
@@ -5151,6 +5396,8 @@ impl App {
                         self.index.canonical_submissions_open = false;
                         self.index.canonical_exports_open = false;
                         self.index.canonical_lineage_open = false;
+                        self.index.canonical_compare = None;
+                        self.index.canonical_compare_picks.clear();
                         self.index.canonical_pick_open = false;
                         self.index.canonical_replace_for = None;
                         self.index.canonical_version_for = None;
@@ -5169,6 +5416,8 @@ impl App {
                     self.index.canonical_submissions_open = false;
                     self.index.canonical_exports_open = false;
                     self.index.canonical_lineage_open = false;
+                    self.index.canonical_compare = None;
+                    self.index.canonical_compare_picks.clear();
                 }
                 CanonicalAction::OpenHistoryList => {
                     self.index.canonical_history = Some(String::new());
@@ -5176,6 +5425,8 @@ impl App {
                     self.index.canonical_submissions_open = false;
                     self.index.canonical_exports_open = false;
                     self.index.canonical_lineage_open = false;
+                    self.index.canonical_compare = None;
+                    self.index.canonical_compare_picks.clear();
                 }
                 CanonicalAction::OpenPinsFace => {
                     self.index.canonical_pins_open = true;
@@ -5183,6 +5434,8 @@ impl App {
                     self.index.canonical_submissions_open = false;
                     self.index.canonical_exports_open = false;
                     self.index.canonical_lineage_open = false;
+                    self.index.canonical_compare = None;
+                    self.index.canonical_compare_picks.clear();
                 }
                 CanonicalAction::OpenSubmissionsFace => {
                     self.index.canonical_submissions_open = true;
@@ -5190,6 +5443,8 @@ impl App {
                     self.index.canonical_pins_open = false;
                     self.index.canonical_exports_open = false;
                     self.index.canonical_lineage_open = false;
+                    self.index.canonical_compare = None;
+                    self.index.canonical_compare_picks.clear();
                 }
                 CanonicalAction::OpenExportsFace => {
                     self.index.canonical_exports_open = true;
@@ -5197,6 +5452,8 @@ impl App {
                     self.index.canonical_pins_open = false;
                     self.index.canonical_submissions_open = false;
                     self.index.canonical_lineage_open = false;
+                    self.index.canonical_compare = None;
+                    self.index.canonical_compare_picks.clear();
                 }
                 CanonicalAction::OpenLineageFace => {
                     self.index.canonical_lineage_open = true;
@@ -5204,6 +5461,8 @@ impl App {
                     self.index.canonical_pins_open = false;
                     self.index.canonical_submissions_open = false;
                     self.index.canonical_exports_open = false;
+                    self.index.canonical_compare = None;
+                    self.index.canonical_compare_picks.clear();
                 }
                 CanonicalAction::RePickEntry => {
                     // The header's 重选页面 (line YQ): the
@@ -5240,6 +5499,8 @@ impl App {
                     self.index.canonical_submissions_open = false;
                     self.index.canonical_exports_open = false;
                     self.index.canonical_lineage_open = false;
+                    self.index.canonical_compare = None;
+                    self.index.canonical_compare_picks.clear();
                     self.index.canonical_replace_for = Some(entry_id);
                     self.index.canonical_version_for = None;
                     self.index.canonical_pick_open = false;
@@ -5740,6 +6001,57 @@ impl App {
                 }
                 CanonicalAction::OpenHistory(commit_id) => {
                     self.index.canonical_history = Some(commit_id);
+                    self.index.canonical_compare = None;
+                }
+                CanonicalAction::ToggleComparePick(commit_id) => {
+                    let picks = &mut self.index.canonical_compare_picks;
+                    if let Some(pos) = picks.iter().position(|pick| pick == &commit_id) {
+                        picks.remove(pos);
+                    } else {
+                        // Two picks at most: a third pick
+                        // retires the earliest one.
+                        if picks.len() >= 2 {
+                            picks.remove(0);
+                        }
+                        picks.push(commit_id);
+                    }
+                }
+                CanonicalAction::OpenCompare => {
+                    if self.index.canonical_compare_picks.len() == 2 {
+                        let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                        let branch = self.index.canonical_branch.clone();
+                        // The pair ordered by commit time:
+                        // the older commit is the comparison's
+                        // base, whichever was picked first. A
+                        // failed list read falls back to pick
+                        // order rather than blocking the face.
+                        let commits = self
+                            .call_work(
+                                "GET",
+                                &format!("/v1/module-indexes/{index_id}/branches/{branch}/commits"),
+                                None,
+                            )
+                            .ok()
+                            .and_then(|v| v.get("commits").and_then(Value::as_array).cloned())
+                            .unwrap_or_default();
+                        let stamp = |id: &str| {
+                            commits
+                                .iter()
+                                .find(|commit| s(commit, "id") == id)
+                                .and_then(|commit| commit.get("created_ms").and_then(Value::as_i64))
+                                .unwrap_or(i64::MAX)
+                        };
+                        let first = self.index.canonical_compare_picks[0].clone();
+                        let second = self.index.canonical_compare_picks[1].clone();
+                        self.index.canonical_compare = Some(if stamp(&first) <= stamp(&second) {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        });
+                    }
+                }
+                CanonicalAction::CloseCompare => {
+                    self.index.canonical_compare = None;
                 }
                 CanonicalAction::PublishPins(commit_id) => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };

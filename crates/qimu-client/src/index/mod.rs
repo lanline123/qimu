@@ -356,6 +356,16 @@ pub(super) struct IndexState {
     /// (line YQ): the restored 派生关系 tab, reading the
     /// canonical index lineage ledger (schema 18).
     pub(super) canonical_lineage_open: bool,
+    /// The two commits open in the history face's comparison
+    /// (line YV), as (from, to) in commit-time order. A
+    /// sub-state of the history face: it only stands while
+    /// `canonical_history` is open, and every face switch
+    /// clears it with the other face fields.
+    pub(super) canonical_compare: Option<(String, String)>,
+    /// The commits picked for comparison in the history
+    /// commit list (line YV): zero, one or two commit IDs,
+    /// in pick order.
+    pub(super) canonical_compare_picks: Vec<String>,
     // The face's activation target and the app clipboard are
     // NOT held here: both live on the App as the single
     // page_ref_state::PageRefState (spec SS11; state layer by
@@ -455,6 +465,8 @@ impl Default for IndexState {
             canonical_submissions_open: false,
             canonical_exports_open: false,
             canonical_lineage_open: false,
+            canonical_compare: None,
+            canonical_compare_picks: Vec::new(),
             canonical_pick_open: false,
             canonical_pick_selection: Vec::new(),
             canonical_replace_for: None,
@@ -504,6 +516,13 @@ impl IndexState {
         // so both retire with it.
         self.canonical_wall_press = None;
         self.canonical_entry_press = None;
+        // The comparison picks and the open comparison
+        // (line YV) are selection state over the old
+        // display set on the same ground: the picks retire
+        // and the comparison closes with the rebuild; the
+        // history face itself, being face state, stays.
+        self.canonical_compare = None;
+        self.canonical_compare_picks.clear();
     }
 }
 

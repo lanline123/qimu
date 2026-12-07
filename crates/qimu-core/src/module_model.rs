@@ -5268,6 +5268,219 @@ pub fn read_index_entries(conn: &Connection, commit_id: &str) -> rusqlite::Resul
     rows.collect()
 }
 
+/// One stored entry of a commit, in the shape the commit
+/// comparison aligns on (line YV): the entry's stable ID
+/// (carried in its payload since line O), the module and
+/// version its row names, the slot it occupies — follow-latest,
+/// or fixed on the stored version ID (`entry_policy_is_latest`)
+/// — and its position in the commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexCommitEntryFact {
+    pub entry_id: String,
+    pub module_id: String,
+    pub version_id: String,
+    pub language: String,
+    pub latest: bool,
+    pub position: i64,
+}
+
+/// One entry present on only one side of a comparison, or
+/// present on both sides at a different order rank (line YV).
+/// `position_from` is the entry's position in the source
+/// commit (None for an addition), `position_to` its position
+/// in the target commit (None for a removal); a moved entry
+/// carries both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexCommitEntryDelta {
+    pub entry_id: String,
+    pub module_id: String,
+    pub version_id: String,
+    pub language: String,
+    pub latest: bool,
+    pub position_from: Option<i64>,
+    pub position_to: Option<i64>,
+}
+
+/// One entry present in both commits whose version slot
+/// changed (line YV): follow-latest <-> fixed, a fixed entry
+/// re-pinned to another version, or the entry re-pointed at
+/// another module's version. The positions ride along so the
+/// presentation can show where the entry stood and stands;
+/// a slot-changed entry is never also reported as moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexCommitSlotChange {
+    pub entry_id: String,
+    pub from_module_id: String,
+    pub to_module_id: String,
+    pub from_version_id: String,
+    pub to_version_id: String,
+    pub from_latest: bool,
+    pub to_latest: bool,
+    pub language: String,
+    pub position_from: i64,
+    pub position_to: i64,
+}
+
+/// The read-only comparison of two commits of one index
+/// (line YV): what the target commit changed relative to the
+/// source commit, aligned by the entries' stable IDs — never
+/// by position, so an insertion at the head does not read as
+/// every later entry having moved. `moved` is decided by an
+/// entry's rank among the entries both commits share, for
+/// the same reason; the positions reported are the absolute
+/// ones. Pure read: nothing is written, resolved or repaired.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexCommitDiff {
+    pub from_commit_id: String,
+    pub to_commit_id: String,
+    pub added: Vec<IndexCommitEntryDelta>,
+    pub removed: Vec<IndexCommitEntryDelta>,
+    pub slot_changes: Vec<IndexCommitSlotChange>,
+    pub moved: Vec<IndexCommitEntryDelta>,
+}
+
+fn read_index_entry_facts(
+    conn: &Connection,
+    commit_id: &str,
+) -> rusqlite::Result<Vec<IndexCommitEntryFact>> {
+    let mut stmt = conn.prepare(
+        "SELECT position,module_id,version_id,language,policy_json,entry_json
+         FROM module_index_entries WHERE commit_id=?1 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![commit_id], |r| {
+        let policy_json: String = r.get(4)?;
+        let entry_json: String = r.get(5)?;
+        Ok(IndexCommitEntryFact {
+            entry_id: serde_json::from_str::<serde_json::Value>(&entry_json)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("entry_id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default(),
+            module_id: r.get(1)?,
+            version_id: r.get(2)?,
+            language: r.get(3)?,
+            latest: entry_policy_is_latest(&policy_json),
+            position: r.get(0)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Compare two commits of one index (line YV). Both commits
+/// must exist and belong to the same index. The comparison
+/// reads the stored entry sets exactly as committed — the
+/// resolved read is deliberately NOT used: what is being
+/// compared is what each commit itself says, not what its
+/// references happen to resolve to today.
+pub fn diff_index_commits(
+    conn: &Connection,
+    from_commit_id: &str,
+    to_commit_id: &str,
+) -> rusqlite::Result<IndexCommitDiff> {
+    let from_commit = get_index_commit(conn, from_commit_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let to_commit = get_index_commit(conn, to_commit_id)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if from_commit.index_id != to_commit.index_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "index commits belong to different indexes".into(),
+        ));
+    }
+    let from = read_index_entry_facts(conn, from_commit_id)?;
+    let to = read_index_entry_facts(conn, to_commit_id)?;
+    // The alignment key: the stable entry ID. A stored row
+    // whose payload carries no ID — nothing the commit path
+    // writes looks like that; every commit mints or honours
+    // an ID — keys on its own position instead, so it can
+    // only ever read as a removal plus an addition, never as
+    // a false match against another ID-less row.
+    let key = |fact: &IndexCommitEntryFact| -> String {
+        if fact.entry_id.is_empty() {
+            format!("position:{}", fact.position)
+        } else {
+            format!("entry:{}", fact.entry_id)
+        }
+    };
+    let from_by_key: std::collections::HashMap<String, &IndexCommitEntryFact> =
+        from.iter().map(|fact| (key(fact), fact)).collect();
+    let to_by_key: std::collections::HashMap<String, &IndexCommitEntryFact> =
+        to.iter().map(|fact| (key(fact), fact)).collect();
+    // Ranks among the entries both commits share, per side:
+    // the order-change test. An entry whose neighbours were
+    // inserted or removed around it keeps its rank and is
+    // not reported as moved.
+    let from_rank: std::collections::HashMap<String, usize> = from
+        .iter()
+        .filter(|fact| to_by_key.contains_key(&key(fact)))
+        .enumerate()
+        .map(|(rank, fact)| (key(fact), rank))
+        .collect();
+    let to_rank: std::collections::HashMap<String, usize> = to
+        .iter()
+        .filter(|fact| from_by_key.contains_key(&key(fact)))
+        .enumerate()
+        .map(|(rank, fact)| (key(fact), rank))
+        .collect();
+    let delta = |fact: &IndexCommitEntryFact,
+                 position_from: Option<i64>,
+                 position_to: Option<i64>|
+     -> IndexCommitEntryDelta {
+        IndexCommitEntryDelta {
+            entry_id: fact.entry_id.clone(),
+            module_id: fact.module_id.clone(),
+            version_id: fact.version_id.clone(),
+            language: fact.language.clone(),
+            latest: fact.latest,
+            position_from,
+            position_to,
+        }
+    };
+    let mut diff = IndexCommitDiff {
+        from_commit_id: from_commit_id.to_string(),
+        to_commit_id: to_commit_id.to_string(),
+        added: Vec::new(),
+        removed: Vec::new(),
+        slot_changes: Vec::new(),
+        moved: Vec::new(),
+    };
+    for fact in &to {
+        let fact_key = key(fact);
+        let Some(before) = from_by_key.get(&fact_key) else {
+            diff.added.push(delta(fact, None, Some(fact.position)));
+            continue;
+        };
+        let slot_changed = before.module_id != fact.module_id
+            || before.latest != fact.latest
+            || (!fact.latest && before.version_id != fact.version_id);
+        if slot_changed {
+            diff.slot_changes.push(IndexCommitSlotChange {
+                entry_id: fact.entry_id.clone(),
+                from_module_id: before.module_id.clone(),
+                to_module_id: fact.module_id.clone(),
+                from_version_id: before.version_id.clone(),
+                to_version_id: fact.version_id.clone(),
+                from_latest: before.latest,
+                to_latest: fact.latest,
+                language: fact.language.clone(),
+                position_from: before.position,
+                position_to: fact.position,
+            });
+        } else if from_rank.get(&fact_key) != to_rank.get(&fact_key) {
+            diff.moved.push(delta(fact, Some(before.position), Some(fact.position)));
+        }
+    }
+    for fact in &from {
+        if !to_by_key.contains_key(&key(fact)) {
+            diff.removed.push(delta(fact, Some(fact.position), None));
+        }
+    }
+    Ok(diff)
+}
+
 /// Read a commit's entries with every version reference resolved to
 /// the version that is live *now* (handover \§8), for both branch-head
 /// reads and historical-commit reads. This form requests no display
@@ -11100,6 +11313,179 @@ mod tests {
         assert_eq!(payload_entry_id(&entries[1]), payload_entry_id(&stored[1]));
     }
 
+    fn diff_fixture(conn: &Connection) {
+        slot_fixture(conn);
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-two','T','',1)", []).unwrap();
+        insert_formal_version(conn, "mod-two", "w100", "1.0.0", 1, 0);
+        add_language_group(conn, "w100", "zh");
+    }
+
+    #[test]
+    fn diff_reports_added_and_removed_entries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        diff_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let c1 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+            slot_entry("v200", r#"{"mode":"latest"}"#),
+        ]).unwrap();
+        let stored = read_index_entries(&conn, &c1).unwrap();
+        // Keep the first entry (the stored row carried back,
+        // its stable ID honoured), drop the second, and add a
+        // fresh entry of the other module.
+        let c2 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &[
+            stored[0].clone(),
+            ModuleIndexEntry {
+                version_id: "w100".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"locked"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        let diff = diff_index_commits(&conn, &c1, &c2).unwrap();
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].module_id, "mod-two");
+        assert_eq!(diff.added[0].version_id, "w100");
+        assert!(!diff.added[0].latest);
+        assert_eq!(diff.added[0].position_from, None);
+        assert_eq!(diff.added[0].position_to, Some(1));
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.removed[0].entry_id, payload_entry_id(&stored[1]));
+        assert_eq!(diff.removed[0].version_id, "v200");
+        assert!(diff.removed[0].latest);
+        assert_eq!(diff.removed[0].position_from, Some(1));
+        assert_eq!(diff.removed[0].position_to, None);
+        assert!(diff.slot_changes.is_empty());
+        assert!(diff.moved.is_empty());
+    }
+
+    #[test]
+    fn diff_reports_slot_changes_latest_fixed_and_repin() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        diff_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let c1 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v200", r#"{"mode":"latest"}"#),
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        let stored = read_index_entries(&conn, &c1).unwrap();
+        // First entry: follow-latest -> fixed on 1.0.0.
+        // Second entry: fixed 1.0.0 -> re-pinned to 2.0.0.
+        let mut e1 = stored[0].clone();
+        e1.version_id = "v100".into();
+        e1.policy_json = r#"{"mode":"locked"}"#.into();
+        let mut e2 = stored[1].clone();
+        e2.version_id = "v200".into();
+        let c2 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &[e1, e2]).unwrap();
+        let diff = diff_index_commits(&conn, &c1, &c2).unwrap();
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+        assert!(diff.moved.is_empty());
+        assert_eq!(diff.slot_changes.len(), 2);
+        let first = diff.slot_changes.iter()
+            .find(|change| change.entry_id == payload_entry_id(&stored[0]))
+            .expect("the latest->fixed entry is reported");
+        assert!(first.from_latest);
+        assert!(!first.to_latest);
+        assert_eq!(first.from_version_id, "v200");
+        assert_eq!(first.to_version_id, "v100");
+        assert_eq!(first.position_from, 0);
+        assert_eq!(first.position_to, 0);
+        let second = diff.slot_changes.iter()
+            .find(|change| change.entry_id == payload_entry_id(&stored[1]))
+            .expect("the re-pinned entry is reported");
+        assert!(!second.from_latest);
+        assert!(!second.to_latest);
+        assert_eq!(second.from_version_id, "v100");
+        assert_eq!(second.to_version_id, "v200");
+        assert_eq!(second.position_from, 1);
+        assert_eq!(second.position_to, 1);
+    }
+
+    #[test]
+    fn diff_reports_order_changes_by_rank_not_absolute_position() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        diff_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let c1 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+            slot_entry("v200", r#"{"mode":"locked"}"#),
+            slot_entry("v200", r#"{"mode":"latest"}"#),
+        ]).unwrap();
+        let stored = read_index_entries(&conn, &c1).unwrap();
+        // A pure reorder of the same three entries: all three
+        // change rank among the shared set, so all three move.
+        let c2 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c2", &[
+            stored[2].clone(),
+            stored[0].clone(),
+            stored[1].clone(),
+        ]).unwrap();
+        let diff = diff_index_commits(&conn, &c1, &c2).unwrap();
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+        assert!(diff.slot_changes.is_empty());
+        assert_eq!(diff.moved.len(), 3);
+        let moved_a = diff.moved.iter()
+            .find(|delta| delta.entry_id == payload_entry_id(&stored[0]))
+            .expect("the first entry is reported moved");
+        assert_eq!(moved_a.position_from, Some(0));
+        assert_eq!(moved_a.position_to, Some(1));
+        let moved_c = diff.moved.iter()
+            .find(|delta| delta.entry_id == payload_entry_id(&stored[2]))
+            .expect("the last entry is reported moved");
+        assert_eq!(moved_c.position_from, Some(2));
+        assert_eq!(moved_c.position_to, Some(0));
+        // An insertion at the head shifts every absolute
+        // position but no rank among the shared entries: the
+        // diff reports the addition and NO moves.
+        let c3 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c3", &[
+            ModuleIndexEntry {
+                version_id: "w100".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"locked"}"#.into(),
+                entry_json: "{}".into(),
+            },
+            stored[2].clone(),
+            stored[0].clone(),
+            stored[1].clone(),
+        ]).unwrap();
+        let diff = diff_index_commits(&conn, &c2, &c3).unwrap();
+        assert_eq!(diff.added.len(), 1);
+        assert_eq!(diff.added[0].module_id, "mod-two");
+        assert!(diff.removed.is_empty());
+        assert!(diff.slot_changes.is_empty());
+        assert!(diff.moved.is_empty());
+    }
+
+    #[test]
+    fn diff_of_a_commit_with_itself_is_empty_and_foreign_commits_are_rejected() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        diff_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let c1 = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        let diff = diff_index_commits(&conn, &c1, &c1).unwrap();
+        assert_eq!(diff.from_commit_id, c1);
+        assert_eq!(diff.to_commit_id, c1);
+        assert!(diff.added.is_empty());
+        assert!(diff.removed.is_empty());
+        assert!(diff.slot_changes.is_empty());
+        assert!(diff.moved.is_empty());
+        // A commit of another index, and a missing commit,
+        // are both rejected rather than compared.
+        let other = create_index(&mut conn, "Other").unwrap();
+        let foreign = commit_index_entries(&mut conn, &other, "main", "tester", "c1", &[
+            slot_entry("v100", r#"{"mode":"locked"}"#),
+        ]).unwrap();
+        assert!(diff_index_commits(&conn, &c1, &foreign).is_err());
+        assert!(diff_index_commits(&conn, &c1, "no-such-commit").is_err());
+    }
+
     #[test]
     fn commit_rejects_a_second_latest_entry_for_the_same_module() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -13387,6 +13773,13 @@ impl crate::store::Store {
 
     pub fn list_module_index_commits(&self, index_id: &str, branch: &str) -> Result<Vec<ModuleIndexCommit>, String> {
         list_index_commits(&self.conn, index_id, branch).map_err(|e| e.to_string())
+    }
+
+    /// The read-only two-commit comparison behind the
+    /// history face's 对比 view (line YV); see
+    /// `diff_index_commits`.
+    pub fn diff_module_index_commits(&self, from_commit_id: &str, to_commit_id: &str) -> Result<IndexCommitDiff, String> {
+        diff_index_commits(&self.conn, from_commit_id, to_commit_id).map_err(|e| e.to_string())
     }
 
     pub fn list_module_index_branches(&self, index_id: &str) -> Result<Vec<(String, Option<String>)>, String> {
