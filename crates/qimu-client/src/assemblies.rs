@@ -318,7 +318,7 @@ impl App {
                 .and_then(|d| d.get("assembly"))
                 .map(|a| s(a, "name"))
                 .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| tr("拼装"));
+                .unwrap_or_else(|| tr("拼装").to_string());
             let title = format!("{}「{}」？", tr("删除拼装"), name);
             let body = tr("只删拼装本身，不删页面");
             let confirm_label = tr("删除");
