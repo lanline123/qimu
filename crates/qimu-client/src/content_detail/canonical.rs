@@ -125,8 +125,10 @@ pub(crate) struct CanonicalPage {
 /// text-field form that cannot live in a menu. Every other
 /// former panel retired into the cards' right-click menus
 /// and the standard modal family — the formalize / move
-/// increment picks are menu submenus now, the merge picks
-/// ride `CanonicalUnit::merge_confirm` /
+/// increment picks are menu submenus now, the version
+/// merge picks fire their act directly with no
+/// confirmation (user ruling 2026-12-07 13:27, line YK),
+/// the page merge pick rides
 /// `CanonicalUnit::page_merge_pick` through
 /// modal_kit::confirm, and the text-input operations ride
 /// `CanonicalUnit::group_input` through modal_kit::show.
@@ -315,14 +317,6 @@ pub(crate) struct CanonicalUnit {
     /// it; the clipboard itself lives on the App (page_ref),
     /// never here.
     pub clip_version_selection: Vec<String>,
-    /// The version merge awaiting its confirmation
-    /// (line WV): (subject, consumed), armed by a version
-    /// card's 合并到 menu pick or by a version-card drop
-    /// onto another version card, and answered through
-    /// the standard confirmation modal. The merge itself
-    /// never asks an increment (§5.3) and never fires
-    /// unconfirmed — a drop arms this, it does not merge.
-    pub merge_confirm: Option<(String, String)>,
     /// The manual page merge awaiting its survivor pick
     /// (line WV, line P5-7's pair): the two selected page
     /// entities, answered through the standard
@@ -407,7 +401,6 @@ impl CanonicalUnit {
             dialog: None,
             purge_armed: None,
             clip_version_selection: Vec::new(),
-            merge_confirm: None,
             page_merge_pick: None,
             group_input: None,
             version_drag: None,
@@ -518,7 +511,6 @@ impl CanonicalUnit {
     pub(crate) fn clear_session_for_language_rebuild(&mut self) {
         self.dialog = None;
         self.purge_armed = None;
-        self.merge_confirm = None;
         self.page_merge_pick = None;
         self.group_input = None;
         self.version_drag = None;
@@ -942,7 +934,6 @@ impl App {
             dialog: None,
             purge_armed: None,
             clip_version_selection: Vec::new(),
-            merge_confirm: None,
             page_merge_pick: None,
             group_input: None,
             version_drag: None,
@@ -3599,14 +3590,15 @@ impl App {
                     }
                 }
                 // The drop: a dragged version released over
-                // this card arms the merge confirmation for
-                // the pair (consumed = dragged, subject =
-                // this card) — the standard confirmation
-                // modal below answers it; the drop itself
-                // never merges. While the drag hovers this
-                // card, the shared dashed onto frame marks
-                // it as the merge subject (line WK — the
-                // feedback layer the drag used to lack).
+                // this card merges into it on release
+                // (consumed = dragged, subject = this
+                // card) — no confirmation stands between
+                // the drop and the merge (user ruling
+                // 2026-12-07 13:27, line YK). While the drag
+                // hovers this card, the shared dashed onto
+                // frame marks it as the merge subject (line
+                // WK — the feedback layer the drag used to
+                // lack).
                 if let Some(src) = cu.version_drag.clone() {
                     if src.id != vid {
                         let drop = ui.interact(
@@ -3638,17 +3630,15 @@ impl App {
                             }
                             if ui.input(|i| i.pointer.any_released())
                             {
-                                // The drop arms the merge
-                                // confirmation (line WV):
+                                // The drop fires the merge
+                                // act directly (line YK):
                                 // subject = the dropped-on
                                 // card, consumed = the
-                                // dragged version; the
-                                // standard confirmation
-                                // modal below answers it —
-                                // the drop itself never
-                                // merges.
-                                cu.merge_confirm =
-                                    Some((vid.clone(), src.id.clone()));
+                                // dragged version.
+                                acts.push(CanonicalAct::Merge {
+                                    subject_id: vid.clone(),
+                                    consumed_id: src.id.clone(),
+                                });
                             }
                         }
                     }
@@ -3815,12 +3805,11 @@ impl App {
                 }
                 // The merge pick (line WV): the
                 // subjects ride the item as a submenu,
-                // and the pick arms the standard
-                // confirmation modal below — the
-                // same seat a version-card drop arms.
+                // and the pick fires the merge act
+                // directly — the same direct execution
+                // a version-card drop lands (line YK).
                 // Merging never asks an increment
-                // (§5.3) and never fires from the
-                // pick unconfirmed.
+                // (§5.3).
                 let merge_rows: Vec<(usize, String)> = versions_snapshot
                     .iter()
                     .enumerate()
@@ -3928,11 +3917,15 @@ impl App {
                         });
                     }
                     Some(n) if n >= 400 && n < 500 => {
+                        // The 合并到 pick fires the merge
+                        // directly, like the drop (line YK):
+                        // subject = the picked version,
+                        // consumed = this card.
                         let other = &versions_snapshot[n - 400];
-                        cu.merge_confirm = Some((
-                            other.id.clone(),
-                            vid.clone(),
-                        ));
+                        acts.push(CanonicalAct::Merge {
+                            subject_id: other.id.clone(),
+                            consumed_id: vid.clone(),
+                        });
                     }
                     Some(501) => {
                         // #106 on this version (line
@@ -4012,49 +4005,9 @@ impl App {
         // shows the bare title; its first version
         // arrives through the drop import road.)
         // ---- dialogs (the standard modal family) ----
-        // The version merge confirmation (line WV): the
-        // standard confirmation modal answers the armed
-        // pair — subject keeps its identity and number,
-        // the consumed version is spent, no increment is
-        // asked (§5.3). Every dismissal clears the arm
-        // without firing.
-        if let Some((subject_id, consumed_id)) = cu.merge_confirm.clone() {
-            let label_of = |id: &str| {
-                cu.versions
-                    .iter()
-                    .find(|v| v.id == id)
-                    .map(|v| v.label())
-                    .unwrap_or_else(|| id.to_string())
-            };
-            let title = format!(
-                "{} {} {} {}",
-                tr("把"),
-                label_of(&consumed_id),
-                tr("合并到"),
-                label_of(&subject_id)
-            );
-            match crate::modal_kit::confirm(
-                ui.ctx(),
-                egui::Id::new("canonical-version-merge"),
-                crate::modal_kit::ConfirmSpec::new(
-                    &title,
-                    tr("合并后主体保留身份与版本号，被合并版本消耗，不询问增量。"),
-                    tr("合并"),
-                ),
-            ) {
-                crate::modal_kit::ConfirmOutcome::Confirmed => {
-                    acts.push(CanonicalAct::Merge {
-                        subject_id,
-                        consumed_id,
-                    });
-                    cu.merge_confirm = None;
-                }
-                crate::modal_kit::ConfirmOutcome::Cancelled => {
-                    cu.merge_confirm = None;
-                }
-                _ => {}
-            }
-        }
+        // (No version merge confirmation stands here: the
+        // drop and the 合并到 pick fire the merge act
+        // directly, user ruling 2026-12-07 13:27, line YK.)
         // The page merge survivor pick (line WV): the
         // standard confirmation modal with the two
         // entities as its two answers — the primary

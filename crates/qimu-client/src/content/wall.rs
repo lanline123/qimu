@@ -400,8 +400,16 @@ impl App {
     /// the target as drafts and the source dissolves. No
     /// renumber prompt — a module merge never asks (ruling
     /// 2026-12-05 23:52). Shared by the card menu's two-step
-    /// arm and the card drop's confirmation (line UF).
-    fn module_merge_into(&mut self, source: &str, target: &str) {
+    /// arm and the card drop, which fires it directly on
+    /// release: no confirmation stands between a drop and
+    /// the merge (user ruling 2026-12-07 13:25, line YK).
+    fn module_merge_into(
+        &mut self,
+        source: &str,
+        target: &str,
+        source_name: &str,
+        target_name: &str,
+    ) {
         match self.call_work("POST", "/v1/modules/merge", Some(json!({
             "source_module_id": source, "target_module_id": target
         }))) {
@@ -416,7 +424,7 @@ impl App {
                 }
                 self.content.module_multi.retain(|m| m != source);
                 self.content.module_merge_module_source = None;
-                self.msg = format!("模块已合并：{moved} 个版本过户为草稿（{demoted} 个正式版脱号），来源模块已消解");
+                self.msg = format!("「{source_name}」已合并到「{target_name}」：{moved} 个版本过户为草稿（{demoted} 个正式版脱号），来源模块已消解");
             }
             Err(e) => self.msg = format!("模块合并失败：{e}"),
         }
@@ -625,7 +633,7 @@ impl App {
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(format!("模块合并来源：{source_name}（点目标模块卡菜单的「合并到此模块」，或把来源卡拖到目标卡上确认）"));
+                        ui.label(format!("模块合并来源：{source_name}（点目标模块卡菜单的「合并到此模块」，或把来源卡拖到目标卡上）"));
                         if ui.small_button("取消").clicked() { self.content.module_merge_module_source = None; }
                     });
                 });
@@ -775,11 +783,22 @@ impl App {
             && self.overlays.is_empty()
             && self.content.module_pending_create.is_none()
             && self.content.module_rename.is_none()
-            && self.content.module_pending_merge_drop.is_none()
         {
             self.content.module_selected_id = None;
             self.content.module_multi.clear();
         }
+
+        // A wall module's display name, for the merge
+        // receipt (line YK): the name the wall shows, the
+        // id itself when the row carries none.
+        let name_of = |id: &str| {
+            modules
+                .iter()
+                .find(|m| s(m, "id") == id)
+                .map(|m| s(m, "name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| id.to_string())
+        };
 
         // Spend the collected card intents.
         for act in acts {
@@ -860,7 +879,12 @@ impl App {
                 ModuleWallAct::MergeInto(target) => {
                     if let Some(source) = self.content.module_merge_module_source.clone() {
                         if source != target {
-                            self.module_merge_into(&source, &target);
+                            self.module_merge_into(
+                                &source,
+                                &target,
+                                &name_of(&source),
+                                &name_of(&target),
+                            );
                         }
                     }
                 }
@@ -868,7 +892,20 @@ impl App {
                     self.content.module_merge_module_source = None;
                 }
                 ModuleWallAct::DropMerge(source, target) => {
-                    self.content.module_pending_merge_drop = Some((source, target));
+                    // A card dropped onto another card merges
+                    // on release — no confirmation stands
+                    // between the drop and the merge (user
+                    // ruling 2026-12-07 13:25, line YK), the
+                    // same direct execution the menu's
+                    // two-step arm has always had.
+                    if source != target {
+                        self.module_merge_into(
+                            &source,
+                            &target,
+                            &name_of(&source),
+                            &name_of(&target),
+                        );
+                    }
                 }
                 ModuleWallAct::DropSeat(ids, folder, before) => {
                     self.module_card_drop_move(
@@ -898,35 +935,6 @@ impl App {
                     };
                     self.act_import_ppt_into(Some(folder));
                 }
-            }
-        }
-
-        // The card drop's merge confirmation: the drop armed
-        // it, only this explicit confirm runs the merge.
-        if let Some((source, target)) = self.content.module_pending_merge_drop.clone() {
-            let name_of = |id: &str| modules.iter().find(|m| s(m, "id") == id)
-                .map(|m| s(m, "name")).filter(|n| !n.is_empty())
-                .unwrap_or_else(|| id.to_string());
-            let mut confirm = false;
-            let mut cancel = false;
-            egui::Window::new("合并模块")
-                .collapsible(false).resizable(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "将「{}」合并到「{}」：来源的全部版本过户为草稿，来源模块随即消解。",
-                        name_of(&source),
-                        name_of(&target),
-                    ));
-                    ui.horizontal(|ui| {
-                        confirm = ui.button("确认合并").clicked();
-                        cancel = ui.button("取消").clicked();
-                    });
-                });
-            if confirm {
-                self.module_merge_into(&source, &target);
-                self.content.module_pending_merge_drop = None;
-            } else if cancel {
-                self.content.module_pending_merge_drop = None;
             }
         }
 

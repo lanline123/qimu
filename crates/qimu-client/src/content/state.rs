@@ -65,16 +65,15 @@ pub(crate) struct ContentState {
     /// deck bar's lit clipboard/combine slots and the wall's
     /// own bulk gestures read this set), the card rename
     /// dialog (module id + name draft + the description the
-    /// rename write must carry back verbatim), the create field's
-    /// one-shot focus (armed by an empty folder's 新建模块
-    /// placeholder), and a card-drop module merge awaiting
-    /// its explicit confirmation (source, target) — a drop
-    /// never merges on release alone.
+    /// rename write must carry back verbatim), and the create
+    /// field's one-shot focus (armed by an empty folder's
+    /// 新建模块 placeholder). (A card-drop module merge
+    /// carries no standing state: the drop fires the merge
+    /// directly, user ruling 2026-12-07 13:25, line YK.)
     pub(crate) module_search: String,
     pub(crate) module_multi: Vec<String>,
     pub(crate) module_rename: Option<(String, String, String)>,
     pub(crate) module_name_focus: bool,
-    pub(crate) module_pending_merge_drop: Option<(String, String)>,
     /// A whole-module delete standing at its standard
     /// confirmation (line XT-6, gap G5): the bottom bar's
     /// module targets arm this instead of deleting — the
@@ -111,7 +110,6 @@ impl Default for ContentState {
             module_multi: Vec::new(),
             module_rename: None,
             module_name_focus: false,
-            module_pending_merge_drop: None,
             module_delete_confirm: None,
             module_card_drag: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
