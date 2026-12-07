@@ -989,6 +989,61 @@ pub(super) fn canonical_pill_button(ui: &mut egui::Ui, label: &str, active: bool
     ui.add(btn).clicked()
 }
 
+/// One C28 mainline dot (prototype `.rg-dot`, line YZ2): a
+/// 14px node — the node's color as a 4px-radius core, a 3px
+/// panel ring (stroke radius 5.5), and a 2px halo in the
+/// node's own color (stroke radius 8). `panel` is the
+/// surrounding fill the ring must cut against.
+fn paint_repo_dot(
+    ui: &mut egui::Ui,
+    center: egui::Pos2,
+    color: egui::Color32,
+    panel: egui::Color32,
+) {
+    let painter = ui.painter();
+    painter.circle_filled(center, 4.0, color);
+    painter.circle_stroke(center, 5.5, egui::Stroke::new(3.0, panel));
+    painter.circle_stroke(center, 8.0, egui::Stroke::new(2.0, color));
+}
+
+/// One C28 mainline node (prototype `.rg-node` + `.rg-tag`,
+/// line YZ2): a 14px dot on top, the tag pill below (11px
+/// 800 ink-on-TEXT_MAIN pill, 15px tall), the column at
+/// least 56 wide. Returns the column rect so the caller can
+/// paint the link and wire the click.
+fn paint_repo_node(
+    ui: &mut egui::Ui,
+    name: &str,
+    dot_color: egui::Color32,
+    panel: egui::Color32,
+) -> egui::Rect {
+    let tag_font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+    let tag_w = ui
+        .painter()
+        .layout_no_wrap(name.to_string(), tag_font, panel)
+        .size()
+        .x
+        + 14.0;
+    let col_w = tag_w.max(56.0);
+    let col_rect = ui
+        .allocate_exact_size(egui::vec2(col_w, 33.0), egui::Sense::hover())
+        .0;
+    let dot_center = egui::pos2(col_rect.center().x, col_rect.top() + 7.0);
+    paint_repo_dot(ui, dot_center, dot_color, panel);
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+            egui::pos2(col_rect.left(), col_rect.top() + 18.0),
+            egui::vec2(col_w, 15.0),
+        )),
+        |ui| {
+            ui.horizontal_centered(|ui| {
+                chip_h(ui, name, panel, TEXT_MAIN, 15.0);
+            });
+        },
+    );
+    col_rect
+}
+
 // ---------------------------------------------------------------------------
 // The surface
 // ---------------------------------------------------------------------------
@@ -4992,13 +5047,6 @@ impl App {
                         "expired" => "已过期",
                         _ => "未知状态",
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(s(item, "title")).strong());
-                        ui.label(
-                            egui::RichText::new(state_label)
-                                .color(palette_color(TEXT_WEAK)),
-                        );
-                    });
                     let created = item
                         .get("created_ms")
                         .and_then(Value::as_i64)
@@ -5019,15 +5067,95 @@ impl App {
                     if !reviewed_by.is_empty() {
                         meta.push_str(&format!(" · 审核 {reviewed_by}"));
                     }
-                    ui.label(egui::RichText::new(meta).color(palette_color(TEXT_WEAK)));
                     let review_note = s(item, "review_note");
-                    if !review_note.is_empty() {
-                        ui.label(
-                            egui::RichText::new(format!("审核意见：{review_note}"))
-                                .color(palette_color(TEXT_WEAK)),
+                    // C27 提交图行（原型 .cg-row，线 YZ2）：左轨
+                    // 52（竖线＋12px 圆点）、正文题 14px、meta
+                    // 12.5px muted、radius 10。已落地走主线
+                    // （accent）；未落地的走支线（amber 线＋amber
+                    // 点）。选中态（accent 边＋soft 底）是行形态
+                    // 的一部分，但本面无选中交互（口径不改），行
+                    // 常为未选中态。
+                    let branch = state != "landed";
+                    let title = s(item, "title");
+                    let row_resp = egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 10.0,
+                            right: 10.0,
+                            top: 9.0,
+                            bottom: 9.0,
+                        })
+                        .corner_radius(10)
+                        .fill(egui::Color32::TRANSPARENT)
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::TRANSPARENT))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_top(|ui| {
+                                // Rail reserve (52 wide); the rail
+                                // itself is painted into the row rect
+                                // after layout, below.
+                                ui.allocate_space(egui::vec2(52.0, 0.0));
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(title).strong().size(14.0));
+                                        ui.label(
+                                            egui::RichText::new(state_label)
+                                                .color(palette_color(TEXT_WEAK)),
+                                        );
+                                    });
+                                    ui.label(
+                                        egui::RichText::new(meta)
+                                            .size(12.5)
+                                            .color(palette_color(TEXT_WEAK)),
+                                    );
+                                    if !review_note.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new(format!("审核意见：{review_note}"))
+                                                .size(12.5)
+                                                .color(palette_color(TEXT_WEAK)),
+                                        );
+                                    }
+                                });
+                            });
+                        })
+                        .response;
+                    // The rail: the main line always runs (accent,
+                    // .5); a branch row adds the amber line and
+                    // wears the amber dot. Lines span the cell (the
+                    // row's content box); the dot sits 12px below
+                    // the cell top, ringed in panel color.
+                    let rect = row_resp.rect;
+                    let painter = ui.painter();
+                    let cell_left = rect.left() + 10.0;
+                    let rail_top = rect.top() + 9.0;
+                    let rail_bottom = rect.bottom() - 9.0;
+                    let accent = palette_color(ACCENT);
+                    painter.line_segment(
+                        [
+                            egui::pos2(cell_left + 14.0, rail_top),
+                            egui::pos2(cell_left + 14.0, rail_bottom),
+                        ],
+                        egui::Stroke::new(2.0, accent.gamma_multiply(0.5)),
+                    );
+                    let (dot_x, dot_color) = if branch {
+                        let amber = palette_color(CHIP_ORANGE_FG);
+                        painter.line_segment(
+                            [
+                                egui::pos2(cell_left + 38.0, rail_top),
+                                egui::pos2(cell_left + 38.0, rail_bottom),
+                            ],
+                            egui::Stroke::new(2.0, amber.gamma_multiply(0.45)),
                         );
-                    }
-                    ui.add_space(8.0);
+                        (cell_left + 38.0, amber)
+                    } else {
+                        (cell_left + 14.0, accent)
+                    };
+                    let dot_center = egui::pos2(dot_x, rail_top + 12.0 + 6.0);
+                    painter.circle_filled(dot_center, 6.0, dot_color);
+                    painter.circle_stroke(
+                        dot_center,
+                        5.0,
+                        egui::Stroke::new(2.0, palette_color(PANEL_BG)),
+                    );
                 }
             });
     }
@@ -5083,15 +5211,40 @@ impl App {
                     } else {
                         format!("{bytes} B")
                     };
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(kind).strong());
-                        ui.label(s(row, "file_name"));
-                        ui.label(
-                            egui::RichText::new(format!("{} · {}", fmt_time(created), size))
-                                .color(palette_color(TEXT_WEAK)),
-                        );
-                    });
-                    ui.add_space(6.0);
+                    // C17 记录行（原型 .rec，线 YZ2）：panel 底、
+                    // line 边、radius 6、padding 10/12；时间贴右
+                    // （.sp 占位），行间距 8。
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 12.0,
+                            right: 12.0,
+                            top: 10.0,
+                            bottom: 10.0,
+                        })
+                        .corner_radius(6)
+                        .fill(palette_color(PANEL_BG))
+                        .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(kind).strong());
+                                ui.label(s(row, "file_name"));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} · {}",
+                                                fmt_time(created),
+                                                size
+                                            ))
+                                            .color(palette_color(TEXT_WEAK)),
+                                        );
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(8.0);
                 }
             });
     }
@@ -5135,69 +5288,196 @@ impl App {
                     empty_note(ui, "这个索引没有来源记录，也还没有派生出其他索引。用「固定到演示」把它固定成本机演示时，会在这里留下来源与派生记录。");
                     return;
                 }
-                if !source.is_null() {
-                    ui.label(egui::RichText::new("来源").strong());
-                    let kind_label = match s(&source, "kind").as_str() {
-                        "frozen" => "固定到演示（本地固定）",
-                        _ => "派生",
-                    };
-                    let created = source
-                        .get("created_ms")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default();
-                    ui.horizontal(|ui| {
-                        ui.label(s(&source, "name"));
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {}",
-                                kind_label,
-                                fmt_time(created)
-                            ))
-                            .color(palette_color(TEXT_WEAK)),
-                        );
-                        let exists = source
-                            .get("exists")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        if exists && btn_default(ui, "打开来源索引").clicked() {
-                            actions.push(CanonicalAction::SelectIndex(s(&source, "index_id")));
+                // C28 仓库关系图（原型 .repo-graph，线 YZ2）：
+                // panel 底、line 边、radius 6、padding 14；主线
+                // 点 14px＋76px accent 连线（当前节点 amber）；
+                // 分支行 panel2 底 radius 8。数据仍走 lineage
+                // 台账，只改呈现形态；来源节点的点击与派生行
+                // 的「打开」与旧面同一动作。
+                let current_name = self
+                    .index
+                    .canonical_index_names
+                    .get(index_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let graph_title = if current_name.is_empty() {
+                    "仓库".to_string()
+                } else {
+                    format!("仓库 · {current_name}")
+                };
+                let accent = palette_color(ACCENT);
+                let amber = palette_color(CHIP_ORANGE_FG);
+                let panel = palette_color(PANEL_BG);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin::same(14))
+                    .corner_radius(6)
+                    .fill(panel)
+                    .stroke(egui::Stroke::new(1.0, palette_color(LINE_34)))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.label(egui::RichText::new(graph_title).strong().size(15.0));
+                        ui.add_space(10.0);
+                        // Mainline: [source] — link — [current].
+                        // The current node wears the amber dot.
+                        let mut link_rects: Vec<egui::Rect> = Vec::new();
+                        let mut source_node_rect: Option<egui::Rect> = None;
+                        ui.horizontal_top(|ui| {
+                            if !source.is_null() {
+                                source_node_rect = Some(paint_repo_node(
+                                    ui,
+                                    &s(&source, "name"),
+                                    accent,
+                                    panel,
+                                ));
+                                link_rects.push(ui.allocate_space(egui::vec2(76.0, 14.0)));
+                            }
+                            let cur_tag = if current_name.is_empty() {
+                                "当前索引".to_string()
+                            } else {
+                                current_name.clone()
+                            };
+                            paint_repo_node(ui, &cur_tag, amber, panel);
+                        });
+                        for link in &link_rects {
+                            ui.painter().line_segment(
+                                [link.left_center(), link.right_center()],
+                                egui::Stroke::new(2.0, accent.gamma_multiply(0.55)),
+                            );
                         }
-                    });
-                    ui.add_space(10.0);
-                }
-                if !derived.is_empty() {
-                    ui.label(egui::RichText::new("派生出").strong());
-                    for child in &derived {
-                        let kind_label = match s(child, "kind").as_str() {
-                            "frozen" => "固定到演示（本地固定）",
-                            _ => "派生",
-                        };
-                        let created = child
-                            .get("created_ms")
-                            .and_then(Value::as_i64)
-                            .unwrap_or_default();
-                        ui.horizontal(|ui| {
-                            ui.label(s(child, "name"));
+                        // The source node opens the source index
+                        // (the old face's 「打开来源索引」 button,
+                        // now on the node — the prototype's own
+                        // graph interaction).
+                        if let Some(node_rect) = source_node_rect {
+                            let src_id = s(&source, "index_id");
+                            if ui
+                                .interact(
+                                    node_rect,
+                                    ui.id().with(("lineage-source-node", src_id.clone())),
+                                    egui::Sense::click(),
+                                )
+                                .clicked()
+                            {
+                                actions.push(CanonicalAction::SelectIndex(src_id));
+                            }
+                        }
+                        if !source.is_null() {
+                            let kind_label = match s(&source, "kind").as_str() {
+                                "frozen" => "固定到演示（本地固定）",
+                                _ => "派生",
+                            };
+                            let created = source
+                                .get("created_ms")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_default();
+                            ui.add_space(2.0);
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{} · {}",
+                                    "来源：{} · {}",
                                     kind_label,
                                     fmt_time(created)
                                 ))
+                                .size(12.5)
                                 .color(palette_color(TEXT_WEAK)),
                             );
-                            let exists = child
-                                .get("exists")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            if exists && btn_default(ui, "打开").clicked() {
-                                actions
-                                    .push(CanonicalAction::SelectIndex(s(child, "index_id")));
-                            }
-                        });
-                        ui.add_space(4.0);
-                    }
-                }
+                        }
+                        if !derived.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new("派生出").strong().size(13.5));
+                            ui.add_space(4.0);
+                            // Tree column: 20px margin, 2px rail,
+                            // rows offset 14px from the rail.
+                            let tree_rect = ui
+                                .horizontal_top(|ui| {
+                                    ui.allocate_space(egui::vec2(20.0, 0.0));
+                                    ui.vertical(|ui| {
+                                        for (i, child) in derived.iter().enumerate() {
+                                            if i > 0 {
+                                                ui.add_space(10.0);
+                                            }
+                                            let kind_label = match s(child, "kind").as_str() {
+                                                "frozen" => "固定到演示（本地固定）",
+                                                _ => "派生",
+                                            };
+                                            let created = child
+                                                .get("created_ms")
+                                                .and_then(Value::as_i64)
+                                                .unwrap_or_default();
+                                            ui.horizontal_top(|ui| {
+                                                ui.allocate_space(egui::vec2(14.0, 0.0));
+                                                egui::Frame::new()
+                                                    .inner_margin(egui::Margin {
+                                                        left: 12.0,
+                                                        right: 12.0,
+                                                        top: 8.0,
+                                                        bottom: 8.0,
+                                                    })
+                                                    .corner_radius(8)
+                                                    .fill(palette_color(HOVER_BG))
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0,
+                                                        palette_color(LINE_34),
+                                                    ))
+                                                    .show(ui, |ui| {
+                                                        ui.set_min_width(ui.available_width());
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                egui::RichText::new(s(
+                                                                    child, "name",
+                                                                ))
+                                                                .strong()
+                                                                .size(13.0),
+                                                            );
+                                                            ui.label(
+                                                                egui::RichText::new(format!(
+                                                                    "{} · {}",
+                                                                    kind_label,
+                                                                    fmt_time(created)
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(palette_color(TEXT_WEAK)),
+                                                            );
+                                                            ui.with_layout(
+                                                                egui::Layout::right_to_left(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    let exists = child
+                                                                        .get("exists")
+                                                                        .and_then(Value::as_bool)
+                                                                        .unwrap_or(false);
+                                                                    if exists
+                                                                        && btn_default(ui, "打开")
+                                                                            .clicked()
+                                                                    {
+                                                                        actions.push(
+                                                                            CanonicalAction::SelectIndex(
+                                                                                s(child, "index_id"),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    });
+                                            });
+                                        }
+                                    })
+                                    .response
+                                    .rect
+                                })
+                                .inner;
+                            // The tree rail (2px line) at the
+                            // column's left edge.
+                            ui.painter().line_segment(
+                                [
+                                    egui::pos2(tree_rect.left() + 1.0, tree_rect.top()),
+                                    egui::pos2(tree_rect.left() + 1.0, tree_rect.bottom()),
+                                ],
+                                egui::Stroke::new(2.0, palette_color(LINE_34)),
+                            );
+                        }
+                    });
             });
     }
 
