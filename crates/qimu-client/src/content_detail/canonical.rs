@@ -173,9 +173,6 @@ pub(crate) enum CanonicalAct {
         subject_id: String,
         consumed_id: String,
     },
-    CopyVersion {
-        source_id: String,
-    },
     /// Register the marked versions in the app clipboard as
     /// a copy payload (line L4): (module, version) items in
     /// mark order — the SS4.5 unit as ruled 2026-12-06 01:21.
@@ -1148,15 +1145,6 @@ impl App {
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(Some(tr("已合并页面：被合并页面的引用已全部改指保留页").to_string()))
-                }
-                CanonicalAct::CopyVersion { source_id } => {
-                    self.call_work(
-                        "POST",
-                        &format!("/v1/modules/{unit_id}/versions/copy"),
-                        Some(json!({ "source_version_id": source_id })),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(Some(tr("已复制为新草稿").to_string()))
                 }
                 CanonicalAct::ClipCopyVersions { version_ids } => {
                     let count = version_ids.len();
@@ -3124,16 +3112,19 @@ impl App {
         // All four module-level seats that rode the
         // header's extra slot have retired (user rulings
         // 2026-12-07 08:42 and 08:51, lines XR/XR-2):
-        // 新建草稿 is carried by the version cards' 复制
-        // menu seat (a new draft is born as a copy of an
-        // existing version), the into-module 导入 PPT by
-        // the OS drop road (a deck dropped on this face
-        // lands in the open module as its next formal
-        // version through the standing funnel), and the
+        // the into-module 导入 PPT is carried by the OS
+        // drop road (a deck dropped on this face lands in
+        // the open module as its next formal version
+        // through the standing funnel), and the
         // §4.5 clipboard pair （复制版本/剪切版本） by the
         // version cards' right-click menu below, acting
         // on the marked set — the header keeps no seats
-        // of its own.
+        // of its own. (The version cards' own 复制 seat —
+        // a new draft born as a copy of the clicked
+        // version — was itself retired by the ruling of
+        // 2026-12-07 08:54, line XV: 复制 on this face
+        // is the §4.5 clipboard registration and
+        // nothing else.)
         group_header(ui, tr("版本管理"), None, 0, |_| {});
         let selected_id = cu.selected_version.clone().unwrap_or_default();
         // The module's in-use version, for the card mark:
@@ -3555,7 +3546,6 @@ impl App {
                     order.len() > 1,
                     merge_nodes,
                 ));
-                version_nodes.push(CardMenuNode::item(500, tr("复制")));
                 version_nodes.push(CardMenuNode::item(501, tr("全屏编辑")));
                 version_nodes.push(CardMenuNode::item(502, tr("删除")));
                 version_nodes.push(CardMenuNode::Separator);
@@ -3648,11 +3638,6 @@ impl App {
                             vid.clone(),
                         ));
                     }
-                    Some(500) => {
-                        acts.push(CanonicalAct::CopyVersion {
-                            source_id: vid.clone(),
-                        });
-                    }
                     Some(501) => {
                         // #106 on this version (line
                         // VN): the editor opens on the
@@ -3724,9 +3709,7 @@ impl App {
         // clean form carries no note rows under 版本管理
         // either, line WV — a module with no versions
         // shows the bare title; its first version
-        // arrives through the drop import road, and
-        // drafts after that through a version card's
-        // 复制 menu seat, line XR.)
+        // arrives through the drop import road.)
         // ---- dialogs (the standard modal family) ----
         // The version merge confirmation (line WV): the
         // standard confirmation modal answers the armed
