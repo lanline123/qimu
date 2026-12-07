@@ -178,6 +178,15 @@ pub(super) fn canonical_index_update_body(name: &str, folder_id: &str, note: &st
     json!({ "name": name, "folder_id": folder_id, "note": note })
 }
 
+/// The POST body for a branch create (line YT): the new
+/// branch's name and the branch it forks from. The core
+/// copies the source branch's current head, so the new
+/// branch starts life showing exactly what the user was
+/// looking at when they created it.
+pub(super) fn canonical_branch_create_body(name: &str, from_branch: &str) -> Value {
+    json!({ "name": name, "from_branch": from_branch })
+}
+
 /// The POST /v1/submissions body a submission-dialog
 /// confirm sends (line XM1): the dialog's frozen choices —
 /// the title, the showroom folder the landed item files
@@ -1114,6 +1123,25 @@ enum CanonicalAction {
     /// Confirm the open delete dialog: the hard DELETE.
     ConfirmDeleteIndex,
     CancelIndexManage,
+    /// Switch the workspace's working branch (line YT):
+    /// the header branch menu's pick of another branch.
+    /// The workspace falls back to the working face on the
+    /// branch it enters.
+    SwitchBranch(String),
+    /// Open the new-branch dialog (line YT), snapshotting
+    /// the branch names the header just read (the confirm's
+    /// duplicate check reads the snapshot; the open index
+    /// and the fork source are read from the standing
+    /// state when this applies).
+    OpenBranchCreate {
+        existing: Vec<String>,
+    },
+    /// Confirm the new-branch dialog: create the branch
+    /// from the snapshot's fork source and switch the
+    /// workspace onto it.
+    ConfirmBranchCreate,
+    /// Dismiss the new-branch dialog without creating.
+    CancelBranchCreate,
 }
 
 impl App {
@@ -1253,6 +1281,10 @@ impl App {
                 }
                 self.index.canonical_wall_selected_id = Some(id.clone());
                 self.index.canonical_selected_id = Some(id.clone());
+                // A fresh index has main alone (line YT): it
+                // opens on main whatever branch a previous
+                // workspace left standing.
+                self.index.canonical_branch = "main".to_string();
                 self.page_ref.target.leave_workspace();
                 if rows.is_empty() {
                     self.msg = "索引已创建".to_string();
@@ -1533,6 +1565,12 @@ impl App {
         // will carry.
         if self.index.canonical_submission.is_some() {
             self.canonical_submission_panel(ui, &mut actions);
+        }
+        // The new-branch dialog (line YT) stands with them:
+        // face-level state opened from the drill header's
+        // branch menu, holding a name draft alone.
+        if self.index.canonical_branch_create.is_some() {
+            self.canonical_branch_create_panel(ui, &mut actions);
         }
 
         let selected_id = self.index.canonical_selected_id.clone();
@@ -2156,6 +2194,26 @@ impl App {
             // margins 22 on both sides), top 12 with the
             // backbar's own 8 below it making the standard
             // title baseline of 20.
+            // The header branch menu's feed (line YT): the
+            // open index's branch names, read with the frame
+            // like every read on this face. The working face
+            // below already keys its reads on the standing
+            // branch; this list is what the header's switch
+            // menu renders and what the new-branch dialog
+            // snapshots for its duplicate check.
+            let branch_names: Vec<String> = self
+                .call_work(
+                    "GET",
+                    &format!("/v1/module-indexes/{index_id}/branches"),
+                    None,
+                )
+                .ok()
+                .and_then(|v| v.get("branches").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|b| b.get(0).and_then(Value::as_str).map(str::to_string))
+                .filter(|n| !n.is_empty())
+                .collect();
             body_frame()
                 .inner_margin(egui::Margin {
                     left: 22,
@@ -2294,6 +2352,71 @@ impl App {
                                             actions.push(CanonicalAction::OpenIndexManage {
                                                 index_id: index_id.clone(),
                                                 kind: CanonicalIndexManageKind::Delete,
+                                            });
+                                            ui.close();
+                                        }
+                                    },
+                                );
+                            });
+                            // The branch menu (line YT): the
+                            // working branch's name stands on
+                            // the header, one glance away —
+                            // weak text on main like the 管理
+                            // pill beside it, accent off main,
+                            // so a non-default branch can never
+                            // pass unnoticed. The menu lists
+                            // the index's branches (the standing
+                            // one ticked) and the new-branch
+                            // door under them. The pill form is
+                            // the 管理 menu's scoped recipe
+                            // repeated: menu_button takes text,
+                            // not a Button widget, so the form
+                            // is scoped style here too, and the
+                            // items take the same C07 form.
+                            ui.scope(|ui| {
+                                let style = ui.style_mut();
+                                style.visuals.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                                style.visuals.widgets.inactive.weak_bg_fill =
+                                    egui::Color32::TRANSPARENT;
+                                for w in [
+                                    &mut style.visuals.widgets.inactive,
+                                    &mut style.visuals.widgets.hovered,
+                                    &mut style.visuals.widgets.active,
+                                    &mut style.visuals.widgets.open,
+                                ] {
+                                    w.corner_radius = egui::CornerRadius::same(5);
+                                }
+                                style.spacing.interact_size.y = 26.0;
+                                let current_branch = app.index.canonical_branch.clone();
+                                let branch_color = if current_branch == "main" {
+                                    palette_color(TEXT_WEAK)
+                                } else {
+                                    ACCENT
+                                };
+                                ui.menu_button(
+                                    egui::RichText::new(format!("分支：{current_branch}"))
+                                        .size(12.5)
+                                        .color(branch_color),
+                                    |ui| {
+                                        for name in &branch_names {
+                                            let label = if *name == current_branch {
+                                                format!("✓ {name}")
+                                            } else {
+                                                name.clone()
+                                            };
+                                            if btn_default(ui, &label).clicked() {
+                                                if *name != current_branch {
+                                                    actions.push(CanonicalAction::SwitchBranch(
+                                                        name.clone(),
+                                                    ));
+                                                }
+                                                ui.close();
+                                            }
+                                        }
+                                        ui.separator();
+                                        if btn_default(ui, "新建分支").clicked() {
+                                            actions.push(CanonicalAction::OpenBranchCreate {
+                                                existing: branch_names.clone(),
                                             });
                                             ui.close();
                                         }
@@ -2628,6 +2751,51 @@ impl App {
         });
         if keep {
             self.index.canonical_index_manage = Some(manage);
+        }
+        ui.add_space(6.0);
+    }
+
+    /// The new-branch dialog (line YT), in the management
+    /// dialog's inline panel idiom: a name draft over a
+    /// snapshot (the open index, the branch it forks from,
+    /// the branch names at open time). The state is taken
+    /// out for the draw (the draft is edited in place) and
+    /// put back unless the draw dismissed it; the confirm
+    /// runs afterwards in `canonical_apply_actions` and
+    /// reads the restored state, like the management
+    /// dialog's confirms.
+    fn canonical_branch_create_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let Some(mut dialog) = self.index.canonical_branch_create.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(panel_title_text("新建分支"));
+            ui.label(format!(
+                "从分支「{}」的当前提交创建，新分支从同一起点开始。",
+                dialog.from_branch
+            ));
+            ui.add(
+                egui::TextEdit::singleline(&mut dialog.name)
+                    .hint_text("输入分支名称")
+                    .desired_width(260.0),
+            );
+            ui.horizontal(|ui| {
+                if ui.button("创建").clicked() {
+                    actions.push(CanonicalAction::ConfirmBranchCreate);
+                }
+                if ui.button("取消").clicked() {
+                    actions.push(CanonicalAction::CancelBranchCreate);
+                    keep = false;
+                }
+            });
+        });
+        if keep {
+            self.index.canonical_branch_create = Some(dialog);
         }
         ui.add_space(6.0);
     }
@@ -5390,6 +5558,15 @@ impl App {
                     if self.index.canonical_selected_id.as_deref() != Some(id.as_str()) {
                         self.index.canonical_wall_selected_id = Some(id.clone());
                         self.index.canonical_selected_id = Some(id);
+                        // An opened index starts its
+                        // workspace on main (line YT): the
+                        // branch is a per-workspace session
+                        // entered deliberately from the
+                        // drill header, and the standing
+                        // branch may not even exist on the
+                        // index just opened.
+                        self.index.canonical_branch = "main".to_string();
+                        self.index.canonical_branch_create = None;
                         self.page_ref.target.leave_workspace();
                         self.index.canonical_history = None;
                         self.index.canonical_pins_open = false;
@@ -5570,6 +5747,8 @@ impl App {
                             }
                             if self.index.canonical_selected_id.as_deref() == Some(manage.index_id.as_str()) {
                                 self.index.canonical_selected_id = None;
+                                self.index.canonical_branch = "main".to_string();
+                                self.index.canonical_branch_create = None;
                                 self.index.canonical_history = None;
                                 self.index.canonical_pins_open = false;
                                 self.index.canonical_submissions_open = false;
@@ -5591,6 +5770,66 @@ impl App {
                 }
                 CanonicalAction::CancelIndexManage => {
                     self.index.canonical_index_manage = None;
+                }
+                CanonicalAction::SwitchBranch(name) => {
+                    // The header branch menu's pick (line
+                    // YT): entering the branch ends the old
+                    // branch's sessions (the IndexState
+                    // helper carries that clearing) and the
+                    // activation target leaves with them —
+                    // its rows name the old branch's entries.
+                    if self.index.canonical_branch != name {
+                        self.index.canonical_enter_branch(name);
+                        self.page_ref.target.leave_workspace();
+                    }
+                }
+                CanonicalAction::OpenBranchCreate { existing } => {
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    self.index.canonical_branch_create = Some(CanonicalBranchCreate {
+                        index_id,
+                        from_branch: self.index.canonical_branch.clone(),
+                        name: String::new(),
+                        existing,
+                    });
+                }
+                CanonicalAction::ConfirmBranchCreate => {
+                    let Some(dialog) = self.index.canonical_branch_create.take() else { continue };
+                    let name = dialog.name.trim().to_string();
+                    if name.is_empty() {
+                        self.msg = "分支名称不能为空".to_string();
+                        self.index.canonical_branch_create = Some(dialog);
+                        continue;
+                    }
+                    if dialog.existing.iter().any(|n| n == &name) {
+                        self.msg = format!("分支「{name}」已存在");
+                        self.index.canonical_branch_create = Some(dialog);
+                        continue;
+                    }
+                    let body = canonical_branch_create_body(&name, &dialog.from_branch);
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/module-indexes/{}/branches", dialog.index_id),
+                        Some(body),
+                    ) {
+                        Ok(_) => {
+                            // A created branch is entered at
+                            // once: it forks the branch the
+                            // user was looking at, so the
+                            // face shows the same rows — now
+                            // standing on the new branch, and
+                            // the next commit lands there.
+                            self.index.canonical_enter_branch(name.clone());
+                            self.page_ref.target.leave_workspace();
+                            self.msg = format!("已创建分支「{name}」");
+                        }
+                        Err(e) => {
+                            self.msg = format!("创建分支失败：{e}");
+                            self.index.canonical_branch_create = Some(dialog);
+                        }
+                    }
+                }
+                CanonicalAction::CancelBranchCreate => {
+                    self.index.canonical_branch_create = None;
                 }
                 CanonicalAction::ActivateSeam { before, after } => {
                     let anchor = crate::page_ref_state::SeamAnchor {
@@ -6768,6 +7007,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_create_body_names_the_fork_source() {
+        // Line YT: the create body carries the new branch's
+        // name and the branch it forks from — the dispatch
+        // arm reads exactly these two fields, and the core
+        // copies the named branch's current head.
+        let body = canonical_branch_create_body("dev", "main");
+        assert_eq!(body["name"], json!("dev"));
+        assert_eq!(body["from_branch"], json!("main"));
+    }
 
     fn entry(id: &str, version: &str, policy: &str) -> Value {
         json!({

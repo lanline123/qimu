@@ -409,6 +409,13 @@ impl App {
                     // into this button by the same ruling) —
                     // no half-open history, pick or pins.
                     self.index.canonical_selected_id = None;
+                    // The branch session ends with the drill
+                    // (line YT): the wall's card facts derive
+                    // from the standing branch, and the wall
+                    // stands on main — a branch is entered
+                    // again from the next drill's header.
+                    self.index.canonical_branch = "main".to_string();
+                    self.index.canonical_branch_create = None;
                     self.page_ref.target.leave_workspace();
                     self.index.canonical_history = None;
                     self.index.canonical_pins_open = false;

@@ -221,6 +221,25 @@ pub(super) struct CanonicalIndexManage {
     pub(super) note: String,
 }
 
+/// The canonical surface's new-branch dialog state (line
+/// YT): one dialog at a time, snapshotting the open index,
+/// the branch it forks from (the working branch at open
+/// time — a create forks that branch's current head, so
+/// the new branch starts life showing exactly what the
+/// user was looking at) and the index's branch names as
+/// read when the dialog opened, so a confirm can refuse a
+/// duplicate name with a clean message before the write.
+/// The core stays the authority: its own refusal (a name
+/// taken after the snapshot) still surfaces verbatim. The
+/// name is the only draft.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalBranchCreate {
+    pub(super) index_id: String,
+    pub(super) from_branch: String,
+    pub(super) name: String,
+    pub(super) existing: Vec<String>,
+}
+
 /// What a submission packages (line YH — the submission
 /// road takes four object kinds, user ruling 2026-12-07
 /// 13:20): an index as it stands on #20, a presentation as
@@ -427,6 +446,11 @@ pub(super) struct IndexState {
     /// choices ride with the package, frozen at submission
     /// time (publish retired, user ruling 2026-12-07).
     pub(super) canonical_submission: Option<CanonicalSubmission>,
+    /// The new-branch dialog open on the canonical
+    /// surface, if any (line YT): the drill header's branch
+    /// menu opens it, and a successful create switches the
+    /// workspace onto the new branch.
+    pub(super) canonical_branch_create: Option<CanonicalBranchCreate>,
     /// Wall card facts by index id (line UC), memoized
     /// across frames and re-derived only when an index's
     /// branch head moves (see CanonicalWallFact). The map
@@ -478,6 +502,7 @@ impl Default for IndexState {
             canonical_index_names: std::collections::HashMap::new(),
             canonical_index_manage: None,
             canonical_submission: None,
+            canonical_branch_create: None,
             canonical_wall_facts: std::collections::HashMap::new(),
             canonical_wall_facts_key: (String::new(), String::new()),
             canonical_wall_press: None,
@@ -498,7 +523,10 @@ impl IndexState {
     /// which the rebuild discards outright. The publish
     /// panel (line SR3-c) retires on the same ground — its
     /// folder / scope / intro choices are unsaved edits over
-    /// the old display set. The face's identity state
+    /// the old display set. The new-branch dialog (line YT)
+    /// retires with them too: its name draft is an unsaved
+    /// edit over the old display set, nothing more. The
+    /// face's identity state
     /// (the open index, the branch, which of the working /
     /// history / pin faces stands) is NOT interaction state
     /// and stays; the activation target and the clipboard
@@ -510,6 +538,7 @@ impl IndexState {
         self.canonical_version_for = None;
         self.canonical_index_manage = None;
         self.canonical_submission = None;
+        self.canonical_branch_create = None;
         // The drags (line WJ) are interaction state over
         // the old display set like the sessions above: a
         // press names cards of the set the rebuild retires,
@@ -523,6 +552,33 @@ impl IndexState {
         // history face itself, being face state, stays.
         self.canonical_compare = None;
         self.canonical_compare_picks.clear();
+    }
+
+    /// Enter `branch` as the workspace's working branch
+    /// (line YT): the face set falls back to the working
+    /// face and every picker session ends — the session
+    /// clearing an index switch applies, for the same
+    /// reason: a commit list, a picker ticket or a dialog
+    /// names rows of the branch it was opened on, so none
+    /// of them may ride the switch. The open index itself
+    /// is identity state and stays; the App-side half of
+    /// the clearing (the activation target leaving the
+    /// workspace) is the caller's, as on the index switch.
+    pub(super) fn canonical_enter_branch(&mut self, branch: String) {
+        self.canonical_branch = branch;
+        self.canonical_history = None;
+        // The history face's comparison (line YV) is its
+        // sub-state: it clears with the face it rides on.
+        self.canonical_compare = None;
+        self.canonical_compare_picks.clear();
+        self.canonical_pins_open = false;
+        self.canonical_submissions_open = false;
+        self.canonical_exports_open = false;
+        self.canonical_lineage_open = false;
+        self.canonical_pick_open = false;
+        self.canonical_replace_for = None;
+        self.canonical_version_for = None;
+        self.canonical_branch_create = None;
     }
 }
 
@@ -577,6 +633,74 @@ mod canonical_pick_session_tests {
         assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
     }
 
+}
+
+#[cfg(test)]
+mod canonical_branch_tests {
+    use super::*;
+
+    fn branch_dialog() -> CanonicalBranchCreate {
+        CanonicalBranchCreate {
+            index_id: "idx-1".to_string(),
+            from_branch: "main".to_string(),
+            name: "草稿名".to_string(),
+            existing: vec!["main".to_string()],
+        }
+    }
+
+    #[test]
+    fn branch_state_defaults_to_main_without_a_dialog() {
+        let st = IndexState::default();
+        assert_eq!(st.canonical_branch, "main");
+        assert!(st.canonical_branch_create.is_none());
+    }
+
+    #[test]
+    fn entering_a_branch_ends_the_old_branch_sessions() {
+        let mut st = IndexState {
+            canonical_selected_id: Some("idx-1".to_string()),
+            canonical_branch: "main".to_string(),
+            canonical_history: Some("c1".to_string()),
+            canonical_pins_open: true,
+            canonical_submissions_open: true,
+            canonical_exports_open: true,
+            canonical_lineage_open: true,
+            canonical_pick_open: true,
+            canonical_replace_for: Some("e1".to_string()),
+            canonical_version_for: Some("e2".to_string()),
+            canonical_branch_create: Some(branch_dialog()),
+            ..Default::default()
+        };
+        st.canonical_enter_branch("dev".to_string());
+        assert_eq!(st.canonical_branch, "dev");
+        // Every face and session the old branch carried
+        // falls back / ends; nothing names its rows any more.
+        assert!(st.canonical_history.is_none());
+        assert!(!st.canonical_pins_open);
+        assert!(!st.canonical_submissions_open);
+        assert!(!st.canonical_exports_open);
+        assert!(!st.canonical_lineage_open);
+        assert!(!st.canonical_pick_open);
+        assert!(st.canonical_replace_for.is_none());
+        assert!(st.canonical_version_for.is_none());
+        assert!(st.canonical_branch_create.is_none());
+        // The open index is identity state and stays.
+        assert_eq!(st.canonical_selected_id.as_deref(), Some("idx-1"));
+    }
+
+    #[test]
+    fn language_rebuild_retires_the_branch_dialog() {
+        let mut st = IndexState {
+            canonical_branch_create: Some(branch_dialog()),
+            ..Default::default()
+        };
+        st.clear_canonical_pick_session();
+        // The name draft is an unsaved edit: the rebuild
+        // discards it like the other dialogs' drafts.
+        assert!(st.canonical_branch_create.is_none());
+        // The working branch itself is identity state.
+        assert_eq!(st.canonical_branch, "main");
+    }
 }
 
 /// One entry row's disposition in a switched language
