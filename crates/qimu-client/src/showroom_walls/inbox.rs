@@ -5,7 +5,7 @@ use super::*;
 
 impl App {
     pub(crate) fn inbox_view(&mut self, ui: &mut egui::Ui) {
-        let items = self.inbox_wall_items();
+        let items = self.showroom_wall_search_filter(self.inbox_wall_items());
         egui::ScrollArea::vertical()
             .id_salt("showroom-inbox")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).

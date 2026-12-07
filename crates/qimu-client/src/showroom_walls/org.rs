@@ -100,7 +100,7 @@ impl App {
         // tree until it clears).
         match self.showroom.org_tree_sel.clone() {
             Some(OrgTreeSel::Dept(dept_id)) => {
-                let items = self.org_tree_dept_items(&dept_id);
+                let items = self.showroom_wall_search_filter(self.org_tree_dept_items(&dept_id));
                 egui::ScrollArea::vertical()
                     .id_salt("showroom-orgtree")
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).
@@ -114,12 +114,13 @@ impl App {
                     });
             }
             Some(OrgTreeSel::Group(gid)) => {
-                let items = self
-                    .group_spaces
-                    .iter()
-                    .find(|space| s(&space["group"], "id") == gid)
-                    .and_then(|space| space["items"].as_array().cloned())
-                    .unwrap_or_default();
+                let items = self.showroom_wall_search_filter(
+                    self.group_spaces
+                        .iter()
+                        .find(|space| s(&space["group"], "id") == gid)
+                        .and_then(|space| space["items"].as_array().cloned())
+                        .unwrap_or_default(),
+                );
                 egui::ScrollArea::vertical()
                     .id_salt("showroom-orgtree-group")
                     // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).

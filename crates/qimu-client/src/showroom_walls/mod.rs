@@ -765,6 +765,28 @@ impl App {
         }
     }
 
+    /// The toolbar search's narrowing of a showroom wall
+    /// list (line XW, user ruling 2026-12-07 09:21): the
+    /// term the toolbar run left in `wall_search` filters
+    /// the zone's items by title at the wall's render
+    /// site — the item-assembly functions stay unfiltered
+    /// (their other readers count and order the full
+    /// set). An empty term passes the list through.
+    pub(super) fn showroom_wall_search_filter(&self, items: Vec<Value>) -> Vec<Value> {
+        if self.showroom.wall_search.trim().is_empty() {
+            return items;
+        }
+        items
+            .into_iter()
+            .filter(|item| {
+                crate::workspace_controls::wall_search_hit(
+                    &self.showroom.wall_search,
+                    &[&s(item, "title"), &s(item, "name")],
+                )
+            })
+            .collect()
+    }
+
     /// Showroom content slot, including the optional review queue.
     pub(super) fn sr_main_body(&mut self, ui: &mut egui::Ui) {
         if self.showroom.zone == "org"
@@ -807,27 +829,37 @@ impl App {
     /// groups keep their own orders (the refs list, the
     /// local rows) at their click sites.
     pub(super) fn sr_wall_order(&self) -> Vec<String> {
+        // The order is the PRESENTED set's order (line XW):
+        // while the toolbar search narrows a wall, range
+        // selection reads the filtered items like the
+        // render does — the filter is a pass-through when
+        // no search stands.
         match self.showroom.zone.as_str() {
             "inbox" => self
-                .inbox_wall_items()
+                .showroom_wall_search_filter(self.inbox_wall_items())
                 .iter()
                 .map(|x| s(x, "item_id"))
                 .collect(),
             "all" => self
-                .uni_wall_items()
+                .showroom_wall_search_filter(self.uni_wall_items())
                 .iter()
                 .map(Self::sr_entry_sel_id)
                 .collect(),
             "groups" => self
                 .active_showroom_group()
-                .and_then(|space| space["items"].as_array())
-                .map(|items| items.iter().map(|x| s(x, "item_id")).collect())
+                .and_then(|space| space["items"].as_array().cloned())
+                .map(|items| {
+                    self.showroom_wall_search_filter(items)
+                        .iter()
+                        .map(|x| s(x, "item_id"))
+                        .collect()
+                })
                 .unwrap_or_default(),
             "org" => {
                 if self.showroom.folder_anchor.is_some() {
                     // The folder presentation reads the
                     // server list's own order.
-                    self.plaza_wall_items()
+                    self.showroom_wall_search_filter(self.plaza_wall_items())
                         .iter()
                         .map(|x| s(x, "id"))
                         .collect()
@@ -838,7 +870,7 @@ impl App {
                     // None pick).
                     match &self.showroom.org_tree_sel {
                         Some(OrgTreeSel::Dept(dept_id)) => self
-                            .org_tree_dept_items(dept_id)
+                            .showroom_wall_search_filter(self.org_tree_dept_items(dept_id))
                             .iter()
                             .map(Self::sr_entry_sel_id)
                             .collect(),
@@ -846,26 +878,29 @@ impl App {
                             .group_spaces
                             .iter()
                             .find(|space| s(&space["group"], "id") == *gid)
-                            .and_then(|space| space["items"].as_array())
+                            .and_then(|space| space["items"].as_array().cloned())
                             .map(|items| {
-                                items.iter().map(|x| s(x, "item_id")).collect()
+                                self.showroom_wall_search_filter(items)
+                                    .iter()
+                                    .map(|x| s(x, "item_id"))
+                                    .collect()
                             })
                             .unwrap_or_default(),
                         None => self
-                            .all_wall_items()
+                            .showroom_wall_search_filter(self.all_wall_items())
                             .iter()
                             .map(Self::sr_entry_sel_id)
                             .collect(),
                     }
                 } else {
-                    self.all_wall_items()
+                    self.showroom_wall_search_filter(self.all_wall_items())
                         .iter()
                         .map(Self::sr_entry_sel_id)
                         .collect()
                 }
             }
             _ => self
-                .plaza_wall_items()
+                .showroom_wall_search_filter(self.plaza_wall_items())
                 .iter()
                 .map(|x| s(x, "id"))
                 .collect(),

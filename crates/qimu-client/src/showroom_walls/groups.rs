@@ -80,11 +80,13 @@ impl App {
                     egui::pos2(clip.max.x, ui.cursor().min.y),
                 ));
                 ui.add_space(12.0);
-                let items = space["items"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                self.showroom_cards(ui, items, Self::showroom_shared_card);
+                let items = self.showroom_wall_search_filter(
+                    space["items"]
+                        .as_array()
+                        .map(|items| items.to_vec())
+                        .unwrap_or_default(),
+                );
+                self.showroom_cards(ui, &items, Self::showroom_shared_card);
                 // Blank click clears the selection (the
                 // shared wall model).
                 if blank_click_clear(ui, &self.showroom.frame_rects) {

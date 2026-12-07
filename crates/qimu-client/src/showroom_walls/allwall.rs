@@ -273,7 +273,7 @@ impl App {
     /// the convergence, and the two walls must not share
     /// a scroll seat.)
     pub(crate) fn uni_wall(&mut self, ui: &mut egui::Ui) {
-        let items = self.uni_wall_items();
+        let items = self.showroom_wall_search_filter(self.uni_wall_items());
         egui::ScrollArea::vertical()
             .id_salt("showroom-allwall")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).

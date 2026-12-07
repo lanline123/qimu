@@ -150,7 +150,7 @@ impl App {
         // to the top (folder groups always build, empty
         // included, so the header's rect is real).
         let folder_scroll = self.showroom.folder_scroll.take();
-        let items = self.plaza_wall_items_face(face);
+        let items = self.showroom_wall_search_filter(self.plaza_wall_items_face(face));
         // The wall groups by folder under the shared group
         // header (user ruling 2026-12-05: every wall's
         // group headers take the #30 form) — in the plain

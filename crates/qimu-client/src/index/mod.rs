@@ -292,6 +292,14 @@ pub(super) struct IndexState {
     /// open index alone, so this selection survives the
     /// return to the wall.
     pub(super) canonical_wall_selected_id: Option<String>,
+    /// The toolbar search's term on this wall (line XW,
+    /// user ruling 2026-12-07 09:21): the toolbar run on
+    /// the index wall leaves its term here and the wall's
+    /// partition narrows by index name / note in place;
+    /// an empty term is the full wall (clearing the term
+    /// is the search's exit). Read only in wall mode —
+    /// an open index's workspace never filters by it.
+    pub(super) canonical_search: String,
     /// Branch the canonical surface works on.
     pub(super) canonical_branch: String,
     // No face-private presentation language (line L2 / language
@@ -392,6 +400,7 @@ impl Default for IndexState {
         Self {
             canonical_selected_id: None,
             canonical_wall_selected_id: None,
+            canonical_search: String::new(),
             canonical_branch: "main".to_string(),
             canonical_history: None,
             canonical_pins_open: false,

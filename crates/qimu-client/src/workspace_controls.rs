@@ -83,6 +83,22 @@ pub(super) fn query_component(input: &str) -> String {
     output
 }
 
+/// The wall faces' name match (line XW, user ruling
+/// 2026-12-07 09:21): the toolbar search, run on a wall,
+/// narrows that wall's own list by name — a case-insensitive
+/// substring over the item's name-like fields, the core
+/// search's match caliber (module by name / description,
+/// index by name / note) carried to the walls' own rows.
+/// An empty query matches everything: clearing the search
+/// term is the exit from a wall's search state.
+pub(super) fn wall_search_hit(query: &str, texts: &[&str]) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty()
+        || texts
+            .iter()
+            .any(|text| text.to_lowercase().contains(&query))
+}
+
 /// Where a canonical search hit drills to (line VL, VG
 /// item 23): the search's hits are the canonical model's
 /// own objects — a module, an index, or a page entity.
@@ -653,14 +669,66 @@ impl App {
             });
     }
 
+    /// The wall face the toolbar search scopes to when it
+    /// stands (line XW, user ruling 2026-12-07 09:21):
+    /// name search is the toolbar search box's capability —
+    /// there are no per-page search entries — and a search
+    /// run on a wall searches only that wall's kind and
+    /// presents in that wall's own content box. Returns the
+    /// scope of the standing wall, or None when the standing
+    /// face is no wall (a drill-down frame, another page):
+    /// those keep the results-page channel.
+    fn wall_search_scope(&self) -> Option<Page> {
+        match self.page {
+            Page::Content
+                if matches!(self.content.stack.top(), ContentFrame::Wall(_))
+                    && !self.content.cache_open =>
+            {
+                Some(Page::Content)
+            }
+            Page::Index if self.index.canonical_selected_id.is_none() => Some(Page::Index),
+            Page::Showroom if matches!(self.showroom.stack.top(), SrFrame::Wall) => {
+                Some(Page::Showroom)
+            }
+            Page::Products if matches!(self.products.stack.top(), ProductsFrame::Wall) => {
+                Some(Page::Products)
+            }
+            _ => None,
+        }
+    }
+
+    /// A picking session stands (the build-an-index session
+    /// on #30, the canonical face's insert / replace /
+    /// version pickers on #20.1.1): the search box answers
+    /// under the sessions' standing guard — it may narrow
+    /// the wall the session picks from, it never takes the
+    /// user away (line XW; the sidebar outlet's pick-session
+    /// exception is the same discipline).
+    fn pick_session_standing(&self) -> bool {
+        self.build_index.is_some()
+            || self.index.canonical_pick_open
+            || self.index.canonical_replace_for.is_some()
+            || self.index.canonical_version_for.is_some()
+    }
+
     pub(super) fn workspace_search_box(&mut self, ui: &mut egui::Ui) {
         let width = (ui.ctx().content_rect().width() - 650.0).clamp(110.0, 250.0);
+        // The hint names the standing wall's scope (line
+        // XW): on a wall the box searches that wall's kind
+        // alone; anywhere else it keeps the global wording.
+        let hint = match self.wall_search_scope() {
+            Some(Page::Content) => tr("搜索模块…"),
+            Some(Page::Index) => tr("搜索索引…"),
+            Some(Page::Showroom) => tr("搜索演示…"),
+            Some(Page::Products) => tr("搜索产品…"),
+            _ => tr("搜索模块、索引、页面…"),
+        };
         let response = ui.add_sized(
             [width, 26.0],
             egui::TextEdit::singleline(&mut self.workspace_controls.search_text)
                 .desired_width(width)
                 .align(egui::Align2::LEFT_CENTER)
-                .hint_text(tr("搜索模块、索引、页面…")),
+                .hint_text(hint),
         );
         if std::mem::take(&mut self.workspace_controls.focus_search) {
             response.request_focus();
@@ -673,7 +741,45 @@ impl App {
     }
 
     fn run_workspace_search(&mut self) {
-        let query = self.workspace_controls.search_text.trim();
+        let query = self.workspace_controls.search_text.trim().to_string();
+        // The wall-scoped run (line XW, user ruling
+        // 2026-12-07 09:21): on one of the four walls the
+        // term lands in that wall's own search state and
+        // the wall's list narrows in place — no page
+        // change, no results page. An empty term clears
+        // the wall's search state: clearing the term is
+        // the exit, back to the full wall (the folder
+        // filter's exit caliber, line WM). The products
+        // wall's state is its standing search field, the
+        // one its item filter already reads.
+        match self.wall_search_scope() {
+            Some(Page::Content) => {
+                self.content.module_search = query;
+                return;
+            }
+            Some(Page::Index) => {
+                self.index.canonical_search = query;
+                return;
+            }
+            Some(Page::Showroom) => {
+                self.showroom.wall_search = query;
+                return;
+            }
+            Some(Page::Products) => {
+                self.products.search = query;
+                return;
+            }
+            _ => {}
+        }
+        // Off the walls a standing picking session holds
+        // the search in place entirely: the global run
+        // would switch the page to the results page, and a
+        // session is never taken away by a search (line
+        // XW, the pick-session guard).
+        if self.pick_session_standing() {
+            return;
+        }
+        let query = query.as_str();
         if query.is_empty() {
             return;
         }

@@ -20,8 +20,16 @@ impl App {
         // unconditional separators stacked up and pushed the
         // first visible card 18/36/54px below the page top
         // (e.g. with an empty 收藏 group).
-        let fav_nonempty = !self.library_refs.is_empty();
-        let cache_nonempty = !self.cache_entries.is_empty();
+        // The toolbar search's narrowing (line XW, user
+        // ruling 2026-12-07 09:21): the term filters each
+        // of the wall's groups by title, and a group's
+        // emptiness follows its filtered list — a group
+        // with no match draws nothing, header and
+        // separator alike.
+        let fav_items = self.showroom_wall_search_filter(self.library_refs.clone());
+        let cache_items = self.showroom_wall_search_filter(self.cache_entries.clone());
+        let fav_nonempty = !fav_items.is_empty();
+        let cache_nonempty = !cache_items.is_empty();
         // Local decks are the library tree's filing species
         // (move-to-folder, user ruling 2026-12-02). Under
         // the dual-state tree (user ruling 2026-12-04) the
@@ -57,6 +65,7 @@ impl App {
             })
             .cloned()
             .collect();
+        let local_items = self.showroom_wall_search_filter(local_items);
         let local_nonempty = !local_items.is_empty();
         egui::ScrollArea::vertical()
             .id_salt("showroom-library")
@@ -76,7 +85,7 @@ impl App {
                 }
                 self.showroom_cards(
                     ui,
-                    &self.library_refs.clone(),
+                    &fav_items,
                     |app, ui, e, width| {
                         let item_id = s(e, "item_id");
                         let (cover, cover_fb) = app.library_cover(&item_id);
@@ -177,11 +186,20 @@ impl App {
                         } else if signals.select {
                             // The shared selection
                             // model over this group's
-                            // own order (the refs list).
+                            // own order (the refs list) —
+                            // narrowed to the presented
+                            // set while the toolbar
+                            // search stands (line XW).
                             let mods = ui.input(|i| i.modifiers);
                             let order: Vec<String> = app
                                 .library_refs
                                 .iter()
+                                .filter(|x| {
+                                    crate::workspace_controls::wall_search_hit(
+                                        &app.showroom.wall_search,
+                                        &[&s(x, "title"), &s(x, "name")],
+                                    )
+                                })
                                 .map(|x| s(x, "item_id"))
                                 .collect();
                             app.showroom.select_click(&order, &item_id, mods);
@@ -196,7 +214,7 @@ impl App {
                 }
                 self.showroom_cards(
                     ui,
-                    &self.cache_entries.clone(),
+                    &cache_items,
                     |app, ui, e, width| {
                         let key = s(&e, "key");
                         let cover = app.cache_cover(e);
@@ -544,12 +562,23 @@ impl App {
         } else if signals.select {
             // The shared selection model: in the 全部
             // zone the range reads the merged wall order;
-            // in the library zone this group's own order.
+            // in the library zone this group's own order —
+            // both narrowed to the presented set while the
+            // toolbar search stands (line XW).
             let mods = ui.input(|i| i.modifiers);
             let order = if self.showroom.zone == "all" {
                 self.sr_wall_order()
             } else {
-                self.local_showroom.iter().map(|x| s(x, "id")).collect()
+                self.local_showroom
+                    .iter()
+                    .filter(|x| {
+                        crate::workspace_controls::wall_search_hit(
+                            &self.showroom.wall_search,
+                            &[&s(x, "title"), &s(x, "name")],
+                        )
+                    })
+                    .map(|x| s(x, "id"))
+                    .collect()
             };
             self.showroom.select_click(&order, &lid, mods);
         }

@@ -293,7 +293,7 @@ impl App {
         // intent pending: the selection routes org_view to
         // the grouped presentation first.
         let to_top = matches!(self.showroom.folder_scroll.take(), Some(None));
-        let items = self.all_wall_items();
+        let items = self.showroom_wall_search_filter(self.all_wall_items());
         egui::ScrollArea::vertical()
             .id_salt("showroom-all")
             // No horizontal auto-shrink — the bar docks at the box edge, not the content's (scroll sweep after the #20 fix, 2026-12-04).

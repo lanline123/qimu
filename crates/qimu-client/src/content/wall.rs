@@ -639,12 +639,36 @@ impl App {
         let folder_set = wall_anchor
             .as_ref()
             .map(|anchor| module_folder_subtree(&self.folders, anchor));
+        // The toolbar search's landing on this wall (line
+        // XW, user ruling 2026-12-07 09:21): the term the
+        // toolbar run left in `module_search` narrows the
+        // list by name / description before the partition —
+        // the wall presents the matches in its own sections,
+        // and an empty term (the search's exit) restores
+        // the full wall. While a search stands, the empty
+        // folders' placeholder sections do not render:
+        // they are create/import entries, not matches.
+        let searching = !self.content.module_search.trim().is_empty();
+        let shown_modules: Vec<Value> = if searching {
+            modules
+                .iter()
+                .filter(|m| {
+                    crate::workspace_controls::wall_search_hit(
+                        &self.content.module_search,
+                        &[&s(m, "name"), &s(m, "description")],
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            modules.clone()
+        };
         let sections = module_wall_sections(
-            &modules,
+            &shown_modules,
             &self.folders,
             &self.lang_priority_codes(),
             folder_set.as_ref(),
-            true,
+            !searching,
         );
         let listed = sections.iter().map(|sec| sec.rows.len()).sum::<usize>();
 

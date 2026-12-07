@@ -907,6 +907,33 @@ pub(super) fn canonical_wall_reseat_order(
     }
 }
 
+/// Splice a presented subset's new order back into its
+/// folder group's full display order (line XW): the wall
+/// drag's reseat arithmetic runs over the cards the wall
+/// presents, and while the toolbar search narrows the
+/// wall that set is a subset of the group — but the
+/// reseat route takes the group's FULL order (a partial
+/// write would leave the unpresented indexes holding
+/// seats the presented ones were just renumbered onto).
+/// The presented ids, in their new order, take the slots
+/// the presented ids held in the full order; every other
+/// id keeps its slot. `presented` must be a permutation
+/// of the presented ids within `full` (the resolve's
+/// group is drawn from the same partition).
+pub(super) fn canonical_wall_splice_order(full: &[String], presented: &[String]) -> Vec<String> {
+    let presented_set: std::collections::HashSet<&String> = presented.iter().collect();
+    let mut next = presented.iter();
+    full.iter()
+        .map(|id| {
+            if presented_set.contains(id) {
+                next.next().unwrap_or(id).clone()
+            } else {
+                id.clone()
+            }
+        })
+        .collect()
+}
+
 /// The entry drag's target seam (line WJ), pure: the
 /// first card whose vertical center the pointer has not
 /// passed; past the last card, the trailing seam. Seam
@@ -1364,8 +1391,31 @@ impl App {
         let folder_set = canonical_filter
             .as_ref()
             .map(|anchor| canonical_folder_subtree(&self.folders, anchor));
+        // The toolbar search's landing on this wall (line
+        // XW, user ruling 2026-12-07 09:21): the term the
+        // toolbar run left in `canonical_search` narrows
+        // the partition by index name / note — in wall
+        // mode only; an open index's workspace reads the
+        // full list exactly as before. An empty term is
+        // the full wall (clearing the term is the exit).
+        let shown_indexes: Vec<Value> = if self.index.canonical_selected_id.is_none()
+            && !self.index.canonical_search.trim().is_empty()
+        {
+            indexes
+                .iter()
+                .filter(|ix| {
+                    crate::workspace_controls::wall_search_hit(
+                        &self.index.canonical_search,
+                        &[&s(ix, "name"), &s(ix, "note")],
+                    )
+                })
+                .cloned()
+                .collect()
+        } else {
+            indexes.clone()
+        };
         let sections = canonical_index_sections(
-            &indexes,
+            &shown_indexes,
             &self.folders,
             &self.lang_priority_codes(),
             folder_set.as_ref(),
@@ -1970,6 +2020,38 @@ impl App {
                 }
             }
             self.canonical_wall_drag_resolve(ui, &wall_drag_rects, &wall_block_rects, &mut actions);
+            // While the toolbar search narrows the wall
+            // (line XW), the resolve's group is the
+            // presented subset of its folder group, but
+            // the reseat route takes the group's FULL
+            // order: splice the subset's new order back
+            // into the group's full display order (off
+            // the unfiltered partition) before the action
+            // is spent. Off-search the resolve already
+            // speaks for the whole group and nothing is
+            // spliced.
+            if !self.index.canonical_search.trim().is_empty() {
+                if let Some(press) = self.index.canonical_wall_press.clone() {
+                    let key = press
+                        .folder
+                        .clone()
+                        .unwrap_or_else(|| "__root__".to_string());
+                    let full_sections = canonical_index_sections(
+                        &indexes,
+                        &self.folders,
+                        &self.lang_priority_codes(),
+                        folder_set.as_ref(),
+                    );
+                    if let Some(sec) = full_sections.iter().find(|sec| sec.key == key) {
+                        let full: Vec<String> = sec.rows.iter().map(|r| s(r, "id")).collect();
+                        for action in actions.iter_mut() {
+                            if let CanonicalAction::ReseatIndexes(order) = action {
+                                *order = canonical_wall_splice_order(&full, order);
+                            }
+                        }
+                    }
+                }
+            }
             // The press watch ends with the gesture (the
             // consumers above have already read the press
             // for this release frame).
@@ -5030,6 +5112,33 @@ mod tests {
             canonical_wall_reseat_order(&group, &drag("b"), Some("b")),
             None
         );
+    }
+
+    #[test]
+    fn wall_splice_order_restores_the_full_group() {
+        // Line XW: under the toolbar search the drag's
+        // reseat speaks for the presented subset only;
+        // splicing lays the subset's new order over the
+        // slots it held in the full group order, and the
+        // unpresented ids keep their slots.
+        let full: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let presented: Vec<String> = ["d", "b"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(
+            canonical_wall_splice_order(&full, &presented),
+            vec![
+                "a".to_string(),
+                "d".to_string(),
+                "c".to_string(),
+                "b".to_string(),
+                "e".to_string()
+            ]
+        );
+        // The whole group presented: the splice is the
+        // identity on the submitted order.
+        assert_eq!(canonical_wall_splice_order(&full, &full), full);
     }
 
     #[test]

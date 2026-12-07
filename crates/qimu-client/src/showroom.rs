@@ -138,6 +138,15 @@ pub(super) struct ShowroomState {
     pub(super) uni_filter: usize,
     /// The 全部 zone's sidebar search text (title match).
     pub(super) uni_search: String,
+    /// The toolbar search's term on this page (line XW,
+    /// user ruling 2026-12-07 09:21): the toolbar run on
+    /// the showroom wall leaves its term here and every
+    /// zone's wall narrows its items by title in place —
+    /// the one search state all five zones share, beside
+    /// the two sidebar searches above (which keep their
+    /// own seats). An empty term is the full wall
+    /// (clearing the term is the search's exit).
+    pub(super) wall_search: String,
     /// The 分享 (inbox) zone's 待保存 filter (user ruling
     /// 2026-11-30): when on, the inbox wall shows only the
     /// shares not yet saved into my library — the list the
@@ -222,6 +231,7 @@ impl Default for ShowroomState {
             all_search: String::new(),
             uni_filter: 0,
             uni_search: String::new(),
+            wall_search: String::new(),
             inbox_unsaved_only: false,
             inbox_press: None,
             group_id: None,
