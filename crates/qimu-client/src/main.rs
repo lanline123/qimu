@@ -2911,8 +2911,16 @@ impl App {
                 Some(Overlay::ModuleInfo(_)) => {
                     self.overlays.pop();
                 }
-                Some(Overlay::Assemblies(_)) => {
+                Some(Overlay::Assemblies(st)) if !st.delete_confirm_open() => {
                     self.overlays.pop();
+                }
+                Some(Overlay::Assemblies(_)) => {
+                    // The delete confirmation modal owns this
+                    // Esc (line ZJ): the Modal's should_close
+                    // lands it on Cancelled when the panel
+                    // renders below, and the panel itself stays
+                    // — one press, one layer (user ruling
+                    // 2026-12-07).
                 }
                 None => {}
             }

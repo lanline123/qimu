@@ -72,11 +72,26 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame::popup(ui.style()))
+            .frame(dlg_frame())
             .show(ui.ctx(), |ui| {
                 ui.set_min_width(380.0);
-                ui.label(egui::RichText::new(tr("从模板新建")).strong());
-                ui.add_space(4.0);
+                // The standard dialog title row (line ZJ,
+                // C30): the shared title kit on the left,
+                // the dialog × on the right — the picker
+                // drew no title row before (a bare strong
+                // label), so it had no × dismiss path. The
+                // frame is the C30 dialog frame in place of
+                // the popup frame; the cancel button below
+                // was already the shared weak button.
+                ui.horizontal(|ui| {
+                    ui.label(dialog_title_text(tr("从模板新建")));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if dlg_close_x(ui) {
+                            cancel = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
                 ui.label(tr(
                     "选择一个索引作模板，新索引将复制它的条目结构，再在挑选会话里增删。",
                 ));

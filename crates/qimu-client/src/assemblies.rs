@@ -43,6 +43,17 @@ pub(super) struct AssemblyPanelState {
     msg: String,
 }
 
+impl AssemblyPanelState {
+    /// Whether the delete confirmation modal is open —
+    /// the overlay Esc chain reads it (main.rs): while
+    /// the modal is up, Esc belongs to the modal, not
+    /// to the panel — one press, one layer (user ruling
+    /// 2026-12-07).
+    pub(super) fn delete_confirm_open(&self) -> bool {
+        self.confirm_delete
+    }
+}
+
 impl App {
     pub(super) fn open_assemblies(&mut self) {
         self.overlays
@@ -135,10 +146,31 @@ impl App {
         let mut act: Option<AsmAct> = None;
         egui::Window::new(tr("拼装"))
             .open(&mut open)
+            .title_bar(false)
+            .frame(dlg_frame())
             .collapsible(false)
             .resizable(true)
             .default_size([620.0, 430.0])
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ui.ctx(), |ui| {
+                // The standard dialog title row (line ZJ,
+                // C30): the shared title kit on the left,
+                // the dialog × on the right. The egui
+                // title bar this window drew before is gone
+                // with title_bar(false), so the row carries
+                // the close path the Window open semantic
+                // used to provide; the frame is the C30
+                // dialog frame (panel fill, 1px stroke,
+                // 10px radius, 20px padding).
+                ui.horizontal(|ui| {
+                    ui.label(dialog_title_text(tr("拼装")));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if dlg_close_x(ui) {
+                            close = true;
+                        }
+                    });
+                });
+                ui.add_space(8.0);
                 ui.horizontal_top(|ui| {
                     // The assembly list.
                     ui.vertical(|ui| {
@@ -194,21 +226,40 @@ impl App {
                             .show(ui, |ui| {
                                 for (i, page) in pages.iter().enumerate() {
                                     ui.horizontal(|ui| {
+                                        // The sort buttons are
+                                        // the standard icon form
+                                        // (line ZJ): the panel
+                                        // footer 28px icon button
+                                        // with a chevron glyph —
+                                        // the ↑/↓ character
+                                        // buttons are gone, and
+                                        // the up chevron is the
+                                        // new ChevronUp glyph
+                                        // (chrome_icons). Disabled
+                                        // at the ends through the
+                                        // same enabled scope the
+                                        // tool slots use.
                                         if ui
-                                            .add_enabled(
-                                                i > 0,
-                                                egui::Button::new("↑"),
-                                            )
-                                            .clicked()
+                                            .add_enabled_ui(i > 0, |ui| {
+                                                self.small_icon_button(
+                                                    ui,
+                                                    ChromeIcon::ChevronUp,
+                                                    tr("上移"),
+                                                )
+                                            })
+                                            .inner
                                         {
                                             act = Some(AsmAct::Move(i, -1));
                                         }
                                         if ui
-                                            .add_enabled(
-                                                i + 1 < pages.len(),
-                                                egui::Button::new("↓"),
-                                            )
-                                            .clicked()
+                                            .add_enabled_ui(i + 1 < pages.len(), |ui| {
+                                                self.small_icon_button(
+                                                    ui,
+                                                    ChromeIcon::ChevronDown,
+                                                    tr("下移"),
+                                                )
+                                            })
+                                            .inner
                                         {
                                             act = Some(AsmAct::Move(i, 1));
                                         }
@@ -232,17 +283,12 @@ impl App {
                             }
                         });
                         ui.add_space(8.0);
-                        if st.confirm_delete {
-                            ui.horizontal(|ui| {
-                                ui.label(tr("只删拼装本身，不删页面"));
-                                if ui.button(tr("确认删除")).clicked() {
-                                    act = Some(AsmAct::Delete);
-                                }
-                                if ui.button(tr("取消")).clicked() {
-                                    st.confirm_delete = false;
-                                }
-                            });
-                        } else if ui.button(tr("删除拼装")).clicked() {
+                        // Arming only: the confirmation itself
+                        // is the standard dialog below (line ZJ,
+                        // modal_kit::confirm, danger variant) —
+                        // the in-panel two-step this replaced
+                        // ("只删拼装本身…" + 确认删除/取消) is gone.
+                        if ui.button(tr("删除拼装")).clicked() {
                             st.confirm_delete = true;
                         }
                     });
@@ -252,6 +298,44 @@ impl App {
                     ui.label(&st.msg);
                 }
             });
+        // The delete confirmation is the standard
+        // confirmation dialog (line ZJ, user ruling
+        // 2026-12-06 21:43 via line US): the danger
+        // variant of modal_kit::confirm. The copy is
+        // the old inline label verbatim — only the
+        // assembly itself is deleted, never a page —
+        // and the title names the assembly the way the
+        // delete-index confirm names its index. Every
+        // dismissal (cancel, ×, backdrop, Esc) lands on
+        // Cancelled and leaves the panel open; the
+        // overlay Esc chain stands off while the modal
+        // is up (see overlay_stack_ui), so one Esc press
+        // closes exactly one layer.
+        if st.confirm_delete {
+            let name = st
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("assembly"))
+                .map(|a| s(a, "name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| tr("拼装"));
+            let title = format!("{}「{}」？", tr("删除拼装"), name);
+            let body = tr("只删拼装本身，不删页面");
+            let confirm_label = tr("删除");
+            match crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("assembly-delete-confirm"),
+                crate::modal_kit::ConfirmSpec::danger(&title, &body, &confirm_label),
+            ) {
+                crate::modal_kit::ConfirmOutcome::Confirmed => {
+                    act = Some(AsmAct::Delete);
+                }
+                crate::modal_kit::ConfirmOutcome::Cancelled => {
+                    st.confirm_delete = false;
+                }
+                _ => {}
+            }
+        }
         match act {
             Some(AsmAct::Select(id)) => {
                 st.selected = id;
