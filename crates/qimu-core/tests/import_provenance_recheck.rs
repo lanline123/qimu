@@ -101,7 +101,7 @@ fn schema_v11_carries_the_provenance_column() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "17");
+    assert_eq!(version, "19");
     let failure_table: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='module_import_index_failures'",
