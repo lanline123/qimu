@@ -1346,6 +1346,13 @@ impl App {
             .iter()
             .map(|ix| (s(ix, "id"), s(ix, "folder_id")))
             .collect();
+        // The drill page's identity name rides the same
+        // read (line YB): the shell's page chip names the
+        // open index from this memo.
+        self.index.canonical_index_names = indexes
+            .iter()
+            .map(|ix| (s(ix, "id"), s(ix, "name")))
+            .collect();
 
         let mut actions: Vec<CanonicalAction> = Vec::new();
 

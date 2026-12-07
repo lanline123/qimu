@@ -360,6 +360,12 @@ pub(super) struct IndexState {
     /// canonical index's home from here — the canonical
     /// analog of the legacy Detail frame's folder read.
     pub(super) canonical_index_folders: std::collections::HashMap<String, String>,
+    /// The canonical indexes' display names as last read
+    /// by the workspace render (index id → name): the
+    /// page identity layer names the open drill page from
+    /// here (line YB) — the same memo discipline as
+    /// `canonical_index_folders` above.
+    pub(super) canonical_index_names: std::collections::HashMap<String, String>,
     /// The index-level management dialog (rename / note /
     /// move folder / delete) open on the canonical surface,
     /// if any (line DF4, gap G4).
@@ -412,6 +418,7 @@ impl Default for IndexState {
             canonical_filter: None,
             canonical_scroll: None,
             canonical_index_folders: std::collections::HashMap::new(),
+            canonical_index_names: std::collections::HashMap::new(),
             canonical_index_manage: None,
             canonical_submission: None,
             canonical_wall_facts: std::collections::HashMap::new(),

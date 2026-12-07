@@ -737,7 +737,43 @@ impl App {
                 }
             }
             Page::Index => {
-                PageIdentity::new(Some("20"), "索引页".into(), vec!["索引总览".into()])
+                // The drill page carries its own number
+                // (line YB; the numbering table above:
+                // 索引详情 20.1, its entry-wall face
+                // registered 20.1.1). The canonical
+                // workspace is ONE page kind, so the
+                // number stays 20.1.1 on all three of its
+                // tabs and the standing tab rides the
+                // name/path only, in the original
+                // detail's form (索引页 · {name} ·
+                // {face}). The old five-face dotting is
+                // not revived: two of its faces no longer
+                // exist, and its 20.1.3 was reassigned to
+                // the published face by the user ruling of
+                // 2026-12-06 00:16.
+                if let Some(id) = self.index.canonical_selected_id.as_deref() {
+                    let iname = self
+                        .index
+                        .canonical_index_names
+                        .get(id)
+                        .cloned()
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| id.to_string());
+                    let face = if self.index.canonical_pins_open {
+                        "钉板"
+                    } else if self.index.canonical_history.is_some() {
+                        "历史版本"
+                    } else {
+                        "条目图墙"
+                    };
+                    PageIdentity::new(
+                        Some("20.1.1"),
+                        format!("索引页 · {iname} · {face}"),
+                        vec!["索引总览".into(), iname, face.into()],
+                    )
+                } else {
+                    PageIdentity::new(Some("20"), "索引页".into(), vec!["索引总览".into()])
+                }
             }
             Page::Products => match self.products.stack.top() {
                 // Product pages take the 40 segment
