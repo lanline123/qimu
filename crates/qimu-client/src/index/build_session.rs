@@ -58,6 +58,7 @@ impl App {
             name: String::new(),
             folder,
             drill_module: None,
+            template: None,
         });
     }
 
@@ -85,6 +86,9 @@ impl App {
     /// standing landing (XN plan compatibility point
     /// C1). On any refusal the session stands untouched,
     /// so the bar can be corrected and finished again.
+    /// A template-seeded session (line YW) additionally
+    /// records its derivation in the lineage ledger once
+    /// the create lands.
     pub(crate) fn build_index_finish(&mut self) {
         let Some(session) = self.build_index.clone() else {
             return;
@@ -94,7 +98,43 @@ impl App {
             self.msg = "请先填写索引名称".to_string();
             return;
         }
+        // The open index before the create: the create's
+        // landing replaces it with the new index's id, and
+        // the template provenance below may only be written
+        // against an id that actually changed hands here —
+        // never against whatever happened to stand open.
+        let before_id = self.index.canonical_selected_id.clone();
         if self.canonical_perform_create_index(&name, &session.folder, &session.picks) {
+            // A template-seeded session leaves its
+            // provenance in the lineage ledger (line YW):
+            // the new index — the create just opened it, so
+            // its id is the face's selected id — names the
+            // index it was copied from, kind "template",
+            // into the same ledger the 派生关系 tab reads
+            // (line YQ). The index stands either way; a
+            // failed provenance write costs only the record,
+            // and the message says exactly that.
+            if let Some(template) = &session.template {
+                let new_id = self.index.canonical_selected_id.clone().unwrap_or_default();
+                let body = json!({
+                    "source_index_id": template.index_id,
+                    "source_index_name": template.name,
+                    "kind": "template",
+                });
+                let is_the_new_index =
+                    !new_id.is_empty() && before_id.as_deref() != Some(new_id.as_str());
+                if !is_the_new_index
+                    || self
+                        .call_work(
+                            "POST",
+                            &format!("/v1/module-indexes/{new_id}/lineage"),
+                            Some(body),
+                        )
+                        .is_err()
+                {
+                    self.msg = "索引已创建（模板来源未能记录）".to_string();
+                }
+            }
             self.build_index = None;
             self.navigate_to(Page::Index);
         }

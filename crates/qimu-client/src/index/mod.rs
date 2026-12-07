@@ -15,6 +15,7 @@ use super::*;
 mod build_session;
 mod canonical;
 mod overview;
+mod template;
 
 
 /// One pick in the canonical insert panel (ruling
@@ -30,6 +31,20 @@ mod overview;
 pub(super) struct CanonicalPick {
     pub(super) module_id: String,
     pub(super) version_id: Option<String>,
+}
+
+/// The template a build session was seeded from (line
+/// YW): the existing index whose entry structure the
+/// session's picks were copied from. The session's finish
+/// records the derivation in the lineage ledger (the
+/// 派生关系 tab's store, line YQ) under kind "template".
+/// A template is any existing index — there is no
+/// separate template-library object or template kind of
+/// index.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CanonicalTemplateSource {
+    pub(super) index_id: String,
+    pub(super) name: String,
 }
 
 /// The build-an-index session (line XN-1): the state of
@@ -90,6 +105,13 @@ pub(super) struct BuildIndexSession {
     /// leaving #31 without confirming clears it without
     /// touching the module's pick.
     pub(super) drill_module: Option<String>,
+    /// The template this session was seeded from, when it
+    /// was opened through 从模板新建 (line YW): the picks,
+    /// the folder landing and the draft name were copied
+    /// from that index, and the finish records the
+    /// derivation against the new index. A plain session
+    /// carries None and writes no provenance.
+    pub(super) template: Option<CanonicalTemplateSource>,
 }
 
 impl BuildIndexSession {
@@ -150,6 +172,7 @@ mod build_index_session_tests {
             name: String::new(),
             folder: String::new(),
             drill_module: None,
+            template: None,
         }
     }
 
@@ -391,6 +414,11 @@ pub(super) struct IndexState {
     /// (line YQ): the restored 派生关系 tab, reading the
     /// canonical index lineage ledger (schema 18).
     pub(super) canonical_lineage_open: bool,
+    /// Whether the create-from-template picker stands on
+    /// the canonical surface (line YW): the list of the
+    /// library's indexes, one of which may seed a build
+    /// session as its template.
+    pub(super) canonical_template_pick_open: bool,
     /// The two commits open in the history face's comparison
     /// (line YV), as (from, to) in commit-time order. A
     /// sub-state of the history face: it only stands while
@@ -508,6 +536,7 @@ impl Default for IndexState {
             canonical_submissions_open: false,
             canonical_exports_open: false,
             canonical_lineage_open: false,
+            canonical_template_pick_open: false,
             canonical_compare: None,
             canonical_compare_picks: Vec::new(),
             canonical_pick_open: false,

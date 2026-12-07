@@ -1331,8 +1331,14 @@ impl App {
     /// branch GET the cross-index move's source verification
     /// already uses). After a commit this is the head as it
     /// actually landed — the entry IDs the core minted are in
-    /// it — which is what a history record must carry.
-    fn canonical_stored_entries_on(&mut self, index_id: &str, branch: &str) -> Vec<Value> {
+    /// it — which is what a history record must carry. The
+    /// template copy reads a template's main head through
+    /// this same door (line YW, index/template.rs).
+    pub(super) fn canonical_stored_entries_on(
+        &mut self,
+        index_id: &str,
+        branch: &str,
+    ) -> Vec<Value> {
         let head = self
             .call_work(
                 "GET",
@@ -1589,6 +1595,13 @@ impl App {
         // branch menu, holding a name draft alone.
         if self.index.canonical_branch_create.is_some() {
             self.canonical_branch_create_panel(ui, &mut actions);
+        }
+        // The create-from-template picker (line YW) stands
+        // on the same face-level ground: the library's
+        // indexes offered as templates for a new build
+        // session (index/template.rs).
+        if self.index.canonical_template_pick_open {
+            self.canonical_template_pick_panel(ui, &indexes);
         }
 
         let selected_id = self.index.canonical_selected_id.clone();

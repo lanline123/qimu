@@ -1658,6 +1658,40 @@ pub(super) fn dispatch(
                 let store = local.store.lock().unwrap();
                 Ok(json!({ "lineage": store.module_index_lineage(index_id)? }))
             }
+            ("POST", ["v1", "module-indexes", index_id, "lineage"]) => {
+                // The create-from-template finish's provenance
+                // write (line YW): the new index names the
+                // index it was copied from, into the same
+                // lineage ledger the 派生关系 tab reads. The
+                // local arm is the only arm — creating an
+                // index is a local act (ruling 2026-12-06
+                // 11:00), so no server twin stands here.
+                let source_index_id = body
+                    .get("source_index_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let source_index_name = body
+                    .get("source_index_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let kind = body
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .filter(|k| !k.is_empty())
+                    .unwrap_or("template");
+                if source_index_id.is_empty() || source_index_id == index_id {
+                    Err("模板来源索引无效".into())
+                } else {
+                    let store = local.store.lock().unwrap();
+                    store.record_module_index_lineage(
+                        index_id,
+                        source_index_id,
+                        source_index_name,
+                        kind,
+                    )?;
+                    Ok(json!({ "ok": true }))
+                }
+            }
             ("POST", ["v1", "module-indexes", index_id, "branches", "merge-plan"]) => {
                 // The branch merge preview (line YU): the
                 // three-way plan of merging source into
@@ -1880,6 +1914,88 @@ mod tests {
                 .seat,
             3
         );
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Line YW: the create-from-template provenance write
+    /// through the dispatch face — the finish's POST names
+    /// the template source, and the lineage read (the
+    /// 派生关系 tab's door) shows it from BOTH ends with
+    /// kind "template"; a write naming no source, or the
+    /// index itself, is refused without touching the
+    /// ledger.
+    #[test]
+    fn local_index_lineage_route_records_template_provenance() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let mut ids: Vec<String> = Vec::new();
+        for name in ["模板源", "派生索引"] {
+            let index = call(
+                &local,
+                "POST",
+                &["v1", "module-indexes"],
+                "",
+                json!({ "name": name, "group_id": local.default_group_id.clone() }),
+            )["index"]
+                .clone();
+            ids.push(index["id"].as_str().unwrap().to_string());
+        }
+        let (source_id, child_id) = (ids[0].clone(), ids[1].clone());
+        let posted = call(
+            &local,
+            "POST",
+            &["v1", "module-indexes", &child_id, "lineage"],
+            "",
+            json!({
+                "source_index_id": source_id,
+                "source_index_name": "模板源",
+                "kind": "template",
+            }),
+        );
+        assert_eq!(posted["ok"], true);
+        let from_child = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &child_id, "lineage"],
+            "",
+            json!({}),
+        )["lineage"]
+            .clone();
+        let source = &from_child["source"];
+        assert_eq!(source["index_id"], source_id);
+        assert_eq!(source["name"], "模板源");
+        assert_eq!(source["kind"], "template");
+        assert_eq!(source["exists"], true);
+        let from_source = call(
+            &local,
+            "GET",
+            &["v1", "module-indexes", &source_id, "lineage"],
+            "",
+            json!({}),
+        )["lineage"]
+            .clone();
+        let derived = from_source["derived"].as_array().unwrap();
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0]["index_id"], child_id);
+        assert_eq!(derived[0]["kind"], "template");
+        // A write naming no source is refused, and so is a
+        // write naming the index itself; neither touches
+        // the ledger the good write left.
+        for bad in [
+            json!({ "source_index_id": "", "kind": "template" }),
+            json!({ "source_index_id": child_id, "kind": "template" }),
+        ] {
+            assert!(dispatch(
+                &local,
+                "POST",
+                &["v1", "module-indexes", &child_id, "lineage"],
+                "",
+                &bad,
+            )
+            .expect("route is claimed")
+            .is_err());
+        }
         drop(local);
         let _ = std::fs::remove_dir_all(root);
     }

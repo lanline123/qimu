@@ -1187,3 +1187,9 @@
 	派生关系	Lineage
 	重选页面	Re-pick pages
 	暂无条目可重选	No entries to re-pick yet
+	选择一个索引作模板，新索引将复制它的条目结构，再在挑选会话里增删。	Choose an index as the template; the new index copies its entry structure, then you add or remove entries in the picking session.
+	暂无可作模板的索引	No index can serve as a template yet
+	模板：{name}	Template: {name}
+	{name} 副本	{name} copy
+	已按模板带入 {n} 个条目，可在 #30 继续增删，横条里改名后点完成即建	Brought in {n} entries from the template; keep adding or removing on #30, rename in the bar, then Finish to create
+	索引已创建（模板来源未能记录）	Index created (the template source could not be recorded)

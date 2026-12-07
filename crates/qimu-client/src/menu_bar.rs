@@ -35,6 +35,10 @@ impl App {
                                 self.act_new_index();
                                 ui.close();
                             }
+                            if ui.button(tr("从模板新建")).clicked() {
+                                self.act_new_index_from_template();
+                                ui.close();
+                            }
                             if ui.button(tr("导入 PPT")).clicked() {
                                 self.navigate_to(Page::Content);
                                 self.act_import_ppt();

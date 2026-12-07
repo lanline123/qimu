@@ -47,6 +47,21 @@ impl App {
         self.build_index_open(seat, Vec::new());
     }
 
+    /// 从模板新建 (the file menu's second create entry,
+    /// line YW): land on the index face with the template
+    /// picker standing — choosing an index there opens the
+    /// build session on #30 seeded with that index's entry
+    /// structure (index/template.rs). The template is any
+    /// existing index; there is no separate template
+    /// library, and the picker itself writes nothing.
+    pub(crate) fn act_new_index_from_template(&mut self) {
+        if !self.need_identity_local("从模板新建") {
+            return;
+        }
+        self.navigate_to(Page::Index);
+        self.index.canonical_template_pick_open = true;
+    }
+
     /// Index page body: the canonical index surface is the
     /// page's only face (line DF1 made it the default; phase
     /// 6 batch 2 removed the legacy overview/detail stack

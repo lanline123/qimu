@@ -3622,7 +3622,8 @@ pub struct ModuleIndexLineageEntry {
     /// library (the tab may offer to open it).
     pub exists: bool,
     /// The derivation kind: "frozen" (the local
-    /// 固定到演示 copy).
+    /// 固定到演示 copy) or "template" (line YW's
+    /// create-from-template copy).
     pub kind: String,
     pub created_ms: i64,
 }
@@ -14390,6 +14391,30 @@ impl crate::store::Store {
         index_id: &str,
     ) -> Result<ModuleIndexLineage, String> {
         index_lineage(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// Record that `index_id` was derived from another
+    /// index of this library (line YW: the create-from-
+    /// template finish writes kind "template" through
+    /// here; the frozen-copy landing writes its own kind
+    /// inside its landing transaction). The source's name
+    /// is recorded verbatim, so the provenance survives
+    /// the source's rename or deletion.
+    pub fn record_module_index_lineage(
+        &self,
+        index_id: &str,
+        source_index_id: &str,
+        source_index_name: &str,
+        kind: &str,
+    ) -> Result<(), String> {
+        record_index_lineage(
+            &self.conn,
+            index_id,
+            source_index_id,
+            source_index_name,
+            kind,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// The canonical search (line VL): modules, indexes

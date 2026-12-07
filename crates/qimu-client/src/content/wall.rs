@@ -1193,6 +1193,16 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new(tr("新建索引")).strong());
+                    if let Some(template) = &session.template {
+                        ui.label(
+                            egui::RichText::new(craft_i18n::fmt(
+                                tr("模板：{name}"),
+                                &[("name", template.name.as_str())],
+                            ))
+                            .size(12.0)
+                            .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut name_edit)
                             .hint_text(tr("输入索引名称"))
