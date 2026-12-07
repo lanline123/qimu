@@ -256,12 +256,25 @@ pub(crate) async fn rename_showroom(
     Json(req): Json<RenameReq>,
 ) -> Api<Value> {
     let user = auth(&st, &headers)?;
-    need_org_maintainer(&user)?;
-
     let store = st.store.lock().unwrap();
+    // In-place management scope (line ZG, user ruling
+    // 2026-12-07): a super anywhere; a dept_admin only
+    // over rows whose submitter sits inside their
+    // department subtree. The standing
+    // need_org_maintainer gate admitted supers alone —
+    // the subtree check is core's
+    // can_manage_showroom_in_place.
+    if !store
+        .can_manage_showroom_in_place(&user, &id)
+        .map_err(bad)?
+    {
+        return Err(forbidden());
+    }
     store
         .rename_showroom(&id, &req.name, req.lang.as_deref())
         .map_err(bad)?;
+    // In-place admin writes leave an audit row.
+    let _ = store.record_org_audit(&user, "showroom.rename", &id, &req.name);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -934,6 +947,17 @@ pub(crate) async fn patch_unit(
             req.lang.as_deref(),
         )
         .map_err(bad)?;
+    // In-place admin writes leave an audit row (line
+    // ZG); a capability-holding member's own edit keeps
+    // its standing untraced behavior.
+    if user.role == "super" || user.role == "dept_admin" {
+        let _ = store.record_org_audit(
+            &user,
+            "unit.update",
+            &id,
+            req.name.as_deref().unwrap_or(""),
+        );
+    }
     Ok(Json(payload_with_names(&store, "unit", &u.id, json!(u))))
 }
 
@@ -1307,6 +1331,12 @@ pub(crate) async fn put_version_scripts(
     need_cap(&st, &user, &unit.group_id, "publish")?;
     let store = st.store.lock().unwrap();
     store.set_version_scripts(&id, &req.scripts).map_err(bad)?;
+    // In-place admin writes leave an audit row (line
+    // ZG); a capability-holding member's own edit keeps
+    // its standing untraced behavior.
+    if user.role == "super" || user.role == "dept_admin" {
+        let _ = store.record_org_audit(&user, "version.scripts", &id, &unit.id);
+    }
     Ok(Json(json!({ "ok": true })))
 }
 

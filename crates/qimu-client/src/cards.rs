@@ -1105,19 +1105,53 @@ impl App {
         match rename {
             StdTitleRename::Deck => {
                 // A deck this library does not hold is a
-                // server deck: the rename lands on its
-                // materialized local copy (org-copy line,
-                // user ruling 2026-12-02) — the server
+                // server deck. A member's rename lands on
+                // its materialized local copy (org-copy
+                // line, user ruling 2026-12-02) — the server
                 // original is never written — and the view
                 // switches to the copy (deck_switch_pending),
                 // so the user keeps working on the deck that
-                // carries the new name. Every role takes this
-                // path: the admin branch that used to retitle
-                // the server row in place was the write-back
-                // road, retired by line VZ (VG items 13/16,
-                // user approval 2026-12-06) — a published
-                // deck is renamed by renaming the local copy
-                // and re-publishing through approval.
+                // carries the new name.
+                // Admin in place (relay model, user ruling
+                // 2026-12-04; retired by line VZ and
+                // restored by line ZG, user ruling
+                // 2026-12-07): an admin renaming a server
+                // deck retitles the server row itself — no
+                // copy is minted and the view does not
+                // switch. The write rides the TM's REST
+                // channel (the local dispatch's rename arm
+                // never falls through, so a work-channel
+                // call could never reach the server), and
+                // its landing speaks and applies the title.
+                // Scope is the server's word (see
+                // org_admin_in_place): a dept_admin whose
+                // department does not cover the row's
+                // submitter is refused by the server and
+                // the refusal speaks as the rename failure.
+                // Members keep the materialization path
+                // below verbatim.
+                if !self.showroom_is_local(&item_id)
+                    && self.org_admin_in_place()
+                {
+                    let mut body = json!({ "name": name });
+                    if let Some(l) = &edit_lang {
+                        body["lang"] = json!(l);
+                    }
+                    self.org_write_submit(
+                        OrgChannel::Rest,
+                        "POST",
+                        format!("/v1/showroom/{item_id}/rename"),
+                        Some(body),
+                        OrgWriteCtx::new(&format!(
+                            "showroom-item:{item_id}"
+                        ))
+                        .shape(OrgShape::AdminDeckRename {
+                            item_id: item_id.clone(),
+                            name: name.clone(),
+                        }),
+                    );
+                    return None;
+                }
                 // Async P3: the materialization drives
                 // through the TM pipeline — Ready finishes
                 // inline below; Needed parks the rename as a

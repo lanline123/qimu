@@ -939,17 +939,31 @@ pub(super) enum CopyDrive {
 }
 
 impl App {
-    /// (The relay-model role split that let an admin account
-    /// manage org-layer content IN PLACE — the
-    /// `org_admin_in_place` predicate and its four branches
-    /// in this file and cards.rs — was retired by line VZ,
-    /// VG item 13, user approval 2026-12-06: the write-back
-    /// road is offline. Every role now takes the
-    /// materialization path in this file: edit the local
-    /// copy, then re-publish through the approval chain.
-    /// The org-write lane keeps carrying org MANAGEMENT
-    /// writes — structure, membership, settings — which were
-    /// never content write-back.)
+    /// Relay-model role split (user ruling 2026-12-04;
+    /// retired by line VZ / VG item 13 on 2026-12-06 and
+    /// restored by line ZG, user ruling 2026-12-07): an
+    /// admin account manages org-layer content IN PLACE —
+    /// the materialization machinery in this file exists
+    /// only for the member cross-layer channel (收进我的库
+    /// and the modify-a-copy rule). Every admin branch keys
+    /// on this one predicate: the version-copy drive, the
+    /// unit resolve fast path and the notes drive's deck
+    /// gate in this file, and the deck rename in cards.rs.
+    /// The predicate keys the CLIENT branch only; scope is
+    /// the server's word — the rename route admits a super
+    /// anywhere and a dept_admin only over rows whose
+    /// submitter sits inside their department subtree
+    /// (core's `can_manage_showroom_in_place`), and the
+    /// version/unit write routes answer to the group
+    /// capability gate (a super holds every capability; a
+    /// dept_admin the ones their department is granted).
+    /// An out-of-scope in-place write is refused by the
+    /// server and surfaces as the save's own failure.
+    /// Member paths keep their exact standing behavior.
+    pub(super) fn org_admin_in_place(&self) -> bool {
+        self.user.is_some()
+            && matches!(self.role().as_str(), "super" | "dept_admin")
+    }
 
     /// The sync front door's fast paths as a gate (see the
     /// section head). Mirrors `ensure_org_materialized`
@@ -1299,11 +1313,12 @@ impl App {
         if self.org_local_version(version_id).is_some() {
             return CopyDrive::Done(Ok(()));
         }
-        // (No admin shortcut stands here any more: the
-        // in-place branch that let an admin proceed against
-        // the server version itself was the write-back road,
-        // retired by line VZ / VG item 13 — every role
-        // materializes the copy first.)
+        // Admin in place (relay model): no copy is minted —
+        // the caller proceeds against the server version
+        // itself (its writes ride the REST fallthrough).
+        if self.org_admin_in_place() {
+            return CopyDrive::Done(Ok(()));
+        }
         match self.org_item_holding("", &[version_id]) {
             Some(item_id) => match self.org_mat_gate(&item_id) {
                 MatGate::Ready(_) => {
@@ -1359,11 +1374,14 @@ impl App {
         if job.mode == ResolveMode::Unit {
             let fast = match self.local.as_ref() {
                 None => true,
-                // (The admin disjunct that used to stand
-                // here — a unit header edit landing on the
-                // server unit itself — was the write-back
-                // road, retired by line VZ / VG item 13.)
-                Some(local) => local.has_local_unit(&job.unit_id),
+                // Admin in place (relay model): the unit
+                // header edit lands on the server unit
+                // itself — the completion's PATCH falls
+                // through to REST.
+                Some(local) => {
+                    local.has_local_unit(&job.unit_id)
+                        || self.org_admin_in_place()
+                }
             };
             if fast {
                 let uid = job.unit_id.clone();
@@ -1561,25 +1579,31 @@ impl App {
                         return NotesDrive::Settled(cont, Err(e))
                     }
                     MatGate::Needed(it) => {
-                        // (The admin branch that used to skip
-                        // this gate — the notes save proceeding
-                        // against the server deck's own versions
-                        // — was the write-back road, retired by
-                        // line VZ / VG item 13: the deck
-                        // materializes first, for every role.)
-                        match self.org_mat_submit(
-                            &it,
-                            MatCont::Notes(Box::new(cont)),
-                        ) {
-                            Ok(()) => return NotesDrive::Parked,
-                            Err((back, e)) => {
-                                if let MatCont::Notes(c) = back {
-                                    return NotesDrive::Settled(
-                                        *c,
-                                        Err(e),
-                                    );
+                        // Admin in place (relay model): the
+                        // deck gate is not a copy errand — the
+                        // save proceeds against the server
+                        // deck's versions (stage 2's drive
+                        // answers the same way, and stage 3's
+                        // wire id stays the server version).
+                        // Setting deck_done lets the stage-1
+                        // block close and stage 2 run.
+                        if self.org_admin_in_place() {
+                            cont.deck_done = true;
+                        } else {
+                            match self.org_mat_submit(
+                                &it,
+                                MatCont::Notes(Box::new(cont)),
+                            ) {
+                                Ok(()) => return NotesDrive::Parked,
+                                Err((back, e)) => {
+                                    if let MatCont::Notes(c) = back {
+                                        return NotesDrive::Settled(
+                                            *c,
+                                            Err(e),
+                                        );
+                                    }
+                                    return NotesDrive::Parked;
                                 }
-                                return NotesDrive::Parked;
                             }
                         }
                     }

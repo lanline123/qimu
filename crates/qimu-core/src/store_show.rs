@@ -729,6 +729,52 @@ impl Store {
         Ok(false)
     }
 
+    /// May `actor` manage a landed showroom row IN PLACE
+    /// (line ZG, user ruling 2026-12-07 — the admin
+    /// in-place road restored)? A super anywhere; a
+    /// dept_admin only when the row's submitter sits
+    /// inside the actor's department subtree — the review
+    /// gate's scope anchoring (`can_review_dept_gate`)
+    /// applied to content rows, minus its self-exclusion:
+    /// managing one's own department includes one's own
+    /// submissions, and a dept_admin's own departments are
+    /// inside their subtree by construction. A member
+    /// never; a missing row is nobody's to manage.
+    pub fn can_manage_showroom_in_place(
+        &self,
+        actor: &UserRec,
+        showroom_id: &str,
+    ) -> SResult<bool> {
+        let submitter: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT submitted_by FROM showroom WHERE id=?1",
+                params![showroom_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some(submitter) = submitter else {
+            return Ok(false);
+        };
+        if actor.role == "super" {
+            return Ok(true);
+        }
+        if actor.role != "dept_admin" {
+            return Ok(false);
+        }
+        let mine = self.user_dept_ids(&actor.id)?;
+        let theirs = self.user_dept_ids(&submitter)?;
+        for r in &mine {
+            for s in &theirs {
+                if self.dept_within(s, r)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Gate one passed for a submission whose scope travels
     /// on to the admin gate: pending_dept → pending_admin.
     /// Guarded like every chain transition — a stale or
