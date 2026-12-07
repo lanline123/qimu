@@ -41,8 +41,15 @@ impl App {
     ///   version), else the open block itself. (A page
     ///   selection never reaches this list: both callers route
     ///   it to the page delete first, user ruling 2026-12-01.)
-    /// - Content, wall: the multi-selection, else the anchor
-    ///   card — 单页 and 模块 are both "unit" targets.
+    /// - Content, wall: the canonical wall's own selection
+    ///   (ContentState) names whole-module targets, kind
+    ///   "module" — execution arms the face's standard
+    ///   confirm, and the confirmed answer moves each
+    ///   module into the module bin whole (line XT-6, gap
+    ///   G5). The legacy resolution below it (the
+    ///   multi-selection, else the anchor card — 单页 and
+    ///   模块 are both "unit" targets) stands for the
+    ///   frames that still write the legacy wall fields.
     ///   Unsplit lazy wrappers never appear (their cards take
     ///   no selection; filtered again here so a stale selection
     ///   can never name one).
@@ -55,7 +62,13 @@ impl App {
     ///   confirm, armed at execution (line WC).
     /// - Products, detail open: the open product — execution
     ///   arms the face's own two-step delete confirm (line
-    ///   WC). The product wall has no bar landing.
+    ///   WC). Products, wall: the wall selection — kind
+    ///   "product_wall", execution arms the wall's own
+    ///   standard confirm; the bar never deletes a product
+    ///   directly (line XT-6, gap G10).
+    /// - Trash: the batch selection — kind "trash_purge",
+    ///   execution arms the bin face's own purge confirm;
+    ///   the bar never purges directly (line XT-6, gap G10).
     /// - Showroom: the open deck's entry, else the plaza wall's
     ///   selected card.
     /// Everywhere else (home, trash, settings, messages):
@@ -113,6 +126,47 @@ impl App {
                     }]
                 }
                 ContentFrame::Wall(w) => {
+                    // Canonical wall first (line XT-6, gap G5):
+                    // the #30 wall's live selection is the
+                    // ContentState pair, and it names MODULE
+                    // targets — the legacy WallState fields
+                    // below are never written by the canonical
+                    // wall, which is why this seat had no
+                    // landing. During a build-an-index session
+                    // the wall is a picking face and the bar
+                    // stands down (the session's own bar
+                    // governs).
+                    if self.build_index.is_none() {
+                        let canon_ids: Vec<String> =
+                            if !self.content.module_multi.is_empty() {
+                                self.content.module_multi.clone()
+                            } else if let Some(sel) = &self.content.module_selected_id {
+                                vec![sel.clone()]
+                            } else {
+                                Vec::new()
+                            };
+                        if !canon_ids.is_empty() {
+                            let modules = self
+                                .call_work("GET", "/v1/modules", None)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("modules").and_then(Value::as_array).cloned()
+                                })
+                                .unwrap_or_default();
+                            return canon_ids
+                                .into_iter()
+                                .map(|id| {
+                                    let label = modules
+                                        .iter()
+                                        .find(|m| s(m, "id") == id)
+                                        .map(|m| s(m, "name"))
+                                        .filter(|n| !n.is_empty())
+                                        .unwrap_or_else(|| id.clone());
+                                    DelTarget { kind: "module", id, label }
+                                })
+                                .collect();
+                        }
+                    }
                     let ids: Vec<String> = if !w.multi.is_empty() {
                         w.multi.clone()
                     } else if let Some(sel) = &w.selected {
@@ -344,8 +398,10 @@ impl App {
                 // arms the detail face's own two-step delete
                 // confirm at execution — the bar spends the
                 // in-face landing, it does not delete
-                // directly. The wall posture resolves nothing:
-                // the product face offers no wall delete.
+                // directly. The wall selection (line XT-6,
+                // gap G10) names kind "product_wall" and arms
+                // the wall's own standard confirm the same
+                // way; the bar deletes nothing itself.
                 ProductsFrame::Detail(st) => {
                     if st.product_id.is_empty() {
                         Vec::new()
@@ -362,8 +418,50 @@ impl App {
                         }]
                     }
                 }
+                ProductsFrame::Wall => {
+                    let ids: Vec<String> = if !self.products.multi.is_empty() {
+                        self.products.multi.clone()
+                    } else if let Some(sel) = &self.products.selected {
+                        vec![sel.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    ids.into_iter()
+                        .map(|id| {
+                            let label = self
+                                .products
+                                .items
+                                .iter()
+                                .find(|p| s(p, "id") == id)
+                                .map(|p| s(p, "name"))
+                                .filter(|n| !n.is_empty())
+                                .unwrap_or_else(|| id.clone());
+                            DelTarget { kind: "product_wall", id, label }
+                        })
+                        .collect()
+                }
                 _ => Vec::new(),
             },
+            Page::Trash => {
+                // The bin face's batch selection (line XT-6,
+                // gap G10): kind "trash_purge" — execution
+                // arms the face's own purge confirm; the bar
+                // never purges directly.
+                self.trash
+                    .rows
+                    .iter()
+                    .filter(|r| self.trash.selected.contains(&r.version_id))
+                    .map(|r| DelTarget {
+                        kind: "trash_purge",
+                        id: r.version_id.clone(),
+                        label: format!(
+                            "{} · {}",
+                            r.module_name,
+                            r.version_label()
+                        ),
+                    })
+                    .collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -491,6 +589,44 @@ impl App {
                     st.confirm_delete_product = true;
                 }
             }
+        }
+        // Whole-module targets (line XT-6, gap G5): the
+        // execution only ARMS the content face's standard
+        // confirm — the confirmed answer runs the module-bin
+        // route from the face (module_delete_confirm_ui in
+        // content/wall.rs), so this family never reaches the
+        // trash batch either.
+        let (module_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "module");
+        if !module_targets.is_empty() {
+            self.arm_module_delete_confirm(&module_targets);
+        }
+        // Bin-page targets (line XT-6, gap G10): arm the bin
+        // face's own purge confirm over the selected rows —
+        // the bar never purges directly.
+        let (purge_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "trash_purge");
+        if !purge_targets.is_empty() {
+            let rows: Vec<CanonTrashRow> = self
+                .trash
+                .rows
+                .iter()
+                .filter(|r| purge_targets.iter().any(|t| t.id == r.version_id))
+                .cloned()
+                .collect();
+            if !rows.is_empty() {
+                self.trash.confirm = Some(CanonTrashConfirm { purge: true, rows });
+            }
+        }
+        // Product-wall targets (line XT-6, gap G10): arm the
+        // wall's own standard confirm — the bar never deletes
+        // a product directly.
+        let (product_wall_targets, targets): (Vec<DelTarget>, Vec<DelTarget>) =
+            targets.into_iter().partition(|t| t.kind == "product_wall");
+        if !product_wall_targets.is_empty() {
+            self.products.wall_delete_confirm = Some(
+                product_wall_targets.into_iter().map(|t| (t.id, t.label)).collect(),
+            );
         }
         let (failures, removed_org, published_down) =
             self.trash_add_many(&targets);
@@ -737,5 +873,31 @@ impl App {
         if !lines.is_empty() {
             self.say(lines.join("；"));
         }
+    }
+
+    /// Arm the content face's whole-module delete confirm
+    /// (line XT-6, gap G5): each target's active version
+    /// count is read now, so the standard confirm the face
+    /// renders can name the module and its version count
+    /// (the XT plan's wording contract). A module whose
+    /// detail read fails keeps a zero count — the confirm
+    /// still names it and speaks of its versions as a whole.
+    fn arm_module_delete_confirm(&mut self, targets: &[DelTarget]) {
+        let armed: Vec<(String, String, usize)> = targets
+            .iter()
+            .map(|t| {
+                let count = self
+                    .call_work("GET", &format!("/v1/modules/{}", t.id), None)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("versions")
+                            .and_then(Value::as_array)
+                            .map(|a| a.len())
+                    })
+                    .unwrap_or(0);
+                (t.id.clone(), t.label.clone(), count)
+            })
+            .collect();
+        self.content.module_delete_confirm = Some(armed);
     }
 }

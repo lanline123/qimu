@@ -791,6 +791,27 @@ impl App {
         unit_id: &str,
         keep: Option<&CanonicalUnit>,
     ) -> Result<CanonicalUnit, String> {
+        // Face-level bin interception (line XT-6, gap G5):
+        // the core's module read stays a raw loader (line
+        // XT-1 left it so deliberately), so a module
+        // standing in the module bin still answers the
+        // detail read below — but its versions all sit in
+        // the version bin, and the snapshot would present
+        // an empty shell as if it were live stock. The
+        // face refuses it here instead: an open lands the
+        // not-found face with the bin named, and a reload
+        // keeps the standing snapshot under the standing
+        // failed-load discipline.
+        if self
+            .call_work("GET", "/v1/modules/trashed", None)
+            .ok()
+            .and_then(|v| {
+                v.get("modules").and_then(Value::as_array).cloned()
+            })
+            .is_some_and(|rows| rows.iter().any(|m| s(m, "id") == unit_id))
+        {
+            return Err(tr("该模块已在回收站").to_string());
+        }
         let resp = self
             .call_work("GET", &format!("/v1/modules/{unit_id}"), None)
             .map_err(|e| e.to_string())?;

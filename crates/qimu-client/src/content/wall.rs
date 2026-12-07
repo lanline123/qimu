@@ -113,6 +113,130 @@ impl App {
         if let Some(unit_id) = self.pending_unit_reload.take() {
             self.reload_unit_detail(&unit_id);
         }
+        // The whole-module delete confirm stands on this
+        // face (line XT-6, gap G5): the bottom bar armed it,
+        // the face renders and answers it.
+        self.module_delete_confirm_ui(ui);
+    }
+
+    /// The whole-module delete confirmation (line XT-6, gap
+    /// G5): the bottom bar's module targets arm
+    /// `module_delete_confirm` (deck_bar/delete.rs) and this
+    /// face renders the US standard confirm — one module is
+    /// named with its version count, several are confirmed in
+    /// one merged sentence (the XT plan's wording contract).
+    /// Only the confirmed answer runs the module-bin route
+    /// (line XT-1) per module; successes shed their selection
+    /// and drop the bin face's memo so it re-reads.
+    fn module_delete_confirm_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(pending) = self.content.module_delete_confirm.clone() else {
+            return;
+        };
+        let (title, body) = if pending.len() == 1 {
+            let (_, name, count) = &pending[0];
+            let body = if *count > 0 {
+                format!(
+                    "{}「{}」{} {} {}",
+                    tr("模块"),
+                    name,
+                    tr("及其全部"),
+                    count,
+                    tr("个版本将整体移入回收站，可随时恢复。")
+                )
+            } else {
+                format!(
+                    "{}「{}」{}",
+                    tr("模块"),
+                    name,
+                    tr("将整体移入回收站，可随时恢复。")
+                )
+            };
+            (tr("删除模块"), body)
+        } else {
+            let names = pending
+                .iter()
+                .map(|(_, n, _)| format!("「{n}」"))
+                .collect::<Vec<_>>()
+                .join("、");
+            let total: usize = pending.iter().map(|(_, _, c)| c).sum();
+            (
+                tr("删除模块"),
+                format!(
+                    "{} {} {}（{}）{} {} {}",
+                    tr("选中的"),
+                    pending.len(),
+                    tr("个模块"),
+                    names,
+                    tr("及其全部"),
+                    total,
+                    tr("个版本将整体移入回收站，可随时恢复。")
+                ),
+            )
+        };
+        let outcome = crate::modal_kit::confirm(
+            ui.ctx(),
+            egui::Id::new("module_delete_confirm"),
+            crate::modal_kit::ConfirmSpec::danger(
+                &title,
+                &body,
+                &tr("移入回收站"),
+            ),
+        );
+        use crate::modal_kit::ConfirmOutcome;
+        match outcome {
+            ConfirmOutcome::Pending => {}
+            ConfirmOutcome::Cancelled | ConfirmOutcome::Alt => {
+                self.content.module_delete_confirm = None;
+            }
+            ConfirmOutcome::Confirmed => {
+                self.content.module_delete_confirm = None;
+                let mut ok = 0usize;
+                let mut failures: Vec<String> = Vec::new();
+                for (id, name, _) in &pending {
+                    match self.call_work(
+                        "DELETE",
+                        &format!("/v1/modules/{id}"),
+                        None,
+                    ) {
+                        Ok(_) => {
+                            ok += 1;
+                            self.content.module_multi.retain(|m| m != id);
+                            if self.content.module_selected_id.as_deref()
+                                == Some(id.as_str())
+                            {
+                                self.content.module_selected_id = None;
+                            }
+                        }
+                        Err(e) => {
+                            failures.push(format!("「{name}」：{e}"));
+                        }
+                    }
+                }
+                if ok > 0 {
+                    self.trash.loaded = false;
+                    self.changed(Change::Units);
+                    self.changed(Change::Trash);
+                }
+                let mut lines: Vec<String> = Vec::new();
+                if pending.len() == 1 && ok == 1 {
+                    lines.push(format!(
+                        "「{}」已整体移入回收站",
+                        pending[0].1
+                    ));
+                } else if ok > 0 {
+                    lines.push(format!("已整体移入回收站 {ok} 个模块"));
+                }
+                if !failures.is_empty() {
+                    lines.push(format!(
+                        "未能删除：{}",
+                        failures.join("；")
+                    ));
+                }
+                if !lines.is_empty() {
+                    self.say(lines.join("；"));
+                }
+            }
+        }
     }
 
     /// The toolbar seats' target for one module selected on

@@ -493,6 +493,107 @@ impl App {
                 self.pd_wall(ui);
             }
         });
+        // The wall delete's standard confirm stands on this
+        // face (line XT-6, gap G10): the bottom bar armed
+        // it, the face renders and answers it.
+        self.products_wall_delete_confirm_ui(ui);
+    }
+
+    /// The product wall's delete confirmation (line XT-6,
+    /// gap G10): the bottom bar's product_wall targets arm
+    /// `wall_delete_confirm` (deck_bar/delete.rs) and this
+    /// face renders the US standard confirm — one product
+    /// named, several confirmed in one merged sentence.
+    /// Only the confirmed answer runs the deletes, through
+    /// the detail face's own route; successes shed their
+    /// selection and mark the list stale.
+    fn products_wall_delete_confirm_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(pending) = self.products.wall_delete_confirm.clone() else {
+            return;
+        };
+        let (title, body) = if pending.len() == 1 {
+            (
+                tr("删除产品"),
+                format!(
+                    "{}「{}」{}",
+                    tr("产品"),
+                    pending[0].1,
+                    tr("将被删除，不可恢复。")
+                ),
+            )
+        } else {
+            let names = pending
+                .iter()
+                .map(|(_, n)| format!("「{n}」"))
+                .collect::<Vec<_>>()
+                .join("、");
+            (
+                tr("删除产品"),
+                format!(
+                    "{} {} {}（{}）{}",
+                    tr("选中的"),
+                    pending.len(),
+                    tr("个产品"),
+                    names,
+                    tr("将被删除，不可恢复。")
+                ),
+            )
+        };
+        let outcome = crate::modal_kit::confirm(
+            ui.ctx(),
+            egui::Id::new("products_wall_delete_confirm"),
+            crate::modal_kit::ConfirmSpec::danger(&title, &body, &tr("删除")),
+        );
+        use crate::modal_kit::ConfirmOutcome;
+        match outcome {
+            ConfirmOutcome::Pending => {}
+            ConfirmOutcome::Cancelled | ConfirmOutcome::Alt => {
+                self.products.wall_delete_confirm = None;
+            }
+            ConfirmOutcome::Confirmed => {
+                self.products.wall_delete_confirm = None;
+                let mut ok = 0usize;
+                let mut failures: Vec<String> = Vec::new();
+                for (id, name) in &pending {
+                    match self.call_work(
+                        "POST",
+                        &format!("/v1/products/{id}/delete"),
+                        Some(json!({})),
+                    ) {
+                        Ok(_) => {
+                            ok += 1;
+                            self.products.multi.retain(|m| m != id);
+                            if self.products.selected.as_deref()
+                                == Some(id.as_str())
+                            {
+                                self.products.selected = None;
+                            }
+                        }
+                        Err(e) => {
+                            failures.push(format!("「{name}」：{e}"));
+                        }
+                    }
+                }
+                if ok > 0 {
+                    self.products.stale = true;
+                }
+                let mut lines: Vec<String> = Vec::new();
+                if pending.len() == 1 && ok == 1 {
+                    lines.push(format!("「{}」已删除", pending[0].1));
+                } else if ok > 0 {
+                    lines.push(format!("已删除 {ok} 个产品"));
+                }
+                if !failures.is_empty() {
+                    lines.push(format!(
+                        "未能删除：{}",
+                        failures.join("；")
+                    ));
+                }
+                if !lines.is_empty() {
+                    self.say(lines.join("；"));
+                }
+            }
+        }
     }
 
     fn pd_filtered_items(&self) -> Vec<Value> {
@@ -2293,6 +2394,14 @@ pub(super) struct ProductsState {
     pub(super) create_open: bool,
     pub(super) create_name: String,
     pub(super) create_intro: String,
+    /// A wall delete standing at its standard confirmation
+    /// (line XT-6, gap G10): the bottom bar's product_wall
+    /// targets arm this — (product id, display name) pairs
+    /// in selection order — and the wall renders the US
+    /// standard confirm; only the confirmed answer runs
+    /// the deletes (the detail face's route). The bar
+    /// itself never deletes a product.
+    pub(super) wall_delete_confirm: Option<Vec<(String, String)>>,
     pub(super) stack: NavStack<ProductsFrame>,
 }
 
@@ -2315,6 +2424,7 @@ impl Default for ProductsState {
             create_open: false,
             create_name: String::new(),
             create_intro: String::new(),
+            wall_delete_confirm: None,
             stack: NavStack::new(ProductsFrame::Wall),
         }
     }

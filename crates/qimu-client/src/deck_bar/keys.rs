@@ -1158,6 +1158,10 @@ impl App {
                 })
             || self.share_dialog.is_some()
             || self.pull_dialog.is_some()
+            || self.content.module_delete_confirm.is_some()
+            || self.trash.confirm.is_some()
+            || self.trash.module_confirm.is_some()
+            || self.products.wall_delete_confirm.is_some()
             || self.workspace_controls.menu_open()
         {
             return true;

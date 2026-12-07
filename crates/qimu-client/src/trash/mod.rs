@@ -65,6 +65,27 @@ pub(super) struct CanonTrashConfirm {
     pub(super) rows: Vec<CanonTrashRow>,
 }
 
+/// One module sitting in the module bin (line XT-6, gap
+/// G5): the XT-1 list read's shape — the module record
+/// flattened by serde, plus the bin stamp. Its versions
+/// ride with it under one batch id and are NOT listed as
+/// version rows while the module stands here: the
+/// version aggregation reads the live module list, which
+/// no longer carries it.
+#[derive(Clone)]
+pub(super) struct CanonTrashModuleRow {
+    pub(super) module_id: String,
+    pub(super) name: String,
+    pub(super) trashed_ms: i64,
+}
+
+/// The module bin's standing confirmation (line XT-6):
+/// one module per prompt, restore or purge.
+pub(super) struct CanonTrashModuleConfirm {
+    pub(super) purge: bool,
+    pub(super) row: CanonTrashModuleRow,
+}
+
 pub(super) struct TrashState {
     pub(super) rows: Vec<CanonTrashRow>,
     /// The batch selection (version ids): a card click
@@ -84,6 +105,15 @@ pub(super) struct TrashState {
     /// this line above them.
     pub(super) load_note: String,
     pub(super) confirm: Option<CanonTrashConfirm>,
+    /// The module bin's rows (line XT-6, gap G5): whole
+    /// modules deleted from the #30 wall, restored and
+    /// purged as units through the XT-1 routes.
+    pub(super) module_rows: Vec<CanonTrashModuleRow>,
+    pub(super) module_confirm: Option<CanonTrashModuleConfirm>,
+    /// The module cards' previous-frame rects (line XF
+    /// technique, keyed by module id): the same whole-card
+    /// gesture seat the version cards use.
+    pub(super) module_card_rects: std::collections::HashMap<String, egui::Rect>,
     /// Each card's frame rect from the previous render
     /// (line XF): the standard card's gesture signals are
     /// read over the WHOLE card, and that read must be
@@ -121,6 +151,9 @@ impl TrashState {
             load_error: String::new(),
             load_note: String::new(),
             confirm: None,
+            module_rows: vec![],
+            module_confirm: None,
+            module_card_rects: std::collections::HashMap::new(),
             card_rects: std::collections::HashMap::new(),
         }
     }
@@ -143,12 +176,19 @@ impl App {
         ui.add_space(2.0);
         let text = format!("{} {}", tr("已删版本"), self.trash.rows.len());
         let _ = tree_row(ui, true, 0.0, Some(ChromeIcon::Folder), &text, 12.5);
+        // The module bin's count rides under the versions'
+        // (line XT-6, gap G5): whole modules deleted from
+        // the #30 wall stand in their own section below.
+        let mtext = format!("{} {}", tr("已删模块"), self.trash.module_rows.len());
+        let _ = tree_row(ui, true, 0.0, Some(ChromeIcon::Folder), &mtext, 12.5);
     }
 
     /// Trash (prototype #trashView), rebuilt on the
-    /// canonical model: a single list of trashed module
-    /// versions, each row restorable or purgeable. The
-    /// data is the per-module trashed-versions read
+    /// canonical model: trashed module versions, each row
+    /// restorable or purgeable, and — since line XT-6 —
+    /// a second section of whole trashed modules, restored
+    /// and purged as units through the XT-1 routes. The
+    /// version data is the per-module trashed-versions read
     /// aggregated over the module list — there is no
     /// not-connected state (the canonical routes are the
     /// local library's first, like the faces that produce
@@ -160,6 +200,7 @@ impl App {
             }
             self.trash_list_ui(ui);
             self.trash_confirm_ui(ui);
+            self.trash_module_confirm_ui(ui);
         });
     }
 
@@ -220,13 +261,50 @@ impl App {
                     .card_rects
                     .retain(|id, _| rows.iter().any(|r| &r.version_id == id));
                 self.trash.rows = rows;
+                // The module bin's rows (line XT-6, gap
+                // G5): one read of the XT-1 list route. A
+                // failure here is partial — the version rows
+                // above still stand — so it folds into the
+                // note rather than the page error.
+                let mut module_failed = false;
+                match self.call_work("GET", "/v1/modules/trashed", None) {
+                    Ok(r) => {
+                        let mods = r
+                            .get("modules")
+                            .and_then(|x| x.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        let mut mrows: Vec<CanonTrashModuleRow> = mods
+                            .iter()
+                            .map(|m| CanonTrashModuleRow {
+                                module_id: s(m, "id"),
+                                name: s(m, "name"),
+                                trashed_ms: i(m, "trashed_ms"),
+                            })
+                            .filter(|r| !r.module_id.is_empty())
+                            .collect();
+                        mrows.sort_by(|a, b| b.trashed_ms.cmp(&a.trashed_ms));
+                        self.trash.module_card_rects.retain(|id, _| {
+                            mrows.iter().any(|r| &r.module_id == id)
+                        });
+                        self.trash.module_rows = mrows;
+                    }
+                    Err(_) => module_failed = true,
+                }
                 self.trash.loaded = true;
                 self.trash.load_error.clear();
-                self.trash.load_note = if failed > 0 {
-                    format!("{} {}", failed, tr("个模块的已删版本读取失败"))
-                } else {
-                    String::new()
-                };
+                let mut notes: Vec<String> = Vec::new();
+                if failed > 0 {
+                    notes.push(format!(
+                        "{} {}",
+                        failed,
+                        tr("个模块的已删版本读取失败")
+                    ));
+                }
+                if module_failed {
+                    notes.push(tr("已删模块读取失败").to_string());
+                }
+                self.trash.load_note = notes.join("；");
             }
             Err(e) => {
                 // Stay loaded (no per-frame retry spin); the
@@ -241,8 +319,10 @@ impl App {
 impl App {
     pub(super) fn trash_list_ui(&mut self, ui: &mut egui::Ui) {
         let rows = self.trash.rows.clone();
+        let module_rows = self.trash.module_rows.clone();
         let selected = self.trash.selected.clone();
         let mut ask: Option<CanonTrashConfirm> = None;
+        let mut mask: Option<CanonTrashModuleConfirm> = None;
         let mut toggle: Option<String> = None;
         let mut batch: Option<&'static str> = None;
         let mut retry = false;
@@ -315,10 +395,13 @@ impl App {
                 );
                 ui.add_space(10.0);
             }
-            if rows.is_empty() && self.trash.load_error.is_empty() {
+            if rows.is_empty()
+                && module_rows.is_empty()
+                && self.trash.load_error.is_empty()
+            {
                 card_frame().show(ui, |ui| {
                     ui.label(
-                        egui::RichText::new(tr("回收站里没有已删版本。"))
+                        egui::RichText::new(tr("回收站里没有已删版本或模块。"))
                             .size(12.5)
                             .color(palette_color(TEXT_WEAK)),
                     );
@@ -486,6 +569,138 @@ impl App {
                     }
                 });
             }
+            // The module bin's section (line XT-6, gap G5):
+            // whole modules deleted from the #30 wall, on
+            // the same standard card in the same wall
+            // layout — the title names the module, the meta
+            // slot carries the deletion time and the two
+            // standing actions (restore / purge, each
+            // behind the standard confirmation,
+            // trash_module_confirm_ui); the right-click
+            // menu mirrors them onto the same confirmations.
+            // Module rows take no part in the version batch
+            // selection: their card clicks are consumed with
+            // no landing (a module is restored or purged as
+            // a unit, never batched).
+            if !module_rows.is_empty() {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(section_title_text(tr("已删模块")));
+                    ui.label(title_note_text(format!(
+                        "{} {} {}",
+                        tr("共"),
+                        module_rows.len(),
+                        tr("项")
+                    )));
+                });
+                ui.add_space(10.0);
+                for chunk in module_rows.chunks(columns) {
+                    ui.horizontal_top(|ui| {
+                        for row in chunk {
+                            let row_c = row.clone();
+                            // The whole-card gesture read
+                            // (line XF), same seat as the
+                            // version cards: allocated
+                            // before the card off the
+                            // previous frame's rect.
+                            let signals = self
+                                .trash
+                                .module_card_rects
+                                .get(&row.module_id)
+                                .map(|rect| {
+                                    std_card_signals(
+                                        ui,
+                                        *rect,
+                                        ui.id().with((
+                                            "trash_module_card",
+                                            row.module_id.as_str(),
+                                        )),
+                                        egui::Sense::click(),
+                                    )
+                                });
+                            let resp = self.std_card(
+                                ui,
+                                StdCard {
+                                    width: card_w,
+                                    min_height: card_w * 9.0 / 16.0
+                                        + CARD_BODY_H
+                                        + 56.0,
+                                    title: &row.name,
+                                    cover: &row.module_id,
+                                    cover_page: 0,
+                                    selected: false,
+                                    scope: None,
+                                    variant: CardVariant::Normal,
+                                },
+                                |_app, ui| {
+                                    card_tag_row(
+                                        ui,
+                                        &CardTags::default(),
+                                        |_ui| {},
+                                    );
+                                    std_list_card_meta(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}",
+                                                tr("删除"),
+                                                fmt_time(row_c.trashed_ms)
+                                            ))
+                                            .size(10.5)
+                                            .color(palette_color(TEXT_FAINT)),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if btn_primary(ui, tr("恢复")).clicked() {
+                                                mask = Some(
+                                                    CanonTrashModuleConfirm {
+                                                        purge: false,
+                                                        row: row_c.clone(),
+                                                    },
+                                                );
+                                            }
+                                            if btn_danger(ui, tr("彻底删除")).clicked() {
+                                                mask = Some(
+                                                    CanonTrashModuleConfirm {
+                                                        purge: true,
+                                                        row: row_c.clone(),
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    });
+                                },
+                            );
+                            self.trash
+                                .module_card_rects
+                                .insert(row.module_id.clone(), resp.response.rect);
+                            if let Some(signals) = &signals {
+                                match card_context_menu(
+                                    &signals.response,
+                                    160.0,
+                                    &[
+                                        CardMenuNode::item(0, tr("恢复")),
+                                        CardMenuNode::item(1, tr("彻底删除")),
+                                    ],
+                                ) {
+                                    Some(0) => {
+                                        mask = Some(CanonTrashModuleConfirm {
+                                            purge: false,
+                                            row: row.clone(),
+                                        });
+                                    }
+                                    Some(1) => {
+                                        mask = Some(CanonTrashModuleConfirm {
+                                            purge: true,
+                                            row: row.clone(),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    });
+                }
+            }
             ui.add_space(14.0);
         });
 
@@ -495,6 +710,9 @@ impl App {
         }
         if let Some(c) = ask {
             self.trash.confirm = Some(c);
+        }
+        if let Some(c) = mask {
+            self.trash.module_confirm = Some(c);
         }
         if let Some(vid) = toggle {
             if !self.trash.selected.remove(&vid) {
@@ -626,6 +844,62 @@ impl App {
                     // row (a card's own button; the batch
                     // restore asks nothing).
                     self.trash_canon_restore(&row);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The module restore / purge confirmation (line
+    /// XT-6, gap G5): the same standard modal as the
+    /// version prompt, naming the module. The restore
+    /// body states the batch caliber plainly — the
+    /// versions that went into the bin WITH the module
+    /// come back with it; versions deleted on their own
+    /// earlier stay in the bin. The confirmed answer runs
+    /// the XT-1 routes through the ops faces
+    /// (trash_canon_module_restore / _purge).
+    pub(super) fn trash_module_confirm_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(confirm) = self.trash.module_confirm.take() else {
+            return;
+        };
+        let row = confirm.row.clone();
+        let outcome = if confirm.purge {
+            let title = tr("彻底删除模块").to_string();
+            let body = format!(
+                "{}「{}」{}",
+                tr("模块"),
+                row.name,
+                tr("及其回收站中的全部版本将被永久删除，不可恢复。")
+            );
+            crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("canon_trash_module_confirm"),
+                crate::modal_kit::ConfirmSpec::danger(&title, &body, tr("彻底删除")),
+            )
+        } else {
+            let title = tr("恢复模块").to_string();
+            let body = format!(
+                "{}「{}」？{}",
+                tr("恢复模块"),
+                row.name,
+                tr("随模块一同移入回收站的版本将一并恢复；先前单独删除的版本仍留在回收站。")
+            );
+            crate::modal_kit::confirm(
+                ui.ctx(),
+                egui::Id::new("canon_trash_module_confirm"),
+                crate::modal_kit::ConfirmSpec::new(&title, &body, tr("恢复")),
+            )
+        };
+        match outcome {
+            crate::modal_kit::ConfirmOutcome::Pending => {
+                self.trash.module_confirm = Some(confirm);
+            }
+            crate::modal_kit::ConfirmOutcome::Confirmed => {
+                if confirm.purge {
+                    self.trash_canon_module_purge(&row);
+                } else {
+                    self.trash_canon_module_restore(&row);
                 }
             }
             _ => {}

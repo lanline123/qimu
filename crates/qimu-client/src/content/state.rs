@@ -75,6 +75,15 @@ pub(crate) struct ContentState {
     pub(crate) module_rename: Option<(String, String, String)>,
     pub(crate) module_name_focus: bool,
     pub(crate) module_pending_merge_drop: Option<(String, String)>,
+    /// A whole-module delete standing at its standard
+    /// confirmation (line XT-6, gap G5): the bottom bar's
+    /// module targets arm this instead of deleting — the
+    /// face renders the US standard confirm naming each
+    /// module and its version count, and only the
+    /// confirmed answer runs the module-bin route. Entries
+    /// are (module id, display name, active version count),
+    /// in selection order.
+    pub(crate) module_delete_confirm: Option<Vec<(String, String, usize)>>,
     /// The module card drag currently running on the wall
     /// (line UF, press record restored by line WK): homegrown
     /// drag state in the version drag's posture (a payload
@@ -103,6 +112,7 @@ impl Default for ContentState {
             module_rename: None,
             module_name_focus: false,
             module_pending_merge_drop: None,
+            module_delete_confirm: None,
             module_card_drag: None,
             stack: NavStack::new(ContentFrame::Wall(WallState::default())),
         }

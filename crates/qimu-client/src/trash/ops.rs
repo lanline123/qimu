@@ -300,4 +300,79 @@ impl App {
             Err(e) => self.msg = format!("彻底删除失败：{e}"),
         }
     }
+
+    /// Restore one whole trashed module from the bin page
+    /// (line XT-6, gap G5): the XT-1 module restore route.
+    /// The route brings back exactly the versions that went
+    /// into the bin with the module (its delete batch) and
+    /// reports each one's renumber verdict (rulings
+    /// 2026-12-05 23:47-23:48, the version caliber applied
+    /// per version); the user is told the count when any
+    /// version had to take a new number.
+    pub(crate) fn trash_canon_module_restore(
+        &mut self,
+        row: &CanonTrashModuleRow,
+    ) {
+        match self.call_work(
+            "POST",
+            &format!("/v1/modules/{}/restore", row.module_id),
+            None,
+        ) {
+            Ok(resp) => {
+                let renumbered = resp
+                    .get("versions")
+                    .and_then(Value::as_array)
+                    .map(|vs| {
+                        vs.iter()
+                            .filter(|v| {
+                                v.get("renumbered")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                self.msg = if renumbered > 0 {
+                    format!(
+                        "{}；{} {} {}",
+                        tr("已从回收站恢复"),
+                        renumbered,
+                        tr("个版本因原号被占用已自动改号")
+                    )
+                } else {
+                    tr("已从回收站恢复").to_string()
+                };
+                self.trash.loaded = false;
+                // The module is live stock again: the walls
+                // re-read, and the bin marks itself.
+                self.changed(Change::Units);
+                self.changed(Change::Trash);
+            }
+            Err(e) => self.msg = format!("恢复失败：{e}"),
+        }
+    }
+
+    /// Purge one whole trashed module for good (line XT-6,
+    /// gap G5): the XT-1 module purge route — the core
+    /// refuses while the module still holds an active
+    /// version, so a purged module takes exactly its bin
+    /// contents with it. As with a version purge, only the
+    /// bin itself changes.
+    pub(crate) fn trash_canon_module_purge(
+        &mut self,
+        row: &CanonTrashModuleRow,
+    ) {
+        match self.call_work(
+            "POST",
+            &format!("/v1/modules/{}/purge", row.module_id),
+            None,
+        ) {
+            Ok(_) => {
+                self.msg = "已彻底删除".into();
+                self.trash.loaded = false;
+                self.changed(Change::Trash);
+            }
+            Err(e) => self.msg = format!("彻底删除失败：{e}"),
+        }
+    }
 }
