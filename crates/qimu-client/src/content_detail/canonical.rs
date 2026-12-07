@@ -2077,7 +2077,11 @@ impl App {
         enrich.extend(enrichment_from_pages(&fresh_pages));
         let record = move_record_from_outcome(&resp, &enrich);
         PAGE_REF_HISTORY.lock().unwrap().record(record);
-        Ok(format!("{} {language}", tr("已标记为")))
+        Ok(format!(
+            "{} {}",
+            tr("已标记为"),
+            lang_display_name(language)
+        ))
     }
 
     /// Move one shown reference into another version's

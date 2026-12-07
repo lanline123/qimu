@@ -657,7 +657,10 @@ impl App {
     /// modules and the settings language manager read — so
     /// a language added to or renamed in the list shows
     /// under its list name, never a built-in table's. A
-    /// code the list does not carry renders as the code
+    /// code the list does not carry renders through the
+    /// one display-name helper (user ruling 2026-12-07
+    /// 13:24): its localized name, and only a code the
+    /// name table does not know renders as the code
     /// itself. Display only: the stored language strings
     /// and every grouping stay codes.
     pub(crate) fn lang_list_name(&self, lang: &str) -> String {
@@ -669,7 +672,7 @@ impl App {
             .into_iter()
             .find(|(c, _)| c == &code)
             .map(|(_, name)| name)
-            .unwrap_or(code)
+            .unwrap_or_else(|| lang_display_name(&code))
     }
 
     /// The global language list's codes in list order —

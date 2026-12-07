@@ -1866,14 +1866,25 @@ impl App {
                                                     Vec::new();
                                                 match &revise_gate {
                                                     Some((_version_id, current)) => {
+                                                        // The items wear language
+                                                        // NAMES through the one
+                                                        // helper, never codes
+                                                        // (user ruling 2026-12-07
+                                                        // 13:24, on the 01:16
+                                                        // names-not-codes rule):
+                                                        // the pair's stored name
+                                                        // is not the painted
+                                                        // text — the helper is.
                                                         lang_labels = ctx
                                                             .lang_options
                                                             .iter()
                                                             .map(|(code, _name)| {
+                                                                let name =
+                                                                    lang_display_name(code);
                                                                 if code == current {
-                                                                    format!("{code} · 当前")
+                                                                    format!("{name} · 当前")
                                                                 } else {
-                                                                    code.clone()
+                                                                    name
                                                                 }
                                                             })
                                                             .collect();
@@ -1883,7 +1894,8 @@ impl App {
                                                             .any(|(code, _)| code == current)
                                                         {
                                                             lang_labels.push(format!(
-                                                                "{current} · 当前"
+                                                                "{} · 当前",
+                                                                lang_display_name(current)
                                                             ));
                                                         }
                                                         let mut lang_nodes: Vec<CardMenuNode> =
