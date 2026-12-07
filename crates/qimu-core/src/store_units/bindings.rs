@@ -395,63 +395,6 @@ impl Store {
     /// — attribution is the module the binding is filed
     /// under, nothing more. The value is code-normalized the
     /// same way creation defaults are.
-    /// Simple-bind eligibility (user ruling 2026-12-05
-    /// 16:19): the three conditions under which #30's
-    /// drop confirmation may offer the 「简单绑定」
-    /// combo beside the plain merge — ① the source
-    /// module holds exactly ONE version (draft or
-    /// published), ② the target module's published
-    /// versions carry exactly ONE number (one version
-    /// set), ③ the set holds no member yet in the
-    /// source version's language. All three read off
-    /// the standing block digest; any miss returns
-    /// None and only the plain merge is offered.
-    pub fn simple_bind_check(
-        &self,
-        target_id: &str,
-        source_id: &str,
-    ) -> Option<crate::store::SimpleBindInfo> {
-        if target_id.is_empty() || source_id.is_empty() || target_id == source_id {
-            return None;
-        }
-        let src = self.block_versions(source_id);
-        if src.len() != 1 {
-            return None;
-        }
-        let (src_ver, src_lang) = &src[0];
-        let tgt = self.block_versions(target_id);
-        let mut numbers: Vec<&str> = Vec::new();
-        for (v, _) in &tgt {
-            if v.status == "normal"
-                && !v.semver.is_empty()
-                && !numbers.contains(&v.semver.as_str())
-            {
-                numbers.push(v.semver.as_str());
-            }
-        }
-        if numbers.len() != 1 {
-            return None;
-        }
-        let number = numbers[0];
-        let members: Vec<&(VersionRec, String)> = tgt
-            .iter()
-            .filter(|(v, _)| v.semver == number)
-            .collect();
-        if members.iter().any(|(_, lang)| lang == src_lang) {
-            return None;
-        }
-        let anchor = members
-            .iter()
-            .min_by(|a, b| {
-                (a.0.created_ms, a.0.id.as_str()).cmp(&(b.0.created_ms, b.0.id.as_str()))
-            })?;
-        Some(crate::store::SimpleBindInfo {
-            source_version_id: src_ver.id.clone(),
-            source_lang: src_lang.clone(),
-            anchor_version_id: anchor.0.id.clone(),
-            number: number.to_string(),
-        })
-    }
 
     pub fn set_page_binding_lang(
         &self,

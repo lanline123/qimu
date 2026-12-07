@@ -716,7 +716,7 @@ fn migrate_schema_in_place(
     let backup = backup_database_before_migration(conn, from)?;
     let outcome = run_migration_chain(conn, from);
     if let Ok(Some(db_path)) = database_file_path(conn) {
-        write_migration_log(&db_path, backup.as_deref(), from, &outcome);
+        write_migration_log(&db_path, backup.as_ref(), from, &outcome);
     }
     outcome
 }
