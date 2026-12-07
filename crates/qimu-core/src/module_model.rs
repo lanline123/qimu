@@ -7,6 +7,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 pub const SCHEMA_VERSION: i64 = 18;
@@ -4091,7 +4092,29 @@ pub fn commit_index_entries_tx(
     message: &str,
     entries: &[ModuleIndexEntry],
 ) -> rusqlite::Result<String> {
-    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false)
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, &std::collections::HashSet::new())
+}
+
+/// The branch-merge form of [`commit_index_entries_tx`]
+/// (line YU): identical validations, but an incoming entry
+/// ID is also honoured when it stands in `honored_ids` — the
+/// entry IDs of the SOURCE branch's head, whose entries keep
+/// their identity as they cross into the target branch (an
+/// entry's ID is its identity across the whole index, and a
+/// merge is precisely the act of two heads becoming one).
+/// Only [`merge_index_branches`] may use this form, with the
+/// source head it just merged from; ordinary commits keep
+/// the parent-head rule.
+pub fn commit_index_entries_merging_tx(
+    conn: &Connection,
+    index_id: &str,
+    branch: &str,
+    author: &str,
+    message: &str,
+    entries: &[ModuleIndexEntry],
+    honored_ids: &std::collections::HashSet<String>,
+) -> rusqlite::Result<String> {
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, false, honored_ids)
 }
 
 /// The history-restore form of [`commit_index_entries_tx`]
@@ -4112,7 +4135,7 @@ pub fn commit_index_entries_restoring_tx(
     message: &str,
     entries: &[ModuleIndexEntry],
 ) -> rusqlite::Result<String> {
-    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, true)
+    commit_index_entries_tx_impl(conn, index_id, branch, author, message, entries, true, &std::collections::HashSet::new())
 }
 
 fn commit_index_entries_tx_impl(
@@ -4123,6 +4146,7 @@ fn commit_index_entries_tx_impl(
     message: &str,
     entries: &[ModuleIndexEntry],
     honor_restored_ids: bool,
+    extra_honored_ids: &std::collections::HashSet<String>,
 ) -> rusqlite::Result<String> {
     let parent: Option<String> = conn.query_row(
         "SELECT head_commit_id FROM module_index_branches WHERE index_id=?1 AND name=?2",
@@ -4228,7 +4252,8 @@ fn commit_index_entries_tx_impl(
             // an earlier entry of this same commit is never
             // honoured in either mode.
             .filter(|id| !claimed_entry_ids.contains(id)
-                && (honor_restored_ids || parent_entry_ids.contains(id)))
+                && (honor_restored_ids || parent_entry_ids.contains(id)
+                    || extra_honored_ids.contains(id)))
             .unwrap_or_else(|| crate::auth::new_id("ie"));
         claimed_entry_ids.insert(entry_id.clone());
         committed_slots.push((entry_id.clone(), version.module_id.clone(),
@@ -4323,8 +4348,753 @@ pub fn restore_index_entry_sets(
     Ok(commit_ids)
 }
 
+/// One entry of an index commit as the branch merge sees it
+/// (line YU): the stored row plus the stable entry ID its
+/// payload carries. Entry identity across branches IS the
+/// entry ID — a branch is born by copying a head, so the
+/// same entry stands in both heads under the same ID, and
+/// the three-way comparison keys on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMergeEntryView {
+    pub entry_id: String,
+    pub module_id: String,
+    pub version_id: String,
+    pub language: String,
+    pub policy_json: String,
+    pub entry_json: String,
+}
 
-/// One block of an import's auto-index (fingerprint port design
+/// How one entry of a branch merge could not be settled
+/// automatically (line YU). `ModifiedBoth`: both branches
+/// changed the entry's content (module / version slot /
+/// language / policy / payload) in different ways.
+/// `DeletedVsModified`: one branch deleted the entry while
+/// the other changed it. `OrderBoth`: both branches moved
+/// the entry to different neighbours (its content merged
+/// cleanly; the conflict is over placement alone).
+/// `SlotCollision`: the two branches' clean changes are
+/// individually valid but together would put two entries
+/// on one version slot of a module — the merged commit
+/// would be refused whole, so the pair is presented as a
+/// conflict instead of failing the merge at the door.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IndexMergeConflictKind {
+    ModifiedBoth,
+    DeletedVsModified,
+    OrderBoth,
+    SlotCollision,
+}
+
+/// One unsettled entry of a branch merge (line YU). The
+/// three views are the entry as the merge base / the target
+/// branch / the source branch holds it (None where a side
+/// does not hold it). For a `SlotCollision`, `entry_id` is
+/// the source-side contender and `other_entry_id` the
+/// target-side one; the target/source views carry the two
+/// contenders. For an `OrderBoth`, `auto_entry` carries the
+/// cleanly merged content whose placement is in dispute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMergeConflict {
+    pub entry_id: String,
+    pub other_entry_id: Option<String>,
+    pub kind: IndexMergeConflictKind,
+    pub base: Option<IndexMergeEntryView>,
+    pub target: Option<IndexMergeEntryView>,
+    pub source: Option<IndexMergeEntryView>,
+    pub auto_entry: Option<IndexMergeEntryView>,
+}
+
+/// A branch merge readied (line YU): the two heads, their
+/// merge base, the entries that settle automatically (in
+/// merged order), and the conflicts a user must rule on.
+/// `up_to_date` means the source head already stands in the
+/// target's history — there is nothing to merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexBranchMergePlan {
+    pub index_id: String,
+    pub target_branch: String,
+    pub source_branch: String,
+    pub target_head: Option<String>,
+    pub source_head: Option<String>,
+    pub base_commit_id: Option<String>,
+    pub up_to_date: bool,
+    pub auto_entries: Vec<IndexMergeEntryView>,
+    pub conflicts: Vec<IndexMergeConflict>,
+}
+
+/// The user's ruling on one merge conflict (line YU):
+/// take the target branch's side, take the source branch's
+/// side, or drop the entry from the merged result entirely
+/// （都不要）. For a `SlotCollision`, Target keeps the
+/// target contender and drops the source one, Source the
+/// reverse, Drop drops both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndexMergeChoice {
+    Target,
+    Source,
+    Drop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexMergeResolution {
+    pub entry_id: String,
+    pub choice: IndexMergeChoice,
+}
+
+/// What a branch merge landed (line YU): the new commit on
+/// the target branch — or, when the merged result equals
+/// the standing target head (or the source was already
+/// contained), no new commit at all and `up_to_date` set,
+/// with `commit_id` naming the standing head.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexBranchMergeOutcome {
+    pub commit_id: Option<String>,
+    pub up_to_date: bool,
+    pub entry_count: usize,
+}
+
+/// The stored entries of one commit as merge views, in
+/// stored order (line YU).
+fn read_commit_entry_views(
+    conn: &Connection,
+    commit_id: &str,
+) -> rusqlite::Result<Vec<IndexMergeEntryView>> {
+    let mut stmt = conn.prepare(
+        "SELECT module_id,version_id,language,policy_json,entry_json FROM module_index_entries
+         WHERE commit_id=?1 ORDER BY position",
+    )?;
+    let rows = stmt.query_map(params![commit_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut views = Vec::new();
+    for row in rows {
+        let (module_id, version_id, language, policy_json, entry_json) = row?;
+        let entry_id = serde_json::from_str::<serde_json::Value>(&entry_json)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("entry_id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        views.push(IndexMergeEntryView {
+            entry_id,
+            module_id,
+            version_id,
+            language,
+            policy_json,
+            entry_json,
+        });
+    }
+    Ok(views)
+}
+
+/// Content equality of two merge views (line YU): every
+/// stored field, with both JSON payloads compared as values
+/// so key order never fakes a change. The entry ID itself
+/// is the comparison key and is not compared.
+fn index_merge_views_equal(a: &IndexMergeEntryView, b: &IndexMergeEntryView) -> bool {
+    fn as_value(raw: &str) -> serde_json::Value {
+        serde_json::from_str(raw).unwrap_or(serde_json::Value::String(raw.to_string()))
+    }
+    a.module_id == b.module_id
+        && a.version_id == b.version_id
+        && a.language == b.language
+        && as_value(&a.policy_json) == as_value(&b.policy_json)
+        && as_value(&a.entry_json) == as_value(&b.entry_json)
+}
+
+/// The ancestor chain of one commit, head first (line YU).
+/// Commit parents form a single chain (every commit names
+/// the head it was written on), so ancestry is a walk, not
+/// a graph search; the visited set only guards against a
+/// corrupt cycle.
+fn index_commit_ancestor_chain(
+    conn: &Connection,
+    head: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let mut chain = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cursor = Some(head.to_string());
+    while let Some(id) = cursor {
+        if !seen.insert(id.clone()) {
+            break;
+        }
+        chain.push(id.clone());
+        cursor = match get_index_commit(conn, &id)? {
+            Some(commit) => commit.parent_commit_id,
+            None => None,
+        };
+    }
+    Ok(chain)
+}
+
+/// The merge base of two branch heads (line YU): the
+/// youngest commit standing in both chains, or None when
+/// the branches share no history (or a head is empty).
+fn index_merge_base(
+    conn: &Connection,
+    target_head: Option<&str>,
+    source_head: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    let (Some(target), Some(source)) = (target_head, source_head) else {
+        return Ok(None);
+    };
+    let target_chain = index_commit_ancestor_chain(conn, target)?;
+    let target_set: std::collections::HashSet<&str> =
+        target_chain.iter().map(String::as_str).collect();
+    for id in index_commit_ancestor_chain(conn, source)? {
+        if target_set.contains(id.as_str()) {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+/// The shared computation of [`plan_index_branch_merge`]
+/// and [`merge_index_branches`] (line YU): the plan plus,
+/// for the entries that settle automatically, which of them
+/// take the SOURCE branch's placement (source-only moves
+/// and source additions) when the merged order is built.
+struct IndexMergeComputation {
+    plan: IndexBranchMergePlan,
+    auto_source_placed: std::collections::HashSet<String>,
+}
+
+fn compute_index_branch_merge(
+    conn: &Connection,
+    index_id: &str,
+    target_branch: &str,
+    source_branch: &str,
+) -> rusqlite::Result<IndexMergeComputation> {
+    let target_head = get_index_branch_head(conn, index_id, target_branch)?;
+    let source_head = get_index_branch_head(conn, index_id, source_branch)?;
+    // Already contained: the source head stands in the
+    // target's own history (or there is no source head at
+    // all) — nothing to merge, whoever asks.
+    let up_to_date = match (&target_head, &source_head) {
+        (_, None) => true,
+        (Some(target), Some(source)) => {
+            index_commit_ancestor_chain(conn, target)?.iter().any(|id| id == source)
+        }
+        (None, Some(_)) => false,
+    };
+    let base_commit_id = if up_to_date {
+        source_head.clone()
+    } else {
+        index_merge_base(conn, target_head.as_deref(), source_head.as_deref())?
+    };
+    let read_views = |head: &Option<String>| -> rusqlite::Result<Vec<IndexMergeEntryView>> {
+        match head {
+            Some(id) => read_commit_entry_views(conn, id),
+            None => Ok(Vec::new()),
+        }
+    };
+    let base_entries = read_views(&base_commit_id)?;
+    let target_entries = read_views(&target_head)?;
+    let source_entries = read_views(&source_head)?;
+    let by_id = |entries: &[IndexMergeEntryView]| -> std::collections::HashMap<String, IndexMergeEntryView> {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(at, e)| {
+                // Committed entries always carry an ID; a
+                // row without one (pre-identity history) is
+                // keyed by its position so it can only ever
+                // compare as itself on its own side.
+                let key = if e.entry_id.is_empty() {
+                    format!("\u{0}noid:{at}:{}", e.module_id)
+                } else {
+                    e.entry_id.clone()
+                };
+                (key, e.clone())
+            })
+            .collect()
+    };
+    let base_map = by_id(&base_entries);
+    let target_map = by_id(&target_entries);
+    let source_map = by_id(&source_entries);
+    let seq_of = |entries: &[IndexMergeEntryView]| -> Vec<String> {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(at, e)| {
+                if e.entry_id.is_empty() {
+                    format!("\u{0}noid:{at}:{}", e.module_id)
+                } else {
+                    e.entry_id.clone()
+                }
+            })
+            .collect()
+    };
+    let base_seq = seq_of(&base_entries);
+    let target_seq = seq_of(&target_entries);
+    let source_seq = seq_of(&source_entries);
+
+    let mut merged: std::collections::HashMap<String, IndexMergeEntryView> =
+        std::collections::HashMap::new();
+    let mut conflicts: Vec<IndexMergeConflict> = Vec::new();
+    let mut all_ids: Vec<String> = Vec::new();
+    for id in base_seq.iter().chain(target_seq.iter()).chain(source_seq.iter()) {
+        if !all_ids.contains(id) {
+            all_ids.push(id.clone());
+        }
+    }
+    for id in &all_ids {
+        let b = base_map.get(id);
+        let t = target_map.get(id);
+        let s = source_map.get(id);
+        match (b, t, s) {
+            (Some(bv), Some(tv), Some(sv)) => {
+                let t_changed = !index_merge_views_equal(tv, bv);
+                let s_changed = !index_merge_views_equal(sv, bv);
+                if !t_changed && !s_changed {
+                    merged.insert(id.clone(), bv.clone());
+                } else if !t_changed {
+                    merged.insert(id.clone(), sv.clone());
+                } else if !s_changed {
+                    merged.insert(id.clone(), tv.clone());
+                } else if index_merge_views_equal(tv, sv) {
+                    merged.insert(id.clone(), tv.clone());
+                } else {
+                    conflicts.push(IndexMergeConflict {
+                        entry_id: id.clone(),
+                        other_entry_id: None,
+                        kind: IndexMergeConflictKind::ModifiedBoth,
+                        base: Some(bv.clone()),
+                        target: Some(tv.clone()),
+                        source: Some(sv.clone()),
+                        auto_entry: None,
+                    });
+                }
+            }
+            (Some(bv), Some(tv), None) => {
+                // Deleted on the source side: settles only
+                // when the target side left it untouched.
+                if !index_merge_views_equal(tv, bv) {
+                    conflicts.push(IndexMergeConflict {
+                        entry_id: id.clone(),
+                        other_entry_id: None,
+                        kind: IndexMergeConflictKind::DeletedVsModified,
+                        base: Some(bv.clone()),
+                        target: Some(tv.clone()),
+                        source: None,
+                        auto_entry: None,
+                    });
+                }
+            }
+            (Some(bv), None, Some(sv)) => {
+                if !index_merge_views_equal(sv, bv) {
+                    conflicts.push(IndexMergeConflict {
+                        entry_id: id.clone(),
+                        other_entry_id: None,
+                        kind: IndexMergeConflictKind::DeletedVsModified,
+                        base: Some(bv.clone()),
+                        target: None,
+                        source: Some(sv.clone()),
+                        auto_entry: None,
+                    });
+                }
+            }
+            (Some(_), None, None) => {}
+            (None, Some(tv), Some(sv)) => {
+                if index_merge_views_equal(tv, sv) {
+                    merged.insert(id.clone(), tv.clone());
+                } else {
+                    conflicts.push(IndexMergeConflict {
+                        entry_id: id.clone(),
+                        other_entry_id: None,
+                        kind: IndexMergeConflictKind::ModifiedBoth,
+                        base: None,
+                        target: Some(tv.clone()),
+                        source: Some(sv.clone()),
+                        auto_entry: None,
+                    });
+                }
+            }
+            (None, Some(tv), None) => {
+                merged.insert(id.clone(), tv.clone());
+            }
+            (None, None, Some(sv)) => {
+                merged.insert(id.clone(), sv.clone());
+            }
+            (None, None, None) => {}
+        }
+    }
+
+    // Placement (line YU): an entry's anchor is its
+    // predecessor among the entries standing in all three
+    // heads — additions and deletions around it never fake
+    // a move. Both sides moving one entry to different
+    // anchors is a conflict over placement alone; a
+    // one-sided move is adopted from the side that made it.
+    let common: std::collections::HashSet<String> = base_map
+        .keys()
+        .filter(|id| target_map.contains_key(*id) && source_map.contains_key(*id))
+        .cloned()
+        .collect();
+    let anchor_of = |seq: &[String], id: &str| -> String {
+        let restricted: Vec<&String> = seq.iter().filter(|x| common.contains(*x)).collect();
+        match restricted.iter().position(|x| *x == id) {
+            Some(0) | None => String::new(),
+            Some(at) => restricted[at - 1].clone(),
+        }
+    };
+    let mut source_placed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for id in &common {
+        if !merged.contains_key(id) {
+            continue; // content already in conflict
+        }
+        let base_anchor = anchor_of(&base_seq, id);
+        let target_anchor = anchor_of(&target_seq, id);
+        let source_anchor = anchor_of(&source_seq, id);
+        let target_moved = target_anchor != base_anchor;
+        let source_moved = source_anchor != base_anchor;
+        if target_moved && source_moved && target_anchor != source_anchor {
+            let auto = merged.remove(id);
+            conflicts.push(IndexMergeConflict {
+                entry_id: id.clone(),
+                other_entry_id: None,
+                kind: IndexMergeConflictKind::OrderBoth,
+                base: base_map.get(id).cloned(),
+                target: target_map.get(id).cloned(),
+                source: source_map.get(id).cloned(),
+                auto_entry: auto,
+            });
+        } else if source_moved && !target_moved {
+            source_placed.insert(id.clone());
+        }
+    }
+    // Source additions take the source placement by
+    // construction (they stand nowhere else).
+    for id in merged.keys() {
+        if !target_map.contains_key(id) {
+            source_placed.insert(id.clone());
+        }
+    }
+
+    // Slot collisions (line YU): two clean changes can be
+    // individually valid and still collide on one version
+    // slot — the merged commit would be refused whole. A
+    // pair the TARGET head itself already holds unchanged
+    // is the standing inheritance case and stays legal.
+    let mut slot_groups: std::collections::HashMap<(String, String), Vec<String>> =
+        std::collections::HashMap::new();
+    for (id, view) in &merged {
+        let slot = entry_slot_key(entry_policy_is_latest(&view.policy_json), &view.version_id);
+        slot_groups
+            .entry((view.module_id.clone(), slot))
+            .or_default()
+            .push(id.clone());
+    }
+    let mut collision_pairs: Vec<(String, String)> = Vec::new();
+    for ((module_id, slot), holders) in &slot_groups {
+        if holders.len() < 2 {
+            continue;
+        }
+        let all_inherited = holders.iter().all(|id| {
+            target_map.get(id).is_some_and(|tv| {
+                entry_slot_key(entry_policy_is_latest(&tv.policy_json), &tv.version_id) == *slot
+                    && tv.module_id == *module_id
+            })
+        });
+        if all_inherited {
+            continue;
+        }
+        // The contenders: prefer a source-side holder as
+        // the primary and a target-side holder as the
+        // counterpart; same-side pairs (both inherited on
+        // the source side) pair off in sequence order.
+        let mut sorted = holders.clone();
+        sorted.sort();
+        let primary = sorted
+            .iter()
+            .find(|id| !target_map.contains_key(*id))
+            .cloned()
+            .unwrap_or_else(|| sorted[0].clone());
+        let counterpart = sorted
+            .iter()
+            .find(|id| *id != &primary && target_map.contains_key(*id))
+            .cloned()
+            .or_else(|| sorted.iter().find(|id| *id != &primary).cloned());
+        if let Some(other) = counterpart {
+            collision_pairs.push((primary, other));
+        }
+    }
+    for (primary, other) in collision_pairs {
+        let primary_view = merged.remove(&primary);
+        let other_view = merged.remove(&other);
+        source_placed.remove(&primary);
+        source_placed.remove(&other);
+        let _ = (primary_view, other_view);
+        conflicts.push(IndexMergeConflict {
+            entry_id: primary.clone(),
+            other_entry_id: Some(other.clone()),
+            kind: IndexMergeConflictKind::SlotCollision,
+            base: base_map.get(&primary).cloned(),
+            target: target_map.get(&other).cloned().or_else(|| target_map.get(&primary).cloned()),
+            source: source_map.get(&primary).cloned().or_else(|| source_map.get(&other).cloned()),
+            auto_entry: None,
+        });
+    }
+
+    let auto_entries = build_index_merge_order(&target_seq, &source_seq, &merged, &source_placed);
+    Ok(IndexMergeComputation {
+        plan: IndexBranchMergePlan {
+            index_id: index_id.to_string(),
+            target_branch: target_branch.to_string(),
+            source_branch: source_branch.to_string(),
+            target_head,
+            source_head,
+            base_commit_id,
+            up_to_date,
+            auto_entries,
+            conflicts,
+        },
+        auto_source_placed: source_placed,
+    })
+}
+
+/// Build the merged order (line YU): start from the target
+/// branch's order over the merged set, then re-seat every
+/// source-placed entry — in source order, so chains of
+/// source additions land in their source sequence — right
+/// after its nearest source predecessor that stands in the
+/// merged set (the front when it has none).
+fn build_index_merge_order(
+    target_seq: &[String],
+    source_seq: &[String],
+    merged: &std::collections::HashMap<String, IndexMergeEntryView>,
+    source_placed: &std::collections::HashSet<String>,
+) -> Vec<IndexMergeEntryView> {
+    let mut seq: Vec<String> = target_seq
+        .iter()
+        .filter(|id| merged.contains_key(*id))
+        .cloned()
+        .collect();
+    for id in source_seq.iter().filter(|id| source_placed.contains(*id)) {
+        seq.retain(|x| x != id);
+        let at = source_seq.iter().position(|x| x == id).unwrap_or(0);
+        let anchor = source_seq[..at]
+            .iter()
+            .rev()
+            .find(|x| *x != id && seq.contains(*x));
+        match anchor {
+            Some(anchor) => {
+                let pos = seq.iter().position(|x| x == anchor).unwrap_or(0);
+                seq.insert(pos + 1, id.clone());
+            }
+            None => seq.insert(0, id.clone()),
+        }
+    }
+    seq.iter().filter_map(|id| merged.get(id).cloned()).collect()
+}
+
+/// Plan a branch merge without writing anything (line YU):
+/// the three-way comparison of two branch heads against
+/// their merge base — what settles automatically, and what
+/// needs the user's ruling. See [`IndexBranchMergePlan`].
+pub fn plan_index_branch_merge(
+    conn: &Connection,
+    index_id: &str,
+    target_branch: &str,
+    source_branch: &str,
+) -> rusqlite::Result<IndexBranchMergePlan> {
+    Ok(compute_index_branch_merge(conn, index_id, target_branch, source_branch)?.plan)
+}
+
+/// Merge one branch into another at entry granularity
+/// (line YU): recompute the three-way plan inside the
+/// transaction, apply the user's rulings to its conflicts,
+/// and land the result as ONE new commit on the target
+/// branch through the standing commit door — every
+/// commit-time validation (version slots, fixed purity,
+/// language existence) applies unchanged, and any failure
+/// (an unresolved conflict, a refused commit) rolls the
+/// whole merge back: both heads stand exactly as they did.
+/// The source branch is never written.
+pub fn merge_index_branches(
+    conn: &mut Connection,
+    index_id: &str,
+    target_branch: &str,
+    source_branch: &str,
+    author: &str,
+    message: &str,
+    resolutions: &[IndexMergeResolution],
+) -> rusqlite::Result<IndexBranchMergeOutcome> {
+    let tx = conn.transaction()?;
+    let computation = compute_index_branch_merge(&tx, index_id, target_branch, source_branch)?;
+    let plan = computation.plan;
+    if plan.up_to_date {
+        return Ok(IndexBranchMergeOutcome {
+            commit_id: plan.target_head.clone(),
+            up_to_date: true,
+            entry_count: plan.auto_entries.len(),
+        });
+    }
+    let mut merged: std::collections::HashMap<String, IndexMergeEntryView> = plan
+        .auto_entries
+        .iter()
+        .map(|e| (e.entry_id.clone(), e.clone()))
+        .collect();
+    let mut source_placed = computation.auto_source_placed;
+    for conflict in &plan.conflicts {
+        let Some(resolution) = resolutions
+            .iter()
+            .find(|r| r.entry_id == conflict.entry_id)
+        else {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "index merge conflict for entry {} is unresolved",
+                conflict.entry_id
+            )));
+        };
+        match conflict.kind {
+            IndexMergeConflictKind::ModifiedBoth => match resolution.choice {
+                IndexMergeChoice::Target => {
+                    if let Some(view) = &conflict.target {
+                        merged.insert(conflict.entry_id.clone(), view.clone());
+                        source_placed.remove(&conflict.entry_id);
+                    }
+                }
+                IndexMergeChoice::Source => {
+                    if let Some(view) = &conflict.source {
+                        merged.insert(conflict.entry_id.clone(), view.clone());
+                        source_placed.insert(conflict.entry_id.clone());
+                    }
+                }
+                IndexMergeChoice::Drop => {}
+            },
+            IndexMergeConflictKind::DeletedVsModified => match resolution.choice {
+                IndexMergeChoice::Target => {
+                    if let Some(view) = &conflict.target {
+                        merged.insert(conflict.entry_id.clone(), view.clone());
+                        source_placed.remove(&conflict.entry_id);
+                    }
+                }
+                IndexMergeChoice::Source => {
+                    if let Some(view) = &conflict.source {
+                        merged.insert(conflict.entry_id.clone(), view.clone());
+                        source_placed.insert(conflict.entry_id.clone());
+                    }
+                }
+                IndexMergeChoice::Drop => {}
+            },
+            IndexMergeConflictKind::OrderBoth => match resolution.choice {
+                IndexMergeChoice::Target => {
+                    if let Some(view) = &conflict.auto_entry {
+                        merged.insert(conflict.entry_id.clone(), view.clone());
+                        source_placed.remove(&conflict.entry_id);
+                    }
+                }
+                IndexMergeChoice::Source => {
+                    if let Some(view) = &conflict.auto_entry {
+                        merged.insert(conflict.entry_id.clone(), view.clone());
+                        source_placed.insert(conflict.entry_id.clone());
+                    }
+                }
+                IndexMergeChoice::Drop => {}
+            },
+            IndexMergeConflictKind::SlotCollision => {
+                let other = conflict.other_entry_id.clone().unwrap_or_default();
+                match resolution.choice {
+                    IndexMergeChoice::Target => {
+                        if let Some(view) = &conflict.target {
+                            merged.insert(other.clone(), view.clone());
+                            source_placed.remove(&other);
+                        }
+                    }
+                    IndexMergeChoice::Source => {
+                        if let Some(view) = &conflict.source {
+                            merged.insert(conflict.entry_id.clone(), view.clone());
+                            source_placed.insert(conflict.entry_id.clone());
+                        }
+                    }
+                    IndexMergeChoice::Drop => {}
+                }
+            }
+        }
+    }
+    // Rebuild the side sequences for the final order from
+    // the two heads as computed (the plan's auto order used
+    // the same builder; the resolved set needs a fresh run).
+    let target_entries = match &plan.target_head {
+        Some(head) => read_commit_entry_views(&tx, head)?,
+        None => Vec::new(),
+    };
+    let source_entries = match &plan.source_head {
+        Some(head) => read_commit_entry_views(&tx, head)?,
+        None => Vec::new(),
+    };
+    let seq_of = |entries: &[IndexMergeEntryView]| -> Vec<String> {
+        entries.iter().map(|e| e.entry_id.clone()).collect()
+    };
+    let ordered = build_index_merge_order(
+        &seq_of(&target_entries),
+        &seq_of(&source_entries),
+        &merged,
+        &source_placed,
+    );
+    // A merge whose result is the target head verbatim
+    // writes no commit (the rulings chose the standing side
+    // everywhere it mattered).
+    let target_views = read_commit_entry_views(
+        &tx,
+        plan.target_head.as_deref().unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    let same_as_target = plan.target_head.is_some()
+        && ordered.len() == target_views.len()
+        && ordered
+            .iter()
+            .zip(target_views.iter())
+            .all(|(a, b)| a.entry_id == b.entry_id && index_merge_views_equal(a, b));
+    if same_as_target {
+        return Ok(IndexBranchMergeOutcome {
+            commit_id: plan.target_head.clone(),
+            up_to_date: true,
+            entry_count: ordered.len(),
+        });
+    }
+    let entries: Vec<ModuleIndexEntry> = ordered
+        .iter()
+        .map(|view| ModuleIndexEntry {
+            version_id: view.version_id.clone(),
+            language: view.language.clone(),
+            policy_json: view.policy_json.clone(),
+            entry_json: view.entry_json.clone(),
+        })
+        .collect();
+    let honored: std::collections::HashSet<String> =
+        ordered.iter().map(|view| view.entry_id.clone()).collect();
+    let message = if message.trim().is_empty() {
+        format!("merge {source_branch} into {target_branch}")
+    } else {
+        message.to_string()
+    };
+    let commit_id = commit_index_entries_merging_tx(
+        &tx,
+        index_id,
+        target_branch,
+        author,
+        &message,
+        &entries,
+        &honored,
+    )?;
+    tx.commit()?;
+    Ok(IndexBranchMergeOutcome {
+        commit_id: Some(commit_id),
+        up_to_date: false,
+        entry_count: ordered.len(),
+    })
+}
 /// §5.2): the module a plan block created, the fresh draft the
 /// block landed as (the entry's anchor), and the language the
 /// block's first page actually landed in. The entry follows the
@@ -9840,6 +10610,255 @@ mod tests {
         assert_eq!(resolve_version_id(&conn,"source").unwrap(),"subject");
     }
 
+    // ---- Line YU: index branch merges ----
+
+    fn yu_entry(version_id: &str, caption: &str) -> ModuleIndexEntry {
+        ModuleIndexEntry {
+            version_id: version_id.into(),
+            language: "zh".into(),
+            policy_json: r#"{"mode":"locked"}"#.into(),
+            entry_json: format!(r#"{{"caption":"{caption}"}}"#),
+        }
+    }
+
+    fn yu_retitle(stored: &ModuleIndexEntry, caption: &str) -> ModuleIndexEntry {
+        let mut payload: serde_json::Value = serde_json::from_str(&stored.entry_json).unwrap();
+        payload["caption"] = serde_json::Value::String(caption.into());
+        ModuleIndexEntry {
+            version_id: stored.version_id.clone(),
+            language: stored.language.clone(),
+            policy_json: stored.policy_json.clone(),
+            entry_json: payload.to_string(),
+        }
+    }
+
+    fn yu_caption(entry: &ModuleIndexEntry) -> String {
+        serde_json::from_str::<serde_json::Value>(&entry.entry_json).unwrap()["caption"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn yu_entry_id(entry: &ModuleIndexEntry) -> String {
+        serde_json::from_str::<serde_json::Value>(&entry.entry_json).unwrap()["entry_id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn yu_fixture(conn: &Connection) {
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('ma','A','',1),('mb','B','',2),('mc','C','',3)", []).unwrap();
+        insert_formal_version(conn, "ma", "a1", "1.0", 1, 0);
+        insert_formal_version(conn, "ma", "a2", "2.0", 2, 1);
+        insert_formal_version(conn, "mb", "b1", "1.0", 1, 0);
+        insert_formal_version(conn, "mc", "c1", "1.0", 1, 0);
+        for v in ["a1", "a2", "b1", "c1"] {
+            add_language_group(conn, v, "zh");
+        }
+    }
+
+    #[test]
+    fn index_branch_merge_auto_settles_add_change_and_move() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        yu_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let base_commit = commit_index_entries(&mut conn, &index_id, "main", "t", "base",
+            &[yu_entry("a1", "A"), yu_entry("b1", "B")]).unwrap();
+        create_index_branch(&conn, &index_id, "feature", Some("main")).unwrap();
+        let stored = read_index_entries(&conn, &base_commit).unwrap();
+        let (stored_a, stored_b) = (stored[0].clone(), stored[1].clone());
+        // Source: retitle B, append C.
+        let feature_head = commit_index_entries(&mut conn, &index_id, "feature", "t", "feature work",
+            &[stored_a.clone(), yu_retitle(&stored_b, "B2"), yu_entry("c1", "C")]).unwrap();
+        // Target: reorder to [B, A].
+        let main_head = commit_index_entries(&mut conn, &index_id, "main", "t", "reorder",
+            &[stored_b.clone(), stored_a.clone()]).unwrap();
+
+        let plan = plan_index_branch_merge(&conn, &index_id, "main", "feature").unwrap();
+        assert!(!plan.up_to_date);
+        assert_eq!(plan.base_commit_id.as_deref(), Some(base_commit.as_str()));
+        assert!(plan.conflicts.is_empty(), "conflicts: {:?}", plan.conflicts);
+        let planned: Vec<String> = plan.auto_entries.iter().map(|e| {
+            serde_json::from_str::<serde_json::Value>(&e.entry_json).unwrap()["caption"]
+                .as_str().unwrap_or_default().to_string()
+        }).collect();
+        assert_eq!(planned, vec!["B2", "C", "A"]);
+
+        let outcome = merge_index_branches(&mut conn, &index_id, "main", "feature", "t", "", &[]).unwrap();
+        assert!(!outcome.up_to_date);
+        let new_head = outcome.commit_id.clone().unwrap();
+        let commit = get_index_commit(&conn, &new_head).unwrap().unwrap();
+        assert_eq!(commit.parent_commit_id.as_deref(), Some(main_head.as_str()));
+        let entries = read_index_entries(&conn, &new_head).unwrap();
+        let captions: Vec<String> = entries.iter().map(yu_caption).collect();
+        assert_eq!(captions, vec!["B2", "C", "A"]);
+        // Identity survives the crossing: B keeps its base ID,
+        // C keeps the ID it was born with on the source branch.
+        let feature_entries = read_index_entries(&conn, &feature_head).unwrap();
+        assert_eq!(yu_entry_id(&entries[0]), yu_entry_id(&stored_b));
+        assert_eq!(yu_entry_id(&entries[1]), yu_entry_id(&feature_entries[2]));
+        // The source branch is never written.
+        assert_eq!(
+            get_index_branch_head(&conn, &index_id, "feature").unwrap().as_deref(),
+            Some(feature_head.as_str())
+        );
+        // Merging again is a no-op: the source is contained now.
+        let again = merge_index_branches(&mut conn, &index_id, "main", "feature", "t", "", &[]).unwrap();
+        assert!(again.up_to_date);
+    }
+
+    #[test]
+    fn index_branch_merge_modified_both_needs_a_ruling() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        yu_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let base_commit = commit_index_entries(&mut conn, &index_id, "main", "t", "base",
+            &[yu_entry("a1", "A")]).unwrap();
+        create_index_branch(&conn, &index_id, "feature", Some("main")).unwrap();
+        let stored = read_index_entries(&conn, &base_commit).unwrap();
+        let main_head = commit_index_entries(&mut conn, &index_id, "main", "t", "main edit",
+            &[yu_retitle(&stored[0], "A-main")]).unwrap();
+        commit_index_entries(&mut conn, &index_id, "feature", "t", "feature edit",
+            &[yu_retitle(&stored[0], "A-feature")]).unwrap();
+
+        let plan = plan_index_branch_merge(&conn, &index_id, "main", "feature").unwrap();
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].kind, IndexMergeConflictKind::ModifiedBoth);
+        // Unresolved: refused whole, the target head stands.
+        assert!(merge_index_branches(&mut conn, &index_id, "main", "feature", "t", "", &[]).is_err());
+        assert_eq!(
+            get_index_branch_head(&conn, &index_id, "main").unwrap().as_deref(),
+            Some(main_head.as_str())
+        );
+        let entry_id = plan.conflicts[0].entry_id.clone();
+        let outcome = merge_index_branches(&mut conn, &index_id, "main", "feature", "t", "",
+            &[IndexMergeResolution { entry_id, choice: IndexMergeChoice::Source }]).unwrap();
+        let entries = read_index_entries(&conn, &outcome.commit_id.unwrap()).unwrap();
+        assert_eq!(yu_caption(&entries[0]), "A-feature");
+    }
+
+    #[test]
+    fn index_branch_merge_deleted_vs_modified_and_order_conflicts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        yu_fixture(&conn);
+        // Deleted vs modified: target deletes A, source retitles it.
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let base_commit = commit_index_entries(&mut conn, &index_id, "main", "t", "base",
+            &[yu_entry("a1", "A"), yu_entry("b1", "B")]).unwrap();
+        create_index_branch(&conn, &index_id, "feature", Some("main")).unwrap();
+        let stored = read_index_entries(&conn, &base_commit).unwrap();
+        commit_index_entries(&mut conn, &index_id, "main", "t", "delete A",
+            &[stored[1].clone()]).unwrap();
+        commit_index_entries(&mut conn, &index_id, "feature", "t", "retitle A",
+            &[yu_retitle(&stored[0], "A2"), stored[1].clone()]).unwrap();
+        let plan = plan_index_branch_merge(&conn, &index_id, "main", "feature").unwrap();
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].kind, IndexMergeConflictKind::DeletedVsModified);
+        let outcome = merge_index_branches(&mut conn, &index_id, "main", "feature", "t", "",
+            &[IndexMergeResolution {
+                entry_id: plan.conflicts[0].entry_id.clone(),
+                choice: IndexMergeChoice::Target,
+            }]).unwrap();
+        let entries = read_index_entries(&conn, &outcome.commit_id.unwrap()).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(yu_caption(&entries[0]), "B");
+
+        // Order vs order: both branches moved B to different
+        // neighbours; the source placement wins by ruling.
+        let index2 = create_index(&mut conn, "Idx2").unwrap();
+        let base2 = commit_index_entries(&mut conn, &index2, "main", "t", "base",
+            &[yu_entry("a1", "A"), yu_entry("b1", "B"), yu_entry("c1", "C")]).unwrap();
+        create_index_branch(&conn, &index2, "feature", Some("main")).unwrap();
+        let stored2 = read_index_entries(&conn, &base2).unwrap();
+        commit_index_entries(&mut conn, &index2, "main", "t", "main order",
+            &[stored2[1].clone(), stored2[0].clone(), stored2[2].clone()]).unwrap();
+        commit_index_entries(&mut conn, &index2, "feature", "t", "feature order",
+            &[stored2[0].clone(), stored2[2].clone(), stored2[1].clone()]).unwrap();
+        let plan2 = plan_index_branch_merge(&conn, &index2, "main", "feature").unwrap();
+        assert_eq!(plan2.conflicts.len(), 1, "conflicts: {:?}", plan2.conflicts);
+        assert_eq!(plan2.conflicts[0].kind, IndexMergeConflictKind::OrderBoth);
+        assert_eq!(plan2.conflicts[0].entry_id, yu_entry_id(&stored2[1]));
+        let outcome2 = merge_index_branches(&mut conn, &index2, "main", "feature", "t", "",
+            &[IndexMergeResolution {
+                entry_id: plan2.conflicts[0].entry_id.clone(),
+                choice: IndexMergeChoice::Source,
+            }]).unwrap();
+        let entries2 = read_index_entries(&conn, &outcome2.commit_id.unwrap()).unwrap();
+        let captions2: Vec<String> = entries2.iter().map(yu_caption).collect();
+        assert_eq!(captions2, vec!["A", "C", "B"]);
+    }
+
+    #[test]
+    fn index_branch_merge_slot_collision_is_a_conflict_not_a_refusal() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        yu_fixture(&conn);
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let base_commit = commit_index_entries(&mut conn, &index_id, "main", "t", "base",
+            &[yu_entry("b1", "B")]).unwrap();
+        create_index_branch(&conn, &index_id, "feature", Some("main")).unwrap();
+        let stored = read_index_entries(&conn, &base_commit).unwrap();
+        // Both branches pin module ma's a2 in a NEW entry: one
+        // slot, two holders — a conflict, not a dead merge.
+        commit_index_entries(&mut conn, &index_id, "main", "t", "pin X",
+            &[stored[0].clone(), yu_entry("a2", "X")]).unwrap();
+        commit_index_entries(&mut conn, &index_id, "feature", "t", "pin Y",
+            &[stored[0].clone(), yu_entry("a2", "Y")]).unwrap();
+        let plan = plan_index_branch_merge(&conn, &index_id, "main", "feature").unwrap();
+        assert_eq!(plan.conflicts.len(), 1, "conflicts: {:?}", plan.conflicts);
+        assert_eq!(plan.conflicts[0].kind, IndexMergeConflictKind::SlotCollision);
+        let outcome = merge_index_branches(&mut conn, &index_id, "main", "feature", "t", "",
+            &[IndexMergeResolution {
+                entry_id: plan.conflicts[0].entry_id.clone(),
+                choice: IndexMergeChoice::Target,
+            }]).unwrap();
+        let entries = read_index_entries(&conn, &outcome.commit_id.unwrap()).unwrap();
+        let captions: Vec<String> = entries.iter().map(yu_caption).collect();
+        assert_eq!(captions, vec!["B", "X"]);
+    }
+
+    #[test]
+    fn index_branch_merge_rolls_back_when_the_commit_door_refuses() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        yu_fixture(&conn);
+        conn.execute("INSERT INTO module_versions VALUES('d1','ma','draft',NULL,9,9)", []).unwrap();
+        add_language_group(&conn, "d1", "zh");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let base_commit = commit_index_entries(&mut conn, &index_id, "main", "t", "base",
+            &[yu_entry("a1", "A")]).unwrap();
+        create_index_branch(&conn, &index_id, "bad", Some("main")).unwrap();
+        let stored = read_index_entries(&conn, &base_commit).unwrap();
+        let a_id = yu_entry_id(&stored[0]);
+        // A raw-written source head the commit door would
+        // never have accepted: a fixed entry on a draft.
+        conn.execute(
+            "INSERT INTO module_index_commits(id,index_id,branch,parent_commit_id,author,message,created_ms)
+             VALUES('badc1',?1,'bad',?2,'t','raw',99)",
+            params![index_id, base_commit],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO module_index_entries(commit_id,position,module_id,version_id,language,policy_json,entry_json)
+             VALUES('badc1',0,'ma','d1','zh','{\"mode\":\"locked\"}',?1)",
+            params![format!(r#"{{"entry_id":"{a_id}","caption":"A"}}"#)],
+        ).unwrap();
+        conn.execute(
+            "UPDATE module_index_branches SET head_commit_id='badc1' WHERE index_id=?1 AND name='bad'",
+            params![index_id],
+        ).unwrap();
+        assert!(merge_index_branches(&mut conn, &index_id, "main", "bad", "t", "", &[]).is_err());
+        // Nothing landed: the target head and its history
+        // stand exactly as before the attempt.
+        assert_eq!(
+            get_index_branch_head(&conn, &index_id, "main").unwrap().as_deref(),
+            Some(base_commit.as_str())
+        );
+        assert_eq!(list_index_commits(&conn, &index_id, "main").unwrap().len(), 1);
+    }
+
     #[test]
     fn draft_subject_merge_converts_fixed_entries_on_consumed_formal_to_latest() {
         // Ruling 2026-12-06 00:13: a draft subject consuming a formal
@@ -13795,6 +14814,35 @@ impl crate::store::Store {
         entries: &[ModuleIndexEntry],
     ) -> Result<String, String> {
         commit_index_entries(&mut self.conn, index_id, branch, author, message, entries)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Plan a branch merge without writing (line YU): see
+    /// `plan_index_branch_merge`.
+    pub fn plan_module_index_branch_merge(
+        &self,
+        index_id: &str,
+        target_branch: &str,
+        source_branch: &str,
+    ) -> Result<IndexBranchMergePlan, String> {
+        plan_index_branch_merge(&self.conn, index_id, target_branch, source_branch)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Merge one branch into another at entry granularity
+    /// (line YU): see `merge_index_branches`. All-or-nothing:
+    /// an unresolved conflict or a refused commit leaves
+    /// both heads untouched.
+    pub fn merge_module_index_branches(
+        &mut self,
+        index_id: &str,
+        target_branch: &str,
+        source_branch: &str,
+        author: &str,
+        message: &str,
+        resolutions: &[IndexMergeResolution],
+    ) -> Result<IndexBranchMergeOutcome, String> {
+        merge_index_branches(&mut self.conn, index_id, target_branch, source_branch, author, message, resolutions)
             .map_err(|e| e.to_string())
     }
 

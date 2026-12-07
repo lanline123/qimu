@@ -305,6 +305,22 @@ pub(super) struct CanonicalSubmission {
     pub(super) note: String,
 }
 
+/// The branch-merge face state (line YU): the source
+/// branch being merged into the face's working branch, the
+/// last plan the merge door returned (kept as the raw value
+/// so the face renders exactly what core computed), and
+/// the user's rulings by entry ID — "target" / "source" /
+/// "drop", the wire spellings of the core choices. The plan
+/// is a snapshot: executing re-plans inside the merge
+/// transaction, so a head that moved since the preview
+/// surfaces as a fresh refusal, never a stale landing.
+#[derive(Clone, PartialEq)]
+pub(super) struct CanonicalIndexMerge {
+    pub(super) source_branch: String,
+    pub(super) plan: Option<serde_json::Value>,
+    pub(super) resolutions: std::collections::HashMap<String, String>,
+}
+
 /// One #20 wall card's derived facts (line UC): the cover
 /// version — the index's first entry as resolved for the
 /// presentation language — and the entry count, derived
@@ -446,6 +462,9 @@ pub(super) struct IndexState {
     /// choices ride with the package, frozen at submission
     /// time (publish retired, user ruling 2026-12-07).
     pub(super) canonical_submission: Option<CanonicalSubmission>,
+    /// The branch-merge face state (line YU), when the
+    /// merge face stands on the canonical surface.
+    pub(super) canonical_merge: Option<CanonicalIndexMerge>,
     /// The new-branch dialog open on the canonical
     /// surface, if any (line YT): the drill header's branch
     /// menu opens it, and a successful create switches the
@@ -502,6 +521,7 @@ impl Default for IndexState {
             canonical_index_names: std::collections::HashMap::new(),
             canonical_index_manage: None,
             canonical_submission: None,
+            canonical_merge: None,
             canonical_branch_create: None,
             canonical_wall_facts: std::collections::HashMap::new(),
             canonical_wall_facts_key: (String::new(), String::new()),
@@ -538,6 +558,7 @@ impl IndexState {
         self.canonical_version_for = None;
         self.canonical_index_manage = None;
         self.canonical_submission = None;
+        self.canonical_merge = None;
         self.canonical_branch_create = None;
         // The drags (line WJ) are interaction state over
         // the old display set like the sessions above: a
@@ -579,6 +600,10 @@ impl IndexState {
         self.canonical_replace_for = None;
         self.canonical_version_for = None;
         self.canonical_branch_create = None;
+        // The merge face (line YU) names the branch it
+        // was opened on — its plan and rulings may not
+        // ride a branch switch either.
+        self.canonical_merge = None;
     }
 }
 

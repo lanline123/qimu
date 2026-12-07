@@ -222,6 +222,60 @@ pub(crate) async fn commit_module_index_branch_v2(
     Ok(Json(json!({ "commit": commit, "entries": entries })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ModuleIndexMergeReq {
+    target_branch: String,
+    source_branch: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    resolutions: Vec<qimu_core::module_model::IndexMergeResolution>,
+}
+
+/// The branch merge preview (line YU): the three-way plan
+/// of merging the source branch into the target branch —
+/// what settles automatically and what needs the user's
+/// ruling. Read-only; the landing recomputes it inside
+/// its transaction.
+pub(crate) async fn plan_module_index_branch_merge_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Json(req): Json<ModuleIndexMergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "read")?;
+    let plan = st.store.lock().unwrap()
+        .plan_module_index_branch_merge(&index_id, &req.target_branch, &req.source_branch)
+        .map_err(bad)?;
+    Ok(Json(json!({ "plan": plan })))
+}
+
+/// The branch merge landing (line YU): ONE new commit on
+/// the target branch through the standing commit door, or
+/// nothing at all — an unresolved conflict or a refused
+/// commit rolls the whole merge back.
+pub(crate) async fn merge_module_index_branches_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Json(req): Json<ModuleIndexMergeReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "publish")?;
+    let outcome = st.store.lock().unwrap()
+        .merge_module_index_branches(
+            &index_id,
+            &req.target_branch,
+            &req.source_branch,
+            &user.display_name,
+            &req.message,
+            &req.resolutions,
+        )
+        .map_err(bad)?;
+    Ok(Json(json!({ "outcome": outcome })))
+}
+
 pub(crate) async fn get_module_index_commit_v2(
     State(st): State<St>,
     headers: HeaderMap,

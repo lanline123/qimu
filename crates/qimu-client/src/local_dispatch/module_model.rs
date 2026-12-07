@@ -4,7 +4,8 @@ use super::payload::b64_field;
 use super::*;
 use qimu_core::import::{ImportBlockSpec, ModuleImportOpened};
 use qimu_core::module_model::{
-    ModuleIndexEntry, ModuleMergeRequest, VersionKind, VersionMergeRequest,
+    IndexMergeChoice, IndexMergeResolution, ModuleIndexEntry, ModuleMergeRequest, VersionKind,
+    VersionMergeRequest,
 };
 use qimu_core::semver::Increment;
 
@@ -1656,6 +1657,53 @@ pub(super) fn dispatch(
                 // index detail's 派生关系 tab.
                 let store = local.store.lock().unwrap();
                 Ok(json!({ "lineage": store.module_index_lineage(index_id)? }))
+            }
+            ("POST", ["v1", "module-indexes", index_id, "branches", "merge-plan"]) => {
+                // The branch merge preview (line YU): the
+                // three-way plan of merging source into
+                // target — what settles automatically and
+                // what needs the user's ruling. Read-only.
+                let target = body.get("target_branch").and_then(Value::as_str).unwrap_or("main");
+                let source = body.get("source_branch").and_then(Value::as_str).unwrap_or_default();
+                let store = local.store.lock().unwrap();
+                let plan = store.plan_module_index_branch_merge(index_id, target, source)?;
+                Ok(json!({ "plan": plan }))
+            }
+            ("POST", ["v1", "module-indexes", index_id, "branches", "merge"]) => {
+                // The branch merge landing (line YU): the
+                // plan recomputed inside the transaction, the
+                // user's rulings applied, ONE commit on the
+                // target branch — or nothing at all when a
+                // ruling is missing or the commit door refuses.
+                let target = body.get("target_branch").and_then(Value::as_str).unwrap_or("main");
+                let source = body.get("source_branch").and_then(Value::as_str).unwrap_or_default();
+                let message = body.get("message").and_then(Value::as_str).unwrap_or_default();
+                let mut resolutions: Vec<IndexMergeResolution> = Vec::new();
+                if let Some(list) = body.get("resolutions").and_then(Value::as_array) {
+                    for item in list {
+                        let entry_id = item.get("entry_id").and_then(Value::as_str).unwrap_or_default();
+                        let choice = match item.get("choice").and_then(Value::as_str) {
+                            Some("target") => IndexMergeChoice::Target,
+                            Some("source") => IndexMergeChoice::Source,
+                            Some("drop") => IndexMergeChoice::Drop,
+                            _ => return Err("合并裁决无效".into()),
+                        };
+                        resolutions.push(IndexMergeResolution {
+                            entry_id: entry_id.to_string(),
+                            choice,
+                        });
+                    }
+                }
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.merge_module_index_branches(
+                    index_id,
+                    target,
+                    source,
+                    &local.owner.display_name,
+                    message,
+                    &resolutions,
+                )?;
+                Ok(json!({ "outcome": outcome }))
             }
             _ => Err("__NO_ROUTE__".into()),
         }
