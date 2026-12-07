@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -230,6 +230,7 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
              DROP TABLE IF EXISTS module_language_contents;
              DROP TABLE IF EXISTS module_version_consumptions;
              DROP TABLE IF EXISTS module_version_trash;
+             DROP TABLE IF EXISTS module_trash;
              DROP TABLE IF EXISTS module_versions;
              DROP TABLE IF EXISTS modules;"
         )?;
@@ -278,6 +279,23 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             ON module_version_consumptions(survivor_version_id);
          CREATE TABLE IF NOT EXISTS module_version_trash (
             version_id TEXT PRIMARY KEY REFERENCES module_versions(id) ON DELETE CASCADE,
+            trashed_ms INTEGER NOT NULL,
+            -- The module-trash batch that carried this version
+            -- into the bin (line XT-1, gap G5): empty for versions
+            -- trashed on their own. A whole-module restore brings
+            -- back exactly its own batch, never a version that was
+            -- binned individually beforehand.
+            batch_id TEXT NOT NULL DEFAULT ''
+         );
+         -- Whole-module recycle bin (line XT-1, gap G5): a
+         -- module named here is gone for every wall listing and
+         -- for resolution, while its versions sit in
+         -- module_version_trash under this row's batch. The
+         -- module row itself stays until purge, so a restore
+         -- returns the module exactly as it left.
+         CREATE TABLE IF NOT EXISTS module_trash (
+            module_id TEXT PRIMARY KEY REFERENCES modules(id) ON DELETE CASCADE,
+            batch_id TEXT NOT NULL,
             trashed_ms INTEGER NOT NULL
          );
          CREATE TRIGGER IF NOT EXISTS module_versions_unique_active_formal_number_insert
@@ -682,10 +700,16 @@ pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option
     ).optional()
 }
 
-/// List modules by creation order.
+/// List modules by creation order. Modules sitting in the
+/// recycle bin (line XT-1, gap G5) are not listed: every wall
+/// and the canonical search read through this list, and a
+/// trashed module counts as gone for all of them — it is read
+/// back through `list_trashed_modules` instead.
 pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
     let mut stmt = conn.prepare(
-        "SELECT id,name,description,group_id,folder_id,created_ms,seat FROM modules ORDER BY created_ms,id"
+        "SELECT id,name,description,group_id,folder_id,created_ms,seat FROM modules
+         WHERE NOT EXISTS (SELECT 1 FROM module_trash t WHERE t.module_id=modules.id)
+         ORDER BY created_ms,id"
     )?;
     let rows = stmt.query_map([], |r| Ok(Module {
         id: r.get(0)?,
@@ -5752,7 +5776,17 @@ pub fn list_trashed_versions(conn: &Connection, module_id: &str) -> rusqlite::Re
 /// smallest (patch) increment, and the outcome reports the change.
 pub fn restore_version(conn: &mut Connection, version_id: &str) -> rusqlite::Result<VersionRestoreOutcome> {
     let tx = conn.transaction()?;
-    let version = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let outcome = restore_version_in_tx(&tx, version_id)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// The restore of one binned version inside a transaction the
+/// caller owns — the single road both `restore_version` and the
+/// whole-module restore (`restore_module`) travel, so the
+/// number-conflict rule can never drift between them.
+fn restore_version_in_tx(conn: &Connection, version_id: &str) -> rusqlite::Result<VersionRestoreOutcome> {
+    let version = get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     if version.trashed_ms.is_none() {
         return Err(rusqlite::Error::InvalidParameterName("version is not in the recycle bin".into()));
     }
@@ -5760,7 +5794,7 @@ pub fn restore_version(conn: &mut Connection, version_id: &str) -> rusqlite::Res
     let mut renumbered = false;
     if version.kind == VersionKind::Formal {
         let number = original_number.clone().unwrap_or_default();
-        let taken: bool = tx.query_row(
+        let taken: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM module_versions v
              WHERE v.module_id=?1 AND v.kind='formal' AND v.number=?2 AND v.id<>?3
                AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=v.id)
@@ -5769,16 +5803,15 @@ pub fn restore_version(conn: &mut Connection, version_id: &str) -> rusqlite::Res
             |r| r.get(0),
         )?;
         if taken {
-            let new_number = next_module_number(&tx, &version.module_id, Increment::Patch)?;
-            tx.execute(
+            let new_number = next_module_number(conn, &version.module_id, Increment::Patch)?;
+            conn.execute(
                 "UPDATE module_versions SET number=?2 WHERE id=?1",
                 params![version_id, new_number],
             )?;
             renumbered = true;
         }
     }
-    tx.execute("DELETE FROM module_version_trash WHERE version_id=?1", params![version_id])?;
-    tx.commit()?;
+    conn.execute("DELETE FROM module_version_trash WHERE version_id=?1", params![version_id])?;
     let restored = get_version(conn, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     Ok(VersionRestoreOutcome { version: restored, renumbered, original_number })
 }
@@ -5894,6 +5927,221 @@ pub fn purge_versions(conn: &mut Connection, version_ids: &[String]) -> rusqlite
 /// Single-version purge shares the batch path.
 pub fn purge_version(conn: &mut Connection, version_id: &str) -> rusqlite::Result<()> {
     purge_versions(conn, &[version_id.to_string()])
+}
+
+/// One module sitting in the recycle bin (line XT-1, gap G5):
+/// the module record itself, flattened, plus the moment it
+/// went in. The recycle-bin face reads these rows; the module
+/// record's own fields are unchanged by the stay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashedModule {
+    #[serde(flatten)]
+    pub module: Module,
+    pub trashed_ms: i64,
+}
+
+/// The outcome of restoring a whole module from the recycle
+/// bin: the module record plus the per-version outcomes of
+/// exactly the versions its trash batch carried in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleRestoreOutcome {
+    pub module: Module,
+    pub versions: Vec<VersionRestoreOutcome>,
+}
+
+/// Whether a module currently sits in the recycle bin. A
+/// trashed module keeps its row and all its versions, but it
+/// is not active stock: it leaves module listings, and its
+/// versions are all in the version bin, so index resolution
+/// treats it as gone.
+pub fn is_module_trashed(conn: &Connection, module_id: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_trash WHERE module_id=?1)",
+        params![module_id],
+        |r| r.get(0),
+    )
+}
+
+/// List the modules currently in the recycle bin, most
+/// recently trashed first. The bin is a separate listing from
+/// `list_modules`, exactly as the version bin is from
+/// `list_versions`.
+pub fn list_trashed_modules(conn: &Connection) -> rusqlite::Result<Vec<TrashedModule>> {
+    let mut stmt = conn.prepare(
+        "SELECT m.id,m.name,m.description,m.group_id,m.folder_id,m.created_ms,m.seat,t.trashed_ms
+         FROM modules m
+         JOIN module_trash t ON t.module_id=m.id
+         ORDER BY t.trashed_ms DESC,m.created_ms,m.id"
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok(TrashedModule {
+            module: Module {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: r.get(2)?,
+                group_id: r.get(3)?,
+                folder_id: r.get(4)?,
+                created_ms: r.get(5)?,
+                seat: r.get(6)?,
+            },
+            trashed_ms: r.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Move a whole module into the recycle bin as one atomic
+/// operation (line XT-1, gap G5; the module-level counterpart
+/// of `delete_versions`). The module row stays; every active
+/// version of the module moves into the version bin in the
+/// same transaction, stamped with this move's batch ID, and
+/// fixed index entries pointing at those versions convert to
+/// follow-latest with the usual system-commit trace. The
+/// "never remove a module's last active formal version"
+/// invariant of `delete_versions` deliberately does NOT apply
+/// here: the module as a whole is leaving, and the invariant
+/// constrains version deletion inside a living module only.
+/// Versions already in the bin on their own keep their empty
+/// batch stamp and are not the module batch's to restore;
+/// consumed version identities are historical tombstones and
+/// stay untouched, as everywhere else. Index entries are not
+/// rewritten: read-time resolution runs them through the
+/// unified chain, where a module whose versions are all in
+/// the bin resolves exactly like a module whose versions were
+/// trashed one by one.
+pub fn delete_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    get_module(&tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if is_module_trashed(&tx, module_id)? {
+        return Err(rusqlite::Error::InvalidParameterName("module is already in the recycle bin".into()));
+    }
+    let mut stmt = tx.prepare(
+        "SELECT id FROM module_versions
+         WHERE module_id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
+           AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=module_versions.id)
+         ORDER BY position,created_ms,id"
+    )?;
+    let version_ids = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let batch_id = crate::auth::new_id("mtb");
+    let trashed_ms = crate::auth::now_ms();
+    tx.execute(
+        "INSERT INTO module_trash(module_id,batch_id,trashed_ms) VALUES(?1,?2,?3)",
+        params![module_id, batch_id, trashed_ms],
+    )?;
+    for version_id in &version_ids {
+        tx.execute(
+            "INSERT INTO module_version_trash(version_id,trashed_ms,batch_id) VALUES(?1,?2,?3)",
+            params![version_id, trashed_ms, batch_id],
+        )?;
+    }
+    convert_fixed_head_entries_to_latest_on_trash(&tx, &version_ids)?;
+    tx.commit()
+}
+
+/// Restore a whole module from the recycle bin. Exactly the
+/// versions the module's own trash batch carried in come
+/// back, each through the same in-transaction restore road
+/// (and the same number-conflict rule) as a single-version
+/// restore; versions that were binned individually before the
+/// module went in stay in the bin. The module record itself
+/// never changed, so it returns exactly as it left.
+pub fn restore_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<ModuleRestoreOutcome> {
+    let tx = conn.transaction()?;
+    let batch_id: Option<String> = tx.query_row(
+        "SELECT batch_id FROM module_trash WHERE module_id=?1",
+        params![module_id],
+        |r| r.get(0),
+    ).optional()?;
+    let batch_id = match batch_id {
+        Some(batch_id) => batch_id,
+        None => return Err(rusqlite::Error::InvalidParameterName("module is not in the recycle bin".into())),
+    };
+    let mut stmt = tx.prepare(
+        "SELECT t.version_id FROM module_version_trash t
+         JOIN module_versions v ON v.id=t.version_id
+         WHERE t.batch_id=?1 AND v.module_id=?2
+         ORDER BY v.position,v.created_ms,v.id"
+    )?;
+    let version_ids = stmt.query_map(params![batch_id, module_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut versions = Vec::with_capacity(version_ids.len());
+    for version_id in &version_ids {
+        versions.push(restore_version_in_tx(&tx, version_id)?);
+    }
+    tx.execute("DELETE FROM module_trash WHERE module_id=?1", params![module_id])?;
+    tx.commit()?;
+    let module = get_module(conn, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    Ok(ModuleRestoreOutcome { module, versions })
+}
+
+/// Permanently remove a module that sits in the recycle bin,
+/// with everything it owns. There is no automatic expiry:
+/// only this explicit operation destroys content (ruling
+/// 2026-12-05 23:48). Every version row of the module is
+/// removed — binned versions exactly as `purge_versions`
+/// removes them, and consumed tombstone rows with them (a
+/// consumed identity carries no content of its own: the merge
+/// that consumed it deleted its language contents, and the
+/// consumption record keeps the identity resolvable to its
+/// survivor) — cascading their language groups and page
+/// references; then, as the same distinct storage-layer
+/// reclamation step the version purge runs, page entities the
+/// removal left without any reference anywhere are collected
+/// (references held by other modules' versions, binned or
+/// not, still count). A module holding an active version —
+/// one restored out of the bin individually while the module
+/// stayed in — refuses the purge whole rather than destroying
+/// live stock silently. Index history commits keep the
+/// removed versions' IDs on purpose; read-time resolution
+/// falls back through the unified chain.
+pub fn purge_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    get_module(&tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if !is_module_trashed(&tx, module_id)? {
+        return Err(rusqlite::Error::InvalidParameterName("only a module in the recycle bin can be purged".into()));
+    }
+    let active: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM module_versions
+         WHERE module_id=?1
+           AND NOT EXISTS (SELECT 1 FROM module_version_consumptions c WHERE c.version_id=module_versions.id)
+           AND NOT EXISTS (SELECT 1 FROM module_version_trash t WHERE t.version_id=module_versions.id)",
+        params![module_id],
+        |r| r.get(0),
+    )?;
+    if active > 0 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "module has active versions; restore the module before purging it".into()
+        ));
+    }
+    let mut stmt = tx.prepare("SELECT id FROM module_versions WHERE module_id=?1")?;
+    let version_ids = stmt.query_map(params![module_id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let mut page_ids = std::collections::HashSet::new();
+    for version_id in &version_ids {
+        let mut stmt = tx.prepare(
+            "SELECT DISTINCT r.page_id FROM module_page_references r
+             JOIN module_page_groups g ON g.id=r.group_id
+             JOIN module_language_contents l ON l.id=g.language_content_id
+             WHERE l.version_id=?1"
+        )?;
+        let rows = stmt.query_map(params![version_id], |r| r.get::<_, String>(0))?;
+        for page_id in rows { page_ids.insert(page_id?); }
+    }
+    for version_id in &version_ids {
+        tx.execute("DELETE FROM module_versions WHERE id=?1", params![version_id])?;
+    }
+    // Storage-layer reclamation step, distinct from the
+    // version removal above: collect the entities this purge
+    // orphaned.
+    collect_unreferenced_pages(&tx, &page_ids)?;
+    tx.execute("DELETE FROM module_trash WHERE module_id=?1", params![module_id])?;
+    tx.execute("DELETE FROM modules WHERE id=?1", params![module_id])?;
+    tx.commit()
 }
 
 #[cfg(test)]
@@ -7411,6 +7659,135 @@ mod tests {
         assert_eq!(original.version_id,"f1");
         assert_eq!(original.policy_json,r#"{"mode":"locked"}"#);
         assert_eq!(list_index_commits(&conn, &index_id,"main").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn trashing_a_module_takes_all_its_versions_and_restores_only_its_batch() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1),('o','O','',2)", []).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0", 1, 0);
+        insert_formal_version(&conn,"m","f2","2.0.0", 2, 1);
+        let draft = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        insert_formal_version(&conn,"o","of1","1.0.0", 1, 0);
+        add_language_group(&conn,"of1","zh");
+        append_page(&mut conn,"f1","zh","hash-a","A","").unwrap();
+        let index_id = create_index(&mut conn,"Idx").unwrap();
+        commit_index_entries(&mut conn, &index_id,"main","tester","c1", &[
+            ModuleIndexEntry {version_id:"f1".into(), language:"zh".into(), policy_json:r#"{"mode":"locked"}"#.into(), entry_json:r#"{"id":"entry-m"}"#.into()},
+            ModuleIndexEntry {version_id:"of1".into(), language:"zh".into(), policy_json:r#"{"mode":"locked"}"#.into(), entry_json:r#"{"id":"entry-o"}"#.into()},
+        ]).unwrap();
+
+        // f2 goes into the bin on its own first: it is not part
+        // of the batch the module move is about to stamp.
+        delete_version(&mut conn,"f2").unwrap();
+
+        delete_module(&mut conn,"m").unwrap();
+        // The last-formal-version invariant does not apply to a
+        // whole-module move: f1 was the module's only remaining
+        // active formal version and it went in with the module.
+        assert!(is_module_trashed(&conn,"m").unwrap());
+        assert!(list_modules(&conn).unwrap().iter().all(|module| module.id!="m"));
+        assert!(list_modules(&conn).unwrap().iter().any(|module| module.id=="o"));
+        let trashed_modules = list_trashed_modules(&conn).unwrap();
+        assert_eq!(trashed_modules.len(), 1);
+        assert_eq!(trashed_modules[0].module.id,"m");
+        assert!(list_versions(&conn,"m").unwrap().is_empty());
+        let binned: Vec<String> = list_trashed_versions(&conn,"m").unwrap().iter().map(|v| v.id.clone()).collect();
+        assert!(binned.contains(&"f1".to_string()));
+        assert!(binned.contains(&"f2".to_string()));
+        assert!(binned.contains(&draft.id));
+        // A module already in the bin cannot be trashed again.
+        assert!(delete_module(&mut conn,"m").is_err());
+
+        // The fixed head entry pointing at f1 converted to
+        // follow-latest in the same transaction; resolution now
+        // finds no active formal version in the module, so the
+        // unified chain leaves the entry on its stored identity
+        // with nothing live behind it, while the other module's
+        // entry resolves untouched.
+        let head = get_index_branch_head(&conn, &index_id,"main").unwrap().unwrap();
+        let head_entries = read_index_entries(&conn, &head).unwrap();
+        assert_eq!(head_entries[0].policy_json,r#"{"mode":"latest"}"#);
+        let resolved = read_index_entries_resolved(&conn, &head).unwrap();
+        assert_eq!(resolved[0].version_id,"f1");
+        assert!(get_resolved_version(&conn,"f1").unwrap().is_none());
+        assert_eq!(resolved[1].version_id,"of1");
+
+        let outcome = restore_module(&mut conn,"m").unwrap();
+        assert_eq!(outcome.module.id,"m");
+        // Exactly the module batch came back: f1 and the draft.
+        // f2 was binned individually beforehand and stays in.
+        let restored: Vec<String> = outcome.versions.iter().map(|o| o.version.id.clone()).collect();
+        assert!(restored.contains(&"f1".to_string()));
+        assert!(restored.contains(&draft.id));
+        assert!(!restored.contains(&"f2".to_string()));
+        assert!(!is_module_trashed(&conn,"m").unwrap());
+        assert!(list_modules(&conn).unwrap().iter().any(|module| module.id=="m"));
+        assert!(get_version(&conn,"f1").unwrap().unwrap().trashed_ms.is_none());
+        assert_eq!(get_version(&conn,"f1").unwrap().unwrap().number.as_deref(), Some("1.0.0"));
+        assert!(get_version(&conn,"f2").unwrap().unwrap().trashed_ms.is_some());
+        // A module that is not in the bin cannot be restored.
+        assert!(restore_module(&mut conn,"m").is_err());
+    }
+
+    #[test]
+    fn purging_a_trashed_module_destroys_it_and_collects_only_orphaned_pages() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1),('o','O','',2)", []).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0", 1, 0);
+        let draft = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        insert_formal_version(&conn,"o","of1","1.0.0", 1, 0);
+        add_language_group(&conn,"of1","zh");
+        let own_page = append_page(&mut conn,"f1","zh","hash-own","Own","").unwrap();
+        let shared_page = append_page(&mut conn,"f1","zh","hash-shared","Shared","").unwrap();
+        // The other module's version references the same page
+        // entity: a shared entity is not the purge's to collect.
+        conn.execute(
+            "INSERT INTO module_page_references(id,group_id,page_id,position,created_ms,provenance)
+             VALUES('pref-shared','of1-zh-group',?1,0,1,'manual')",
+            params![shared_page.id],
+        ).unwrap();
+
+        // A module that is not in the bin cannot be purged.
+        assert!(purge_module(&mut conn,"m").is_err());
+
+        delete_module(&mut conn,"m").unwrap();
+        purge_module(&mut conn,"m").unwrap();
+        assert!(get_module(&conn,"m").unwrap().is_none());
+        assert!(get_version(&conn,"f1").unwrap().is_none());
+        assert!(get_version(&conn,&draft.id).unwrap().is_none());
+        assert!(list_trashed_modules(&conn).unwrap().is_empty());
+        let page_exists = |conn: &Connection, page_id: &str| -> bool {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM module_pages WHERE id=?1)", params![page_id], |r| r.get::<_, bool>(0)).unwrap()
+        };
+        assert!(!page_exists(&conn, &own_page.id));
+        assert!(page_exists(&conn, &shared_page.id));
+        // The other module is untouched.
+        assert!(get_version(&conn,"of1").unwrap().is_some());
+        // A purged module is gone for every module operation.
+        assert!(purge_module(&mut conn,"m").is_err());
+        assert!(restore_module(&mut conn,"m").is_err());
+        assert!(delete_module(&mut conn,"m").is_err());
+    }
+
+    #[test]
+    fn purging_a_module_refuses_while_it_holds_an_active_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn,"m","f1","1.0.0", 1, 0);
+        let draft = create_version(&conn,"m", VersionKind::Draft, None).unwrap();
+        delete_module(&mut conn,"m").unwrap();
+        // The draft comes back out of the bin on its own while
+        // the module stays in: the purge must refuse rather
+        // than destroy live stock silently.
+        restore_version(&mut conn, &draft.id).unwrap();
+        assert!(purge_module(&mut conn,"m").is_err());
+        delete_version(&mut conn, &draft.id).unwrap();
+        purge_module(&mut conn,"m").unwrap();
+        assert!(get_module(&conn,"m").unwrap().is_none());
     }
 
     #[test]
@@ -10139,6 +10516,34 @@ impl crate::store::Store {
 
     pub fn purge_module_versions(&mut self, version_ids: &[String]) -> Result<(), String> {
         purge_versions(&mut self.conn, version_ids).map_err(|e| e.to_string())
+    }
+
+    /// Move a whole module into the recycle bin atomically:
+    /// every active version goes into the version bin under
+    /// one batch stamp, exempt from the last-formal-version
+    /// invariant that constrains version deletion inside a
+    /// living module (line XT-1, gap G5). See `delete_module`.
+    pub fn delete_module_record(&mut self, module_id: &str) -> Result<(), String> {
+        delete_module(&mut self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    /// List the modules currently in the recycle bin, most
+    /// recently trashed first.
+    pub fn list_trashed_module_records(&self) -> Result<Vec<TrashedModule>, String> {
+        list_trashed_modules(&self.conn).map_err(|e| e.to_string())
+    }
+
+    /// Restore a whole module from the recycle bin: exactly
+    /// the versions its trash batch carried in come back.
+    pub fn restore_module_record(&mut self, module_id: &str) -> Result<ModuleRestoreOutcome, String> {
+        restore_module(&mut self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    /// Permanently remove a module in the recycle bin, with
+    /// all its versions, groups and references; page entities
+    /// left without any reference anywhere are collected.
+    pub fn purge_module_record(&mut self, module_id: &str) -> Result<(), String> {
+        purge_module(&mut self.conn, module_id).map_err(|e| e.to_string())
     }
 
     /// Storage-layer orphan reclamation (page reference spec §2.6):

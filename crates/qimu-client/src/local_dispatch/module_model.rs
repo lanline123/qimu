@@ -171,6 +171,20 @@ pub(super) fn dispatch(
                 }
                 Ok(json!({ "modules": enriched }))
             }
+            ("GET", ["v1", "modules", "trashed"]) => {
+                // The recycle bin's module rows (line XT-1, gap
+                // G5): whole modules that went in as one batch,
+                // listed apart from the per-module
+                // trashed-version listing further down. This arm
+                // must stay ahead of the `["v1", "modules", id]`
+                // arm so the literal segment wins. Modules are
+                // local-only objects, so — like every route in
+                // this file — the list never leaves the local
+                // store and has no server counterpart.
+                let store = local.store.lock().unwrap();
+                let modules = store.list_trashed_module_records()?;
+                Ok(json!({ "modules": modules }))
+            }
             ("POST", ["v1", "modules"]) => {
                 let name = body.get("name").and_then(Value::as_str).unwrap_or_default();
                 let description = body
@@ -210,6 +224,36 @@ pub(super) fn dispatch(
                     .get_module_record(id)?
                     .ok_or_else(|| "模块不存在".to_string())?;
                 Ok(json!({ "module": module }))
+            }
+            ("DELETE", ["v1", "modules", id]) => {
+                // Deletion moves the whole module into the
+                // recycle bin; it is not physical removal
+                // (line XT-1, gap G5; rulings 2026-12-05
+                // 23:46-23:48 carried to module level).
+                let mut store = local.store.lock().unwrap();
+                store.delete_module_record(id)?;
+                Ok(json!({ "ok": true }))
+            }
+            ("POST", ["v1", "modules", id, "restore"]) => {
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.restore_module_record(id)?;
+                let versions: Vec<Value> = outcome
+                    .versions
+                    .iter()
+                    .map(|o| {
+                        json!({
+                            "version": o.version,
+                            "renumbered": o.renumbered,
+                            "original_number": o.original_number
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "module": outcome.module, "versions": versions }))
+            }
+            ("POST", ["v1", "modules", id, "purge"]) => {
+                let mut store = local.store.lock().unwrap();
+                store.purge_module_record(id)?;
+                Ok(json!({ "ok": true }))
             }
             // Re-file a module under another folder (line UF):
             // the #30 wall's card drop onto a folder section and
