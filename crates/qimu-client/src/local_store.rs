@@ -627,8 +627,10 @@ impl LocalStore {
     /// Land a clipboard fragment's pages in THIS library as
     /// canonical content (line SR1-d): shared page entities
     /// (fingerprint-reused where the library already holds a
-    /// page) plus their references in a fresh module draft's
-    /// single language group — the canonical counterpart of
+    /// page) plus their references in a fresh module formal
+    /// version's single language group (born formal since
+    /// line XS, ruling 2026-12-07) — the canonical
+    /// counterpart of
     /// the legacy paste's per-page block publish. The landing
     /// itself is core's (`Store::land_paste_fragment`, one
     /// transaction); this wrapper names the library's default
@@ -794,11 +796,11 @@ impl LocalStore {
     }
 
     /// The one-entry canonical index a paste product stands
-    /// on (line SR1-d): a follow-latest entry anchored on the
-    /// paste draft — the import auto-index's entry shape, so
-    /// the draft presents through the pin board now and the
-    /// entry follows the module's first formal version when
-    /// one is promoted, exactly like an imported deck's index.
+    /// on (line SR1-d): a follow-latest entry anchored on
+    /// the paste version — the import auto-index's entry
+    /// shape. The paste version is born formal (line XS,
+    /// ruling 2026-12-07), so the entry resolves to it
+    /// directly, exactly like an imported deck's index.
     fn paste_index_id(
         &self,
         module_id: &str,

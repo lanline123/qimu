@@ -3,7 +3,9 @@
 //! fingerprint kernel (`Store::land_paste_fragment`): pages
 //! the library already holds are REUSED as shared entities,
 //! genuinely new pages are created once, and every use is a
-//! canonical page reference in a fresh module draft — no
+//! canonical page reference in a fresh module's fresh
+//! formal version (born formal since line XS, ruling
+//! 2026-12-07) — no
 //! legacy unit, version or index row is written, and the
 //! references carry the `manual` provenance of a user
 //! gesture (design V2 §5, amendment note 4).
@@ -72,6 +74,19 @@ fn paste_lands_only_canonical_rows_and_reuses_by_fingerprint() {
         .unwrap();
     assert_eq!(landing.language, "zh");
     assert_eq!(landing.pages.len(), 2);
+    // Born formal (line XS, ruling 2026-12-07): a paste
+    // landing follows its source's nature, and a fragment
+    // channel carries no source version, so the host
+    // version is the fresh module's first formal version.
+    let landed_version = store
+        .get_module_version(&landing.version_id)
+        .unwrap()
+        .expect("the paste host version exists");
+    assert_eq!(
+        landed_version.kind,
+        qimu_core::module_model::VersionKind::Formal
+    );
+    assert_eq!(landed_version.number.as_deref(), Some("1.0.0"));
     assert_eq!(landing.pages[0].position, 0);
     assert_eq!(landing.pages[1].position, 1);
     // B landed as the SAME shared entity; only C is new.
@@ -126,7 +141,7 @@ fn paste_index_and_canonical_deck_present_the_pasted_sequence() {
     assert_eq!(expected_fps.len(), 3);
 
     // The paste index (the client composition's core steps):
-    // one follow-latest entry anchored on the paste draft.
+    // one follow-latest entry anchored on the paste version.
     let index = store
         .create_module_index_in_group("剪贴板演示", "g1", "")
         .unwrap();

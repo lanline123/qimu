@@ -2003,7 +2003,8 @@ impl App {
     /// Ctrl+V landing on a CANON-anchored deck's page wall
     /// (line SR1-d): the fragment's pages land in the local
     /// library as canonical shared entities + references in
-    /// a fresh module draft (the fingerprint kernel reuses
+    /// a fresh module formal version (the fingerprint kernel
+    /// reuses
     /// every page the library already holds), and join the
     /// deck's working order at the seat as (canonical
     /// version, group slot) addresses — the same working
@@ -2125,7 +2126,8 @@ impl App {
         let name = "剪贴板演示".to_string();
         // The canonical landing (line SR1-d): the fragment's
         // pages become shared entities + references in a
-        // fresh module draft — fingerprint-identical pages
+        // fresh module formal version — fingerprint-identical
+        // pages
         // reuse the entities the library already holds —
         // stood up as a local deck over a canonical index.
         // The legacy per-page block publish this replaces

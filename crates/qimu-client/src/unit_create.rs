@@ -76,15 +76,16 @@ impl App {
         // Line R4: the landing runs through the canonical
         // kernel (the SR1-d / G7 funnel): the fragment's
         // pages become shared entities + references in a
-        // fresh draft module, fingerprint-identical pages
+        // fresh formal module (born formal since line XS,
+        // ruling 2026-12-07), fingerprint-identical pages
         // reusing the entities the library already holds.
         // The legacy whole-form duplicate filter
         // (group_paste_plan) and the legacy-unit publish
         // (publish_bytes_as_unit) retired with the legacy
         // clipboard domain (ruling D3) — under the kernel,
         // duplicates are shared references inside the new
-        // draft, not pages dropped on the floor, and the
-        // draft this entry opens is a canonical module, not
+        // module, not pages dropped on the floor, and the
+        // module this entry opens is a canonical module, not
         // the retired face's placeholder. The landing is
         // atomic: a fragment either lands whole or leaves
         // nothing behind. (Its old-Undo producer —

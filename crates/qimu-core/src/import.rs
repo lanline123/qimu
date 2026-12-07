@@ -431,8 +431,8 @@ fn formalize_import_version_tx(
 /// What happens to the draft afterwards is the carrier's
 /// own decision and stays outside this helper: the import
 /// commit formalizes it in the same transaction (line
-/// UJ); the fragment landing leaves it a draft (line
-/// SR1-d).
+/// UJ), and the fragment landing does the same (line XS,
+/// ruling 2026-12-07).
 fn create_module_and_draft_tx(
     conn: &Connection,
     name: &str,
@@ -745,9 +745,11 @@ pub struct PastedPage {
 }
 
 /// The outcome of a showroom clipboard paste landing (line
-/// SR1-d): the fresh module draft every pasted page landed
-/// in, the single language group they form there, and the
-/// pages in group order.
+/// SR1-d): the fresh module's fresh formal version every
+/// pasted page landed in (born formal since line XS, ruling
+/// 2026-12-07 — see `land_paste_fragment`), the single
+/// language group they form there, and the pages in group
+/// order.
 #[derive(Debug, Clone)]
 pub struct PasteFragmentLanding {
     pub module_id: String,
@@ -1208,15 +1210,36 @@ impl Store {
     /// new page is created, with its canonical content record
     /// and speaker notes.
     ///
-    /// The host is a fresh module with a fresh draft, created
-    /// in the same transaction as the landing: module, draft,
-    /// entities and references commit or roll back together,
-    /// so a failed paste leaves no half-built module behind
+    /// The host is a fresh module, created in the same
+    /// transaction as the landing: module, version, entities
+    /// and references commit or roll back together, so a
+    /// failed paste leaves no half-built module behind
     /// (the import commit's whole-order discipline, not the
     /// legacy paste's per-page compensation).
     ///
-    /// Every page lands in ONE language group of the draft:
-    /// the language the paste channel names for the fragment
+    /// The host version is BORN FORMAL (line XS, ruling
+    /// 2026-12-07): a paste landing follows its source's
+    /// nature — a source that was a draft stays a draft,
+    /// everything else lands formal. Every channel reaching
+    /// this kernel carries external bytes (a PowerPoint /
+    /// WPS capture or fragment file) with no source version
+    /// in the library — the internal fragment channel that
+    /// could have carried one retired with the legacy
+    /// clipboard domain (line R4), and in-app copies move
+    /// page references, never bytes — so the formalize step
+    /// below is unconditional here; a future channel that
+    /// DOES carry a source version must pass its kind in and
+    /// skip the step for a draft source. The formalization
+    /// runs inside the landing transaction through the
+    /// import carriers' own helper (line UJ's precedent:
+    /// born-formal landings take the standing number
+    /// generator, a fresh module's first number being
+    /// 1.0.0), so the version is never observable as a
+    /// draft.
+    ///
+    /// Every page lands in ONE language group of the host
+    /// version: the language the paste channel names for
+    /// the fragment
     /// (its pages' shared source language), or the standing
     /// default when the channel attributes none — the legacy
     /// publish's own default for unattributed pages. The
@@ -1297,12 +1320,13 @@ impl Store {
         // `land_pages_tx` with the fragment's two carrier
         // facts -- the channel-named language as the block
         // override and the `manual` provenance stamp of a
-        // gesture-decided placement. What is NOT shared is
-        // the ending: the import carriers formalize the
-        // draft before commit (line UJ); this landing
-        // deliberately leaves the version a draft (line
-        // SR1-d's standing semantics, unchanged by the
-        // code sharing).
+        // gesture-decided placement. The ending is shared
+        // too since line XS (ruling 2026-12-07): like the
+        // import carriers (line UJ), this landing
+        // formalizes the host version before commit — a
+        // paste follows its source's nature, and every
+        // fragment channel is source-less external bytes,
+        // which the ruling lands formal (see the fn doc).
         let (module, version) = create_module_and_draft_tx(&tx, name, group_id, "")?;
         let all_pages: Vec<usize> = (0..opened.pages.len()).collect();
         land_pages_tx(
@@ -1314,6 +1338,7 @@ impl Store {
             Some(&language),
             Some("manual"),
         )?;
+        let version = formalize_import_version_tx(&tx, &version.id)?;
         // Read the group back inside the transaction: the
         // landing's pages in their group order, each with the
         // reference identity and position the deck working

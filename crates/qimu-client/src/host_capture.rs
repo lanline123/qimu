@@ -581,7 +581,8 @@ impl App {
     /// Home a captured fragment in the unified clipboard
     /// (line G7): the bytes land through the canonical paste
     /// kernel — shared entities by fingerprint, references in
-    /// a fresh draft's page group, one transaction (line
+    /// a fresh formal version's page group, one transaction
+    /// (line
     /// SR1-d's `land_paste_fragment`) — and the landing then
     /// stands in the S4 Clipboard Manager as a Copy payload of
     /// page references, the one currency the canonical faces
@@ -779,7 +780,7 @@ impl App {
                     // the pages during the take
                     // (land_captured_fragment): they stand
                     // in the unified clipboard and in a fresh
-                    // draft module in the local library.
+                    // formal module in the local library.
                     if self.local.is_some() {
                         self.say("已从 PowerPoint / WPS 取回页面，已存入剪贴板");
                     } else {
