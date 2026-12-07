@@ -2699,30 +2699,28 @@ impl App {
         match job {
             Ok((bytes, stem)) => {
                 let byte_count = bytes.len() as i64;
+                // The ledger rides the PDF production to its
+                // landing (line YZ): it records only after
+                // the file is actually written — never at
+                // render-job acceptance.
+                let ledger = index
+                    .as_ref()
+                    .map(|index_id| (index_id.clone(), byte_count));
                 let landed = if kind == "pdf" {
-                    self.export_canon_bytes_pdf(bytes, &stem)
+                    self.export_canon_bytes_pdf(bytes, &stem, ledger)
                 } else {
                     self.export_canon_bytes_pptx(&bytes, &stem)
                 };
                 // The canonical export ledger's write point
-                // (line YQ): an export OF AN INDEX that
-                // produced a file leaves its trace in the
-                // index's ledger — PPTX after the write,
-                // PDF at render-job acceptance (its landing
-                // writes asynchronously). Other postures
+                // (line YQ, timing line YZ): an export OF AN
+                // INDEX that produced a file leaves its trace
+                // in the index's ledger — PPTX after the
+                // synchronous write, right here; PDF only at
+                // the render landing's write. Other postures
                 // (versions, walls) have no ledger.
-                if landed {
+                if landed && kind != "pdf" {
                     if let Some(index_id) = index {
-                        let ext = if kind == "pdf" { "pdf" } else { "pptx" };
-                        let _ = self.call_work(
-                            "POST",
-                            &format!("/v1/module-indexes/{index_id}/exports"),
-                            Some(json!({
-                                "kind": ext,
-                                "file_name": format!("{stem}.{ext}"),
-                                "byte_count": byte_count,
-                            })),
-                        );
+                        self.record_canon_export(index_id, kind, &stem, byte_count);
                     }
                 }
             }

@@ -422,6 +422,10 @@ enum ConfirmAction {
         form: String,
         page: Option<usize>,
         stem: String,
+        /// The export ledger's carry (line YZ): recorded
+        /// only after this fallback's file is actually
+        /// written. None for every non-ledger seat.
+        ledger: Option<(String, i64)>,
     },
     /// Library discovery (2026-11-25): the post-relocation prompt's
     /// affirmative answer — delete the source library a verified
@@ -3083,7 +3087,7 @@ impl App {
                     // before popping.
                     self.back_from_showroom_detail();
                 }
-                ConfirmAction::PdfRasterFallback { deck, form, page, stem } => {
+                ConfirmAction::PdfRasterFallback { deck, form, page, stem, ledger } => {
                     // Audit2 E-L5: raster-export the deck bytes
                     // captured when the TextLoss warning was raised.
                     // The old handler re-ran the whole local export
@@ -3098,7 +3102,17 @@ impl App {
                                 .save_file()
                             {
                                 self.msg = match std::fs::write(path, bytes) {
-                                    Ok(()) => "已保存（纯图片版：文字不可搜索、复制）".into(),
+                                    Ok(()) => {
+                                        // Line YZ: the export
+                                        // ledger records only
+                                        // now — the fallback's
+                                        // file is actually on
+                                        // disk.
+                                        if let Some((index_id, byte_count)) = ledger {
+                                            self.record_canon_export(&index_id, "pdf", &stem, byte_count);
+                                        }
+                                        "已保存（纯图片版：文字不可搜索、复制）".into()
+                                    }
                                     Err(e) => format!("保存 PDF 失败：{e}"),
                                 };
                             }

@@ -115,6 +115,11 @@ pub(super) enum ProduceCtx {
         text_layer: bool,
         form: String,
         page: Option<usize>,
+        /// The export ledger's carry (line YZ): (index_id,
+        /// source byte count) for a canonical index export
+        /// — recorded at the landing, only after the file is
+        /// actually written. None for every other seat.
+        ledger: Option<(String, i64)>,
     },
     IndexFile {
         index_id: String,
@@ -303,8 +308,9 @@ impl App {
                 text_layer,
                 form,
                 page,
+                ledger,
             } => {
-                self.finish_showroom_pdf_render(&report, &stem, text_layer, &form, page);
+                self.finish_showroom_pdf_render(&report, &stem, text_layer, &form, page, ledger);
             }
             ProduceCtx::IndexFile {
                 index_id: _,
@@ -493,6 +499,7 @@ impl App {
         text_layer: bool,
         form: &str,
         page: Option<usize>,
+        ledger: Option<(String, i64)>,
     ) {
         match report.get("render").and_then(|v| v.as_str()) {
             Some("ok") => {
@@ -509,6 +516,14 @@ impl App {
                 {
                     self.msg = match std::fs::write(path, bytes) {
                         Ok(()) => {
+                            // Line YZ: the export ledger
+                            // records only now — the file is
+                            // actually on disk (a cancelled
+                            // dialog leaves no record, the
+                            // PPTX seat's caliber).
+                            if let Some((index_id, byte_count)) = ledger {
+                                self.record_canon_export(&index_id, "pdf", stem, byte_count);
+                            }
                             if text_layer {
                                 "已保存".into()
                             } else {
@@ -540,6 +555,7 @@ impl App {
                             form: form.to_string(),
                             page,
                             stem: stem.to_string(),
+                            ledger,
                         },
                     }));
                 } else {
@@ -624,6 +640,7 @@ impl App {
                         form: "slides".to_string(),
                         page: None,
                         stem: stem.to_string(),
+                        ledger: None,
                     },
                 }));
             }

@@ -793,17 +793,71 @@ impl App {
         }
     }
 
+    /// Write one landed index export into the canonical
+    /// export ledger (line YQ, timing line YZ): call only
+    /// after the file is actually on disk — the PPTX seat
+    /// after its synchronous write, the PDF landing after
+    /// its write, the raster fallback after its write. A
+    /// merely accepted render job or a cancelled save dialog
+    /// never reaches here, so a cancelled export leaves no
+    /// record.
+    pub(crate) fn record_canon_export(
+        &mut self,
+        index_id: &str,
+        kind: &str,
+        stem: &str,
+        byte_count: i64,
+    ) {
+        if let Some(body) = Self::canon_export_ledger_body(kind, stem, byte_count, true) {
+            let _ = self.call_work(
+                "POST",
+                &format!("/v1/module-indexes/{index_id}/exports"),
+                Some(body),
+            );
+        }
+    }
+
+    /// Line YZ: the export ledger's write gate, as a pure
+    /// decision — a record exists only for a file that
+    /// actually landed on disk. `landed` is true for the
+    /// PPTX seat's synchronous write and for the PDF
+    /// landing's write; a merely accepted PDF render job
+    /// and a cancelled save dialog both pass false and
+    /// write nothing.
+    pub(crate) fn canon_export_ledger_body(
+        kind: &str,
+        stem: &str,
+        byte_count: i64,
+        landed: bool,
+    ) -> Option<Value> {
+        if !landed {
+            return None;
+        }
+        Some(json!({
+            "kind": kind,
+            "file_name": format!("{stem}.{kind}"),
+            "byte_count": byte_count,
+        }))
+    }
+
     /// Render already-acquired deck bytes out as a PDF
     /// (line WC): the showroom PDF seat's flight verbatim
     /// — the local render job whose landing runs the save
     /// dialog and the text-layer honesty (a text-loss
     /// report raises the raster-fallback confirm there).
-    /// Returns true when the render job was accepted
-    /// (line YQ: the export ledger records at acceptance —
-    /// the job's landing runs the save dialog
-    /// asynchronously, so acceptance is the traceable
-    /// moment; a rejected job leaves no record).
-    pub(crate) fn export_canon_bytes_pdf(&mut self, bytes: Vec<u8>, stem: &str) -> bool {
+    /// Returns true when the render job was accepted.
+    /// The export ledger does NOT record here (line YZ):
+    /// `ledger` rides the production ctx to the landing,
+    /// which records only after the file is actually
+    /// written — a cancelled save dialog leaves no record,
+    /// the PPTX seat's caliber. A rejected job leaves no
+    /// record either.
+    pub(crate) fn export_canon_bytes_pdf(
+        &mut self,
+        bytes: Vec<u8>,
+        stem: &str,
+        ledger: Option<(String, i64)>,
+    ) -> bool {
         match self.submit_produce(
             RemoteKind::ProduceShowroomPdf,
             &format!("canon-pdf:{stem}"),
@@ -818,6 +872,7 @@ impl App {
                 text_layer: true,
                 form: "slides".to_string(),
                 page: None,
+                ledger,
             },
         ) {
             Ok(_) => true,
@@ -826,5 +881,31 @@ impl App {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_ledger_records_only_a_landed_file() {
+        // Line YZ: the PDF record used to be written when
+        // the render job was accepted — a cancelled save
+        // dialog still left a record for a file that never
+        // existed. The gate is the file actually landing:
+        // acceptance and cancellation write nothing.
+        assert!(App::canon_export_ledger_body("pdf", "索引", 123, false).is_none());
+        assert!(App::canon_export_ledger_body("pptx", "索引", 123, false).is_none());
+        // A landed write records, with the landed kind,
+        // file name and source byte count.
+        assert_eq!(
+            App::canon_export_ledger_body("pdf", "索引", 123, true).unwrap(),
+            json!({ "kind": "pdf", "file_name": "索引.pdf", "byte_count": 123 })
+        );
+        assert_eq!(
+            App::canon_export_ledger_body("pptx", "索引", 456, true).unwrap(),
+            json!({ "kind": "pptx", "file_name": "索引.pptx", "byte_count": 456 })
+        );
     }
 }

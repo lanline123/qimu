@@ -1055,8 +1055,6 @@ enum CanonicalAction {
     },
     /// Land the merge with the recorded rulings (line YU).
     MergeExecute,
-    /// Leave the merge face without landing (line YU).
-    CloseMergeFace,
     /// The header's 重选页面 (line YQ): open the canonical
     /// replace picker on the current entry — the
     /// activation target's card when it names one of this
@@ -5405,9 +5403,11 @@ impl App {
                     if unruled > 0 {
                         ui.label(title_note_text(format!("还有 {unruled} 条冲突未裁决")));
                     }
-                    if btn_default(ui, "返回").clicked() {
-                        actions.push(CanonicalAction::CloseMergeFace);
-                    }
+                    // Line YZ: no in-face back button here
+                    // (ruling 2026-12-06 17:50 — the page-level
+                    // back lives only on the bottom fixed bar;
+                    // the merge face leaves through the header's
+                    // 条目图墙 pill, like every other face).
                 });
             });
     }
@@ -5931,9 +5931,6 @@ impl App {
                     if let Some(merge) = &mut self.index.canonical_merge {
                         merge.resolutions.insert(entry_id, choice);
                     }
-                }
-                CanonicalAction::CloseMergeFace => {
-                    self.index.canonical_merge = None;
                 }
                 CanonicalAction::MergeExecute => {
                     let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
