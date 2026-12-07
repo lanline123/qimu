@@ -6144,6 +6144,335 @@ pub fn purge_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result<
     tx.commit()
 }
 
+/// How [`create_modules_from_refs`] shapes its output
+/// (line XT-2, gaps G1/G2): one single-page module per
+/// selected reference, or one module whose version holds
+/// every selected page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefsModuleMode {
+    PerPage,
+    Group,
+}
+
+/// One module built by [`create_modules_from_refs`]: the
+/// module record plus the version that carries the built
+/// content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltModule {
+    pub module: Module,
+    pub version: ModuleVersion,
+}
+
+/// The outcome of [`create_modules_from_refs`]: the built
+/// modules in build order — the caller's selection order in
+/// PerPage mode, exactly one entry in Group mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateModulesFromRefsOutcome {
+    pub modules: Vec<BuiltModule>,
+}
+
+/// The outcome of [`combine_modules_into_new`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineModulesOutcome {
+    pub module: Module,
+    pub version: ModuleVersion,
+    /// The source modules, in the caller's order. Every one
+    /// of them survives the combination untouched.
+    pub source_module_ids: Vec<String>,
+}
+
+/// Where one page reference stands: the entity it uses, the
+/// language group it sits in, and the version and module
+/// that own that group. The build-from-references operations
+/// resolve every source through this one lookup before any
+/// mutation happens, so a bad source fails the whole build
+/// with the database untouched.
+struct RefSource {
+    page_id: String,
+    page_title: String,
+    language: String,
+    version: ModuleVersion,
+    module_name: String,
+}
+
+fn ref_source(conn: &Connection, reference_id: &str) -> rusqlite::Result<RefSource> {
+    let (page_id, page_title, language, version_id): (String, String, String, String) = conn
+        .query_row(
+            "SELECT r.page_id, p.title, l.language, l.version_id
+             FROM module_page_references r
+             JOIN module_pages p ON p.id = r.page_id
+             JOIN module_page_groups g ON g.id = r.group_id
+             JOIN module_language_contents l ON l.id = g.language_content_id
+             WHERE r.id = ?1",
+            params![reference_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let version = get_version(conn, &version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if version.trashed_ms.is_some() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot build from a reference whose version is in the recycle bin".into(),
+        ));
+    }
+    if resolve_version_id(conn, &version_id)? != version_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot build from a reference whose version was consumed".into(),
+        ));
+    }
+    let module =
+        get_module(conn, &version.module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if is_module_trashed(conn, &version.module_id)? {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "cannot build from a reference whose module is in the recycle bin".into(),
+        ));
+    }
+    Ok(RefSource {
+        page_id,
+        page_title,
+        language,
+        version,
+        module_name: module.name,
+    })
+}
+
+/// Create a module inside the caller's transaction, in the
+/// caller's authorization group when one is named — the
+/// same branching the import landing chains use for their
+/// fresh modules.
+fn create_module_tx(
+    conn: &Connection,
+    name: &str,
+    group_id: &str,
+    folder_id: &str,
+) -> rusqlite::Result<Module> {
+    if group_id.trim().is_empty() {
+        create_module(conn, name, "")
+    } else {
+        create_module_in_group(conn, name, "", group_id, folder_id)
+    }
+}
+
+/// Build new modules out of existing page references
+/// (line XT-2, gaps G1/G2 — the canonical landing of the
+/// bottom bar's per-page-block and whole-group-block seats).
+/// The references are addressed by reference ID and consumed
+/// in the caller's order; every source is validated before
+/// anything is created, and the whole build is one
+/// transaction.
+///
+/// PerPage mode builds one module per reference: the module
+/// is named after the page (falling back to the source
+/// module's name for an untitled page), and its version
+/// holds exactly one new reference to the same page entity,
+/// in the group of the page's source language. Group mode
+/// builds a single module whose version holds one new
+/// reference per selected page, each landing in the group
+/// of its own source language, in selection order within
+/// the group (the canonical grouped landing; the legacy
+/// byte-spliced original could only ever carry one
+/// language — original feature, our landing differs).
+///
+/// No page entity is ever created or copied: the build is
+/// references all the way down, so there is nothing to
+/// deduplicate — one entity may stand in any number of
+/// modules, which is the reference model's nature (the same
+/// stance as `copy_version`). The byte-carrying paste path
+/// keeps its own fingerprint reuse inside
+/// `land_paste_fragment`.
+///
+/// A built version's kind follows its source (the standing
+/// paste-kind ruling of 2026-12-07): a page out of a formal
+/// version lands in a formal version — the fresh module's
+/// first formal number, 1.0.0 — and a page out of a draft
+/// lands in a draft. In Group mode the built version is
+/// formal only when every source version is formal, the
+/// all-or-nothing rule `combine_modules_into_new` also
+/// applies. New references are born 'manual': the build is
+/// a user gesture (design V2 section 5).
+pub fn create_modules_from_refs(
+    conn: &mut Connection,
+    reference_ids: &[String],
+    mode: RefsModuleMode,
+    group_id: &str,
+    folder_id: &str,
+) -> rusqlite::Result<CreateModulesFromRefsOutcome> {
+    if reference_ids.is_empty() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "no page references selected".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in reference_ids {
+        if !seen.insert(id.as_str()) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "duplicate page reference in selection".into(),
+            ));
+        }
+    }
+    let tx = conn.transaction()?;
+    let mut sources = Vec::with_capacity(reference_ids.len());
+    for id in reference_ids {
+        sources.push(ref_source(&tx, id)?);
+    }
+    let mut built: Vec<BuiltModule> = Vec::new();
+    match mode {
+        RefsModuleMode::PerPage => {
+            for source in &sources {
+                let name = if source.page_title.trim().is_empty() {
+                    source.module_name.clone()
+                } else {
+                    source.page_title.clone()
+                };
+                let module = create_module_tx(&tx, &name, group_id, folder_id)?;
+                let draft = create_version(&tx, &module.id, VersionKind::Draft, None)?;
+                append_reference_prov_tx(
+                    &tx,
+                    &draft.id,
+                    &source.language,
+                    &source.page_id,
+                    "manual",
+                )?;
+                let version = if source.version.kind == VersionKind::Formal {
+                    formalize_version_in_tx(&tx, &draft.id, Increment::Minor)?
+                } else {
+                    draft
+                };
+                built.push(BuiltModule { module, version });
+            }
+        }
+        RefsModuleMode::Group => {
+            let first = &sources[0];
+            let name = if first.page_title.trim().is_empty() {
+                first.module_name.clone()
+            } else {
+                first.page_title.clone()
+            };
+            let module = create_module_tx(&tx, &name, group_id, folder_id)?;
+            let draft = create_version(&tx, &module.id, VersionKind::Draft, None)?;
+            for source in &sources {
+                append_reference_prov_tx(
+                    &tx,
+                    &draft.id,
+                    &source.language,
+                    &source.page_id,
+                    "manual",
+                )?;
+            }
+            let all_formal = sources
+                .iter()
+                .all(|s| s.version.kind == VersionKind::Formal);
+            let version = if all_formal {
+                formalize_version_in_tx(&tx, &draft.id, Increment::Minor)?
+            } else {
+                draft
+            };
+            built.push(BuiltModule { module, version });
+        }
+    }
+    tx.commit()?;
+    Ok(CreateModulesFromRefsOutcome { modules: built })
+}
+
+/// The version a module's wall card presents — the seat a
+/// combination reads: the latest active formal version, or,
+/// for a module with no formal version yet, its last active
+/// draft in version order. `None` when the module holds no
+/// active version at all.
+fn wall_seat_version(
+    conn: &Connection,
+    module_id: &str,
+) -> rusqlite::Result<Option<ModuleVersion>> {
+    if let Some(formal) = latest_active_formal_version(conn, module_id)? {
+        return Ok(Some(formal));
+    }
+    let versions = list_versions(conn, module_id)?;
+    Ok(versions
+        .into_iter()
+        .filter(|v| v.kind == VersionKind::Draft)
+        .last())
+}
+
+/// Combine whole modules into one NEW module (line XT-2,
+/// gap G3 — the canonical landing of the bottom bar's
+/// combine-into-module seat). Each source contributes the
+/// version its wall card presents (see `wall_seat_version`),
+/// in the caller's order: every language group of that
+/// version is replayed into the new version's group of the
+/// same language, page references in group order, all
+/// pointing at the same page entities. The new module is
+/// named after the first source with the original's
+/// "{first} and N modules combined" formula and is filed
+/// where the first source lives.
+///
+/// The sources survive untouched. This is the exact
+/// opposite of `merge_modules`, which dissolves the source
+/// module into the target; the two operations must never
+/// be substituted for one another. The new version is
+/// formal (1.0.0) when every contributing version is
+/// formal, and a draft when any of them is a draft (the
+/// standing kind-follows-source ruling of 2026-12-07).
+pub fn combine_modules_into_new(
+    conn: &mut Connection,
+    source_module_ids: &[String],
+) -> rusqlite::Result<CombineModulesOutcome> {
+    if source_module_ids.len() < 2 {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "combining modules takes at least two source modules".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for id in source_module_ids {
+        if !seen.insert(id.as_str()) {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "duplicate source module in combination".into(),
+            ));
+        }
+    }
+    let tx = conn.transaction()?;
+    let mut modules = Vec::with_capacity(source_module_ids.len());
+    let mut seats = Vec::with_capacity(source_module_ids.len());
+    for id in source_module_ids {
+        let module = get_module(&tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        if is_module_trashed(&tx, id)? {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "cannot combine a module in the recycle bin".into(),
+            ));
+        }
+        let seat = wall_seat_version(&tx, id)?.ok_or_else(|| {
+            rusqlite::Error::InvalidParameterName(
+                "a source module holds no active version to combine".into(),
+            )
+        })?;
+        modules.push(module);
+        seats.push(seat);
+    }
+    let first = modules[0].clone();
+    let name = format!("{} 等 {} 个模块组合", first.name, modules.len());
+    let module = create_module_tx(&tx, &name, &first.group_id, &first.folder_id)?;
+    let draft = create_version(&tx, &module.id, VersionKind::Draft, None)?;
+    for seat in &seats {
+        for language in list_languages(&tx, &seat.id)? {
+            for page in list_pages(&tx, &seat.id, &language.language)? {
+                append_reference_prov_tx(&tx, &draft.id, &language.language, &page.id, "manual")?;
+            }
+        }
+    }
+    let all_formal = seats.iter().all(|v| v.kind == VersionKind::Formal);
+    let version = if all_formal {
+        formalize_version_in_tx(&tx, &draft.id, Increment::Minor)?
+    } else {
+        draft
+    };
+    tx.commit()?;
+    Ok(CombineModulesOutcome {
+        module,
+        version,
+        source_module_ids: source_module_ids.to_vec(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7788,6 +8117,151 @@ mod tests {
         delete_version(&mut conn, &draft.id).unwrap();
         purge_module(&mut conn,"m").unwrap();
         assert!(get_module(&conn,"m").unwrap().is_none());
+    }
+
+    #[test]
+    fn building_modules_from_refs_per_page_follows_source_kind() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let source = create_module(&conn, "源模块", "").unwrap();
+        let formal = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        let p1 = append_page(&mut conn, &formal.id, "zh", "h1", "第一页", "").unwrap();
+        let p2 = append_page(&mut conn, &formal.id, "zh", "h2", "第二页", "").unwrap();
+        formalize_version(&mut conn, &formal.id, Increment::Minor).unwrap();
+        let draft = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        let p3 = append_page(&mut conn, &draft.id, "en", "h3", "Third", "").unwrap();
+
+        let refs = vec![
+            p1.reference_id.clone(),
+            p2.reference_id.clone(),
+            p3.reference_id.clone(),
+        ];
+        let outcome =
+            create_modules_from_refs(&mut conn, &refs, RefsModuleMode::PerPage, "", "").unwrap();
+        assert_eq!(outcome.modules.len(), 3);
+        // Names follow the pages; kinds follow the sources.
+        assert_eq!(outcome.modules[0].module.name, "第一页");
+        assert_eq!(outcome.modules[0].version.kind, VersionKind::Formal);
+        assert_eq!(outcome.modules[0].version.number.as_deref(), Some("1.0.0"));
+        assert_eq!(outcome.modules[2].module.name, "Third");
+        assert_eq!(outcome.modules[2].version.kind, VersionKind::Draft);
+        assert!(outcome.modules[2].version.number.is_none());
+        // Each built module holds exactly one reference, to
+        // the SAME page entity, in the source language.
+        let built_pages = list_pages(&conn, &outcome.modules[0].version.id, "zh").unwrap();
+        assert_eq!(built_pages.len(), 1);
+        assert_eq!(built_pages[0].id, p1.id);
+        assert_eq!(built_pages[0].reference_count, 2);
+        let built_en = list_pages(&conn, &outcome.modules[2].version.id, "en").unwrap();
+        assert_eq!(built_en.len(), 1);
+        assert_eq!(built_en[0].id, p3.id);
+        // The source module is untouched.
+        assert_eq!(list_pages(&conn, &formal.id, "zh").unwrap().len(), 2);
+        assert_eq!(list_versions(&conn, &source.id).unwrap().len(), 2);
+
+        // A bad reference fails the whole build atomically:
+        // no half-built modules are left behind.
+        let before = list_modules(&conn).unwrap().len();
+        let bad = vec![p1.reference_id.clone(), "pref-missing".to_string()];
+        assert!(
+            create_modules_from_refs(&mut conn, &bad, RefsModuleMode::PerPage, "", "",).is_err()
+        );
+        assert_eq!(list_modules(&conn).unwrap().len(), before);
+    }
+
+    #[test]
+    fn building_a_module_from_refs_as_a_group_keeps_each_source_language() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let source = create_module(&conn, "源模块", "").unwrap();
+        let formal = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        let pz = append_page(&mut conn, &formal.id, "zh", "hz", "中文页", "").unwrap();
+        formalize_version(&mut conn, &formal.id, Increment::Minor).unwrap();
+        let draft = create_version(&conn, &source.id, VersionKind::Draft, None).unwrap();
+        let pe = append_page(&mut conn, &draft.id, "en", "he", "English page", "").unwrap();
+
+        // Mixed kinds across the selection: the group build
+        // is a draft (all-or-nothing formality).
+        let outcome = create_modules_from_refs(
+            &mut conn,
+            &[pz.reference_id.clone(), pe.reference_id.clone()],
+            RefsModuleMode::Group,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(outcome.modules.len(), 1);
+        let built = &outcome.modules[0];
+        assert_eq!(built.version.kind, VersionKind::Draft);
+        let zh = list_pages(&conn, &built.version.id, "zh").unwrap();
+        let en = list_pages(&conn, &built.version.id, "en").unwrap();
+        assert_eq!(zh.len(), 1);
+        assert_eq!(zh[0].id, pz.id);
+        assert_eq!(en.len(), 1);
+        assert_eq!(en[0].id, pe.id);
+
+        // All-formal sources build a formal group module.
+        let outcome = create_modules_from_refs(
+            &mut conn,
+            &[pz.reference_id.clone()],
+            RefsModuleMode::Group,
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(outcome.modules[0].version.kind, VersionKind::Formal);
+        assert_eq!(outcome.modules[0].version.number.as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
+    fn combining_modules_builds_a_new_module_and_keeps_the_sources() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let m1 = create_module(&conn, "甲", "").unwrap();
+        let v1 = create_version(&conn, &m1.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &v1.id, "zh", "a1", "甲一", "").unwrap();
+        append_page(&mut conn, &v1.id, "zh", "a2", "甲二", "").unwrap();
+        append_page(&mut conn, &v1.id, "en", "a3", "A3", "").unwrap();
+        formalize_version(&mut conn, &v1.id, Increment::Minor).unwrap();
+        let m2 = create_module(&conn, "乙", "").unwrap();
+        let v2 = create_version(&conn, &m2.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &v2.id, "zh", "b1", "乙一", "").unwrap();
+
+        // One source's seat is a draft: the combination is a
+        // draft, named with the original's formula, and the
+        // seat versions' groups replay in caller order.
+        let outcome = combine_modules_into_new(&mut conn, &[m1.id.clone(), m2.id.clone()]).unwrap();
+        assert_eq!(outcome.module.name, "甲 等 2 个模块组合");
+        assert_eq!(outcome.version.kind, VersionKind::Draft);
+        let zh = list_pages(&conn, &outcome.version.id, "zh").unwrap();
+        assert_eq!(
+            zh.iter().map(|p| p.title.as_str()).collect::<Vec<_>>(),
+            vec!["甲一", "甲二", "乙一"]
+        );
+        assert_eq!(
+            list_pages(&conn, &outcome.version.id, "en").unwrap().len(),
+            1
+        );
+        // Sources survive untouched — the opposite of a merge.
+        assert_eq!(list_versions(&conn, &m1.id).unwrap().len(), 1);
+        assert_eq!(list_versions(&conn, &m2.id).unwrap().len(), 1);
+        assert!(get_module(&conn, &m1.id).unwrap().is_some());
+        assert!(get_module(&conn, &m2.id).unwrap().is_some());
+
+        // All-formal sources combine into a formal 1.0.0.
+        let m3 = create_module(&conn, "丙", "").unwrap();
+        let v3 = create_version(&conn, &m3.id, VersionKind::Draft, None).unwrap();
+        append_page(&mut conn, &v3.id, "zh", "c1", "丙一", "").unwrap();
+        formalize_version(&mut conn, &v3.id, Increment::Minor).unwrap();
+        let outcome = combine_modules_into_new(&mut conn, &[m1.id.clone(), m3.id.clone()]).unwrap();
+        assert_eq!(outcome.version.kind, VersionKind::Formal);
+        assert_eq!(outcome.version.number.as_deref(), Some("1.0.0"));
+
+        // Fewer than two sources, and a trashed source, are
+        // refused whole.
+        assert!(combine_modules_into_new(&mut conn, &[m1.id.clone()]).is_err());
+        delete_module(&mut conn, &m2.id).unwrap();
+        assert!(combine_modules_into_new(&mut conn, &[m1.id.clone(), m2.id.clone()]).is_err());
     }
 
     #[test]
@@ -10544,6 +11018,34 @@ impl crate::store::Store {
     /// left without any reference anywhere are collected.
     pub fn purge_module_record(&mut self, module_id: &str) -> Result<(), String> {
         purge_module(&mut self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    /// Build new modules out of existing page references
+    /// (line XT-2, gaps G1/G2): PerPage builds one
+    /// single-page module per reference, Group builds one
+    /// module holding every selected page in its own source
+    /// language's group. Built versions follow their source
+    /// versions' kind. See `create_modules_from_refs`.
+    pub fn create_modules_from_refs(
+        &mut self,
+        reference_ids: &[String],
+        mode: RefsModuleMode,
+        group_id: &str,
+        folder_id: &str,
+    ) -> Result<CreateModulesFromRefsOutcome, String> {
+        create_modules_from_refs(&mut self.conn, reference_ids, mode, group_id, folder_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Combine whole modules into one new module, sources
+    /// preserved (line XT-2, gap G3). See
+    /// `combine_modules_into_new` — the opposite of
+    /// `merge_modules`, never a substitute for it.
+    pub fn combine_modules_into_new(
+        &mut self,
+        source_module_ids: &[String],
+    ) -> Result<CombineModulesOutcome, String> {
+        combine_modules_into_new(&mut self.conn, source_module_ids).map_err(|e| e.to_string())
     }
 
     /// Storage-layer orphan reclamation (page reference spec §2.6):

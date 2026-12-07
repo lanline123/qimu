@@ -271,6 +271,24 @@ pub(super) fn dispatch(
                     .ok_or_else(|| "模块不存在".to_string())?;
                 Ok(json!({ "module": module }))
             }
+            // Combine whole modules into one new module
+            // (line XT-2, gap G3): each source contributes the
+            // version its wall card presents and survives
+            // untouched — the opposite of a merge, and never
+            // routed through one.
+            ("POST", ["v1", "modules", "combine"]) => {
+                let ids = body
+                    .get("module_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.combine_modules_into_new(&ids)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
             // Reseat a batch of modules inside their shared
             // home folder group (line WK): the #30 wall's
             // in-wall drag sort. Filing is never touched here —
@@ -1169,6 +1187,38 @@ pub(super) fn dispatch(
                     }
                 };
                 let outcome = store.reorder_page_refs(&group_id, &ids)?;
+                Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
+            }
+            // Build new modules out of existing page references
+            // (line XT-2, gaps G1/G2): the bottom bar's
+            // per-page-block (per_page) and whole-group-block
+            // (group) seats. The build is reference-only — no
+            // page entity is created or copied — and each
+            // built version's kind follows its source version.
+            ("POST", ["v1", "page-ref-ops", "from-refs"]) => {
+                let ids = body
+                    .get("reference_ids")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                let mode = match body.get("mode").and_then(Value::as_str) {
+                    Some("group") => qimu_core::module_model::RefsModuleMode::Group,
+                    _ => qimu_core::module_model::RefsModuleMode::PerPage,
+                };
+                let group = body
+                    .get("group_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&local.default_group_id);
+                let folder = body
+                    .get("folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.create_modules_from_refs(&ids, mode, group, folder)?;
                 Ok(serde_json::to_value(outcome).map_err(|e| e.to_string())?)
             }
             // Manual page merge and its undo (fingerprint port
@@ -4356,6 +4406,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn local_from_refs_and_combine_routes_build_new_modules() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let make_module = |name: &str| -> (String, String) {
+            let module = call(&local, "POST", &["v1","modules"], "", json!({
+                "name":name,"description":"","group_id":local.default_group_id.clone(),"folder_id":""
+            }))["module"].clone();
+            let module_id = module["id"].as_str().unwrap().to_string();
+            let version = call(
+                &local,
+                "POST",
+                &["v1", "modules", module_id.as_str(), "versions"],
+                "",
+                json!({"kind":"draft"}),
+            )["version"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (module_id, version)
+        };
+        let add = |version: &str, title: &str| -> Value {
+            call(&local, "POST", &["v1","module-versions",version,"pages"], "", json!({
+                "language":"en","content_hash":format!("hash-{title}"),"title":title,"description":""
+            }))["page"].clone()
+        };
+        let (m1, v1) = make_module("Alpha");
+        let (_m2, v2) = make_module("Beta");
+        let a = add(&v1, "A");
+        let b = add(&v1, "B");
+        add(&v2, "X");
+
+        // Per-page: one new single-page module per reference,
+        // draft because the source version is a draft.
+        let built = call(
+            &local,
+            "POST",
+            &["v1", "page-ref-ops", "from-refs"],
+            "",
+            json!({
+                "reference_ids":[a["reference_id"].clone(), b["reference_id"].clone()],
+                "mode":"per_page"
+            }),
+        );
+        let built_modules = built["modules"].as_array().unwrap();
+        assert_eq!(built_modules.len(), 2);
+        assert_eq!(built_modules[0]["module"]["name"], "A");
+        assert_eq!(built_modules[0]["version"]["kind"], "draft");
+
+        // Group: one new module holding both pages.
+        let grouped = call(
+            &local,
+            "POST",
+            &["v1", "page-ref-ops", "from-refs"],
+            "",
+            json!({
+                "reference_ids":[a["reference_id"].clone(), b["reference_id"].clone()],
+                "mode":"group"
+            }),
+        );
+        assert_eq!(grouped["modules"].as_array().unwrap().len(), 1);
+        let grouped_version = grouped["modules"][0]["version"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let listed = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", grouped_version.as_str(), "pages"],
+            "language=en",
+            json!({}),
+        );
+        assert_eq!(listed["pages"].as_array().unwrap().len(), 2);
+
+        // Combine: a new module named with the original's
+        // formula; both sources survive.
+        let combined = call(
+            &local,
+            "POST",
+            &["v1", "modules", "combine"],
+            "",
+            json!({"module_ids":[m1.clone(), _m2.clone()]}),
+        );
+        assert_eq!(combined["module"]["name"], "Alpha 等 2 个模块组合");
+        let still_there = call(
+            &local,
+            "GET",
+            &["v1", "modules", m1.as_str()],
+            "",
+            json!({}),
+        );
+        assert_eq!(still_there["module"]["id"], m1);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn local_page_merge_routes_merge_and_unmerge() {
         let root = root();
