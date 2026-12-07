@@ -1185,9 +1185,6 @@
 	自动标记	Auto-marked
 	手动标记	Manually marked
 	显式标记	Explicitly marked
-	提交图	Submissions
-	导出记录	Export records
-	派生关系	Lineage
 	重选页面	Re-pick pages
 	暂无条目可重选	No entries to re-pick yet
 	选择一个索引作模板，新索引将复制它的条目结构，再在挑选会话里增删。	Choose an index as the template; the new index copies its entry structure, then you add or remove entries in the picking session.

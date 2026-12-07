@@ -9688,7 +9688,10 @@ mod tests {
             .find(|n| n.ends_with(".migration.log"))
             .expect("a migration log must sit next to the database");
         let log = std::fs::read_to_string(dir.join(log_name)).unwrap();
-        assert!(log.contains("16 -> 17"), "log records the step: {log}");
+        assert!(
+            log.contains(&format!("16 -> {SCHEMA_VERSION}")),
+            "log records the step: {log}"
+        );
         assert!(log.contains(": ok;"), "log records the outcome: {log}");
         // The backup is the pre-migration snapshot: still
         // stamped 16, with the seeded rows inside.

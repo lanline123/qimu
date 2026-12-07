@@ -86,10 +86,13 @@ fn schema_v11_carries_the_provenance_column() {
     // WK) only the modules seat column, and v16 (line
     // XT-1) only the module trash table and the version
     // trash batch column, and v17 (line YC) only the
-    // modules pinned in-use column, so the version pin
+    // modules pinned in-use column, v18 (line YQ)
+    // only the index export and lineage ledgers, and
+    // v19 (line ZC) only the assembly ledgers, so the
+    // version pin
     // follows the bumps and the provenance assertions below
     // stand as written.
-    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 17);
+    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 19);
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let version: String = conn
         .query_row(
