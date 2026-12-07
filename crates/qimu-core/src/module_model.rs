@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = 17;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -27,6 +27,22 @@ pub struct Module {
     /// the index overview's seat caliber
     /// (Store::reseat_indexes) carried to modules.
     pub seat: i64,
+    /// The module's pinned in-use version (line YC, user
+    /// ruling 2026-12-07 12:37): `Some` while the user has
+    /// pinned one formal version as the module's in-use
+    /// version through the #31 version cards' 使用 button;
+    /// `None` is the standing automatic mode （保持最新）,
+    /// where the in-use version is derived as the greatest
+    /// active formal number. The pin names a version by
+    /// stable ID and is kept honest by
+    /// `refresh_in_use_pin_tx`: the moment the named
+    /// version stops being an active formal version of
+    /// this module (trashed, consumed by a draft subject,
+    /// dissolved with its module), the pin clears in the
+    /// same transaction and resolution falls back to the
+    /// derivation. Restoring a version never restores a
+    /// cleared pin.
+    pub pinned_in_use_version_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,7 +263,8 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             group_id TEXT NOT NULL DEFAULT '',
             folder_id TEXT NOT NULL DEFAULT '',
             created_ms INTEGER NOT NULL,
-            seat INTEGER NOT NULL DEFAULT 0 -- (schema 15, line WK: the #30 wall's drag seat)
+            seat INTEGER NOT NULL DEFAULT 0, -- (schema 15, line WK: the #30 wall's drag seat)
+            pinned_in_use_version_id TEXT -- (schema 17, line YC: the pinned in-use version's stable ID; NULL = automatic 保持最新）
          );
          CREATE TABLE IF NOT EXISTS module_versions (
             id TEXT PRIMARY KEY,
@@ -649,6 +666,7 @@ pub fn create_module_in_group(
         folder_id: folder_id.trim().to_string(),
         created_ms: crate::auth::now_ms(),
         seat: 0,
+        pinned_in_use_version_id: None,
     };
     conn.execute(
         "INSERT INTO modules(id,name,description,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -675,6 +693,7 @@ pub fn create_module(
         folder_id: String::new(),
         created_ms: crate::auth::now_ms(),
         seat: 0,
+        pinned_in_use_version_id: None,
     };
     conn.execute(
         "INSERT INTO modules(id,name,description,group_id,folder_id,created_ms) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -686,7 +705,7 @@ pub fn create_module(
 /// Load a module by its stable identity.
 pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<Module>> {
     conn.query_row(
-        "SELECT id,name,description,group_id,folder_id,created_ms,seat FROM modules WHERE id=?1",
+        "SELECT id,name,description,group_id,folder_id,created_ms,seat,pinned_in_use_version_id FROM modules WHERE id=?1",
         params![module_id],
         |r| Ok(Module {
             id: r.get(0)?,
@@ -696,6 +715,7 @@ pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option
             folder_id: r.get(4)?,
             created_ms: r.get(5)?,
             seat: r.get(6)?,
+            pinned_in_use_version_id: r.get(7)?,
         }),
     ).optional()
 }
@@ -707,19 +727,22 @@ pub fn get_module(conn: &Connection, module_id: &str) -> rusqlite::Result<Option
 /// back through `list_trashed_modules` instead.
 pub fn list_modules(conn: &Connection) -> rusqlite::Result<Vec<Module>> {
     let mut stmt = conn.prepare(
-        "SELECT id,name,description,group_id,folder_id,created_ms,seat FROM modules
+        "SELECT id,name,description,group_id,folder_id,created_ms,seat,pinned_in_use_version_id FROM modules
          WHERE NOT EXISTS (SELECT 1 FROM module_trash t WHERE t.module_id=modules.id)
          ORDER BY created_ms,id"
     )?;
-    let rows = stmt.query_map([], |r| Ok(Module {
-        id: r.get(0)?,
-        name: r.get(1)?,
-        description: r.get(2)?,
-        group_id: r.get(3)?,
-        folder_id: r.get(4)?,
-        created_ms: r.get(5)?,
-        seat: r.get(6)?,
-    }))?;
+    let rows = stmt.query_map([], |r| {
+        Ok(Module {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            description: r.get(2)?,
+            group_id: r.get(3)?,
+            folder_id: r.get(4)?,
+            created_ms: r.get(5)?,
+            seat: r.get(6)?,
+            pinned_in_use_version_id: r.get(7)?,
+        })
+    })?;
     rows.collect()
 }
 
@@ -762,6 +785,111 @@ pub fn set_module_folder(
         params![module_id, folder_id.trim()],
     )?;
     if changed == 0 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+    Ok(())
+}
+
+/// Pin one of the module's formal versions as its in-use
+/// version (line YC, user ruling 2026-12-07 12:37: the #31
+/// version cards' 使用 button). The pin is a stored state,
+/// not a derivation: while it stands, the unified in-use
+/// resolution (`latest_active_formal_version` and its
+/// per-language sibling) returns the pinned version on
+/// every face. Pin purity mirrors the fixed-entry purity
+/// (ruling 2026-12-06 00:12, no exceptions): only an active
+/// formal version of this module can be pinned — a draft,
+/// a trashed version, a consumed version or another
+/// module's version is refused whole.
+pub fn set_module_in_use_pin(
+    conn: &mut Connection,
+    module_id: &str,
+    version_id: &str,
+) -> rusqlite::Result<Module> {
+    let tx = conn.transaction()?;
+    get_module(&tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let version = get_version(&tx, version_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if version.module_id != module_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "the pinned version belongs to another module".into(),
+        ));
+    }
+    if version.kind != VersionKind::Formal
+        || version.trashed_ms.is_some()
+        || resolve_version_id(&tx, version_id)? != version_id
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "only an active formal version can be pinned as in use".into(),
+        ));
+    }
+    tx.execute(
+        "UPDATE modules SET pinned_in_use_version_id=?2 WHERE id=?1",
+        params![module_id, version_id],
+    )?;
+    let module = get_module(&tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(module)
+}
+
+/// Return the module to the automatic mode （保持最新）:
+/// clear the in-use pin so the resolution derives the
+/// greatest active formal number again (line YC, the #31
+/// version section's 保持最新 button). Clearing a module
+/// that stands unpinned is a no-op success — the button
+/// stands greyed in that state, but the road does not
+/// depend on the face's gating.
+pub fn clear_module_in_use_pin(conn: &mut Connection, module_id: &str) -> rusqlite::Result<Module> {
+    let tx = conn.transaction()?;
+    get_module(&tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.execute(
+        "UPDATE modules SET pinned_in_use_version_id=NULL WHERE id=?1",
+        params![module_id],
+    )?;
+    let module = get_module(&tx, module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(module)
+}
+
+/// Keep a module's in-use pin honest inside a mutation
+/// that changed its version set (line YC): the pin follows
+/// the consumption chain to its surviving end — the same
+/// identity walk fixed index entries read through — and
+/// stands only while that end is an active formal version
+/// of the module. A pin whose target was trashed, consumed
+/// by a draft subject, demoted or removed outright clears
+/// here, in the caller's transaction, so resolution falls
+/// back to the derived 保持最新 from the same commit
+/// onward. Restores never call this: a cleared pin is not
+/// pulled back, exactly as trash-time fixed-entry
+/// conversions are not pulled back (ruling 2026-12-05
+/// 23:47).
+fn refresh_in_use_pin_tx(conn: &Connection, module_id: &str) -> rusqlite::Result<()> {
+    let pinned: Option<String> = conn
+        .query_row(
+            "SELECT pinned_in_use_version_id FROM modules WHERE id=?1",
+            params![module_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(pinned) = pinned else {
+        return Ok(());
+    };
+    let resolved = resolve_version_id(conn, &pinned)?;
+    let stands = active_formal_versions(conn, module_id)?
+        .iter()
+        .any(|v| v.id == resolved);
+    if stands {
+        if resolved != pinned {
+            conn.execute(
+                "UPDATE modules SET pinned_in_use_version_id=?2 WHERE id=?1",
+                params![module_id, resolved],
+            )?;
+        }
+    } else {
+        conn.execute(
+            "UPDATE modules SET pinned_in_use_version_id=NULL WHERE id=?1",
+            params![module_id],
+        )?;
+    }
     Ok(())
 }
 
@@ -2280,14 +2408,73 @@ fn greatest_numbered_version(versions: &[ModuleVersion]) -> Option<ModuleVersion
     best.map(|(_, version)| version.clone())
 }
 
-/// The module's active formal version with the greatest version
-/// number, language aside. Index follow-latest entries no longer
-/// use this global form — they resolve per language
-/// (`latest_active_formal_version_for_language`, ruling 2026-12-06
-/// 00:09). This remains for language-free callers such as
-/// trash-time re-anchoring of live index heads (K line).
+/// Whether one version carries a page group in one language —
+/// the carrier test the per-language resolution walks with.
+fn version_carries_language(
+    conn: &Connection,
+    version_id: &str,
+    language: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM module_language_contents l
+         JOIN module_page_groups g ON g.language_content_id=l.id
+         WHERE l.version_id=?1 AND l.language=?2)",
+        params![version_id, language],
+        |r| r.get(0),
+    )
+}
+
+/// The module's pinned in-use version, resolved against the
+/// module's active formal set (line YC): the pin stands only
+/// while the version it names is in that set — formal,
+/// unconsumed, untrashed, and this module's own (the set is
+/// queried per module, so membership proves all four). Every
+/// mutation that can break the pin refreshes it in its own
+/// transaction (`refresh_in_use_pin_tx`), so a stale pin
+/// should never be observed; if one somehow is, it reads as
+/// no pin here rather than failing the resolution — this
+/// function is the single road every in-use read travels,
+/// and it never fails on a pin.
+fn pinned_in_use_version(
+    conn: &Connection,
+    module_id: &str,
+    formals: &[ModuleVersion],
+) -> rusqlite::Result<Option<ModuleVersion>> {
+    let pinned: Option<String> = conn
+        .query_row(
+            "SELECT pinned_in_use_version_id FROM modules WHERE id=?1",
+            params![module_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(pinned) = pinned else {
+        return Ok(None);
+    };
+    Ok(formals.iter().find(|v| v.id == pinned).cloned())
+}
+
+/// The module's in-use version, language aside — THE single
+/// resolution point every language-free "current version"
+/// read travels (line YC, user ruling 2026-12-07 12:37,
+/// the dual mode): the pinned version while a pin stands
+/// (`set_module_in_use_pin`), otherwise the derived
+/// 保持最新 — the active formal version with the greatest
+/// version number (§15.6). Index follow-latest entries no
+/// longer use this global form — they resolve per language
+/// (`latest_active_formal_version_for_language`, ruling
+/// 2026-12-06 00:09), whose pin interaction is defined
+/// there. This form serves the language-free callers:
+/// trash-time re-anchoring of live index heads (K line),
+/// the resolved-read fallbacks, the wall seat. Number
+/// *generation* never reads here (`next_module_number`
+/// computes from the active formal set directly), so a
+/// pin can never skew a fresh number.
 pub fn latest_active_formal_version(conn: &Connection, module_id: &str) -> rusqlite::Result<Option<ModuleVersion>> {
     let versions = active_formal_versions(conn, module_id)?;
+    if let Some(pinned) = pinned_in_use_version(conn, module_id, &versions)? {
+        return Ok(Some(pinned));
+    }
     Ok(greatest_numbered_version(&versions))
 }
 
@@ -2313,6 +2500,21 @@ pub struct LanguageLatestResolution {
 /// Drafts never participate (they carry no number), and neither do
 /// consumed or trashed versions. Different languages may land on
 /// different versions of the same module.
+///
+/// The in-use pin (line YC, ruling 2026-12-07 12:37) stands in
+/// front of the walk: while a pin stands, the pinned version IS
+/// the module's in-use version in every language, so this
+/// resolution returns it unconditionally. The reported language
+/// is the first candidate the pinned version carries; when it
+/// carries none of the candidates, its own first language (the
+/// `list_languages` order) is reported with `fell_back` set —
+/// the presentation lands on the pinned version and the
+/// mismatch surfaces as the standing missing-translation mark,
+/// exactly as a fixed entry whose version lacks the requested
+/// language presents (ruling 2026-12-06 00:18: one mark for both
+/// fallback kinds). A pinned version carrying no language group
+/// at all has nothing to present in any language and falls
+/// through to the derived walk below.
 pub fn latest_active_formal_version_for_language(
     conn: &Connection,
     module_id: &str,
@@ -2337,17 +2539,29 @@ pub fn latest_active_formal_version_for_language(
     if versions.is_empty() {
         return Ok(None);
     }
+    if let Some(pinned) = pinned_in_use_version(conn, module_id, &versions)? {
+        for candidate in &candidates {
+            if version_carries_language(conn, &pinned.id, candidate)? {
+                return Ok(Some(LanguageLatestResolution {
+                    version: pinned,
+                    language: candidate.clone(),
+                    fell_back: *candidate != requested,
+                }));
+            }
+        }
+        let own = list_languages(conn, &pinned.id)?;
+        if let Some(first) = own.first() {
+            return Ok(Some(LanguageLatestResolution {
+                version: pinned,
+                language: first.language.clone(),
+                fell_back: true,
+            }));
+        }
+    }
     for candidate in &candidates {
         let mut carriers: Vec<ModuleVersion> = Vec::new();
         for version in &versions {
-            let carries: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM module_language_contents l
-                 JOIN module_page_groups g ON g.language_content_id=l.id
-                 WHERE l.version_id=?1 AND l.language=?2)",
-                params![version.id, candidate],
-                |r| r.get(0),
-            )?;
-            if carries {
+            if version_carries_language(conn, &version.id, candidate)? {
                 carriers.push(version.clone());
             }
         }
@@ -2530,6 +2744,11 @@ pub fn merge_versions(
             params![source_id, plan.survivor_version_id, crate::auth::now_ms()]
         )?;
     }
+    // The in-use pin follows the consumption chain like a
+    // fixed entry does (line YC): onto a formal survivor it
+    // moves; under a draft subject it clears with the fixed
+    // entries' conversion above.
+    refresh_in_use_pin_tx(&tx, &plan.module_id)?;
     tx.commit()?;
     Ok(VersionMergeOutcome {
         survivor_version_id: plan.survivor_version_id,
@@ -5732,6 +5951,9 @@ pub fn delete_versions(conn: &mut Connection, version_ids: &[String]) -> rusqlit
     }
     let from = versions.iter().map(|v| v.id.clone()).collect::<Vec<_>>();
     convert_fixed_head_entries_to_latest_on_trash(&tx, &from)?;
+    // A trashed pinned version ends the pin in the same
+    // transaction (line YC pin purity).
+    refresh_in_use_pin_tx(&tx, &module_id)?;
     tx.commit()
 }
 
@@ -5921,6 +6143,13 @@ pub fn purge_versions(conn: &mut Connection, version_ids: &[String]) -> rusqlite
     // Storage-layer reclamation step, distinct from the version
     // removal above: collect the entities this purge orphaned.
     collect_unreferenced_pages(&tx, &page_ids)?;
+    // The pin was already cleared when the version was
+    // trashed; refresh anyway so the purge road keeps the
+    // same invariant as every other version-set mutation
+    // (line YC).
+    if let Some(module_id) = &module_id {
+        refresh_in_use_pin_tx(&tx, module_id)?;
+    }
     tx.commit()
 }
 
@@ -5968,7 +6197,7 @@ pub fn is_module_trashed(conn: &Connection, module_id: &str) -> rusqlite::Result
 /// `list_versions`.
 pub fn list_trashed_modules(conn: &Connection) -> rusqlite::Result<Vec<TrashedModule>> {
     let mut stmt = conn.prepare(
-        "SELECT m.id,m.name,m.description,m.group_id,m.folder_id,m.created_ms,m.seat,t.trashed_ms
+        "SELECT m.id,m.name,m.description,m.group_id,m.folder_id,m.created_ms,m.seat,m.pinned_in_use_version_id,t.trashed_ms
          FROM modules m
          JOIN module_trash t ON t.module_id=m.id
          ORDER BY t.trashed_ms DESC,m.created_ms,m.id"
@@ -5983,8 +6212,9 @@ pub fn list_trashed_modules(conn: &Connection) -> rusqlite::Result<Vec<TrashedMo
                 folder_id: r.get(4)?,
                 created_ms: r.get(5)?,
                 seat: r.get(6)?,
+                pinned_in_use_version_id: r.get(7)?,
             },
-            trashed_ms: r.get(7)?,
+            trashed_ms: r.get(8)?,
         })
     })?;
     rows.collect()
@@ -6038,6 +6268,11 @@ pub fn delete_module(conn: &mut Connection, module_id: &str) -> rusqlite::Result
         )?;
     }
     convert_fixed_head_entries_to_latest_on_trash(&tx, &version_ids)?;
+    // Every version of the module just went into the bin,
+    // the pinned one with them: the pin clears here (line
+    // YC), and a later module restore does not pull it
+    // back.
+    refresh_in_use_pin_tx(&tx, module_id)?;
     tx.commit()
 }
 
@@ -8551,6 +8786,178 @@ mod tests {
         assert_eq!(read_index_entries_resolved(&conn, &head).unwrap()[0].version_id, "v150");
         assert_eq!(read_index_entries_resolved(&conn, &commit).unwrap()[0].version_id, "v150");
         assert_eq!(read_index_entries(&conn, &commit).unwrap()[0].version_id, "v100");
+    }
+
+    #[test]
+    fn in_use_pin_overrides_the_derived_latest_and_clearing_restores_it() {
+        // Line YC (user ruling 2026-12-07 12:37): the pin is
+        // a stored state in front of the §15.6 derivation.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        add_language_group(&conn, "v100", "zh");
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        add_language_group(&conn, "v200", "zh");
+        insert_formal_version(&conn, "m", "v300", "3.0.0", 3, 2);
+        add_language_group(&conn, "v300", "zh");
+
+        // Unpinned: the derivation answers, as before.
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "v300");
+        let index_id = create_index(&mut conn, "Idx").unwrap();
+        let commit = commit_index_entries(&mut conn, &index_id, "main", "tester", "c1", &[
+            ModuleIndexEntry {
+                version_id: "v300".into(),
+                language: "zh".into(),
+                policy_json: r#"{"mode":"latest"}"#.into(),
+                entry_json: "{}".into(),
+            },
+        ]).unwrap();
+        assert_eq!(read_index_entries_resolved(&conn, &commit).unwrap()[0].version_id, "v300");
+
+        // Pinned at 1.0.0: every in-use read follows the pin,
+        // the language-free form and the follow-latest entry
+        // resolution alike.
+        let module = set_module_in_use_pin(&mut conn, "m", "v100").unwrap();
+        assert_eq!(module.pinned_in_use_version_id.as_deref(), Some("v100"));
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "v100");
+        assert_eq!(read_index_entries_resolved(&conn, &commit).unwrap()[0].version_id, "v100");
+
+        // 保持最新 (clear): the derivation answers again.
+        let module = clear_module_in_use_pin(&mut conn, "m").unwrap();
+        assert_eq!(module.pinned_in_use_version_id, None);
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "v300");
+        assert_eq!(read_index_entries_resolved(&conn, &commit).unwrap()[0].version_id, "v300");
+    }
+
+    #[test]
+    fn in_use_pin_clears_when_the_pinned_version_is_trashed() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        set_module_in_use_pin(&mut conn, "m", "v100").unwrap();
+
+        // Trashing the pinned version clears the pin in the
+        // same transaction; resolution falls back to the
+        // greatest remaining formal.
+        delete_version(&mut conn, "v100").unwrap();
+        assert_eq!(get_module(&conn, "m").unwrap().unwrap().pinned_in_use_version_id, None);
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "v200");
+
+        // Restoring the version does NOT pull the pin back.
+        restore_version(&mut conn, "v100").unwrap();
+        assert_eq!(get_module(&conn, "m").unwrap().unwrap().pinned_in_use_version_id, None);
+    }
+
+    #[test]
+    fn in_use_pin_follows_a_formal_survivor_and_clears_under_a_draft_subject() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        insert_formal_version(&conn, "m", "v300", "3.0.0", 3, 2);
+        set_module_in_use_pin(&mut conn, "m", "v100").unwrap();
+
+        // The formal 2.0.0 subject consumes the pinned
+        // 1.0.0: the pin follows the consumption chain onto
+        // the survivor — it does NOT fall back to the
+        // greatest number (3.0.0) and does NOT clear.
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: "v200".into(),
+            consumed_version_ids: vec!["v100".into()],
+        }).unwrap();
+        assert_eq!(
+            get_module(&conn, "m").unwrap().unwrap().pinned_in_use_version_id.as_deref(),
+            Some("v200")
+        );
+        assert_eq!(latest_active_formal_version(&conn, "m").unwrap().unwrap().id, "v200");
+
+        // A draft subject consuming the pinned version
+        // clears the pin (pin purity, the fixed entries'
+        // conversion of the same merge).
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m2','M2','',1)", []).unwrap();
+        insert_formal_version(&conn, "m2", "f100", "1.0.0", 1, 0);
+        insert_formal_version(&conn, "m2", "f200", "2.0.0", 2, 1);
+        let draft = create_version(&conn, "m2", VersionKind::Draft, None).unwrap();
+        set_module_in_use_pin(&mut conn, "m2", "f100").unwrap();
+        merge_versions(&mut conn, &VersionMergeRequest {
+            subject_version_id: draft.id.clone(),
+            consumed_version_ids: vec!["f100".into()],
+        }).unwrap();
+        assert_eq!(get_module(&conn, "m2").unwrap().unwrap().pinned_in_use_version_id, None);
+        assert_eq!(latest_active_formal_version(&conn, "m2").unwrap().unwrap().id, "f200");
+    }
+
+    #[test]
+    fn in_use_pin_wins_in_every_language_with_fallback_reporting() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "en100", "1.0.0", 1, 0);
+        add_language_group(&conn, "en100", "en");
+        insert_formal_version(&conn, "m", "zh200", "2.0.0", 2, 1);
+        add_language_group(&conn, "zh200", "zh");
+        let base = vec!["zh".to_string(), "en".to_string()];
+
+        // Unpinned, the per-language derivation splits the
+        // module across versions (ruling 2026-12-06 00:09).
+        let en = latest_active_formal_version_for_language(&conn, "m", "en", &base).unwrap().unwrap();
+        assert_eq!(en.version.id, "en100");
+        assert!(!en.fell_back);
+        let zh = latest_active_formal_version_for_language(&conn, "m", "zh", &base).unwrap().unwrap();
+        assert_eq!(zh.version.id, "zh200");
+        assert!(!zh.fell_back);
+
+        // Pinned at the English 1.0.0: a Chinese read lands
+        // on the pinned version too, reported in the
+        // language the pinned version actually carries,
+        // with the fallback flag set.
+        set_module_in_use_pin(&mut conn, "m", "en100").unwrap();
+        let zh = latest_active_formal_version_for_language(&conn, "m", "zh", &base).unwrap().unwrap();
+        assert_eq!(zh.version.id, "en100");
+        assert_eq!(zh.language, "en");
+        assert!(zh.fell_back);
+        let en = latest_active_formal_version_for_language(&conn, "m", "en", &base).unwrap().unwrap();
+        assert_eq!(en.version.id, "en100");
+        assert_eq!(en.language, "en");
+        assert!(!en.fell_back);
+
+        // Re-pinned at the Chinese 2.0.0: the mirror image.
+        set_module_in_use_pin(&mut conn, "m", "zh200").unwrap();
+        let en = latest_active_formal_version_for_language(&conn, "m", "en", &base).unwrap().unwrap();
+        assert_eq!(en.version.id, "zh200");
+        assert_eq!(en.language, "zh");
+        assert!(en.fell_back);
+    }
+
+    #[test]
+    fn in_use_pin_refuses_drafts_trashed_and_foreign_versions() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('m','M','',1)", []).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('other','O','',1)", []).unwrap();
+        insert_formal_version(&conn, "m", "v100", "1.0.0", 1, 0);
+        insert_formal_version(&conn, "m", "v200", "2.0.0", 2, 1);
+        insert_formal_version(&conn, "other", "o100", "1.0.0", 1, 0);
+        let draft = create_version(&conn, "m", VersionKind::Draft, None).unwrap();
+
+        // A draft can never be pinned (the #31 使用 seat
+        // stands greyed on drafts for the same reason).
+        assert!(set_module_in_use_pin(&mut conn, "m", &draft.id).is_err());
+        // Another module's version is refused.
+        assert!(set_module_in_use_pin(&mut conn, "m", "o100").is_err());
+        // A trashed version is refused.
+        delete_version(&mut conn, "v100").unwrap();
+        assert!(set_module_in_use_pin(&mut conn, "m", "v100").is_err());
+        // Unknown identities are refused.
+        assert!(set_module_in_use_pin(&mut conn, "m", "nope").is_err());
+        assert!(set_module_in_use_pin(&mut conn, "nope", "v200").is_err());
+        assert!(clear_module_in_use_pin(&mut conn, "nope").is_err());
+        // The standing formal pins fine.
+        assert!(set_module_in_use_pin(&mut conn, "m", "v200").is_ok());
     }
 
     #[test]
@@ -11142,6 +11549,23 @@ impl crate::store::Store {
 
     pub fn latest_active_formal_module_version(&self, module_id: &str) -> Result<Option<ModuleVersion>, String> {
         latest_active_formal_version(&self.conn, module_id).map_err(|e| e.to_string())
+    }
+
+    /// Pin a formal version as the module's in-use version
+    /// (line YC); see `set_module_in_use_pin`.
+    pub fn set_module_in_use_pin(
+        &mut self,
+        module_id: &str,
+        version_id: &str,
+    ) -> Result<Module, String> {
+        set_module_in_use_pin(&mut self.conn, module_id, version_id).map_err(|e| e.to_string())
+    }
+
+    /// Clear the module's in-use pin, back to the automatic
+    /// 保持最新 derivation (line YC); see
+    /// `clear_module_in_use_pin`.
+    pub fn clear_module_in_use_pin(&mut self, module_id: &str) -> Result<Module, String> {
+        clear_module_in_use_pin(&mut self.conn, module_id).map_err(|e| e.to_string())
     }
 
     pub fn latest_active_formal_module_version_for_language(

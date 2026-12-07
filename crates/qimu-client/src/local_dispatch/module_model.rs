@@ -73,12 +73,21 @@ pub(super) fn dispatch(
                             let page_count = store
                                 .list_module_pages(&res.version.id, &res.language)?
                                 .len();
+                            // Whether the resolution landed on
+                            // the module's pinned in-use version
+                            // (line YC): the wall card's summary
+                            // names the version 在用 then, and
+                            // 最新正式版 only when the landing is
+                            // the derived greatest number.
+                            let pinned = module.pinned_in_use_version_id.as_deref()
+                                == Some(res.version.id.as_str());
                             json!({
                                 "version_id": res.version.id,
                                 "number": res.version.number,
                                 "language": res.language,
                                 "fell_back": res.fell_back,
-                                "page_count": page_count
+                                "page_count": page_count,
+                                "pinned": pinned
                             })
                         }
                         None => Value::Null,
@@ -269,6 +278,34 @@ pub(super) fn dispatch(
                 let module = store
                     .get_module_record(id)?
                     .ok_or_else(|| "模块不存在".to_string())?;
+                Ok(json!({ "module": module }))
+            }
+            // Pin one formal version as the module's in-use
+            // version (line YC, user ruling 2026-12-07
+            // 12:37: the #31 version cards' 使用 button).
+            // While the pin stands, the unified in-use
+            // resolution returns the pinned version on
+            // every face; core refuses drafts and anything
+            // that is not an active formal version of this
+            // module, so the face's gating is a courtesy,
+            // never the authority.
+            ("POST", ["v1", "modules", id, "in-use-pin"]) => {
+                let version_id = body
+                    .get("version_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let mut store = local.store.lock().unwrap();
+                let module = store.set_module_in_use_pin(id, version_id)?;
+                Ok(json!({ "module": module }))
+            }
+            // Return the module to the automatic mode
+            // （保持最新）: clear the in-use pin so the
+            // resolution derives the greatest active
+            // formal number again (line YC). The #31
+            // version section's 保持最新 button lands here.
+            ("POST", ["v1", "modules", id, "in-use-pin", "clear"]) => {
+                let mut store = local.store.lock().unwrap();
+                let module = store.clear_module_in_use_pin(id)?;
                 Ok(json!({ "module": module }))
             }
             // Combine whole modules into one new module
@@ -1734,6 +1771,114 @@ mod tests {
     /// keeps both page entities, a dropped slide loses only
     /// its reference, a stale base refuses wholesale, and a
     /// formal version refuses the deck save in core.
+    /// Line YC: the in-use pin routes — pinning through the
+    /// route moves the wall list's follow-latest resolution
+    /// (and its `pinned` flag) onto the pinned version, and
+    /// the clear route returns the module to the derived
+    /// resolution. A draft pin is refused by the route.
+    #[test]
+    fn local_in_use_pin_routes_move_the_wall_resolution() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let module = call(&local, "POST", &["v1", "modules"], "", json!({
+            "name":"Pin module","description":"","group_id":local.default_group_id.clone(),"folder_id":""
+        }))["module"]
+            .clone();
+        let module_id = module["id"].as_str().unwrap().to_string();
+        assert!(module["pinned_in_use_version_id"].is_null());
+        let mut formal_ids: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            let version = call(
+                &local,
+                "POST",
+                &["v1", "modules", &module_id, "versions"],
+                "",
+                json!({"kind":"draft"}),
+            )["version"]
+                .clone();
+            let version_id = version["id"].as_str().unwrap().to_string();
+            call(
+                &local,
+                "POST",
+                &["v1", "module-versions", &version_id, "languages"],
+                "",
+                json!({"language":"en"}),
+            );
+            let formal = call(
+                &local,
+                "POST",
+                &["v1", "module-versions", &version_id, "formalize"],
+                "",
+                json!({"increment":"minor"}),
+            )["version"]
+                .clone();
+            formal_ids.push(formal["id"].as_str().unwrap().to_string());
+        }
+        let listed = |local: &LocalStore| -> Value {
+            call(local, "GET", &["v1", "modules"], "language=en", json!({}))["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == module_id)
+                .unwrap()
+                .clone()
+        };
+        // Unpinned: the wall resolution is the derived
+        // greatest number (the second formal), unpinned.
+        let row = listed(&local);
+        assert_eq!(row["latest_resolution"]["version_id"], formal_ids[1]);
+        assert_eq!(row["latest_resolution"]["pinned"], false);
+
+        // Pin the FIRST formal through the route: the
+        // module record carries the pin and the wall
+        // resolution follows it, flagged as pinned.
+        let pinned = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "in-use-pin"],
+            "",
+            json!({ "version_id": formal_ids[0] }),
+        )["module"]
+            .clone();
+        assert_eq!(pinned["pinned_in_use_version_id"], formal_ids[0]);
+        let row = listed(&local);
+        assert_eq!(row["latest_resolution"]["version_id"], formal_ids[0]);
+        assert_eq!(row["latest_resolution"]["pinned"], true);
+
+        // A draft refuses the pin through the route.
+        let draft = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "versions"],
+            "",
+            json!({"kind":"draft"}),
+        )["version"]
+            .clone();
+        assert!(dispatch(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "in-use-pin"],
+            "",
+            &json!({ "version_id": draft["id"] })
+        )
+        .expect("pin route is claimed")
+        .is_err());
+
+        // Clear: the derived resolution answers again.
+        let cleared = call(
+            &local,
+            "POST",
+            &["v1", "modules", &module_id, "in-use-pin", "clear"],
+            "",
+            json!({}),
+        )["module"]
+            .clone();
+        assert!(cleared["pinned_in_use_version_id"].is_null());
+        let row = listed(&local);
+        assert_eq!(row["latest_resolution"]["version_id"], formal_ids[1]);
+        assert_eq!(row["latest_resolution"]["pinned"], false);
+    }
+
     #[test]
     fn local_editor_trio_claims_locks_and_replaces_a_draft_deck() {
         let root = root();

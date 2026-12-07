@@ -1174,6 +1174,11 @@
 	该版本没有页面	This version has no pages
 	个产品	products
 	在用	In use
+	已设为在用	Set as the in-use version
+	已恢复保持最新	Back to keeping latest
+	草稿不能设为在用	A draft cannot be set as in use
+	当前已是保持最新	Already keeping latest (automatic)
+	最新正式版	Latest formal version
 	自动标记	Auto-marked
 	手动标记	Manually marked
 	显式标记	Explicitly marked

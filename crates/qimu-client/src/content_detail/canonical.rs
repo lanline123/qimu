@@ -160,6 +160,18 @@ pub(crate) enum CanonicalGroupInput {
 /// borrows the frame, the store work runs after).
 pub(crate) enum CanonicalAct {
     SelectVersion(String),
+    /// Pin this version as the module's in-use version
+    /// (line YC, user ruling 2026-12-07 12:37): the version
+    /// cards' 使用 button. The write lands in core
+    /// (POST /v1/modules/{id}/in-use-pin); the face's
+    /// selection follows the pin, so the pinned version is
+    /// the one the face presents.
+    PinInUse(String),
+    /// Clear the module's in-use pin (line YC): the version
+    /// section's 保持最新 button. The module returns to
+    /// the automatic mode and the face's selection follows
+    /// the derived in-use version.
+    ClearInUsePin,
     Formalize {
         version_id: String,
         increment: &'static str,
@@ -708,6 +720,39 @@ pub(crate) fn canonical_default_version(
         .or_else(|| versions.first().map(|v| v.id.clone()))
 }
 
+/// The module record's pinned in-use version ID (line YC),
+/// read off the module payload the snapshot carries; None
+/// in the automatic mode （保持最新） and on payloads that
+/// predate the field.
+pub(crate) fn canonical_pinned_in_use(module: &Value) -> Option<&str> {
+    module
+        .get("pinned_in_use_version_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+/// The module's in-use version on this face (line YC, user
+/// ruling 2026-12-07 12:37): the pinned version while a pin
+/// stands, the derived default above otherwise. Core's
+/// resolution is the authority — it validates the pin
+/// against the module's active formal set on every read —
+/// and the listing this face holds is that same active set
+/// (trashed and consumed rows never reach it), so a pin
+/// naming a listed formal version IS core's answer; any
+/// other pin value falls back to the derivation exactly as
+/// core's read does.
+pub(crate) fn canonical_in_use_version(
+    versions: &[CanonicalVersion],
+    pinned: Option<&str>,
+) -> Option<String> {
+    if let Some(pinned) = pinned {
+        if versions.iter().any(|v| v.id == pinned && v.is_formal()) {
+            return Some(pinned.to_string());
+        }
+    }
+    canonical_default_version(versions)
+}
+
 /// The detail payload the shared frame chrome (header) reads
 /// for a canonical frame: the module record under "unit" so
 /// the standing header renders its name and description; no
@@ -925,7 +970,12 @@ impl App {
             }
         }
         if cu.selected_version.is_none() {
-            cu.selected_version = canonical_default_version(&cu.versions);
+            // The default landing is the module's in-use
+            // version (line VB, carried to the dual mode by
+            // line YC): the pinned version while a pin
+            // stands, the derived greatest formal otherwise.
+            cu.selected_version =
+                canonical_in_use_version(&cu.versions, canonical_pinned_in_use(&cu.module));
         }
         self.fill_canonical_pages(&mut cu);
         // The rest of the session carries only AFTER the
@@ -1162,6 +1212,39 @@ impl App {
                         cu.dialog = None;
                     }
                     Ok(None)
+                }
+                CanonicalAct::PinInUse(version_id) => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/in-use-pin"),
+                        Some(json!({ "version_id": version_id })),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // The face presents the version it just
+                    // pinned: the selection follows the pin
+                    // into the reload (the standing carry
+                    // keeps it standing).
+                    if let Some(cu) = &mut st.canonical {
+                        cu.selected_version = Some(version_id);
+                        cu.dialog = None;
+                    }
+                    Ok(Some(tr("已设为在用").to_string()))
+                }
+                CanonicalAct::ClearInUsePin => {
+                    self.call_work(
+                        "POST",
+                        &format!("/v1/modules/{unit_id}/in-use-pin/clear"),
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // Back in the automatic mode, the face
+                    // lands on the derived in-use version —
+                    // the same default a fresh open takes.
+                    if let Some(cu) = &mut st.canonical {
+                        cu.selected_version = canonical_default_version(&cu.versions);
+                        cu.dialog = None;
+                    }
+                    Ok(Some(tr("已恢复保持最新").to_string()))
                 }
                 CanonicalAct::Formalize {
                     version_id,
@@ -3202,13 +3285,42 @@ impl App {
         // 2026-12-07 08:54, line XV: 复制 on this face
         // is the §4.5 clipboard registration and
         // nothing else.)
-        group_header(ui, tr("版本管理"), None, 0, |_| {});
+        // One seat hangs here by a LATER ruling (2026-12-07
+        // 12:37, line YC): the 保持最新 button, the
+        // in-use pin's return-to-automatic — a mode switch
+        // for the section as a whole, not a module-level
+        // operation of the retired four's kind.
+        // The module's in-use state (line YC): the pin,
+        // when one stands on a listed formal version, else
+        // the automatic mode. The header seat and every
+        // version card below read this same state.
+        let pinned_id = canonical_pinned_in_use(&cu.module)
+            .filter(|p| cu.versions.iter().any(|v| v.id == *p && v.is_formal()))
+            .map(str::to_string);
+        let pin_stands = pinned_id.is_some();
+        group_header(ui, tr("版本管理"), None, 0, |ui| {
+            // While a pin stands the button is live and
+            // clears it — the module's in-use version
+            // derives again （保持最新）. In the automatic
+            // state there is nothing to clear, so the
+            // button stands greyed with the reason on
+            // hover.
+            if pin_stands {
+                if ui.button(tr("保持最新")).clicked() {
+                    acts.push(CanonicalAct::ClearInUsePin);
+                }
+            } else {
+                ui.add_enabled(false, egui::Button::new(tr("保持最新")))
+                    .on_disabled_hover_text(tr("当前已是保持最新"));
+            }
+        });
         let selected_id = cu.selected_version.clone().unwrap_or_default();
-        // The module's in-use version, for the card mark:
+        // The module's in-use version, for the card marks:
+        // the pinned version while a pin stands, otherwise
         // the same derivation the face's default selection
         // uses — the greatest active formal number, else
         // the first version in wall order.
-        let in_use_id = canonical_default_version(&cu.versions);
+        let in_use_id = canonical_in_use_version(&cu.versions, pinned_id.as_deref());
         // The language this face presents (line VF, the
         // version cards' 缺译 tag): the global
         // content-language preference — the face keeps no
@@ -3250,7 +3362,8 @@ impl App {
         // added (2026-12-07 10:01/10:02, line YA): the
         // version number as the row's leading status tag
         // and the 使用 / 在用 button at its right end,
-        // both reading the one derived in-use state.
+        // both reading the one in-use state — pinned or
+        // derived (line YC's dual mode).
         let versions_snapshot = cu.versions.clone();
         let (_, version_cell_w) = showroom_columns(ui, 280.0);
         let prev_spacing = ui.spacing().item_spacing;
@@ -3314,10 +3427,14 @@ impl App {
                         egui::Sense::click_and_drag(),
                     )
                 });
-                // The tag-row use button's click, reported
-                // out of the card body closure; the act is
-                // pushed after the card.
-                let mut use_hit = false;
+                // The tag-row use button's clicks, reported
+                // out of the card body closure; the acts are
+                // pushed after the card. Two seats share the
+                // button's place (line YC): pinning （使用 on
+                // a formal version) and plain activation
+                // （在用 on the in-use version).
+                let mut pin_hit = false;
+                let mut activate_hit = false;
                 let resp = self.std_card(
                     ui,
                     StdCard {
@@ -3362,7 +3479,9 @@ impl App {
                             });
                         }
                         // The tag row (line YA, user rulings
-                        // 2026-12-07 10:01/10:02). The
+                        // 2026-12-07 10:01/10:02; the button's
+                        // semantics completed by line YC,
+                        // ruling 2026-12-07 12:37). The
                         // version number leads the row as a
                         // status tag: accent-filled while
                         // this version is the in-use one,
@@ -3373,19 +3492,24 @@ impl App {
                         // in-use version, 使用 on the rest —
                         // the button the operation seat, the
                         // number's colour the state echo,
-                        // both reading the same derived
-                        // `is_in_use`. The in-use state
-                        // itself is derived (the greatest
-                        // active formal number, else the
-                        // first version — see
-                        // `canonical_default_version`) and
-                        // has no setter anywhere in the
-                        // canonical model; the button fires
-                        // the face's standing activation
-                        // seat, SelectVersion, so the
-                        // thumbnails section above follows
-                        // the pick, as it follows every
-                        // version pick (line VB).
+                        // both reading the same in-use state
+                        // (`canonical_in_use_version`). That
+                        // state is dual-mode since line YC:
+                        // pinned by this very button （使用
+                        // on a formal version writes the pin
+                        // through PinInUse, and the face's
+                        // selection follows it), or derived
+                        // in the automatic mode the section
+                        // header's 保持最新 button restores.
+                        // A draft's 使用 stands greyed with
+                        // its reason — drafts can never be
+                        // pinned (pin purity), and core
+                        // refuses the write as well. The
+                        // 在用 button keeps the standing
+                        // activation seat, SelectVersion, so
+                        // the thumbnails section above
+                        // follows the pick, as it follows
+                        // every version pick (line VB).
                         ui.horizontal_wrapped(|ui| {
                             if is_in_use {
                                 chip(ui, &title, egui::Color32::WHITE, ACCENT);
@@ -3408,10 +3532,13 @@ impl App {
                                         )
                                         .fill(ACCENT);
                                         if ui.add(btn).clicked() {
-                                            use_hit = true;
+                                            activate_hit = true;
                                         }
+                                    } else if is_draft {
+                                        ui.add_enabled(false, egui::Button::new(tr("使用")))
+                                            .on_disabled_hover_text(tr("草稿不能设为在用"));
                                     } else if ui.button(tr("使用")).clicked() {
-                                        use_hit = true;
+                                        pin_hit = true;
                                     }
                                 },
                             );
@@ -3435,7 +3562,10 @@ impl App {
                 // the next frame's gesture read (line YA).
                 cu.version_card_rects
                     .insert(vid.clone(), resp.response.rect);
-                if use_hit {
+                if pin_hit {
+                    acts.push(CanonicalAct::PinInUse(vid.clone()));
+                }
+                if activate_hit {
                     acts.push(CanonicalAct::SelectVersion(vid.clone()));
                 }
                 // The whole card is the gesture unit here
@@ -4352,6 +4482,46 @@ mod tests {
             canonical_default_version(&versions).as_deref(),
             Some("f10")
         );
+    }
+
+    #[test]
+    fn in_use_version_prefers_a_formal_pin_and_falls_back_to_the_derivation() {
+        let resp = json!({ "versions": [
+            ver("d1", "draft", None, 0),
+            ver("f2", "formal", Some("2.0.0"), 1),
+            ver("f10", "formal", Some("10.0.0"), 2),
+        ]});
+        let versions = canonical_versions_from(&resp);
+        // A pin on a listed formal version wins over the
+        // greatest number (line YC).
+        assert_eq!(
+            canonical_in_use_version(&versions, Some("f2")).as_deref(),
+            Some("f2")
+        );
+        // No pin: the derived greatest formal answers.
+        assert_eq!(
+            canonical_in_use_version(&versions, None).as_deref(),
+            Some("f10")
+        );
+        // A pin naming a draft or an unlisted version is
+        // not honored on the face either — core's read
+        // falls back the same way.
+        assert_eq!(
+            canonical_in_use_version(&versions, Some("d1")).as_deref(),
+            Some("f10")
+        );
+        assert_eq!(
+            canonical_in_use_version(&versions, Some("gone")).as_deref(),
+            Some("f10")
+        );
+        // The pin reads off the module payload; a payload
+        // without the field is the automatic mode.
+        let module = json!({ "id": "m", "pinned_in_use_version_id": "f2" });
+        assert_eq!(canonical_pinned_in_use(&module), Some("f2"));
+        let module = json!({ "id": "m", "pinned_in_use_version_id": null });
+        assert_eq!(canonical_pinned_in_use(&module), None);
+        let module = json!({ "id": "m" });
+        assert_eq!(canonical_pinned_in_use(&module), None);
     }
 
     #[test]

@@ -1450,7 +1450,25 @@ impl App {
                                                     .unwrap_or(false);
                                                 (
                                                     s(&res, "version_id"),
-                                                    format!("最新正式版 v{number}"),
+                                                    // The summary names
+                                                    // the presented
+                                                    // version's standing:
+                                                    // 在用 while the
+                                                    // landing is the
+                                                    // module's pinned
+                                                    // in-use version
+                                                    // (line YC), 最新正式版
+                                                    // for the derived
+                                                    // greatest number.
+                                                    if res
+                                                        .get("pinned")
+                                                        .and_then(Value::as_bool)
+                                                        .unwrap_or(false)
+                                                    {
+                                                        format!("{} v{number}", tr("在用"))
+                                                    } else {
+                                                        format!("{} v{number}", tr("最新正式版"))
+                                                    },
                                                     fell,
                                                     false,
                                                     language,

@@ -85,10 +85,11 @@ fn schema_v11_carries_the_provenance_column() {
     // WJ) only the module_indexes seat column, v15 (line
     // WK) only the modules seat column, and v16 (line
     // XT-1) only the module trash table and the version
-    // trash batch column, so the version pin
+    // trash batch column, and v17 (line YC) only the
+    // modules pinned in-use column, so the version pin
     // follows the bumps and the provenance assertions below
     // stand as written.
-    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 16);
+    assert_eq!(qimu_core::module_model::SCHEMA_VERSION, 17);
     let conn = Connection::open(root.join("qimu.db")).unwrap();
     let version: String = conn
         .query_row(
@@ -97,7 +98,7 @@ fn schema_v11_carries_the_provenance_column() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(version, "16");
+    assert_eq!(version, "17");
     let failure_table: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='module_import_index_failures'",
