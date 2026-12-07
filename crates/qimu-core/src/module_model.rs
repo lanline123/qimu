@@ -211,6 +211,61 @@ pub struct ModuleMergeOutcome {
     pub reanchored_branch_count: usize,
 }
 
+/// Why the simple-bind probe refused the combination (line YO):
+/// the drop falls through to the ordinary module merge, and the
+/// receipt names the reason. The codes are machine-stable; the
+/// faces render the wording.
+pub const SIMPLE_BIND_BLOCK_SOURCE_FORMAL_NOT_UNIQUE: &str = "source_formal_not_unique";
+/// The target module has no in-use version to anchor the bind.
+pub const SIMPLE_BIND_BLOCK_TARGET_NO_IN_USE: &str = "target_has_no_in_use_version";
+/// The anchor version already carries a page group in one of
+/// the source formal version's languages.
+pub const SIMPLE_BIND_BLOCK_LANGUAGE_OVERLAP: &str = "language_overlap";
+
+/// The read-only verdict of the simple-bind probe (line YO,
+/// rebuilding the retired old-model combination on the
+/// canonical model per the user rulings of 2026-12-07 13:45):
+/// dropping module A onto module B binds simply when A's one
+/// active formal version can move every one of its language
+/// page groups into B's in-use version — the page groups change
+/// home, nothing binds language to language. `blocked_code` is
+/// one of the SIMPLE_BIND_BLOCK_* constants when the probe
+/// refuses; `overlap_languages` names the colliding languages
+/// for the overlap refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimpleBindProbe {
+    pub eligible: bool,
+    pub blocked_code: Option<String>,
+    pub overlap_languages: Vec<String>,
+    pub source_formal_version_id: Option<String>,
+    pub anchor_version_id: Option<String>,
+    /// The source formal version's languages, in the model's
+    /// language order — the page groups the bind would move.
+    pub source_languages: Vec<String>,
+}
+
+/// The landed result of a simple bind (line YO): the source
+/// formal version's page groups moved into the target's
+/// in-use version, the emptied formal version was consumed by
+/// that anchor, and the rest of the source module dissolved
+/// exactly as an ordinary module merge dissolves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SimpleBindOutcome {
+    pub target_module_id: String,
+    pub dissolved_module_id: String,
+    /// The target's in-use version that received the groups.
+    pub anchor_version_id: String,
+    /// The source's one active formal version, consumed by the
+    /// anchor after its groups moved.
+    pub source_formal_version_id: String,
+    pub moved_language_count: usize,
+    pub moved_page_count: usize,
+    /// Every source version identity transferred to the target
+    /// (the dissolve half), in the source's version order.
+    pub transferred_version_ids: Vec<String>,
+    pub demoted_formal_count: usize,
+    pub reanchored_branch_count: usize,
+}
 /// The oldest canonical schema this build can migrate in place.
 /// Every library a delivered package has ever written is at
 /// this version or newer (the first delivered package already
@@ -3099,50 +3154,15 @@ pub fn merge_modules(
     request: &ModuleMergeRequest,
 ) -> rusqlite::Result<ModuleMergeOutcome> {
     if request.source_module_id == request.target_module_id {
-        return Err(rusqlite::Error::InvalidParameterName("a module cannot be merged into itself".into()));
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a module cannot be merged into itself".into(),
+        ));
     }
     let tx = conn.transaction()?;
     get_module(&tx, &request.target_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
     get_module(&tx, &request.source_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-
-    // Snapshot the source version set in its established order. The set
-    // includes consumed tombstones: they are versions of the source
-    // module and transfer with everything else.
-    let transferred_version_ids: Vec<String> = {
-        let mut stmt = tx.prepare(
-            "SELECT id FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id"
-        )?;
-        let rows = stmt.query_map(params![request.source_module_id], |r| r.get::<_, String>(0))?;
-        rows.collect::<Result<Vec<_>, _>>()?
-    };
-
-    // Demote before moving: once every source version is a draft, the
-    // active-formal-number uniqueness triggers have nothing to conflict
-    // with in the target module.
-    let demoted_formal_count = tx.execute(
-        "UPDATE module_versions SET kind='draft', number=NULL
-         WHERE module_id=?1 AND kind='formal'",
-        params![request.source_module_id],
-    )?;
-
-    // Append the transferred set after the target's existing versions,
-    // preserving the source's relative order.
-    let position_base: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
-        params![request.target_module_id], |r| r.get(0),
-    )?;
-    for (offset, version_id) in transferred_version_ids.iter().enumerate() {
-        tx.execute(
-            "UPDATE module_versions SET module_id=?2, position=?3 WHERE id=?1",
-            params![version_id, request.target_module_id, position_base + offset as i64],
-        )?;
-    }
-
-    let reanchored_branch_count = reanchor_index_branch_heads_for_module(
-        &tx, &request.source_module_id, &request.target_module_id,
-    )?;
-
-    tx.execute("DELETE FROM modules WHERE id=?1", params![request.source_module_id])?;
+    let (transferred_version_ids, demoted_formal_count, reanchored_branch_count) =
+        dissolve_module_into_tx(&tx, &request.source_module_id, &request.target_module_id)?;
     tx.commit()?;
     Ok(ModuleMergeOutcome {
         target_module_id: request.target_module_id.clone(),
@@ -3153,6 +3173,226 @@ pub fn merge_modules(
     })
 }
 
+/// The dissolve half of a module merge, on the caller's
+/// transaction (shared by `merge_modules` and the simple
+/// bind): every version of the source module changes ownership
+/// to the target as a draft, index branch heads re-anchor, and
+/// the source module row is deleted. Both modules must already
+/// be known to exist. Returns the transferred version IDs in
+/// the source's version order, the demoted formal count and
+/// the re-anchored branch count.
+fn dissolve_module_into_tx(
+    tx: &rusqlite::Transaction<'_>,
+    source_module_id: &str,
+    target_module_id: &str,
+) -> rusqlite::Result<(Vec<String>, usize, usize)> {
+    // Snapshot the source version set in its established order. The set
+    // includes consumed tombstones: they are versions of the source
+    // module and transfer with everything else.
+    let transferred_version_ids: Vec<String> = {
+        let mut stmt = tx.prepare(
+            "SELECT id FROM module_versions WHERE module_id=?1 ORDER BY position,created_ms,id",
+        )?;
+        let rows = stmt.query_map(params![source_module_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    // Demote before moving: once every source version is a draft, the
+    // active-formal-number uniqueness triggers have nothing to conflict
+    // with in the target module.
+    let demoted_formal_count = tx.execute(
+        "UPDATE module_versions SET kind='draft', number=NULL
+         WHERE module_id=?1 AND kind='formal'",
+        params![source_module_id],
+    )?;
+
+    // Append the transferred set after the target's existing versions,
+    // preserving the source's relative order.
+    let position_base: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(position)+1,0) FROM module_versions WHERE module_id=?1",
+        params![target_module_id],
+        |r| r.get(0),
+    )?;
+    for (offset, version_id) in transferred_version_ids.iter().enumerate() {
+        tx.execute(
+            "UPDATE module_versions SET module_id=?2, position=?3 WHERE id=?1",
+            params![version_id, target_module_id, position_base + offset as i64],
+        )?;
+    }
+
+    let reanchored_branch_count =
+        reanchor_index_branch_heads_for_module(tx, source_module_id, target_module_id)?;
+
+    tx.execute("DELETE FROM modules WHERE id=?1", params![source_module_id])?;
+    Ok((
+        transferred_version_ids,
+        demoted_formal_count,
+        reanchored_branch_count,
+    ))
+}
+
+/// The simple-bind probe, shared by the read-only check and
+/// the combination's in-transaction re-check (line YO). The
+/// three gates, in order: (1) the source module carries
+/// exactly one active formal version — drafts alongside do not
+/// block; (2) the target module has an in-use version under
+/// the unified resolution (the YC pin stands in front of the
+/// keep-latest derivation), which anchors the bind without
+/// ambiguity; (3) every language page group of the source
+/// formal version is absent from that anchor version — one
+/// group per language per version, so a shared language can
+/// never land.
+fn simple_bind_probe_on(
+    conn: &Connection,
+    source_module_id: &str,
+    target_module_id: &str,
+) -> rusqlite::Result<SimpleBindProbe> {
+    if source_module_id == target_module_id {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "a module cannot be merged into itself".into(),
+        ));
+    }
+    get_module(conn, target_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    get_module(conn, source_module_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let mut probe = SimpleBindProbe {
+        eligible: false,
+        blocked_code: None,
+        overlap_languages: Vec::new(),
+        source_formal_version_id: None,
+        anchor_version_id: None,
+        source_languages: Vec::new(),
+    };
+    let formals = active_formal_versions(conn, source_module_id)?;
+    if formals.len() != 1 {
+        probe.blocked_code = Some(SIMPLE_BIND_BLOCK_SOURCE_FORMAL_NOT_UNIQUE.to_string());
+        return Ok(probe);
+    }
+    let formal = formals
+        .into_iter()
+        .next()
+        .expect("one active formal version");
+    probe.source_formal_version_id = Some(formal.id.clone());
+    probe.source_languages = list_languages(conn, &formal.id)?
+        .into_iter()
+        .map(|content| content.language)
+        .collect();
+    let Some(anchor) = latest_active_formal_version(conn, target_module_id)? else {
+        probe.blocked_code = Some(SIMPLE_BIND_BLOCK_TARGET_NO_IN_USE.to_string());
+        return Ok(probe);
+    };
+    probe.anchor_version_id = Some(anchor.id.clone());
+    let anchor_languages: std::collections::HashSet<String> = list_languages(conn, &anchor.id)?
+        .into_iter()
+        .map(|content| content.language)
+        .collect();
+    probe.overlap_languages = probe
+        .source_languages
+        .iter()
+        .filter(|language| anchor_languages.contains(*language))
+        .cloned()
+        .collect();
+    if !probe.overlap_languages.is_empty() {
+        probe.blocked_code = Some(SIMPLE_BIND_BLOCK_LANGUAGE_OVERLAP.to_string());
+        return Ok(probe);
+    }
+    probe.eligible = true;
+    Ok(probe)
+}
+
+/// Read-only simple-bind check (line YO): would dropping the
+/// source module onto the target module bind simply, and if
+/// not, why not. Writes nothing.
+pub fn simple_bind_probe(
+    conn: &Connection,
+    source_module_id: &str,
+    target_module_id: &str,
+) -> rusqlite::Result<SimpleBindProbe> {
+    simple_bind_probe_on(conn, source_module_id, target_module_id)
+}
+
+/// Atomically simple-bind a whole module into another module
+/// (line YO; the old model's drag combination rebuilt on the
+/// canonical model, user rulings 2026-12-07 13:45/13:46). One
+/// transaction, all-or-nothing: the probe is re-checked inside
+/// the transaction, then the source's one active formal
+/// version gives up every language page group it carries —
+/// group rows move intact, page references keep their identity
+/// and order, the shared page entities are never copied — into
+/// the target module's in-use version, where each group lands
+/// under its own language. The emptied formal version is
+/// consumed by that anchor (the `merge_versions` tombstone),
+/// so identities that pointed at it resolve to the anchor that
+/// now carries its pages. Everything else the source module
+/// owns dissolves exactly as an ordinary module merge
+/// dissolves it (`dissolve_module_into_tx`): versions transfer
+/// as drafts, index branch heads re-anchor under the standing
+/// fixed-purity and slot rules, the source module row is
+/// deleted last.
+pub fn merge_modules_simple_bind(
+    conn: &mut Connection,
+    request: &ModuleMergeRequest,
+) -> rusqlite::Result<SimpleBindOutcome> {
+    let tx = conn.transaction()?;
+    let probe = simple_bind_probe_on(&tx, &request.source_module_id, &request.target_module_id)?;
+    if !probe.eligible {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "不满足简单绑定条件".into(),
+        ));
+    }
+    let source_formal_version_id = probe
+        .source_formal_version_id
+        .clone()
+        .expect("an eligible probe names the source formal version");
+    let anchor_version_id = probe
+        .anchor_version_id
+        .clone()
+        .expect("an eligible probe names the anchor version");
+
+    // Move the page groups: a language content row carries its
+    // page group and every reference with it, so re-homing the
+    // row lands the whole group under the anchor version.
+    let contents = list_languages(&tx, &source_formal_version_id)?;
+    let mut moved_page_count = 0usize;
+    for content in &contents {
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM module_page_references WHERE group_id=?1",
+            params![content.page_group_id],
+            |r| r.get(0),
+        )?;
+        moved_page_count += count as usize;
+        tx.execute(
+            "UPDATE module_language_contents SET version_id=?2 WHERE id=?1",
+            params![content.id, anchor_version_id],
+        )?;
+    }
+    let moved_language_count = contents.len();
+
+    // The emptied formal version is consumed by the anchor.
+    tx.execute(
+        "INSERT INTO module_version_consumptions(version_id,survivor_version_id,consumed_ms)
+         VALUES(?1,?2,?3)",
+        params![
+            source_formal_version_id,
+            anchor_version_id,
+            crate::auth::now_ms()
+        ],
+    )?;
+
+    let (transferred_version_ids, demoted_formal_count, reanchored_branch_count) =
+        dissolve_module_into_tx(&tx, &request.source_module_id, &request.target_module_id)?;
+    tx.commit()?;
+    Ok(SimpleBindOutcome {
+        target_module_id: request.target_module_id.clone(),
+        dissolved_module_id: request.source_module_id.clone(),
+        anchor_version_id,
+        source_formal_version_id,
+        moved_language_count,
+        moved_page_count,
+        transferred_version_ids,
+        demoted_formal_count,
+        reanchored_branch_count,
+    })
+}
 pub fn create_index(conn: &mut Connection, name: &str) -> rusqlite::Result<String> {
     let name = name.trim();
     if name.is_empty() {
@@ -7983,6 +8223,367 @@ mod tests {
         assert!(!listed.iter().any(|v| v.id=="b-110"), "consumed tombstones stay unlisted");
     }
 
+    /// Shared fixture for the simple-bind tests (line YO):
+    /// target mod-a carries two formals (1.0.0 and 2.0.0, both
+    /// zh); source mod-b carries one formal with en (2 pages)
+    /// and ja (1 page) groups plus a zh draft.
+    fn simple_bind_fixture(conn: &Connection) {
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)", []).unwrap();
+        conn.execute(
+            "INSERT INTO module_versions VALUES
+                ('a-100','mod-a','formal','1.0.0',1,0),
+                ('a-200','mod-a','formal','2.0.0',2,1),
+                ('b-formal','mod-b','formal','1.0.0',3,0),
+                ('b-draft','mod-b','draft',NULL,4,1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO module_language_contents VALUES
+                ('a-100-zh','a-100','zh'),('a-200-zh','a-200','zh'),
+                ('b-formal-en','b-formal','en'),('b-formal-ja','b-formal','ja'),
+                ('b-draft-zh','b-draft','zh')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO module_page_groups VALUES
+                ('a-100-group','a-100-zh'),('a-200-group','a-200-zh'),
+                ('b-en-group','b-formal-en'),('b-ja-group','b-formal-ja'),
+                ('b-draft-group','b-draft-zh')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO module_pages(id,content_hash,title) VALUES
+                ('page-a100','hash-a100','A100'),('page-a200','hash-a200','A200'),
+                ('page-b-en-1','hash-be1','BE1'),('page-b-en-2','hash-be2','BE2'),
+                ('page-b-ja-1','hash-bj1','BJ1'),('page-b-zh-draft','hash-bzd','BZD')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES
+                ('ref-a100','a-100-group','page-a100',0),('ref-a200','a-200-group','page-a200',0),
+                ('ref-be1','b-en-group','page-b-en-1',0),('ref-be2','b-en-group','page-b-en-2',1),
+                ('ref-bj1','b-ja-group','page-b-ja-1',0),('ref-bzd','b-draft-group','page-b-zh-draft',0)", []).unwrap();
+    }
+
+    #[test]
+    fn simple_bind_moves_groups_into_the_pinned_anchor_and_dissolves_source() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        simple_bind_fixture(&conn);
+        // The YC pin stands in front of the keep-latest
+        // derivation: a-100 is mod-a's in-use version even
+        // though a-200 carries the greater number.
+        conn.execute(
+            "UPDATE modules SET pinned_in_use_version_id='a-100' WHERE id='mod-a'",
+            [],
+        )
+        .unwrap();
+
+        let probe = simple_bind_probe(&conn, "mod-b", "mod-a").unwrap();
+        assert!(probe.eligible, "probe must pass: {probe:?}");
+        assert_eq!(probe.blocked_code, None);
+        assert_eq!(probe.anchor_version_id.as_deref(), Some("a-100"));
+        assert_eq!(probe.source_formal_version_id.as_deref(), Some("b-formal"));
+        assert_eq!(
+            probe.source_languages,
+            vec!["en".to_string(), "ja".to_string()]
+        );
+
+        // An index entry follows the source module: it must
+        // re-anchor to the target in the same transaction.
+        let index = create_index(&mut conn, "Bind index").unwrap();
+        let first_commit = commit_index_entries(
+            &mut conn,
+            &index,
+            "main",
+            "tester",
+            "follow b",
+            &[ModuleIndexEntry {
+                version_id: "b-formal".into(),
+                language: "en".into(),
+                policy_json: "{\"mode\":\"latest\"}".into(),
+                entry_json: "{}".into(),
+            }],
+        )
+        .unwrap();
+
+        let outcome = merge_modules_simple_bind(
+            &mut conn,
+            &ModuleMergeRequest {
+                source_module_id: "mod-b".into(),
+                target_module_id: "mod-a".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.dissolved_module_id, "mod-b");
+        assert_eq!(outcome.target_module_id, "mod-a");
+        assert_eq!(outcome.anchor_version_id, "a-100");
+        assert_eq!(outcome.source_formal_version_id, "b-formal");
+        assert_eq!(outcome.moved_language_count, 2);
+        assert_eq!(outcome.moved_page_count, 3);
+        assert!(get_module(&conn, "mod-b").unwrap().is_none());
+
+        // The groups landed whole under the anchor, references
+        // and order intact; the anchor's own zh group is
+        // untouched, and a-200 never participated.
+        assert_eq!(
+            list_pages(&conn, "a-100", "en")
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page-b-en-1", "page-b-en-2"]
+        );
+        assert_eq!(
+            list_pages(&conn, "a-100", "ja")
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page-b-ja-1"]
+        );
+        assert_eq!(
+            list_pages(&conn, "a-100", "zh")
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page-a100"]
+        );
+        assert_eq!(
+            list_pages(&conn, "a-200", "zh")
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page-a200"]
+        );
+        // The emptied formal version resolves to the anchor.
+        assert_eq!(resolve_version_id(&conn, "b-formal").unwrap(), "a-100");
+        // The source draft transferred as a draft of A with its
+        // content; the consumed formal stays unlisted.
+        let draft = get_version(&conn, "b-draft").unwrap().unwrap();
+        assert_eq!(draft.module_id, "mod-a");
+        assert_eq!(draft.kind, VersionKind::Draft);
+        assert_eq!(
+            list_pages(&conn, "b-draft", "zh")
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page-b-zh-draft"]
+        );
+        let listed = list_versions(&conn, "mod-a").unwrap();
+        assert!(
+            !listed.iter().any(|v| v.id == "b-formal"),
+            "consumed formal stays unlisted"
+        );
+        assert!(listed.iter().any(|v| v.id == "b-draft"));
+        // The pin still stands on the anchor.
+        assert_eq!(
+            latest_active_formal_version(&conn, "mod-a")
+                .unwrap()
+                .unwrap()
+                .id,
+            "a-100"
+        );
+
+        // The index head re-anchored to the target module and
+        // its in-use version; the entry keeps its latest policy.
+        let head = get_index_branch_head(&conn, &index, "main")
+            .unwrap()
+            .unwrap();
+        assert_ne!(head, first_commit);
+        let stored = read_index_entries(&conn, &head).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].version_id, "a-100");
+        assert!(entry_policy_is_latest(&stored[0].policy_json));
+        let payload: serde_json::Value = serde_json::from_str(&stored[0].entry_json).unwrap();
+        assert_eq!(payload["module_id"], "mod-a");
+        let resolved = read_index_entries_resolved(&conn, &head).unwrap();
+        assert_eq!(resolved[0].version_id, "a-100");
+    }
+
+    #[test]
+    fn simple_bind_probe_derives_the_anchor_from_the_greatest_number_without_a_pin() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        simple_bind_fixture(&conn);
+        let probe = simple_bind_probe(&conn, "mod-b", "mod-a").unwrap();
+        assert!(probe.eligible, "probe must pass: {probe:?}");
+        assert_eq!(
+            probe.anchor_version_id.as_deref(),
+            Some("a-200"),
+            "unpinned, the anchor is the keep-latest derivation: the greatest active formal number"
+        );
+    }
+
+    #[test]
+    fn simple_bind_probe_blocks_a_source_without_exactly_one_active_formal() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        simple_bind_fixture(&conn);
+        // A second active formal on the source breaks gate 1.
+        conn.execute(
+            "INSERT INTO module_versions VALUES('b-formal-2','mod-b','formal','2.0.0',5,2)",
+            [],
+        )
+        .unwrap();
+        let probe = simple_bind_probe(&conn, "mod-b", "mod-a").unwrap();
+        assert!(!probe.eligible);
+        assert_eq!(
+            probe.blocked_code.as_deref(),
+            Some(SIMPLE_BIND_BLOCK_SOURCE_FORMAL_NOT_UNIQUE)
+        );
+        assert!(merge_modules_simple_bind(
+            &mut conn,
+            &ModuleMergeRequest {
+                source_module_id: "mod-b".into(),
+                target_module_id: "mod-a".into(),
+            }
+        )
+        .is_err());
+        assert!(
+            get_module(&conn, "mod-b").unwrap().is_some(),
+            "a refused bind leaves the source standing"
+        );
+
+        // Zero formals (drafts only) breaks the same gate.
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-c','C','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-100','mod-a','formal','1.0.0',1,0),('c-draft','mod-c','draft',NULL,2,0)", []).unwrap();
+        let probe = simple_bind_probe(&conn, "mod-c", "mod-a").unwrap();
+        assert!(!probe.eligible);
+        assert_eq!(
+            probe.blocked_code.as_deref(),
+            Some(SIMPLE_BIND_BLOCK_SOURCE_FORMAL_NOT_UNIQUE)
+        );
+    }
+
+    #[test]
+    fn simple_bind_probe_blocks_a_target_without_an_in_use_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        conn.execute("INSERT INTO modules(id,name,description,created_ms) VALUES('mod-a','A','',1),('mod-b','B','',1)", []).unwrap();
+        conn.execute("INSERT INTO module_versions VALUES('a-draft','mod-a','draft',NULL,1,0),('b-formal','mod-b','formal','1.0.0',2,0)", []).unwrap();
+        let probe = simple_bind_probe(&conn, "mod-b", "mod-a").unwrap();
+        assert!(!probe.eligible);
+        assert_eq!(
+            probe.blocked_code.as_deref(),
+            Some(SIMPLE_BIND_BLOCK_TARGET_NO_IN_USE)
+        );
+        assert!(merge_modules_simple_bind(
+            &mut conn,
+            &ModuleMergeRequest {
+                source_module_id: "mod-b".into(),
+                target_module_id: "mod-a".into(),
+            }
+        )
+        .is_err());
+        assert!(get_module(&conn, "mod-b").unwrap().is_some());
+    }
+
+    #[test]
+    fn simple_bind_probe_blocks_a_language_the_anchor_already_carries() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        simple_bind_fixture(&conn);
+        // Give the source formal a zh group: the anchor a-200
+        // already carries zh, so gate 3 refuses.
+        conn.execute(
+            "INSERT INTO module_language_contents VALUES('b-formal-zh','b-formal','zh')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO module_page_groups VALUES('b-zh-group','b-formal-zh')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO module_pages(id,content_hash,title) VALUES('page-b-zh','hash-bzh','BZH')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO module_page_references(id,group_id,page_id,position) VALUES('ref-bzh','b-zh-group','page-b-zh',0)", []).unwrap();
+        let probe = simple_bind_probe(&conn, "mod-b", "mod-a").unwrap();
+        assert!(!probe.eligible);
+        assert_eq!(
+            probe.blocked_code.as_deref(),
+            Some(SIMPLE_BIND_BLOCK_LANGUAGE_OVERLAP)
+        );
+        assert_eq!(probe.overlap_languages, vec!["zh".to_string()]);
+        assert!(merge_modules_simple_bind(
+            &mut conn,
+            &ModuleMergeRequest {
+                source_module_id: "mod-b".into(),
+                target_module_id: "mod-a".into(),
+            }
+        )
+        .is_err());
+        // Nothing moved: the source keeps its zh group and the
+        // source module stands.
+        assert_eq!(
+            list_pages(&conn, "b-formal", "zh")
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page-b-zh"]
+        );
+        assert!(get_module(&conn, "mod-b").unwrap().is_some());
+    }
+
+    #[test]
+    fn simple_bind_rolls_back_the_group_move_when_a_later_step_fails() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        simple_bind_fixture(&conn);
+        // Fail the tombstone insert — after the group move has
+        // already run inside the transaction.
+        conn.execute(
+            "CREATE TRIGGER reject_bind_consumption BEFORE INSERT ON module_version_consumptions
+                 WHEN NEW.version_id='b-formal' BEGIN SELECT RAISE(ABORT,'injected bind failure'); END",
+            [],
+        )
+        .unwrap();
+        let result = merge_modules_simple_bind(
+            &mut conn,
+            &ModuleMergeRequest {
+                source_module_id: "mod-b".into(),
+                target_module_id: "mod-a".into(),
+            },
+        );
+        assert!(result.is_err());
+        // The whole combination rolled back: the source module
+        // stands, its formal keeps its groups, the anchor
+        // gained nothing, no tombstone was written.
+        assert!(get_module(&conn, "mod-b").unwrap().is_some());
+        let formal = get_version(&conn, "b-formal").unwrap().unwrap();
+        assert_eq!(formal.kind, VersionKind::Formal);
+        assert_eq!(formal.number.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            list_pages(&conn, "b-formal", "en")
+                .unwrap()
+                .iter()
+                .map(|p| p.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["page-b-en-1", "page-b-en-2"]
+        );
+        assert_eq!(
+            list_languages(&conn, "a-200")
+                .unwrap()
+                .iter()
+                .map(|l| l.language.as_str())
+                .collect::<Vec<_>>(),
+            vec!["zh"]
+        );
+        assert_eq!(resolve_version_id(&conn, "b-formal").unwrap(), "b-formal");
+    }
     #[test]
     fn module_merge_converts_fixed_entries_to_latest_and_reanchors_them() {
         let mut conn = Connection::open_in_memory().unwrap(); install(&conn).unwrap();
@@ -11981,6 +12582,22 @@ impl crate::store::Store {
         merge_modules(&mut self.conn, request).map_err(|e| e.to_string())
     }
 
+    /// Read-only simple-bind probe (line YO): the #30 drop's
+    /// eligibility check — writes nothing.
+    pub fn simple_bind_check(
+        &self,
+        source_module_id: &str,
+        target_module_id: &str,
+    ) -> Result<SimpleBindProbe, String> {
+        simple_bind_probe(&self.conn, source_module_id, target_module_id).map_err(|e| e.to_string())
+    }
+
+    pub fn merge_module_simple_bind(
+        &mut self,
+        request: &ModuleMergeRequest,
+    ) -> Result<SimpleBindOutcome, String> {
+        merge_modules_simple_bind(&mut self.conn, request).map_err(|e| e.to_string())
+    }
     pub fn create_module_index(&mut self, name: &str) -> Result<String, String> {
         create_index(&mut self.conn, name).map_err(|e| e.to_string())
     }

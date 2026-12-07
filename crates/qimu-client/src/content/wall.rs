@@ -419,17 +419,68 @@ impl App {
                     .and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
                 let demoted = outcome.get("demoted_formal_count")
                     .and_then(Value::as_u64).unwrap_or(0);
-                if self.content.module_selected_id.as_deref() == Some(source) {
-                    self.content.module_selected_id = Some(target.to_string());
-                }
-                self.content.module_multi.retain(|m| m != source);
-                self.content.module_merge_module_source = None;
+                self.after_module_absorbed(source, target);
                 self.msg = format!("「{source_name}」已合并到「{target_name}」：{moved} 个版本过户为草稿（{demoted} 个正式版脱号），来源模块已消解");
             }
             Err(e) => self.msg = format!("模块合并失败：{e}"),
         }
     }
 
+    /// The selection fixups every absorb-the-source road
+    /// shares once the source module is gone: the wall's
+    /// selection follows to the target, the source leaves the
+    /// multi-selection, and a two-step merge arming clears.
+    fn after_module_absorbed(&mut self, source: &str, target: &str) {
+        if self.content.module_selected_id.as_deref() == Some(source) {
+            self.content.module_selected_id = Some(target.to_string());
+        }
+        self.content.module_multi.retain(|m| m != source);
+        self.content.module_merge_module_source = None;
+    }
+
+    /// A card dropped onto another card (line YO): probe
+    /// first, then split — no dialog either way. An eligible
+    /// pair simple-binds (the source formal version's page
+    /// groups move into the target's in-use version and the
+    /// source dissolves); an ineligible pair takes the
+    /// ordinary merge and the receipt names the reason it did
+    /// not bind. A probe or bind failure merges nothing and
+    /// says so — no half state, no silent downgrade.
+    fn module_drop_merge(&mut self, source: &str, target: &str, target_name: &str) {
+        let body = json!({
+            "source_module_id": source, "target_module_id": target
+        });
+        let probe =
+            match self.call_work("POST", "/v1/modules/simple-bind-check", Some(body.clone())) {
+                Ok(v) => v.get("probe").cloned().unwrap_or(Value::Null),
+                Err(e) => {
+                    self.msg = format!("简单绑定失败：{e}");
+                    return;
+                }
+            };
+        if probe
+            .get("eligible")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            match self.call_work("POST", "/v1/modules/merge-simple-bind", Some(body)) {
+                Ok(_) => {
+                    self.after_module_absorbed(source, target);
+                    self.msg = format!("已简单绑定到《{target_name}》");
+                }
+                Err(e) => self.msg = format!("简单绑定失败：{e}"),
+            }
+            return;
+        }
+        let reason = simple_bind_block_reason(&probe);
+        match self.call_work("POST", "/v1/modules/merge", Some(body)) {
+            Ok(_) => {
+                self.after_module_absorbed(source, target);
+                self.msg = format!("已按普通合并处理，未简单绑定：{reason}");
+            }
+            Err(e) => self.msg = format!("模块合并失败：{e}"),
+        }
+    }
     /// Re-file a module under another folder (line UF): the
     /// card drop onto a folder section and the card menu's
     /// move-to-folder land on the one canonical filing route —
@@ -892,19 +943,16 @@ impl App {
                     self.content.module_merge_module_source = None;
                 }
                 ModuleWallAct::DropMerge(source, target) => {
-                    // A card dropped onto another card merges
+                    // A card dropped onto another card lands
                     // on release — no confirmation stands
-                    // between the drop and the merge (user
-                    // ruling 2026-12-07 13:25, line YK), the
-                    // same direct execution the menu's
-                    // two-step arm has always had.
+                    // between the drop and the landing (user
+                    // ruling 2026-12-07 13:25, line YK). The
+                    // landing itself splits on the simple-bind
+                    // probe (line YO): eligible pairs bind,
+                    // the rest merge ordinarily and the
+                    // receipt says why they did not bind.
                     if source != target {
-                        self.module_merge_into(
-                            &source,
-                            &target,
-                            &name_of(&source),
-                            &name_of(&target),
-                        );
+                        self.module_drop_merge(&source, &target, &name_of(&target));
                     }
                 }
                 ModuleWallAct::DropSeat(ids, folder, before) => {
@@ -2254,6 +2302,34 @@ enum ModuleWallAct {
     EmptyImport(String),
 }
 
+/// Render the simple-bind probe's block reason for the drop
+/// receipt (line YO): one wording per probe gate, with the
+/// overlap gate naming the colliding languages by NAME, never
+/// by code (the 2026-12-07 names-not-codes rule).
+fn simple_bind_block_reason(probe: &Value) -> String {
+    match probe.get("blocked_code").and_then(Value::as_str) {
+        Some("target_has_no_in_use_version") => "目标模块尚无在用版本".to_string(),
+        Some("language_overlap") => {
+            let names: Vec<String> = probe
+                .get("overlap_languages")
+                .and_then(Value::as_array)
+                .map(|codes| {
+                    codes
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(lang_display_name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if names.is_empty() {
+                "目标在用版本已有相同语言的页面集".to_string()
+            } else {
+                format!("目标在用版本已有{}页面集", names.join("、"))
+            }
+        }
+        _ => "源模块正式版本不唯一".to_string(),
+    }
+}
 /// The folder set a filter anchor displays (the dual-state
 /// caliber, user ruling 2026-12-04): the anchor's whole
 /// subtree in the content scope. The Some("") 未分类 anchor

@@ -1364,6 +1364,25 @@ pub(super) fn dispatch(
                 let outcome = store.merge_module(&req)?;
                 Ok(json!({ "outcome": outcome }))
             }
+            ("POST", ["v1", "modules", "simple-bind-check"]) => {
+                // The #30 drop's read-only simple-bind probe
+                // (line YO): eligibility only — the drop falls
+                // through to the plain merge above when the
+                // probe refuses, and this arm writes nothing.
+                let req: ModuleMergeRequest = serde_json::from_value(body.clone())
+                    .map_err(|e| format!("简单绑定探针请求无效：{e}"))?;
+                let store = local.store.lock().unwrap();
+                let probe =
+                    store.simple_bind_check(&req.source_module_id, &req.target_module_id)?;
+                Ok(json!({ "probe": probe }))
+            }
+            ("POST", ["v1", "modules", "merge-simple-bind"]) => {
+                let req: ModuleMergeRequest = serde_json::from_value(body.clone())
+                    .map_err(|e| format!("简单绑定请求无效：{e}"))?;
+                let mut store = local.store.lock().unwrap();
+                let outcome = store.merge_module_simple_bind(&req)?;
+                Ok(json!({ "outcome": outcome }))
+            }
             ("GET", ["v1", "module-indexes"]) => {
                 let store = local.store.lock().unwrap();
                 Ok(json!({ "indexes": store.list_module_indexes()? }))
@@ -2428,6 +2447,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Line YO: the #30 drop's probe-and-bind wiring through
+    /// the dispatch face — the check arm answers eligibility
+    /// without writing, the bind arm moves the source formal's
+    /// page groups under the target's in-use version, and a
+    /// two-formal source is refused with its block code.
+    #[test]
+    fn local_simple_bind_routes_probe_then_bind() {
+        let root = root();
+        let local = LocalStore::open(&root).unwrap();
+        let make_module = |name: &str| -> String {
+            call(&local, "POST", &["v1", "modules"], "", json!({
+                    "name": name, "description": "", "group_id": local.default_group_id.clone(), "folder_id": ""
+                }))["module"]["id"].as_str().unwrap().to_string()
+        };
+        let make_formal = |module_id: &str, language: &str, title: &str| -> String {
+            let draft = call(
+                &local,
+                "POST",
+                &["v1", "modules", module_id, "versions"],
+                "",
+                json!({"kind": "draft"}),
+            )["version"]
+                .clone();
+            let draft_id = draft["id"].as_str().unwrap().to_string();
+            call(
+                &local,
+                "POST",
+                &["v1", "module-versions", &draft_id, "pages"],
+                "",
+                json!({"language": language, "content_hash": format!("hash-{title}"), "title": title, "description": ""}),
+            );
+            let formal = call(
+                &local,
+                "POST",
+                &["v1", "module-versions", &draft_id, "formalize"],
+                "",
+                json!({"increment": "patch"}),
+            )["version"]
+                .clone();
+            formal["id"].as_str().unwrap().to_string()
+        };
+
+        let a_id = make_module("Bind target");
+        let a_formal = make_formal(&a_id, "zh", "A zh page");
+        let b_id = make_module("Bind source");
+        let b_formal = make_formal(&b_id, "en", "B en page");
+        // A spare draft rides along on the source.
+        call(
+            &local,
+            "POST",
+            &["v1", "modules", &b_id, "versions"],
+            "",
+            json!({"kind": "draft"}),
+        );
+
+        let probe = call(
+            &local,
+            "POST",
+            &["v1", "modules", "simple-bind-check"],
+            "",
+            json!({"source_module_id": b_id.as_str(), "target_module_id": a_id.as_str()}),
+        )["probe"]
+            .clone();
+        assert_eq!(probe["eligible"], true, "probe: {probe}");
+        assert_eq!(probe["anchor_version_id"], a_formal.as_str());
+        assert_eq!(probe["source_formal_version_id"], b_formal.as_str());
+        assert_eq!(probe["source_languages"], json!(["en"]));
+        // The probe wrote nothing: the source still stands.
+        let b_check = call(&local, "GET", &["v1", "modules", &b_id], "", json!({}));
+        assert_eq!(b_check["versions"].as_array().unwrap().len(), 2);
+
+        let outcome = call(
+            &local,
+            "POST",
+            &["v1", "modules", "merge-simple-bind"],
+            "",
+            json!({"source_module_id": b_id.as_str(), "target_module_id": a_id.as_str()}),
+        )["outcome"]
+            .clone();
+        assert_eq!(outcome["anchor_version_id"], a_formal.as_str());
+        assert_eq!(outcome["source_formal_version_id"], b_formal.as_str());
+        assert_eq!(outcome["moved_language_count"], 1);
+        assert_eq!(outcome["moved_page_count"], 1);
+        assert_eq!(outcome["dissolved_module_id"], b_id.as_str());
+
+        // The anchor now serves the moved en group.
+        let en_pages = call(
+            &local,
+            "GET",
+            &["v1", "module-versions", &a_formal, "pages"],
+            "language=en",
+            json!({}),
+        );
+        assert_eq!(en_pages["pages"].as_array().unwrap().len(), 1);
+        assert_eq!(en_pages["pages"][0]["title"], "B en page");
+        // The source module is gone.
+        let gone = dispatch(&local, "GET", &["v1", "modules", &b_id], "", &json!({}))
+            .expect("canonical route is claimed");
+        assert!(gone.is_err(), "a bound source module must not be readable");
+
+        // A source with two active formals is refused with its
+        // block code, and the bind arm rejects it whole.
+        let c_id = make_module("Two-formal source");
+        make_formal(&c_id, "zh", "C one");
+        make_formal(&c_id, "en", "C two");
+        let probe = call(
+            &local,
+            "POST",
+            &["v1", "modules", "simple-bind-check"],
+            "",
+            json!({"source_module_id": c_id.as_str(), "target_module_id": a_id.as_str()}),
+        )["probe"]
+            .clone();
+        assert_eq!(probe["eligible"], false);
+        assert_eq!(probe["blocked_code"], "source_formal_not_unique");
+        let refused = dispatch(
+            &local,
+            "POST",
+            &["v1", "modules", "merge-simple-bind"],
+            "",
+            &json!({"source_module_id": c_id.as_str(), "target_module_id": a_id.as_str()}),
+        )
+        .expect("canonical route is claimed");
+        assert!(refused.is_err(), "an ineligible bind must fail whole");
+        let c_check = call(&local, "GET", &["v1", "modules", &c_id], "", json!({}));
+        assert_eq!(c_check["versions"].as_array().unwrap().len(), 2);
+
+        drop(local);
+        let _ = std::fs::remove_dir_all(root);
+    }
     #[test]
     fn local_module_and_index_routes_use_the_canonical_model() {
         let root = root();
