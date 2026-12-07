@@ -160,7 +160,6 @@ pub(crate) enum CanonicalGroupInput {
 /// borrows the frame, the store work runs after).
 pub(crate) enum CanonicalAct {
     SelectVersion(String),
-    CreateDraft,
     Formalize {
         version_id: String,
         increment: &'static str,
@@ -193,18 +192,6 @@ pub(crate) enum CanonicalAct {
     TrashVersion(String),
     RestoreVersion(String),
     PurgeVersion(String),
-    /// Import a PPTX into this module as its next
-    /// formal version (line VB, user ruling 2026-12-06
-    /// 22:55): the file dialog runs in the draw, the
-    /// picked path rides here, and the runner hands it
-    /// to the standing into-module import funnel
-    /// (import_module_ppt_path — line UJ's caliber: the
-    /// landing takes the module's next formal number).
-    /// The button this restores is the one the #30
-    /// panel carried until line VA removed the panel.
-    ImportPpt {
-        path: std::path::PathBuf,
-    },
     AddPage {
         version_id: String,
         language: String,
@@ -1098,15 +1085,6 @@ impl App {
                     }
                     Ok(None)
                 }
-                CanonicalAct::CreateDraft => {
-                    self.call_work(
-                        "POST",
-                        &format!("/v1/modules/{unit_id}/versions"),
-                        Some(json!({ "kind": "draft" })),
-                    )
-                    .map_err(|e| e.to_string())?;
-                    Ok(Some(tr("已新建草稿").to_string()))
-                }
                 CanonicalAct::Formalize {
                     version_id,
                     increment,
@@ -1270,19 +1248,6 @@ impl App {
                     )
                     .map_err(|e| e.to_string())?;
                     Ok(Some(tr("已彻底删除").to_string()))
-                }
-                CanonicalAct::ImportPpt { path } => {
-                    // The standing into-module funnel owns
-                    // the identity gate and the import
-                    // session; it starts the import and
-                    // reports through its own channels, so
-                    // there is no toast of this runner's to
-                    // add. (The snapshot reload below is the
-                    // runner's standing post-act step; the
-                    // import lands asynchronously and
-                    // refreshes the face when it completes.)
-                    self.import_module_ppt_path(path, unit_id.to_string());
-                    Ok(None)
                 }
                 CanonicalAct::AddPage {
                     version_id,
@@ -3155,31 +3120,20 @@ impl App {
             cu.versions.iter().map(|v| v.id.clone()).collect();
         // The section title is the title kit's section
         // form (line WV): group_header — the kit section
-        // title with its anchored rule. The section's
-        // standing module-level seats ride the header's
-        // extra seat, as they rode the title row (line
-        // WI kept them as section entries: they act on
-        // the module or on the cards' mark selection,
-        // so no single card's menu is their home).
+        // title with its anchored rule. Two of the four
+        // module-level seats that rode the header's extra
+        // seat retired here (user ruling 2026-12-07
+        // 08:42, line XR): 新建草稿 is carried by the
+        // version cards' 复制 menu seat (a new draft is
+        // born as a copy of an existing version), and
+        // the into-module 导入 PPT is carried by the OS
+        // drop road (a deck dropped on this face lands
+        // in the open module as its next formal version
+        // through the standing funnel). The clipboard
+        // pair below stays: it is the only producer of
+        // the §4.5 versions payload for marked versions
+        // (named in line XR's report).
         group_header(ui, tr("版本管理"), None, 0, |ui| {
-            if ui.button(tr("新建草稿")).clicked() {
-                acts.push(CanonicalAct::CreateDraft);
-            }
-            // The into-module import (user ruling
-            // 2026-12-06 22:55, restoring the button the
-            // #30 panel carried until line VA): the file
-            // dialog runs here, the picked path rides the
-            // act to the standing import funnel, and the
-            // landing takes the module's next formal
-            // number (line UJ).
-            if ui.button(tr("导入 PPT（新建正式版）")).clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("PowerPoint", &["pptx"])
-                    .pick_file()
-                {
-                    acts.push(CanonicalAct::ImportPpt { path });
-                }
-            }
             // Clipboard registration for the §4.5 unit
             // (module, version): mark versions on their
             // cards, then copy/cut the marked set in mark
@@ -3763,8 +3717,10 @@ impl App {
         // (No empty-wall note below the section: the
         // clean form carries no note rows under 版本管理
         // either, line WV — a module with no versions
-        // shows the bare title, and its first draft
-        // arrives through the header's 新建草稿 seat.)
+        // shows the bare title; its first version
+        // arrives through the drop import road, and
+        // drafts after that through a version card's
+        // 复制 menu seat, line XR.)
         // ---- dialogs (the standard modal family) ----
         // The version merge confirmation (line WV): the
         // standard confirmation modal answers the armed
