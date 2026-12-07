@@ -892,7 +892,10 @@ fn card_menu_nodes(ui: &mut egui::Ui, nodes: &[CardMenuNode<'_>], picked: &mut O
 /// 通道（POST /v1/showroom/{id}/rename），索引走索引通道
 /// （POST /v1/indexes/{id}/rename，#7c backbar 编辑器的同
 /// 一端点；两者与文件夹改名同一形态：core store + 本地
-/// 分发 + 服务端路由三层同形）；临时页序没有单一可改名
+/// 分发 + 服务端路由三层同形）；canonical 索引走
+/// CanonicalIndex 通道（线 YQ：PUT /v1/module-indexes/{id}
+/// 全量三元组——先回读记录、只换名，落点与 DF4 管理对话
+/// 框的改名同门）；临时页序没有单一可改名
 /// 对象，不给改名（同一行机的展示形态，双击无动作）。
 /// ============================================================
 
@@ -918,6 +921,7 @@ pub(super) fn std_title_text(text: &str) -> egui::RichText {
 pub(super) enum StdTitleRename {
     Deck,
     Index,
+    CanonicalIndex,
     None,
 }
 
@@ -1090,7 +1094,7 @@ impl App {
             None => return None,
         };
         if name.is_empty() {
-            self.say(if rename == StdTitleRename::Index {
+            self.say(if matches!(rename, StdTitleRename::Index | StdTitleRename::CanonicalIndex) {
                 "索引名不能为空"
             } else {
                 "名称不能为空"
@@ -1193,6 +1197,58 @@ impl App {
                     None
                 }
             }
+            },
+            StdTitleRename::CanonicalIndex => {
+                // The canonical index channel (line YQ): the
+                // rename lands on the canonical store through
+                // PUT /v1/module-indexes/{id}, which takes the
+                // record's full (name, folder_id, note)
+                // triple — so the record is re-read first and
+                // only its name changes. No apply_* seat: the
+                // canonical face re-reads the index list every
+                // frame, and the caller's shim takes the new
+                // name from this commit's return.
+                let record = self
+                    .call_work("GET", "/v1/module-indexes", None)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("indexes").and_then(Value::as_array).cloned()
+                    })
+                    .and_then(|list| {
+                        list.into_iter().find(|item| {
+                            item.get("id").and_then(Value::as_str)
+                                == Some(item_id.as_str())
+                        })
+                    });
+                let Some(record) = record else {
+                    self.msg = "重命名失败：索引不存在".into();
+                    return None;
+                };
+                let body = json!({
+                    "name": name,
+                    "folder_id": record
+                        .get("folder_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    "note": record
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                });
+                match self.call_work(
+                    "PUT",
+                    &format!("/v1/module-indexes/{item_id}"),
+                    Some(body),
+                ) {
+                    Ok(_) => {
+                        self.msg = "已重命名".into();
+                        Some((item_id, name))
+                    }
+                    Err(e) => {
+                        self.msg = format!("重命名失败：{e}");
+                        None
+                    }
+                }
             },
             // No editor ever opens on the None channel, so
             // no commit can arrive from it.

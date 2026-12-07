@@ -1060,6 +1060,27 @@ impl Store {
             }
         }
         let files: HashMap<String, Vec<u8>> = files.into_iter().collect();
-        self.land_canon_presentation(&manifest, &files, group_id, author)
+        let landing = self.land_canon_presentation(&manifest, &files, group_id, author)?;
+        // The lineage write point (line YQ): the frozen
+        // copy is a NEW canonical index derived from the
+        // source index in the same library — record the
+        // derivation so the source's 派生关系 tab and the
+        // copy's own tab both read it. The source's name is
+        // recorded as it stands now; the read resolves the
+        // live name while the source still exists.
+        let source_name = crate::module_model::get_index(&self.conn, index_id)
+            .ok()
+            .flatten()
+            .map(|index| index.name)
+            .unwrap_or_else(|| manifest.index_name.clone());
+        crate::module_model::record_index_lineage(
+            &self.conn,
+            &landing.index_id,
+            index_id,
+            &source_name,
+            "frozen",
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(landing)
     }
 }

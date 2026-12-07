@@ -1020,6 +1020,22 @@ enum CanonicalAction {
     OpenWorkFace,
     OpenHistoryList,
     OpenPinsFace,
+    /// Open the submissions face (line YQ): this index's
+    /// records in the new submission system — the restored
+    /// 提交图 tab on canonical data.
+    OpenSubmissionsFace,
+    /// Open the export ledger face (line YQ): the restored
+    /// 导出记录 tab, reading the canonical export ledger.
+    OpenExportsFace,
+    /// Open the lineage face (line YQ): the restored
+    /// 派生关系 tab, reading the canonical lineage ledger.
+    OpenLineageFace,
+    /// The header's 重选页面 (line YQ): open the canonical
+    /// replace picker on the current entry — the
+    /// activation target's card when it names one of this
+    /// index's entries, else the first entry (the original
+    /// backbar button's anchor rule).
+    RePickEntry,
     ActivateSeam {
         before: Option<String>,
         after: Option<String>,
@@ -2121,23 +2137,45 @@ impl App {
             // Index arm clears this selection with the same
             // session clearing (back convergence, user ruling
             // 2026-12-06 17:50).
+            // The mount (line YQ): the drill face rides the
+            // shared body_frame at the original detail page's
+            // own margins — left on the 22 line (PAGE_PAD_L),
+            // right 12 with the faces' scroll areas carrying
+            // the other 10 as their right reserve so every
+            // painted right edge lands on the same 22 line
+            // (user ruling 2026-12-07 13:49: content frame
+            // margins 22 on both sides), top 12 with the
+            // backbar's own 8 below it making the standard
+            // title baseline of 20.
+            body_frame()
+                .inner_margin(egui::Margin {
+                    left: 22,
+                    right: 12,
+                    top: 12,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
             ui.add_space(8.0);
-            // ── Backbar: 索引名称 | flex | 面签 + 管理 ──
-            // One row, as the original's: the index name at
-            // the std_title caliber on the left (double-click
-            // renames — the original edited in place through
-            // its own channel; the canonical rename seat is
-            // the DF4 dialog, so the double-click opens that
-            // dialog instead of an in-place editor, and the
-            // note no longer rides the title bar, the
-            // original's own 2026-12-01 ruling), the face
-            // tabs inline at the right in the pill form, and
-            // the four index-management dialogs (line DF4)
-            // under one 管理 menu pill at the far right —
-            // the original backbar's only far-right seat was
-            // a single button, and the menu keeps all four
-            // capabilities one click from the header without
-            // growing a second row.
+            // ── Backbar: 索引名称 | flex | 面签 + 管理 + 重选页面 ──
+            // One row, the original's (line YQ): the index
+            // name rides the standard title component
+            // (std_title_chan) on its canonical rename
+            // channel — the double-click editor is the
+            // component's in-place editor, committing through
+            // PUT /v1/module-indexes/{id} (the DF4 dialog
+            // stays reachable under 管理 → 重命名; the note
+            // does not ride the title bar, the original's own
+            // 2026-12-01 ruling). The component's right
+            // closure carries the header's right cluster in
+            // the original's composition: 重选页面 at the far
+            // right in its plain button form, then the 管理
+            // menu pill (the four DF4 dialogs one click from
+            // the header), then the face tabs in pill form —
+            // reading order 条目图墙 / 提交图 / 历史版本 /
+            // 钉板 / 导出记录 / 派生关系. The row rides the
+            // reserve hand-back frame (right margin 10), so
+            // the cluster's right edge lands on the mount's
+            // 22 line like every face below it.
             egui::Frame::NONE
                 .inner_margin(egui::Margin {
                     left: 0,
@@ -2146,28 +2184,40 @@ impl App {
                     bottom: 0,
                 })
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
-                            let name = s(current, "name");
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(std_title_text(&name))
-                                        .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text("双击重命名");
-                            if resp.double_clicked() {
-                                actions.push(CanonicalAction::OpenIndexManage {
-                                    index_id: index_id.clone(),
-                                    kind: CanonicalIndexManageKind::Rename,
-                                });
-                            }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // Right-to-left: 管理 renders
+                    if let Some(current) = indexes.iter().find(|ix| s(ix, "id") == index_id) {
+                        let mut title_item = json!({
+                            "id": index_id,
+                            "title": s(current, "name"),
+                        });
+                        self.std_title_chan(
+                            ui,
+                            &mut title_item,
+                            StdTitleRename::CanonicalIndex,
+                            None,
+                            |app, ui| {
+                            // Right-to-left: 重选页面 renders
                             // first, so it lands far right;
-                            // the tabs follow in reverse so
-                            // their reading order stands
-                            // 条目图墙 / 历史版本 / 钉板.
+                            // the 管理 menu follows it, then
+                            // the tabs in reverse so their
+                            // reading order stands as named
+                            // in the backbar note above.
+                            // 重选页面 (the original backbar's
+                            // far-right button, restored by
+                            // line YQ): a plain button — NOT
+                            // the pill form — and always
+                            // enabled (the original's
+                            // 2026-12-04 ruling voided its
+                            // selection gating); its anchor
+                            // rule lives in the RePickEntry
+                            // apply.
+                            let repick = egui::Button::new(
+                                egui::RichText::new(tr("重选页面")).size(12.5),
+                            )
+                            .corner_radius(5)
+                            .min_size(egui::vec2(0.0, 26.0));
+                            if ui.add(repick).clicked() {
+                                actions.push(CanonicalAction::RePickEntry);
+                            }
                             // The 管理 pill (line YF): menu_button
                             // takes text, not a Button widget —
                             // the E0277 YE fixed by passing the
@@ -2241,18 +2291,30 @@ impl App {
                                     },
                                 );
                             });
-                            if canonical_pill_button(ui, "钉板", self.index.canonical_pins_open) {
+                            if canonical_pill_button(ui, "派生关系", app.index.canonical_lineage_open) {
+                                actions.push(CanonicalAction::OpenLineageFace);
+                            }
+                            if canonical_pill_button(ui, "导出记录", app.index.canonical_exports_open) {
+                                actions.push(CanonicalAction::OpenExportsFace);
+                            }
+                            if canonical_pill_button(ui, "钉板", app.index.canonical_pins_open) {
                                 actions.push(CanonicalAction::OpenPinsFace);
                             }
                             if canonical_pill_button(
                                 ui,
                                 "历史版本",
-                                self.index.canonical_history.is_some(),
+                                app.index.canonical_history.is_some(),
                             ) {
                                 actions.push(CanonicalAction::OpenHistoryList);
                             }
-                            let on_work = self.index.canonical_history.is_none()
-                                && !self.index.canonical_pins_open;
+                            if canonical_pill_button(ui, "提交图", app.index.canonical_submissions_open) {
+                                actions.push(CanonicalAction::OpenSubmissionsFace);
+                            }
+                            let on_work = app.index.canonical_history.is_none()
+                                && !app.index.canonical_pins_open
+                                && !app.index.canonical_submissions_open
+                                && !app.index.canonical_exports_open
+                                && !app.index.canonical_lineage_open;
                             if canonical_pill_button(ui, "条目图墙", on_work) {
                                 actions.push(CanonicalAction::OpenWorkFace);
                             }
@@ -2264,17 +2326,25 @@ impl App {
                             // seat in index_controls.rs and
                             // `fix_index_local_presentation`
                             // below.
-                        });
-                    });
+                            },
+                        );
+                    }
                 });
             ui.add_space(15.0);
             if self.index.canonical_pins_open {
                 self.canonical_pins_face(ui, &index_id, &module_names, &mut actions);
             } else if self.index.canonical_history.is_some() {
                 self.canonical_history_face(ui, &index_id, &module_names, &mut actions);
+            } else if self.index.canonical_submissions_open {
+                self.canonical_submissions_face(ui, &index_id, &mut actions);
+            } else if self.index.canonical_exports_open {
+                self.canonical_exports_face(ui, &index_id, &mut actions);
+            } else if self.index.canonical_lineage_open {
+                self.canonical_lineage_face(ui, &index_id, &mut actions);
             } else {
                 self.canonical_work_face(ui, &index_id, &modules, &module_names, &mut actions);
             }
+            });
         }
 
         // The empty-folder placeholder's buttons, spent now
@@ -4398,6 +4468,279 @@ impl App {
 
     /// The selected index's stored + resolved head entries,
     /// refetched for action application.
+    /// The submissions face (line YQ): this index's records
+    /// in the NEW submission system — the restored 提交图
+    /// tab, rebuilt on canonical data per the user's
+    /// 2026-12-07 14:05 correction (old-engine retirement
+    /// means reworking capabilities onto the new engine,
+    /// never deleting them). The records live on the org
+    /// server (the submission ledger is server-side), so
+    /// the face reads MY submissions and keeps the ones
+    /// whose source_index_id is this index; unconnected, it
+    /// says so instead of inventing rows.
+    fn canonical_submissions_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let _ = actions;
+        let mine = self.call("GET", "/v1/submissions?mine=1", None);
+        let items = match &mine {
+            Ok(v) => v
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        let rows: Vec<&Value> = items
+            .iter()
+            .filter(|item| {
+                item.get("source_index_id").and_then(Value::as_str) == Some(index_id)
+            })
+            .collect();
+        ui.label(panel_title_text(format!("投稿记录（{}）", rows.len())));
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-submissions")
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                if mine.is_err() {
+                    empty_note(
+                        ui,
+                        "投稿记录保存在组织服务器上，登录并连接服务器后在这里查看。",
+                    );
+                    return;
+                }
+                if rows.is_empty() {
+                    empty_note(ui, "这个索引还没有投稿记录。从顶部工具栏的投稿图标提交后，记录会留在这里。");
+                    return;
+                }
+                for item in &rows {
+                    let state = s(item, "state");
+                    let state_label = match state.as_str() {
+                        "pending_dept" => "待部门审核",
+                        "pending_admin" => "待管理员审核",
+                        "pending" => "待审核",
+                        "landed" => "已落地",
+                        "rejected" => "已驳回",
+                        "expired" => "已过期",
+                        _ => "未知状态",
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(s(item, "title")).strong());
+                        ui.label(
+                            egui::RichText::new(state_label)
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    });
+                    let created = item
+                        .get("created_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default();
+                    let mut meta = fmt_time(created);
+                    let scope = s(item, "scope");
+                    if !scope.is_empty() {
+                        meta.push_str(&format!(" · 范围 {scope}"));
+                    }
+                    let pages = item
+                        .get("page_count")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default();
+                    if pages > 0 {
+                        meta.push_str(&format!(" · {pages} 页"));
+                    }
+                    let reviewed_by = s(item, "reviewed_by");
+                    if !reviewed_by.is_empty() {
+                        meta.push_str(&format!(" · 审核 {reviewed_by}"));
+                    }
+                    ui.label(egui::RichText::new(meta).color(palette_color(TEXT_WEAK)));
+                    let review_note = s(item, "review_note");
+                    if !review_note.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!("审核意见：{review_note}"))
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    }
+                    ui.add_space(8.0);
+                }
+            });
+    }
+
+    /// The export ledger face (line YQ): the restored
+    /// 导出记录 tab, reading the canonical export ledger
+    /// (schema 18) — every canonical export of this index
+    /// that produced a file, recorded by the export seat.
+    fn canonical_exports_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let _ = actions;
+        let rows = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{index_id}/exports"),
+                None,
+            )
+            .ok()
+            .and_then(|v| v.get("exports").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        ui.label(panel_title_text(format!("导出记录（{}）", rows.len())));
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-exports")
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    empty_note(ui, "这个索引还没有导出记录。用底栏对它导出 PPTX 或 PDF 后，记录会留在这里。");
+                    return;
+                }
+                for row in &rows {
+                    let created = row
+                        .get("created_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default();
+                    let kind = s(row, "kind").to_uppercase();
+                    let bytes = row
+                        .get("byte_count")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default();
+                    let size = if bytes >= 1_048_576 {
+                        format!("{:.1} MB", bytes as f64 / 1_048_576.0)
+                    } else if bytes >= 1024 {
+                        format!("{:.1} KB", bytes as f64 / 1024.0)
+                    } else {
+                        format!("{bytes} B")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(kind).strong());
+                        ui.label(s(row, "file_name"));
+                        ui.label(
+                            egui::RichText::new(format!("{} · {}", fmt_time(created), size))
+                                .color(palette_color(TEXT_WEAK)),
+                        );
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    /// The lineage face (line YQ): the restored 派生关系
+    /// tab, reading the canonical lineage ledger
+    /// (schema 18) — where this index came from and what
+    /// was derived from it, between canonical indexes.
+    fn canonical_lineage_face(
+        &mut self,
+        ui: &mut egui::Ui,
+        index_id: &str,
+        actions: &mut Vec<CanonicalAction>,
+    ) {
+        let lineage = self
+            .call_work(
+                "GET",
+                &format!("/v1/module-indexes/{index_id}/lineage"),
+                None,
+            )
+            .ok()
+            .and_then(|v| v.get("lineage").cloned())
+            .unwrap_or(Value::Null);
+        let source = lineage.get("source").cloned().unwrap_or(Value::Null);
+        let derived = lineage
+            .get("derived")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        ui.label(panel_title_text("派生关系"));
+        egui::ScrollArea::vertical()
+            .id_salt("canonical-lineage")
+            .content_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                if source.is_null() && derived.is_empty() {
+                    empty_note(ui, "这个索引没有来源记录，也还没有派生出其他索引。用「固定到演示」把它固定成本机演示时，会在这里留下来源与派生记录。");
+                    return;
+                }
+                if !source.is_null() {
+                    ui.label(egui::RichText::new("来源").strong());
+                    let kind_label = match s(&source, "kind").as_str() {
+                        "frozen" => "固定到演示（本地固定）",
+                        _ => "派生",
+                    };
+                    let created = source
+                        .get("created_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(s(&source, "name"));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {}",
+                                kind_label,
+                                fmt_time(created)
+                            ))
+                            .color(palette_color(TEXT_WEAK)),
+                        );
+                        let exists = source
+                            .get("exists")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if exists && btn_default(ui, "打开来源索引").clicked() {
+                            actions.push(CanonicalAction::SelectIndex(s(&source, "index_id")));
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+                if !derived.is_empty() {
+                    ui.label(egui::RichText::new("派生出").strong());
+                    for child in &derived {
+                        let kind_label = match s(child, "kind").as_str() {
+                            "frozen" => "固定到演示（本地固定）",
+                            _ => "派生",
+                        };
+                        let created = child
+                            .get("created_ms")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.label(s(child, "name"));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {}",
+                                    kind_label,
+                                    fmt_time(created)
+                                ))
+                                .color(palette_color(TEXT_WEAK)),
+                            );
+                            let exists = child
+                                .get("exists")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            if exists && btn_default(ui, "打开").clicked() {
+                                actions
+                                    .push(CanonicalAction::SelectIndex(s(child, "index_id")));
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+            });
+    }
+
     fn canonical_head_entries(&self, index_id: &str) -> (Vec<Value>, Vec<Value>) {
         let branch = self.index.canonical_branch.clone();
         // The resolved half answers in the presentation language
@@ -4805,6 +5148,9 @@ impl App {
                         self.page_ref.target.leave_workspace();
                         self.index.canonical_history = None;
                         self.index.canonical_pins_open = false;
+                        self.index.canonical_submissions_open = false;
+                        self.index.canonical_exports_open = false;
+                        self.index.canonical_lineage_open = false;
                         self.index.canonical_pick_open = false;
                         self.index.canonical_replace_for = None;
                         self.index.canonical_version_for = None;
@@ -4820,14 +5166,83 @@ impl App {
                 CanonicalAction::OpenWorkFace => {
                     self.index.canonical_history = None;
                     self.index.canonical_pins_open = false;
+                    self.index.canonical_submissions_open = false;
+                    self.index.canonical_exports_open = false;
+                    self.index.canonical_lineage_open = false;
                 }
                 CanonicalAction::OpenHistoryList => {
                     self.index.canonical_history = Some(String::new());
                     self.index.canonical_pins_open = false;
+                    self.index.canonical_submissions_open = false;
+                    self.index.canonical_exports_open = false;
+                    self.index.canonical_lineage_open = false;
                 }
                 CanonicalAction::OpenPinsFace => {
                     self.index.canonical_pins_open = true;
                     self.index.canonical_history = None;
+                    self.index.canonical_submissions_open = false;
+                    self.index.canonical_exports_open = false;
+                    self.index.canonical_lineage_open = false;
+                }
+                CanonicalAction::OpenSubmissionsFace => {
+                    self.index.canonical_submissions_open = true;
+                    self.index.canonical_history = None;
+                    self.index.canonical_pins_open = false;
+                    self.index.canonical_exports_open = false;
+                    self.index.canonical_lineage_open = false;
+                }
+                CanonicalAction::OpenExportsFace => {
+                    self.index.canonical_exports_open = true;
+                    self.index.canonical_history = None;
+                    self.index.canonical_pins_open = false;
+                    self.index.canonical_submissions_open = false;
+                    self.index.canonical_lineage_open = false;
+                }
+                CanonicalAction::OpenLineageFace => {
+                    self.index.canonical_lineage_open = true;
+                    self.index.canonical_history = None;
+                    self.index.canonical_pins_open = false;
+                    self.index.canonical_submissions_open = false;
+                    self.index.canonical_exports_open = false;
+                }
+                CanonicalAction::RePickEntry => {
+                    // The header's 重选页面 (line YQ): the
+                    // original backbar button's anchor rule —
+                    // the last-clicked entry (the activation
+                    // target's card, when it names a stored
+                    // entry of THIS index) first, else the
+                    // first entry; an empty index says so and
+                    // opens nothing. The landing is the
+                    // canonical replace picker (the card-level
+                    // 模块更换's own panel), on the work face.
+                    let Some(index_id) = self.index.canonical_selected_id.clone() else { continue };
+                    let (stored, _resolved) = self.canonical_head_entries(&index_id);
+                    if stored.is_empty() {
+                        self.msg = tr("暂无条目可重选").to_string();
+                        continue;
+                    }
+                    let list = self.canonical_list_id();
+                    let anchored = match self.page_ref.target.current() {
+                        crate::page_ref_state::ActivationTarget::Card(card)
+                            if card.list == list =>
+                        {
+                            Some(card.reference_id.clone())
+                        }
+                        _ => None,
+                    };
+                    let entry_id = anchored
+                        .filter(|id| {
+                            stored.iter().any(|e| canonical_entry_id(e) == *id)
+                        })
+                        .unwrap_or_else(|| canonical_entry_id(&stored[0]));
+                    self.index.canonical_history = None;
+                    self.index.canonical_pins_open = false;
+                    self.index.canonical_submissions_open = false;
+                    self.index.canonical_exports_open = false;
+                    self.index.canonical_lineage_open = false;
+                    self.index.canonical_replace_for = Some(entry_id);
+                    self.index.canonical_version_for = None;
+                    self.index.canonical_pick_open = false;
                 }
                 CanonicalAction::OpenIndexManage { index_id, kind } => {
                     // Snapshot the index's stored fields from
@@ -4896,6 +5311,9 @@ impl App {
                                 self.index.canonical_selected_id = None;
                                 self.index.canonical_history = None;
                                 self.index.canonical_pins_open = false;
+                                self.index.canonical_submissions_open = false;
+                                self.index.canonical_exports_open = false;
+                                self.index.canonical_lineage_open = false;
                                 self.index.canonical_pick_open = false;
                                 self.index.canonical_pick_selection.clear();
                                 self.index.canonical_replace_for = None;

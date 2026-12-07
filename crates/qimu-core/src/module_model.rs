@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::semver::{Increment, SemVer};
 use std::path::PathBuf;
 
-pub const SCHEMA_VERSION: i64 = 17;
+pub const SCHEMA_VERSION: i64 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Module {
@@ -283,7 +283,7 @@ const MIGRATION_BASE_VERSION: i64 = 13;
 /// test pins the chain's top to SCHEMA_VERSION, so a bump
 /// without its migration step fails CI instead of wiping the
 /// libraries of everyone who installs the new package.
-const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17)];
+const MIGRATION_STEPS: &[(i64, i64)] = &[(13, 14), (14, 15), (15, 16), (16, 17), (17, 18)];
 
 /// Install the canonical normalized model. Idempotent and safe to run on every open.
 ///
@@ -507,6 +507,33 @@ pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
             created_ms INTEGER NOT NULL,
             seat INTEGER NOT NULL DEFAULT 0
          );
+         -- Schema 18 (line YQ): the canonical export ledger
+         -- and the index lineage ledger behind the index
+         -- detail header's 导出记录 / 派生关系 tabs. Exports
+         -- are appended by the canonical export seat after a
+         -- file is written; lineage rows name the source an
+         -- index was derived from (a frozen copy's origin),
+         -- one row per derived index. The lineage source id
+         -- deliberately carries NO foreign key: the source
+         -- may live in another library or be deleted, and
+         -- the row must survive as provenance either way.
+         CREATE TABLE IF NOT EXISTS module_index_exports (
+            id TEXT PRIMARY KEY,
+            index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            file_name TEXT NOT NULL DEFAULT '',
+            byte_count INTEGER NOT NULL DEFAULT 0,
+            created_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS module_index_exports_by_index
+            ON module_index_exports(index_id, created_ms);
+         CREATE TABLE IF NOT EXISTS module_index_lineage (
+            index_id TEXT PRIMARY KEY,
+            source_index_id TEXT NOT NULL DEFAULT '',
+            source_index_name TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            created_ms INTEGER NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS module_index_branches (
             index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
             name TEXT NOT NULL,
@@ -722,6 +749,32 @@ fn apply_migration_step(conn: &Connection, from: i64) -> rusqlite::Result<()> {
             )
         }
         16 => add_column_if_missing(conn, "modules", "pinned_in_use_version_id", "TEXT"),
+        17 => {
+            // The export ledger and the lineage ledger
+            // (line YQ): pure additions — every existing
+            // row is untouched, and a library that already
+            // carries the tables (a retried migration)
+            // passes through unchanged.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS module_index_exports (
+                    id TEXT PRIMARY KEY,
+                    index_id TEXT NOT NULL REFERENCES module_indexes(id) ON DELETE CASCADE,
+                    kind TEXT NOT NULL,
+                    file_name TEXT NOT NULL DEFAULT '',
+                    byte_count INTEGER NOT NULL DEFAULT 0,
+                    created_ms INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS module_index_exports_by_index
+                    ON module_index_exports(index_id, created_ms);
+                 CREATE TABLE IF NOT EXISTS module_index_lineage (
+                    index_id TEXT PRIMARY KEY,
+                    source_index_id TEXT NOT NULL DEFAULT '',
+                    source_index_name TEXT NOT NULL DEFAULT '',
+                    kind TEXT NOT NULL DEFAULT '',
+                    created_ms INTEGER NOT NULL
+                 );",
+            )
+        }
         _ => Err(rusqlite::Error::InvalidParameterName(format!(
             "no canonical migration step from schema {from}"
         ))),
@@ -3477,6 +3530,208 @@ pub fn list_indexes(conn: &Connection) -> rusqlite::Result<Vec<ModuleIndex>> {
         })
     })?;
     rows.collect()
+}
+
+/// One row of the canonical export ledger (line YQ, schema
+/// 18): a canonical export of an index that actually
+/// produced a file, recorded by the export seat after the
+/// write. The index detail header's 导出记录 tab reads this
+/// table and nothing else — there is no legacy export
+/// ledger to consult.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndexExport {
+    pub id: String,
+    pub index_id: String,
+    /// "pptx" / "pdf".
+    pub kind: String,
+    pub file_name: String,
+    pub byte_count: i64,
+    pub created_ms: i64,
+}
+
+/// Append one export to the index's ledger. The caller is
+/// the canonical export seat, which calls only after the
+/// file has been written (PPTX) or the render job accepted
+/// (PDF) — a cancelled save dialog leaves no row.
+pub fn record_index_export(
+    conn: &Connection,
+    index_id: &str,
+    kind: &str,
+    file_name: &str,
+    byte_count: i64,
+) -> rusqlite::Result<ModuleIndexExport> {
+    let row = ModuleIndexExport {
+        id: crate::auth::new_id("exp"),
+        index_id: index_id.to_string(),
+        kind: kind.to_string(),
+        file_name: file_name.to_string(),
+        byte_count,
+        created_ms: crate::auth::now_ms(),
+    };
+    conn.execute(
+        "INSERT INTO module_index_exports(id,index_id,kind,file_name,byte_count,created_ms)
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![
+            row.id,
+            row.index_id,
+            row.kind,
+            row.file_name,
+            row.byte_count,
+            row.created_ms
+        ],
+    )?;
+    Ok(row)
+}
+
+/// The index's export ledger, newest first.
+pub fn list_index_exports(
+    conn: &Connection,
+    index_id: &str,
+) -> rusqlite::Result<Vec<ModuleIndexExport>> {
+    let mut stmt = conn.prepare(
+        "SELECT id,index_id,kind,file_name,byte_count,created_ms
+         FROM module_index_exports WHERE index_id=?1
+         ORDER BY created_ms DESC,id DESC",
+    )?;
+    let rows = stmt.query_map(params![index_id], |r| {
+        Ok(ModuleIndexExport {
+            id: r.get(0)?,
+            index_id: r.get(1)?,
+            kind: r.get(2)?,
+            file_name: r.get(3)?,
+            byte_count: r.get(4)?,
+            created_ms: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// One end of an index lineage relation, as the 派生关系
+/// tab presents it (line YQ, schema 18).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndexLineageEntry {
+    /// The OTHER index's id: the source for `source`, the
+    /// derived index for `derived` rows.
+    pub index_id: String,
+    /// The other index's CURRENT name when it still lives
+    /// in this library, else the name recorded at
+    /// derivation time.
+    pub name: String,
+    /// True when the other index still lives in this
+    /// library (the tab may offer to open it).
+    pub exists: bool,
+    /// The derivation kind: "frozen" (the local
+    /// 固定到演示 copy).
+    pub kind: String,
+    pub created_ms: i64,
+}
+
+/// An index's lineage, both directions (line YQ).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleIndexLineage {
+    /// The index this one was derived FROM, when a lineage
+    /// row names one.
+    pub source: Option<ModuleIndexLineageEntry>,
+    /// The indexes derived FROM this one, oldest first.
+    pub derived: Vec<ModuleIndexLineageEntry>,
+}
+
+/// Record that `index_id` was derived from
+/// `source_index_id` (one row per derived index; a
+/// re-derivation replaces the row). The source's name is
+/// recorded verbatim so the provenance survives the
+/// source's rename or deletion.
+pub fn record_index_lineage(
+    conn: &Connection,
+    index_id: &str,
+    source_index_id: &str,
+    source_index_name: &str,
+    kind: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO module_index_lineage(index_id,source_index_id,source_index_name,kind,created_ms)
+         VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(index_id) DO UPDATE SET
+            source_index_id=excluded.source_index_id,
+            source_index_name=excluded.source_index_name,
+            kind=excluded.kind,
+            created_ms=excluded.created_ms",
+        params![
+            index_id,
+            source_index_id,
+            source_index_name,
+            kind,
+            crate::auth::now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Read an index's lineage in both directions, resolving
+/// the other end's current name against the live index
+/// table when it is still there.
+pub fn index_lineage(
+    conn: &Connection,
+    index_id: &str,
+) -> rusqlite::Result<ModuleIndexLineage> {
+    let source = conn
+        .query_row(
+            "SELECT source_index_id,source_index_name,kind,created_ms
+             FROM module_index_lineage WHERE index_id=?1",
+            params![index_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(|(source_id, recorded_name, kind, created_ms)| {
+            let live = get_index(conn, &source_id)?;
+            Ok::<_, rusqlite::Error>(ModuleIndexLineageEntry {
+                name: live
+                    .as_ref()
+                    .map(|i| i.name.clone())
+                    .unwrap_or(recorded_name),
+                exists: live.is_some(),
+                index_id: source_id,
+                kind,
+                created_ms,
+            })
+        })
+        .transpose()?;
+    let mut stmt = conn.prepare(
+        "SELECT index_id,source_index_name,kind,created_ms
+         FROM module_index_lineage WHERE source_index_id=?1
+         ORDER BY created_ms ASC,index_id ASC",
+    )?;
+    let rows = stmt.query_map(params![index_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut derived = Vec::new();
+    for row in rows {
+        let (child_id, _recorded_name, kind, created_ms) = row?;
+        let live = get_index(conn, &child_id)?;
+        derived.push(ModuleIndexLineageEntry {
+            name: live
+                .as_ref()
+                .map(|i| i.name.clone())
+                .unwrap_or_default(),
+            exists: live.is_some(),
+            index_id: child_id,
+            kind,
+            created_ms,
+        });
+    }
+    Ok(ModuleIndexLineage { source, derived })
 }
 
 /// One hit of the canonical search (line VL, VG item 23):
@@ -7779,6 +8034,95 @@ mod tests {
         seed_historical_library(&conn, 16);
         install(&conn).unwrap();
         assert_migrated_library_intact(&conn, 16);
+    }
+
+    #[test]
+    fn schema_17_library_migrates_to_18_adding_ledgers_preserving_rows() {
+        // A library exactly as schema 17 left it: the full
+        // chain through 17 applied, the two schema-18
+        // ledgers absent, stamped 17.
+        let conn = historical_library(16);
+        seed_historical_library(&conn, 16);
+        conn.execute_batch(
+            "ALTER TABLE modules ADD COLUMN pinned_in_use_version_id TEXT;
+             UPDATE module_model_meta SET value='17' WHERE key='schema_version';",
+        )
+        .unwrap();
+        install(&conn).unwrap();
+        assert_migrated_library_intact(&conn, 16);
+        let tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                 AND name IN ('module_index_exports','module_index_lineage')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 2);
+    }
+
+    #[test]
+    fn index_export_ledger_records_and_lists_newest_first() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let index = create_index_in_group(&mut conn, "Roadmap", "g1", "").unwrap();
+        let other = create_index_in_group(&mut conn, "Other", "g1", "").unwrap();
+        let first = record_index_export(&conn, &index.id, "pptx", "Roadmap.pptx", 1234).unwrap();
+        let second = record_index_export(&conn, &index.id, "pdf", "Roadmap.pdf", 987).unwrap();
+        record_index_export(&conn, &other.id, "pptx", "Other.pptx", 5).unwrap();
+        // Make the second write unambiguously the newer one
+        // (the two writes may share a millisecond).
+        conn.execute(
+            "UPDATE module_index_exports SET created_ms=created_ms+1000 WHERE id=?1",
+            params![second.id],
+        )
+        .unwrap();
+        let rows = list_index_exports(&conn, &index.id).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, second.id);
+        assert_eq!(rows[0].kind, "pdf");
+        assert_eq!(rows[0].file_name, "Roadmap.pdf");
+        assert_eq!(rows[0].byte_count, 987);
+        assert_eq!(rows[1].id, first.id);
+        assert_eq!(rows[1].kind, "pptx");
+        assert_eq!(rows[1].byte_count, 1234);
+        // The other index's ledger is its own.
+        assert_eq!(list_index_exports(&conn, &other.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn index_lineage_reads_both_directions_with_live_names() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        install(&conn).unwrap();
+        let source = create_index_in_group(&mut conn, "Source", "g1", "").unwrap();
+        let child = create_index_in_group(&mut conn, "Child", "g1", "").unwrap();
+        record_index_lineage(&conn, &child.id, &source.id, "Source", "frozen").unwrap();
+        let from_child = index_lineage(&conn, &child.id).unwrap();
+        let src = from_child.source.expect("child names its source");
+        assert_eq!(src.index_id, source.id);
+        assert_eq!(src.name, "Source");
+        assert!(src.exists);
+        assert_eq!(src.kind, "frozen");
+        assert!(from_child.derived.is_empty());
+        let from_source = index_lineage(&conn, &source.id).unwrap();
+        assert!(from_source.source.is_none());
+        assert_eq!(from_source.derived.len(), 1);
+        assert_eq!(from_source.derived[0].index_id, child.id);
+        assert_eq!(from_source.derived[0].name, "Child");
+        assert!(from_source.derived[0].exists);
+        // A rename moves the live name; the recorded name is
+        // only the fallback for a source that is gone.
+        update_index(&conn, &source.id, "Renamed", "", "").unwrap();
+        let again = index_lineage(&conn, &child.id).unwrap();
+        assert_eq!(again.source.unwrap().name, "Renamed");
+        // Deleting the source leaves the row standing on
+        // its recorded name, marked as no longer present.
+        conn.execute("DELETE FROM module_indexes WHERE id=?1", params![source.id])
+            .unwrap();
+        let orphaned = index_lineage(&conn, &child.id).unwrap();
+        let src = orphaned.source.unwrap();
+        assert_eq!(src.name, "Source");
+        assert!(!src.exists);
     }
 
     #[test]
@@ -12612,6 +12956,35 @@ impl crate::store::Store {
 
     pub fn list_module_indexes(&self) -> Result<Vec<ModuleIndex>, String> {
         list_indexes(&self.conn).map_err(|e| e.to_string())
+    }
+
+    /// Append one canonical export to the index's ledger
+    /// (line YQ): called by the export seat only after the
+    /// file has actually been written.
+    pub fn record_module_index_export(
+        &self,
+        index_id: &str,
+        kind: &str,
+        file_name: &str,
+        byte_count: i64,
+    ) -> Result<ModuleIndexExport, String> {
+        record_index_export(&self.conn, index_id, kind, file_name, byte_count)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_module_index_exports(
+        &self,
+        index_id: &str,
+    ) -> Result<Vec<ModuleIndexExport>, String> {
+        list_index_exports(&self.conn, index_id).map_err(|e| e.to_string())
+    }
+
+    /// The index's lineage in both directions (line YQ).
+    pub fn module_index_lineage(
+        &self,
+        index_id: &str,
+    ) -> Result<ModuleIndexLineage, String> {
+        index_lineage(&self.conn, index_id).map_err(|e| e.to_string())
     }
 
     /// The canonical search (line VL): modules, indexes

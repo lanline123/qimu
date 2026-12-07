@@ -344,6 +344,18 @@ pub(super) struct IndexState {
     /// Whether the canonical surface shows the pin board (the
     /// published face) instead of the working face.
     pub(super) canonical_pins_open: bool,
+    /// Whether the canonical surface shows the submissions
+    /// face (line YQ): this index's records in the new
+    /// submission system, the restored 提交图 tab.
+    pub(super) canonical_submissions_open: bool,
+    /// Whether the canonical surface shows the export
+    /// ledger face (line YQ): the restored 导出记录 tab,
+    /// reading the canonical export ledger (schema 18).
+    pub(super) canonical_exports_open: bool,
+    /// Whether the canonical surface shows the lineage face
+    /// (line YQ): the restored 派生关系 tab, reading the
+    /// canonical index lineage ledger (schema 18).
+    pub(super) canonical_lineage_open: bool,
     // The face's activation target and the app clipboard are
     // NOT held here: both live on the App as the single
     // page_ref_state::PageRefState (spec SS11; state layer by
@@ -440,6 +452,9 @@ impl Default for IndexState {
             canonical_branch: "main".to_string(),
             canonical_history: None,
             canonical_pins_open: false,
+            canonical_submissions_open: false,
+            canonical_exports_open: false,
+            canonical_lineage_open: false,
             canonical_pick_open: false,
             canonical_pick_selection: Vec::new(),
             canonical_replace_for: None,

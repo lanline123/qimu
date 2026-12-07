@@ -275,6 +275,57 @@ pub(crate) async fn clear_module_index_pins_v2(
     Ok(Json(json!({ "ok": true })))
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ModuleIndexExportReq {
+    kind: String,
+    #[serde(default)]
+    file_name: String,
+    #[serde(default)]
+    byte_count: i64,
+}
+
+/// The canonical export ledger of one index (line YQ):
+/// the 导出记录 tab's read.
+pub(crate) async fn list_module_index_exports_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "read")?;
+    let exports = st.store.lock().unwrap().list_module_index_exports(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "exports": exports })))
+}
+
+/// Append one export to the index's ledger (line YQ):
+/// the export seat calls this after the file has landed.
+pub(crate) async fn record_module_index_export_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+    Json(req): Json<ModuleIndexExportReq>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "publish")?;
+    let row = st.store.lock().unwrap()
+        .record_module_index_export(&index_id, &req.kind, &req.file_name, req.byte_count)
+        .map_err(bad)?;
+    Ok(Json(json!({ "export": row })))
+}
+
+/// The canonical lineage of one index (line YQ): the
+/// 派生关系 tab's read, both directions.
+pub(crate) async fn get_module_index_lineage_v2(
+    State(st): State<St>,
+    headers: HeaderMap,
+    Path(index_id): Path<String>,
+) -> Api<Value> {
+    let user = auth(&st, &headers)?;
+    module_index_for_access(&st, &user, &index_id, "read")?;
+    let lineage = st.store.lock().unwrap().module_index_lineage(&index_id).map_err(bad)?;
+    Ok(Json(json!({ "lineage": lineage })))
+}
+
 /// The deck bytes of one canonical index (line SR3-d): the
 /// share link form's server leg for a `module_index`
 /// subject — core's canonical export snapshot over the

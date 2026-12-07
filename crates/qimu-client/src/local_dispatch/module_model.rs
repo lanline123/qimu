@@ -1604,6 +1604,35 @@ pub(super) fn dispatch(
                 store.clear_module_index_pins(index_id)?;
                 Ok(json!({ "ok": true }))
             }
+            ("GET", ["v1", "module-indexes", index_id, "exports"]) => {
+                // The canonical export ledger (line YQ): the
+                // index detail's 导出记录 tab.
+                let store = local.store.lock().unwrap();
+                Ok(json!({ "exports": store.list_module_index_exports(index_id)? }))
+            }
+            ("POST", ["v1", "module-indexes", index_id, "exports"]) => {
+                // The export seat's trace (line YQ): written
+                // only after the export file actually landed.
+                let kind = body.get("kind").and_then(Value::as_str).unwrap_or_default();
+                let file_name = body
+                    .get("file_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let byte_count = body
+                    .get("byte_count")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                let store = local.store.lock().unwrap();
+                let row =
+                    store.record_module_index_export(index_id, kind, file_name, byte_count)?;
+                Ok(json!({ "export": row }))
+            }
+            ("GET", ["v1", "module-indexes", index_id, "lineage"]) => {
+                // The canonical index lineage (line YQ): the
+                // index detail's 派生关系 tab.
+                let store = local.store.lock().unwrap();
+                Ok(json!({ "lineage": store.module_index_lineage(index_id)? }))
+            }
             _ => Err("__NO_ROUTE__".into()),
         }
     })();

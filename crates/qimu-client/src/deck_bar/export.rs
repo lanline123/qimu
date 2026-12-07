@@ -769,20 +769,26 @@ impl App {
     /// render (produce.rs) — the canonical export seats
     /// hold their bytes synchronously, so the dialog and
     /// the write are the whole flight.
-    pub(crate) fn export_canon_bytes_pptx(&mut self, bytes: &[u8], stem: &str) {
+    /// Returns true only when the file was actually
+    /// written (line YQ: the canonical export ledger's
+    /// trace keys on this — a cancelled dialog or a failed
+    /// write leaves no record).
+    pub(crate) fn export_canon_bytes_pptx(&mut self, bytes: &[u8], stem: &str) -> bool {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&format!("{stem}.pptx"))
             .add_filter("PowerPoint", &["pptx"])
             .save_file()
         else {
-            return;
+            return false;
         };
         match std::fs::write(&path, bytes) {
             Ok(()) => {
                 self.msg = format!("{} {}", tr("已保存"), path.display());
+                true
             }
             Err(e) => {
                 self.msg = format!("{}：{e}", tr("保存文件失败"));
+                false
             }
         }
     }
@@ -792,8 +798,13 @@ impl App {
     /// — the local render job whose landing runs the save
     /// dialog and the text-layer honesty (a text-loss
     /// report raises the raster-fallback confirm there).
-    pub(crate) fn export_canon_bytes_pdf(&mut self, bytes: Vec<u8>, stem: &str) {
-        if let Err(f) = self.submit_produce(
+    /// Returns true when the render job was accepted
+    /// (line YQ: the export ledger records at acceptance —
+    /// the job's landing runs the save dialog
+    /// asynchronously, so acceptance is the traceable
+    /// moment; a rejected job leaves no record).
+    pub(crate) fn export_canon_bytes_pdf(&mut self, bytes: Vec<u8>, stem: &str) -> bool {
+        match self.submit_produce(
             RemoteKind::ProduceShowroomPdf,
             &format!("canon-pdf:{stem}"),
             ProduceJob::ShowroomPdfRender {
@@ -809,7 +820,11 @@ impl App {
                 page: None,
             },
         ) {
-            self.msg = format!("{}：{}", tr("导出 PDF 失败"), f.into_string());
+            Ok(_) => true,
+            Err(f) => {
+                self.msg = format!("{}：{}", tr("导出 PDF 失败"), f.into_string());
+                false
+            }
         }
     }
 }
