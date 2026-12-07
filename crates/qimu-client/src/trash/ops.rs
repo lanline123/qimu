@@ -334,7 +334,7 @@ impl App {
                     .unwrap_or(0);
                 self.msg = if renumbered > 0 {
                     format!(
-                        "{}；{} {} {}",
+                        "{}；{} {}",
                         tr("已从回收站恢复"),
                         renumbered,
                         tr("个版本因原号被占用已自动改号")
