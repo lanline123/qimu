@@ -579,13 +579,20 @@ impl App {
                 }
                 let mut lines: Vec<String> = Vec::new();
                 if pending.len() == 1 && ok == 1 {
-                    lines.push(format!("「{}」已删除", pending[0].1));
+                    lines.push(craft_i18n::fmt(
+                        tr("「{name}」已删除"),
+                        &[("name", pending[0].1.as_str())],
+                    ));
                 } else if ok > 0 {
-                    lines.push(format!("已删除 {ok} 个产品"));
+                    lines.push(craft_i18n::fmt(
+                        tr("已删除 {n} 个产品"),
+                        &[("n", &ok.to_string())],
+                    ));
                 }
                 if !failures.is_empty() {
                     lines.push(format!(
-                        "未能删除：{}",
+                        "{}：{}",
+                        tr("未能删除"),
                         failures.join("；")
                     ));
                 }

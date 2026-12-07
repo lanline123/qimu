@@ -219,16 +219,20 @@ impl App {
                 }
                 let mut lines: Vec<String> = Vec::new();
                 if pending.len() == 1 && ok == 1 {
-                    lines.push(format!(
-                        "「{}」已整体移入回收站",
-                        pending[0].1
+                    lines.push(craft_i18n::fmt(
+                        tr("「{name}」已整体移入回收站"),
+                        &[("name", pending[0].1.as_str())],
                     ));
                 } else if ok > 0 {
-                    lines.push(format!("已整体移入回收站 {ok} 个模块"));
+                    lines.push(craft_i18n::fmt(
+                        tr("已整体移入回收站 {n} 个模块"),
+                        &[("n", &ok.to_string())],
+                    ));
                 }
                 if !failures.is_empty() {
                     lines.push(format!(
-                        "未能删除：{}",
+                        "{}：{}",
+                        tr("未能删除"),
                         failures.join("；")
                     ));
                 }

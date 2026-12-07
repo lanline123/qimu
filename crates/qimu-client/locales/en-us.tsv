@@ -1121,3 +1121,55 @@
 	已为「{name}」固定版本 {version}	Pinned version {version} for “{name}”
 	草稿不能固定，请在下方版本管理中选择正式版本	Drafts can't be pinned — pick a formal version in Version management below.
 	暂无可固定的版本	No version available to pin
+# Line XZ (2026-12-07): deck-bar block-building seats (XT-5), trash receipts (XT-6), module info panel (XT-7).
+	已逐页成块：新建 {n} 个模块	Created {n} modules, one per page
+	已整组成块：新建模块「{name}」	Created module “{name}” from the whole group
+	逐页成块失败	Split per page failed
+	整组成块失败	Group into module failed
+	已组合为模块「{name}」	Combined into module “{name}”
+	组合为模块失败	Combine into module failed
+	解除组合失败：模块读取失败	Ungroup failed: could not read the module
+	解除组合失败：该模块呈现页数不足，不可拆分	Ungroup failed: the module does not present enough pages to split
+	解除组合失败	Ungroup failed
+	已解除组合：「{name}」拆为 {created} 个单页模块，原模块已移入回收站	Ungrouped “{name}” into {created} single-page modules; the original module moved to the trash
+	已拆为 {created} 个单页模块，但原模块「{name}」移入回收站失败：{e}	Split into {created} single-page modules, but moving the original module “{name}” to the trash failed: {e}
+	逐页成块：将当前版本的 {count} 页各成一个模块	Split per page: make one module per page from the current version’s {count} pages
+	整组成块：将当前版本的 {count} 页合为一个模块	Group into module: combine the current version’s {count} pages into one module
+	逐页成块：{reason}	Split per page: {reason}
+	整组成块：{reason}	Group into module: {reason}
+	解除组合：将「{name}」的 {pages} 页各成一个单页模块，原模块移入回收站	Ungroup: split “{name}”’s {pages} pages into single-page modules; the original module moves to the trash
+	组合为模块：将选中的 {count} 个模块组合为一个新模块	Combine into module: combine the selected {count} modules into a new module
+	新建索引会话进行中	Index build session in progress
+	当前版本没有页面	The current version has no pages
+	逐页成块：将当前版本的每页各成一个模块	Split per page: make one module per page from the current version
+	整组成块：将当前版本的各页合为一个模块	Group into module: combine the current version’s pages into one module
+	解除组合：新建索引会话进行中	Ungroup: index build session in progress
+	解除组合：请选择一个模块	Ungroup: select one module
+	解除组合：单页模块不可拆分	Ungroup: a single-page module cannot be split
+	解除组合：将多页模块拆为单页块	Ungroup: split a multi-page module into single-page blocks
+	组合为模块：新建索引会话进行中	Combine into module: index build session in progress
+	组合为模块：请选择至少两个模块	Combine into module: select at least two modules
+	组合为模块：将选中的多个模块组合为一个新模块	Combine into module: combine the selected modules into a new module
+	「{name}」已整体移入回收站	“{name}” moved to the trash as a whole
+	已整体移入回收站 {n} 个模块	Moved {n} modules to the trash as a whole
+	未能删除	Could not delete
+	「{name}」已删除	“{name}” deleted
+	已删除 {n} 个产品	Deleted {n} products
+	恢复失败	Restore failed
+	彻底删除失败	Permanently delete failed
+	模块信息读取失败	Failed to read module info
+	正式 {formal} · 草稿 {draft}	Formal {formal} · Draft {draft}
+	{versions} · 回收站 {trashed}	{versions} · Trash {trashed}
+	{lang} {n} 页	{lang} {n} pages
+	模块信息	Module info
+# Line XZ, catalog-gap completions: keys XT-6/XT-7 routed through tr() but missing from the catalog (fell back to Chinese under English UI).
+	个版本因原号被占用已自动改号	versions were automatically renumbered because their original numbers were taken
+	个版本将整体移入回收站，可随时恢复。	versions will move to the trash as a whole and can be restored anytime.
+	删除模块	Delete module
+	及其全部	and all of their
+	将整体移入回收站，可随时恢复。	will move to the trash as a whole and can be restored anytime.
+	将被删除，不可恢复。	will be deleted and cannot be recovered.
+	已从回收站恢复	Restored from trash
+	移入回收站	Move to trash
+	该版本没有页面	This version has no pages
+	个产品	products

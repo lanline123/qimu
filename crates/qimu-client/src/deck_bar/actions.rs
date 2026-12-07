@@ -446,9 +446,9 @@ impl App {
                     ContentFrame::Unit(st) => match &st.canonical {
                         Some(cu) if cu.found => {
                             if session_open {
-                                Some("新建索引会话进行中")
+                                Some(tr("新建索引会话进行中"))
                             } else {
-                                Some("当前版本没有页面")
+                                Some(tr("当前版本没有页面"))
                             }
                         }
                         _ => None,
@@ -1818,7 +1818,10 @@ impl App {
                 .tool(
                     ui,
                     ChromeIcon::PasteSplit,
-                    &format!("逐页成块：将当前版本的 {count} 页各成一个模块"),
+                    &craft_i18n::fmt(
+                        tr("逐页成块：将当前版本的 {count} 页各成一个模块"),
+                        &[("count", &count.to_string())],
+                    ),
                     true,
                     false,
                     true,
@@ -1836,7 +1839,10 @@ impl App {
                 .tool(
                     ui,
                     ChromeIcon::PasteGroup,
-                    &format!("整组成块：将当前版本的 {count} 页合为一个模块"),
+                    &craft_i18n::fmt(
+                        tr("整组成块：将当前版本的 {count} 页合为一个模块"),
+                        &[("count", &count.to_string())],
+                    ),
                     true,
                     false,
                     true,
@@ -1854,7 +1860,7 @@ impl App {
             let _ = ChromeIcons.tool(
                 ui,
                 ChromeIcon::PasteSplit,
-                &format!("逐页成块：{reason}"),
+                &craft_i18n::fmt(tr("逐页成块：{reason}"), &[("reason", reason)]),
                 false,
                 false,
                 true,
@@ -1862,7 +1868,7 @@ impl App {
             let _ = ChromeIcons.tool(
                 ui,
                 ChromeIcon::PasteGroup,
-                &format!("整组成块：{reason}"),
+                &craft_i18n::fmt(tr("整组成块：{reason}"), &[("reason", reason)]),
                 false,
                 false,
                 true,
@@ -1927,8 +1933,9 @@ impl App {
                 .tool(
                     ui,
                     ChromeIcon::Split,
-                    &format!(
-                        "解除组合：将「{name}」的 {pages} 页各成一个单页模块，原模块移入回收站"
+                    &craft_i18n::fmt(
+                        tr("解除组合：将「{name}」的 {pages} 页各成一个单页模块，原模块移入回收站"),
+                        &[("name", name), ("pages", &pages.to_string())],
                     ),
                     true,
                     false,
@@ -2014,7 +2021,10 @@ impl App {
                 .tool(
                     ui,
                     ChromeIcon::Combine,
-                    &format!("组合为模块：将选中的 {count} 个模块组合为一个新模块"),
+                    &craft_i18n::fmt(
+                        tr("组合为模块：将选中的 {count} 个模块组合为一个新模块"),
+                        &[("count", &count.to_string())],
+                    ),
                     true,
                     false,
                     true,
@@ -2782,20 +2792,26 @@ impl App {
                     .cloned()
                     .unwrap_or_default();
                 if per_page {
-                    self.msg = format!("已逐页成块：新建 {} 个模块", modules.len());
+                    self.msg = craft_i18n::fmt(
+                        tr("已逐页成块：新建 {n} 个模块"),
+                        &[("n", &modules.len().to_string())],
+                    );
                 } else {
                     let name = modules
                         .first()
                         .map(|m| s(&m["module"], "name"))
                         .unwrap_or_default();
-                    self.msg = format!("已整组成块：新建模块「{name}」");
+                    self.msg = craft_i18n::fmt(
+                        tr("已整组成块：新建模块「{name}」"),
+                        &[("name", &name)],
+                    );
                 }
             }
             Err(e) => {
                 self.msg = if per_page {
-                    format!("逐页成块失败：{e}")
+                    format!("{}：{e}", tr("逐页成块失败"))
                 } else {
-                    format!("整组成块失败：{e}")
+                    format!("{}：{e}", tr("整组成块失败"))
                 };
             }
         }
@@ -2816,10 +2832,13 @@ impl App {
                     .get("module")
                     .map(|m| s(m, "name"))
                     .unwrap_or_default();
-                self.msg = format!("已组合为模块「{name}」");
+                self.msg = craft_i18n::fmt(
+                    tr("已组合为模块「{name}」"),
+                    &[("name", &name)],
+                );
             }
             Err(e) => {
-                self.msg = format!("组合为模块失败：{e}");
+                self.msg = format!("{}：{e}", tr("组合为模块失败"));
             }
         }
     }
@@ -2840,12 +2859,12 @@ impl App {
         let Some((_, version_id, _)) =
             self.canonical_module_seat_presentation(&module_id)
         else {
-            self.msg = "解除组合失败：模块读取失败".to_string();
+            self.msg = tr("解除组合失败：模块读取失败").to_string();
             return;
         };
         let Some(cu) = self.canonical_snapshot_for_seat(&module_id, &version_id)
         else {
-            self.msg = "解除组合失败：模块读取失败".to_string();
+            self.msg = tr("解除组合失败：模块读取失败").to_string();
             return;
         };
         let name = s(&cu.module, "name");
@@ -2855,7 +2874,7 @@ impl App {
             .map(|p| p.reference_id.clone())
             .collect();
         if reference_ids.len() <= 1 {
-            self.msg = "解除组合失败：该模块呈现页数不足，不可拆分".to_string();
+            self.msg = tr("解除组合失败：该模块呈现页数不足，不可拆分").to_string();
             return;
         }
         let mut body = json!({
@@ -2881,7 +2900,7 @@ impl App {
                 .map(|a| a.len())
                 .unwrap_or(0),
             Err(e) => {
-                self.msg = format!("解除组合失败：{e}");
+                self.msg = format!("{}：{e}", tr("解除组合失败"));
                 return;
             }
         };
@@ -2901,13 +2920,19 @@ impl App {
                 // loaded flag (the version trash's own
                 // invalidation gesture).
                 self.trash.loaded = false;
-                self.msg = format!(
-                    "已解除组合：「{name}」拆为 {created} 个单页模块，原模块已移入回收站"
+                self.msg = craft_i18n::fmt(
+                    tr("已解除组合：「{name}」拆为 {created} 个单页模块，原模块已移入回收站"),
+                    &[("name", &name), ("created", &created.to_string())],
                 );
             }
             Err(e) => {
-                self.msg = format!(
-                    "已拆为 {created} 个单页模块，但原模块「{name}」移入回收站失败：{e}"
+                self.msg = craft_i18n::fmt(
+                    tr("已拆为 {created} 个单页模块，但原模块「{name}」移入回收站失败：{e}"),
+                    &[
+                        ("created", &created.to_string()),
+                        ("name", &name),
+                        ("e", &e.to_string()),
+                    ],
                 );
             }
         }

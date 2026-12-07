@@ -4724,9 +4724,21 @@ impl App {
         };
         let formal = cu.versions.iter().filter(|v| v.is_formal()).count();
         let draft = cu.versions.len() - formal;
-        let mut versions = format!("正式 {formal} · 草稿 {draft}");
+        let mut versions = craft_i18n::fmt(
+            tr("正式 {formal} · 草稿 {draft}"),
+            &[
+                ("formal", &formal.to_string()),
+                ("draft", &draft.to_string()),
+            ],
+        );
         if !cu.trashed.is_empty() {
-            versions = format!("{} · 回收站 {}", versions, cu.trashed.len());
+            versions = craft_i18n::fmt(
+                tr("{versions} · 回收站 {trashed}"),
+                &[
+                    ("versions", &versions),
+                    ("trashed", &cu.trashed.len().to_string()),
+                ],
+            );
         }
         // The latest formal is the greatest number among the
         // ACTIVE formals (handover §15.6, per the deletion
@@ -4764,7 +4776,12 @@ impl App {
             Some(v) if !v.page_counts.is_empty() => v
                 .page_counts
                 .iter()
-                .map(|(code, n)| format!("{} {} 页", lang_display_name(code), n))
+                .map(|(code, n)| {
+                    craft_i18n::fmt(
+                        tr("{lang} {n} 页"),
+                        &[("lang", &lang_display_name(code)), ("n", &n.to_string())],
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(" · "),
             _ => "—".into(),
@@ -4803,7 +4820,7 @@ impl App {
                 let state = self.module_info_state(&cu);
                 self.overlays.push(Overlay::ModuleInfo(state));
             }
-            Err(e) => self.msg = format!("模块信息读取失败：{e}"),
+            Err(e) => self.msg = format!("{}：{e}", tr("模块信息读取失败")),
         }
     }
 

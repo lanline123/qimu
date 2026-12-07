@@ -276,7 +276,7 @@ impl App {
                 self.changed(Change::Units);
                 self.changed(Change::Trash);
             }
-            Err(e) => self.msg = format!("恢复失败：{e}"),
+            Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),
         }
     }
 
@@ -293,11 +293,11 @@ impl App {
             None,
         ) {
             Ok(_) => {
-                self.msg = "已彻底删除".into();
+                self.msg = tr("已彻底删除").into();
                 self.trash.loaded = false;
                 self.changed(Change::Trash);
             }
-            Err(e) => self.msg = format!("彻底删除失败：{e}"),
+            Err(e) => self.msg = format!("{}：{e}", tr("彻底删除失败")),
         }
     }
 
@@ -348,7 +348,7 @@ impl App {
                 self.changed(Change::Units);
                 self.changed(Change::Trash);
             }
-            Err(e) => self.msg = format!("恢复失败：{e}"),
+            Err(e) => self.msg = format!("{}：{e}", tr("恢复失败")),
         }
     }
 
@@ -368,11 +368,11 @@ impl App {
             None,
         ) {
             Ok(_) => {
-                self.msg = "已彻底删除".into();
+                self.msg = tr("已彻底删除").into();
                 self.trash.loaded = false;
                 self.changed(Change::Trash);
             }
-            Err(e) => self.msg = format!("彻底删除失败：{e}"),
+            Err(e) => self.msg = format!("{}：{e}", tr("彻底删除失败")),
         }
     }
 }
